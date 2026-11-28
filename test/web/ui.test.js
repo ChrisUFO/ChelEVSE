@@ -1167,6 +1167,62 @@ test('nothing but a card opening its screen is marked: not a direct link, not a 
   assert.deepEqual(settling(), []);
 });
 
+// ---------- the list's cards, shown at once for the keyboard ----------
+//
+// The list's entry animation holds a card at opacity 0 for up to 220 ms and
+// then takes 400 ms to rise. The way back from a screen hands focus to a card
+// inside that window, and so does a Tab onto the next card: each must find its
+// card shown, or the focus ring sits on nothing. The router listens for focus
+// on the list and finishes the focused card's animation. The stub has no
+// animation engine, so what this pins is the router's use of one — which focus
+// reaches a card's animations, and which of them are finished. That the card
+// then stays shown once focus moves on is the finish itself.
+
+// An animation as the browser hands it to finish(): one that never ends throws.
+const entryAnimation = (endTime = 400) => ({
+  finished: false,
+  effect: { getComputedTiming: () => ({ endTime }) },
+  finish() {
+    if (endTime === Infinity) throw new DOMException('infinite', 'InvalidStateError');
+    this.finished = true;
+  },
+});
+
+// The card a focusin on the list names. `keyboard` is whether it shows a ring.
+const focusedCard = ({ keyboard = true, animations } = {}) => {
+  const card = { matches: (selector) => selector === ':focus-visible' && keyboard };
+  if (animations) card.getAnimations = () => animations;
+  return card;
+};
+
+test('a card the keyboard focuses has its entry animation finished', () => {
+  const { panels } = makeShell();
+  initTabbar({ onRoute: () => {} });
+  const rise = entryAnimation();
+  const hover = entryAnimation(150);
+  const pulse = entryAnimation(Infinity);
+  panels['settings-list'].listeners.get('focusin')({
+    target: focusedCard({ animations: [rise, hover, pulse] }),
+  });
+  assert.equal(rise.finished, true, 'the rise is finished');
+  assert.equal(hover.finished, true, 'so is any other finite animation of the card');
+  assert.equal(pulse.finished, false, 'one that never ends is left alone: finish() throws on it');
+});
+
+test("a pointer's focus, or a document without the animation engine, leaves the entry alone", () => {
+  const { panels } = makeShell();
+  initTabbar({ onRoute: () => {} });
+  const focusin = (target) => panels['settings-list'].listeners.get('focusin')({ target });
+  const rise = entryAnimation();
+  // A touch or mouse return focuses the card without a ring: the staggered
+  // entry plays as on base.
+  focusin(focusedCard({ keyboard: false, animations: [rise] }));
+  assert.equal(rise.finished, false, 'a pointer keeps the stagger');
+  // An older browser, or a thinner stub: nothing throws.
+  assert.doesNotThrow(() => focusin(focusedCard()));
+  assert.doesNotThrow(() => focusin({}));
+});
+
 // ---------- focusAfterRetry: the one retry-focus policy (#164) ----------
 //
 // #153 pinned this helper indirectly, through the five screens that call it;

@@ -781,17 +781,53 @@ test('the screens keep the entry animation and every card tone has its colour', 
   // A screen a card just opened takes no pointer input while the router
   // marks it (SCREEN_SETTLE_MS, js/ui.js): its controls, not the screen's own
   // surface, so a quick second tap lands on the region and nothing in it.
-  // The stub cannot hit-test; this is the one line that makes the mark mean
-  // something.
-  assert.match(css, /\.view\[data-settling\] > \* \{\s*pointer-events: none;/);
-  // The card the way back hands focus to is shown at once when it shows a
-  // focus ring, instead of waiting out the staggered entry invisible. Its
-  // animation is finished, never removed: removed, it would replay from the
-  // start the moment focus moved on. The long selector is what outspecifies
-  // the entry-animation rule, so it is part of the pin.
+  // The same tap can land outside the screen — on Sign out, from a scrolled
+  // list in a landscape viewport — so the frame around the panels is still for
+  // as long. The stub cannot hit-test; this is the one line that makes the
+  // mark mean something.
   assert.match(
     css,
-    /\.panel:not\(\[hidden\]\) > \.view:not\(\[hidden\]\) > \.settings-item:focus-visible \{\s*animation-delay: 0s;\s*animation-duration: 0s;/,
+    /\.view\[data-settling\] > \*,\s*#app:has\(\.view\[data-settling\]\) > :not\(\.panels\) \{\s*pointer-events: none;/,
   );
-  assert.doesNotMatch(css, /\.settings-item:focus(-visible)? \{[^}]*animation: none/);
+  // No stylesheet rule keys the cards' entry animation to `:focus-visible`.
+  // A card the keyboard focuses is shown at once by js/ui.js, which finishes
+  // the animation (pinned in test/web/ui.test.js). A rule here would hand the
+  // card back to a rise still in its delay the moment focus moved on — it
+  // would blink out a second time — and `animation: none` replays the rise
+  // from the start.
+  assert.doesNotMatch(css, /\.settings-item:focus(-visible)? \{[^}]*animation/);
+});
+
+test('while a screen settles, the app frame outside the panels takes no tap either', () => {
+  // The second tap can land outside the opened screen: in a landscape viewport
+  // the list scrolls, the screen returns at scroll 0, and the static header —
+  // Sign out — sits under the finger. The settle rule therefore covers the
+  // children of #app other than the panels. The stub cannot hit-test, so this
+  // pins what that selector stands on: the frame is exactly these four, Sign
+  // out and the tabs are in it, and every screen is inside the panels.
+  const app = html.slice(html.indexOf('<main id="app"'), html.indexOf('</main>'));
+  const frame = [...app.matchAll(/\n {6}<([a-z]+)([^>]*)>/g)].map(
+    ([, tag, attrs]) => `${tag}.${/\bclass="([^"]+)"/.exec(attrs)[1].split(' ')[0]}`,
+  );
+  assert.deepEqual(frame, ['header.app-header', 'nav.tabbar', 'div.panels', 'div.toast']);
+  const at = (text) => app.indexOf(text);
+  const inside = ([start, end], text) => at(text) > start && at(text) < end;
+  assert.ok(
+    inside([at('<header class="app-header">'), at('</header>')], 'id="signout"'),
+    'Sign out is in the header',
+  );
+  const bar = [at('<nav class="tabbar"'), at('</nav>')];
+  for (const route of ['status', 'history', 'config', 'advanced']) {
+    assert.ok(inside(bar, `id="tab-${route}"`), `the ${route} tab is in the bar`);
+  }
+  const panels = [at('<div class="panels">'), at('id="push-toast"')];
+  for (const id of [
+    'settings-list',
+    'panel-schedule',
+    'panel-prices',
+    'panel-notifications',
+    'panel-charger',
+  ]) {
+    assert.ok(inside(panels, `id="${id}"`), `${id} is inside the panels`);
+  }
 });

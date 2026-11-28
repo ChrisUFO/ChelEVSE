@@ -176,6 +176,26 @@ export function routeFor(hash) {
   return Object.hasOwn(ROUTES, raw) ? raw : 'status';
 }
 
+// Show a card of the Settings list at once when the keyboard focuses it. The
+// list's entry animation holds its lower cards at opacity 0 for up to 220 ms
+// and then takes 400 ms to rise, and the way back from a screen hands focus to
+// a card while that is still under way: the card's ring would sit on nothing
+// visible. The animation is finished rather than switched off, because the
+// card has to stay shown once focus moves on inside the entry window — a
+// stylesheet rule keyed to `:focus-visible` would hand it back to a rise still
+// in its delay, and it would drop out a second time. Keyboard only: a
+// pointer's focus does not match `:focus-visible`, so a touch or mouse return
+// keeps the staggered entry.
+function finishCardEntry(card) {
+  if (typeof card.matches !== 'function' || !card.matches(':focus-visible')) return;
+  if (typeof card.getAnimations !== 'function') return;
+  for (const animation of card.getAnimations()) {
+    // finish() throws on an animation that never ends.
+    if (animation.effect?.getComputedTiming().endTime === Infinity) continue;
+    animation.finish();
+  }
+}
+
 // Hash routing keeps refresh, back/forward, and the installed start_url on the
 // same screen. Panels are hidden rather than removed so each screen keeps its
 // control state; the document scroll position is saved per route and restored
@@ -433,6 +453,10 @@ export function initTabbar({ onRoute, confirmLeave } = {}) {
       }
     });
   }
+
+  // One listener for every card: focus reaches one by the way back's hand-off
+  // and by Tab alike, and each must find it shown.
+  $('settings-list').addEventListener('focusin', (event) => finishCardEntry(event.target));
 
   // Manual activation: arrows/Home/End move focus only, Enter or Space selects.
   // Activating on focus would push a history entry for every arrow key.
