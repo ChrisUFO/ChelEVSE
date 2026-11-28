@@ -3,7 +3,7 @@
 // Pure and DOM-free: `healthState` projects the bridge's `status/notifications`
 // document — the gateway's live advisory ring in the three-fact model — into
 // exactly what the health card paints. `test/web/health.test.js` drives it
-// directly; `screens/status.js` only writes the result into the DOM.
+// directly; `screens/health-card.js` only writes the result into the DOM.
 //
 // The three facts are never merged into one verdict:
 //

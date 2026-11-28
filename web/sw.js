@@ -12,7 +12,7 @@
 //
 // A rotated push subscription (`pushsubscriptionchange`) is handed to the open
 // pages: only the page can re-acquire an FCM token and re-save it.
-const CACHE = 'chelevse-v102';
+const CACHE = 'chelevse-v103';
 const SHELL = [
   './',
   './index.html',
@@ -43,6 +43,7 @@ const SHELL = [
   './js/write.js',
   './js/ui.js',
   './js/screens/status.js',
+  './js/screens/health-card.js',
   './js/screens/history.js',
   './js/screens/history-chart.js',
   './js/screens/schedule.js',

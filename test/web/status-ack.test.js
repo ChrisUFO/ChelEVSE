@@ -838,13 +838,23 @@ test('the Dismiss click calls nothing that writes to Firestore', () => {
   // times as listed — a write path under any name, a helper that reaches one,
   // a second listener and a rename that leaves one of these names behind all
   // fail.
-  const source = readFileSync(new URL('../../web/js/screens/status.js', import.meta.url), 'utf8');
-  const control = /if \(dismiss\.show\) \{([\s\S]*?)\n {2}\}\n/.exec(source);
-  assert.ok(control, 'screens/status.js builds the Dismiss control in one block');
+  //
+  // The painter is the card module's own now (#225): all three live in
+  // screens/health-card.js, one level deeper than they sat in the Status screen
+  // — inside `createHealthCard`, so a block or function closes with its brace
+  // at one indent more — and the click's render is two functions:
+  // `renderHealth` takes the report and hands it to every card, and `paint` is
+  // the rebuild one card makes of it.
+  const source = readFileSync(
+    new URL('../../web/js/screens/health-card.js', import.meta.url),
+    'utf8',
+  );
+  const control = /if \(dismiss\.show\) \{([\s\S]*?)\n {4}\}\n/.exec(source);
+  assert.ok(control, 'screens/health-card.js builds the Dismiss control in one block');
   const start = source.indexOf('function dismissRow(');
-  assert.ok(start >= 0, 'screens/status.js declares dismissRow');
-  const end = source.indexOf('\n}\n', start);
-  assert.ok(end > start, 'screens/status.js closes dismissRow');
+  assert.ok(start >= 0, 'screens/health-card.js declares dismissRow');
+  const end = source.indexOf('\n  }\n', start);
+  assert.ok(end > start, 'screens/health-card.js closes dismissRow');
   for (const [what, raw, calls] of [
     // The control's block: the button, its accessible name, one click
     // listener, its place in the row and in the focus map.
@@ -864,7 +874,7 @@ test('the Dismiss click calls nothing that writes to Firestore', () => {
     // the account it is scoped to, and the rebuild that removes the row.
     [
       'dismissRow',
-      source.slice(source.indexOf('{', start), end + 2),
+      source.slice(source.indexOf('{', start), end + 4),
       ['Date.now', 'accountUid', 'advisories.find', 'dismissals.dismiss', 'renderHealth'],
     ],
   ]) {
@@ -876,25 +886,31 @@ test('the Dismiss click calls nothing that writes to Firestore', () => {
   }
 
   // The rebuild is the one place past `dismissRow` that knows a Dismiss just
-  // happened — the click sets `dismissFocusId` and `renderHealth` spends it —
-  // so a write wired there would ride every Dismiss, unseen. That function is
-  // every snapshot's paint too, so its calls are too many and too apt to
-  // change to list; what it must never reach is named instead: every write
-  // path the screen has — the tracker's `start`, `ackNotification`,
-  // `sendCommand` (which the screen imports as `postCommand`) and the screen's
-  // own `send`. It is the name that is forbidden, call or not, so an alias or a
-  // callback is caught with the call. What is not caught is anything the list
-  // does not know — a helper that reaches one of these, a write path imported
-  // later — which is why the two units above are allow-listed.
-  const render = source.indexOf('function renderHealth(');
-  assert.ok(render >= 0, 'screens/status.js declares renderHealth');
-  const renderEnd = source.indexOf('\n}\n', render);
-  assert.ok(renderEnd > render, 'screens/status.js closes renderHealth');
-  const reached =
-    codeOnly(source.slice(render, renderEnd)).match(
-      /\backs\.start\b|\backNotification\b|\bsendCommand\b|\bpostCommand\b|\bsend\b/g,
-    ) || [];
-  assert.deepEqual(reached, [], 'the rebuild the Dismiss click ends in names no write path');
+  // happened — the click sets `dismissFocusId` and the paint spends it — so a
+  // write wired there would ride every Dismiss, unseen. Those two functions are
+  // every snapshot's paint too, so their calls are too many and too apt to
+  // change to list; what they must never reach is named instead: every write
+  // path there is — the tracker's `start`, `ackNotification` (the name the card
+  // module itself imports, for the tracker's write), `sendCommand` (the Status
+  // screen's command write, which that screen imports as `postCommand`) and that
+  // screen's own `send`. It is the name that is forbidden, call or not, so an
+  // alias or a callback is caught with the call. What is not caught is anything
+  // the list does not know — a helper that reaches one of these, a write path
+  // imported later — which is why the two units above are allow-listed.
+  for (const [declaration, closing] of [
+    ['function renderHealth()', '\n}\n'],
+    ['function paint(state)', '\n  }\n'],
+  ]) {
+    const at = source.indexOf(declaration);
+    assert.ok(at >= 0, `screens/health-card.js declares ${declaration}`);
+    const close = source.indexOf(closing, at);
+    assert.ok(close > at, `screens/health-card.js closes ${declaration}`);
+    const reached =
+      codeOnly(source.slice(at, close)).match(
+        /\backs\.start\b|\backNotification\b|\bsendCommand\b|\bpostCommand\b|\bsend\b/g,
+      ) || [];
+    assert.deepEqual(reached, [], `${declaration} names no write path`);
+  }
 });
 
 test('dismissing a row mid-acknowledgement ends the wait and strands no focus', async (t) => {
