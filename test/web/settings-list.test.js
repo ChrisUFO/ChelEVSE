@@ -323,7 +323,15 @@ test('the charger card shows the Charger screen heading note, from one label', (
   const when = new Date('2026-11-27T13:26:00');
   const snapshot = { hostname: 'openevse-garage', updated_at: { toDate: () => when } };
   const heading = syncedLabel(snapshot);
-  assert.match(heading, /^Synced \d\d:\d\d$/);
+  // The clock follows the viewer's locale — syncedLabel formats it with
+  // toLocaleTimeString, so a 12-hour locale reads "Synced 01:26 PM" — so the
+  // expectation is built by the same call, as test/web/config.test.js does.
+  // Only the word is pinned as a shape: a `\d\d:\d\d` one is red under LC_ALL=C.
+  assert.ok(heading.startsWith('Synced '), heading);
+  assert.equal(
+    heading,
+    `Synced ${when.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
+  );
   expectState(chargerListState({ data: snapshot }), heading);
   // No usable timestamp: no line, as on the screen — never a dead value.
   expectState(chargerListState({ data: { hostname: 'openevse-garage' } }), '');
@@ -405,11 +413,13 @@ test('each snapshot paints its own card and no other', () => {
   assert.deepEqual(view('schedule'), { text: 'On · 1 window', tone: 'on' });
   showListSettings({ rate: 0.31, currency: 'USD' }, { fromCache: false });
   assert.deepEqual(view('prices'), { text: 'One rate · USD 0.31 per kWh', tone: '' });
-  showListConfig({
+  const snapshot = {
     hostname: 'garage',
     updated_at: { toDate: () => new Date('2026-11-27T13:26:00') },
-  });
-  assert.match(view('charger').text, /^Synced \d\d:\d\d$/);
+  };
+  showListConfig(snapshot);
+  // The screen's one label, with its clock in the viewer's locale.
+  assert.deepEqual(view('charger'), { text: syncedLabel(snapshot), tone: '' });
   showListNotifications({ kind: 'granted', tokenPhase: 'saved' });
   assert.deepEqual(view('notifications'), { text: 'On', tone: 'on' });
   // Exactly the four state lines exist, and nothing else was written.
@@ -639,6 +649,9 @@ test('each Settings screen is a region named by its heading, with the way back a
       `${route} is named by its heading`,
     );
     assert.match(region, / tabindex="0" hidden/, `${route} can take focus and starts hidden`);
+    // The router marks a screen by its id and the settle rule selects it as a
+    // `.view`: without the class the double-tap guard is lost without a word.
+    assert.match(region, / class="view"/, `${route} is a view the settle rule can mark`);
     const headingTag = openTag(heading);
     assert.match(headingTag, /^<h1 /, `${route}: one heading names the screen`);
 
@@ -782,12 +795,16 @@ test('the screens keep the entry animation and every card tone has its colour', 
   // marks it (SCREEN_SETTLE_MS, js/ui.js): its controls, not the screen's own
   // surface, so a quick second tap lands on the region and nothing in it.
   // The same tap can land outside the screen — on Sign out, from a scrolled
-  // list in a landscape viewport — so the frame around the panels is still for
-  // as long. The stub cannot hit-test; this is the one line that makes the
-  // mark mean something.
+  // list in a short viewport — so the frame around the panels is still for
+  // as long. Two rules, not one selector list: a list is dropped whole where
+  // one of its selectors is not understood, and `:has()` is the newest here,
+  // so together an engine without it would lose the screen's own guard too.
+  // Each selector must therefore close a rule of its own. The stub cannot
+  // hit-test; these lines are what make the mark mean something.
+  assert.match(css, /\.view\[data-settling\] > \* \{\s*pointer-events: none;/);
   assert.match(
     css,
-    /\.view\[data-settling\] > \*,\s*#app:has\(\.view\[data-settling\]\) > :not\(\.panels\) \{\s*pointer-events: none;/,
+    /#app:has\(\.view\[data-settling\]\) > :not\(\.panels\) \{\s*pointer-events: none;/,
   );
   // No stylesheet rule keys the cards' entry animation to `:focus-visible`.
   // A card the keyboard focuses is shown at once by js/ui.js, which finishes
@@ -799,12 +816,13 @@ test('the screens keep the entry animation and every card tone has its colour', 
 });
 
 test('while a screen settles, the app frame outside the panels takes no tap either', () => {
-  // The second tap can land outside the opened screen: in a landscape viewport
-  // the list scrolls, the screen returns at scroll 0, and the static header —
-  // Sign out — sits under the finger. The settle rule therefore covers the
-  // children of #app other than the panels. The stub cannot hit-test, so this
-  // pins what that selector stands on: the frame is exactly these four, Sign
-  // out and the tabs are in it, and every screen is inside the panels.
+  // The second tap can land outside the opened screen: in a short viewport the
+  // list scrolls, and the screen opens at its saved scroll offset — at the top
+  // on a first visit — so the header, Sign out, sits where the card was. The
+  // settle rule's frame half therefore covers the children of #app other than
+  // the panels. The stub cannot hit-test, so this pins what that selector
+  // stands on: the frame is exactly these four, Sign out and the tabs are in
+  // it, and every screen is inside the panels.
   const app = html.slice(html.indexOf('<main id="app"'), html.indexOf('</main>'));
   const frame = [...app.matchAll(/\n {6}<([a-z]+)([^>]*)>/g)].map(
     ([, tag, attrs]) => `${tag}.${/\bclass="([^"]+)"/.exec(attrs)[1].split(' ')[0]}`,

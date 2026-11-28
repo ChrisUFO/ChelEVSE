@@ -2011,14 +2011,23 @@ input[aria-invalid='true'] {
    js/ui.js), so a quick second tap on the card cannot land on the control
    that opened under the finger. The screen's own surface takes the tap and
    does nothing with it, so focus stays on the region the hand-off gave it.
-   The rest of the app frame takes no tap for as long either, because the same
-   tap can land outside the screen: in a landscape viewport the list scrolls
-   and the opened screen returns at scroll 0, so the static header — Sign out
-   — sits under the finger; a phone's tab bar can follow its browser toolbar
-   back in the same way. The panels are left out: they hold the settling
-   screen, whose own surface must keep taking the tap. Keyboard and assistive
-   activation never pass through pointer events, so they are untouched. */
-.view[data-settling] > *,
+   Keyboard and assistive activation never pass through pointer events, so
+   they are untouched. */
+.view[data-settling] > * {
+  pointer-events: none;
+}
+
+/* The rest of the app frame takes no tap for as long either, because the same
+   tap can land outside the screen: in a short viewport — a landscape phone, a
+   small window — the list scrolls, and the screen opens at its saved scroll
+   offset, at the top on a first visit, so the header — Sign out — can sit
+   where the card was; a phone's tab bar can follow its browser toolbar back
+   in the same way. The panels are left out: they hold the settling screen,
+   whose own surface must keep taking the tap. A rule of its own, not a second
+   selector of the rule above: a selector list is dropped whole where one of
+   its selectors is not understood, and `:has()` is the newest here —
+   together, an engine without it would lose the screen's own guard as well.
+   Where `:has()` is not understood this half alone is absent. */
 #app:has(.view[data-settling]) > :not(.panels) {
   pointer-events: none;
 }
