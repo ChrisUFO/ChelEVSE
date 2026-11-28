@@ -145,6 +145,38 @@ const { initStatus, leaveStatus, showHealth, showHealthError, showCommands } =
 // The listeners the click cases need are the ones initStatus itself registers.
 initStatus({ uid: () => account.uid });
 
+// `contains` for a card stub. The stub has no tree, so a card's nodes are
+// named: its own id-nodes, and — recursively — whatever its list holds, which
+// is where every row control comes from. Read afresh on each ask, because a
+// rebuild replaces the rows.
+function holds(ids) {
+  return (node) => {
+    const held = new Set(Object.values(ids).map(element));
+    const walk = (parent) => {
+      for (const child of parent.children) {
+        held.add(child);
+        walk(child);
+      }
+    };
+    walk(element(ids.list));
+    return held.has(node);
+  };
+}
+
+// The Status screen's card, by the ids its markup gives it (web/index.html).
+const STATUS = {
+  card: 'health-card',
+  meta: 'health-meta',
+  title: 'health-title',
+  detail: 'health-detail',
+  caveat: 'health-caveat',
+  list: 'health-list',
+  retry: 'health-retry',
+};
+// It ships hidden: nothing shows it on Status until a report arrives.
+element('health-card').hidden = true;
+element('health-card').contains = holds(STATUS);
+
 const at = (year, month, day) => Math.floor(new Date(year, month - 1, day, 12).getTime() / 1000);
 
 // A live, complete report with one recorded advisory (the shape on this charger
@@ -589,7 +621,10 @@ test('activating Dismiss removes the row at once, and the last one empties the c
 });
 
 test('dismissing from the control hands focus to the card, never to <body>', (t) => {
+  // Two rows, so one is left and the card stays on Status: what happens to the
+  // focus when the last row goes is the next cases.
   signIn(t);
+  showHealth(twoRows());
   const dismiss = dismissOf(rowOf());
   // Keyboard activation: focus is on the control when the click runs, and the
   // rebuild that follows destroys it with its row.
@@ -609,8 +644,9 @@ test('dismissing from the control hands focus to the card, never to <body>', (t)
 test('a Dismiss activated with nothing focused does not leave focus on <body>', (t) => {
   // A mouse click in a browser that does not focus buttons: the control never
   // held focus, so only the click's own record of what it activated can owe
-  // the hand-off.
+  // the hand-off. Two rows, so the card stays to take it.
   signIn(t);
+  showHealth(twoRows());
   // Nothing focused, established rather than assumed: an earlier case may have
   // left focus on the card title.
   body.focus({ preventScroll: true });
@@ -653,10 +689,11 @@ test('a spent Dismiss leaves no flag for a later rebuild to spend', (t) => {
   signIn(t);
   // Nothing is focused when the owner activates Dismiss — a mouse click in a
   // browser that does not focus buttons — so the hand-off the click owes is
-  // paid by the rebuild the click itself triggers.
+  // paid by the rebuild the click itself triggers. The last row went, so the
+  // card left Status, and the hand-off landed on the panel in its place.
   body.focus({ preventScroll: true });
   click(dismissOf(rowOf()));
-  assert.equal(document.activeElement, element('health-title'));
+  assert.equal(document.activeElement, element('panel-status'));
 
   // The owner then clicked the card's text: focus fell to <body>, so nothing
   // in the list is holding it any more.
@@ -984,10 +1021,11 @@ test('dismissing a row mid-acknowledgement ends the wait and strands no focus', 
 
   click(dismissOf(rowOf()));
 
-  // The row is gone and focus went to the card, not back to <body>.
+  // The row is gone — the last one, so the card left Status — and focus went
+  // with it to the panel, not back to <body>.
   assert.deepEqual(rows(), []);
-  assert.equal(focusLog.at(-1), 'health-title');
-  assert.equal(document.activeElement, element('health-title'));
+  assert.equal(focusLog.at(-1), 'panel-status');
+  assert.equal(document.activeElement, element('panel-status'));
 
   // The write's refusal lands a microtask later on a row that no longer
   // exists: nothing is painted, exactly as when a row leaves the snapshot.

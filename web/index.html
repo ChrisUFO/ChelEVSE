@@ -389,7 +389,10 @@
                it now. The card is deliberately never green: a complete report
                with no advisories is neutral, not a safety statement, and an open
                firmware gate makes even silence incomplete. Bridge liveness stays
-               with #banner above — this card adds no second verdict (D8). -->
+               with #banner above — this card adds no second verdict (D8).
+               Shown here only while the report has something to say; it ships
+               hidden, because "Health unknown" before the first report is not
+               something to say. The Health tab is where the record always is. -->
           <section
             class="card-block health-card"
             id="health-card"
@@ -397,6 +400,7 @@
             data-state="unknown"
             data-tone="muted"
             aria-labelledby="health-heading"
+            hidden
           >
             <div class="block-head">
               <div class="head-row">

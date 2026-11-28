@@ -97,6 +97,38 @@ const { initStatus, leaveStatus, showHealth, showHealthError } =
 // The listeners the retry cases need are the ones initStatus itself registers.
 initStatus();
 
+// `contains` for a card stub. The stub has no tree, so a card's nodes are
+// named: its own id-nodes, and — recursively — whatever its list holds, which
+// is where every row control comes from. Read afresh on each ask, because a
+// rebuild replaces the rows.
+function holds(ids) {
+  return (node) => {
+    const held = new Set(Object.values(ids).map(element));
+    const walk = (parent) => {
+      for (const child of parent.children) {
+        held.add(child);
+        walk(child);
+      }
+    };
+    walk(element(ids.list));
+    return held.has(node);
+  };
+}
+
+// The Status screen's card, by the ids its markup gives it (web/index.html).
+const STATUS = {
+  card: 'health-card',
+  meta: 'health-meta',
+  title: 'health-title',
+  detail: 'health-detail',
+  caveat: 'health-caveat',
+  list: 'health-list',
+  retry: 'health-retry',
+};
+// It ships hidden: nothing shows it on Status until a report arrives.
+element('health-card').hidden = true;
+element('health-card').contains = holds(STATUS);
+
 // Local timestamps, so the labels read the same in every timezone.
 const at = (year, month, day, hour = 12, minute = 0) =>
   Math.floor(new Date(year, month - 1, day, hour, minute).getTime() / 1000);

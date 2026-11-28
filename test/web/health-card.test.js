@@ -160,6 +160,28 @@ const STATUS = {
   list: 'health-list',
   retry: 'health-retry',
 };
+// It ships hidden, and nothing shows it on Status until a report arrives; the
+// second card ships shown.
+element('health-card').hidden = true;
+
+// `contains` for a card stub. The stub has no tree, so a card's nodes are
+// named: its own id-nodes, and — recursively — whatever its list holds, which
+// is where every row control comes from. Read afresh on each ask, because a
+// rebuild replaces the rows.
+function holds(ids) {
+  return (node) => {
+    const held = new Set(Object.values(ids).map(element));
+    const walk = (parent) => {
+      for (const child of parent.children) {
+        held.add(child);
+        walk(child);
+      }
+    };
+    walk(element(ids.list));
+    return held.has(node);
+  };
+}
+element('health-card').contains = holds(STATUS);
 
 // A second card, made the way the next host makes one: the same factory, ids of
 // its own, and its Retry wired as every retry-carrying screen wires one.
@@ -459,17 +481,21 @@ test('one store: a dismissal recorded through either card hides the row on both'
   assert.deepEqual(names(OTHER), ['Ground check']);
   assert.equal(localStorageShim.sets, sets);
 
-  // And from the Status card: the last row goes on both, each card shows the
-  // card's existing presentation for an empty list, and the hand-off is the
-  // Status card's this time.
+  // And from the Status card: the last row goes on both. The second card keeps
+  // the card's existing presentation for an empty list; the Status card has
+  // nothing left to say there, so it leaves its screen — and the hand-off the
+  // click owes lands on the Status panel, since the card title is hidden with
+  // it.
   body.focus({ preventScroll: true });
   focusLog.length = 0;
   click(dismissOf(rowsOf(STATUS)[0]));
   assert.deepEqual(rowsOf(STATUS), []);
   assert.deepEqual(rowsOf(OTHER), []);
-  assert.deepEqual(focusLog, ['health-title']);
-  assert.deepEqual(Object.keys(stored()[uid]).sort(), ['fault.no_ground', 'safety.ground_check']);
+  assert.deepEqual(focusLog, ['panel-status']);
+  assert.equal(node(STATUS, 'card').hidden, true);
+  assert.equal(node(OTHER, 'card').hidden, false);
   assert.deepEqual(painted(OTHER), painted(STATUS));
+  assert.deepEqual(Object.keys(stored()[uid]).sort(), ['fault.no_ground', 'safety.ground_check']);
 });
 
 test('a dismissal whose storage write is refused still hides the row on every card', (t) => {
