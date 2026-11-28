@@ -1,6 +1,6 @@
-// Per-account dismissal records for the Status screen's Health card (#205).
-// DOM-free and storage-injected, modelled on notification-session.js: the
-// screen hands it a signed-in uid and an advisory, and it keeps
+// Per-account dismissal records for the Health card (#205) — kept for
+// screens/health-card.js, which hands it a signed-in uid and an advisory.
+// DOM-free and storage-injected, modelled on notification-session.js, it keeps
 //
 //   { "<uid>": { "<advisory id>": { severity, dismissedAt, reportedPresent } } }
 //
@@ -11,7 +11,7 @@
 // that fact turned, or a snapshot that leaves no gate that may still close
 // stops listing it) — this module only keeps them, so that logic stays
 // unit-testable without any storage. `reportedPresent` comes from the row the
-// screen hands `dismiss`, never from anything here.
+// card hands `dismiss`, never from anything here.
 //
 // Tolerant by design, three ways: a store that is unreadable or not this shape
 // reads as empty rather than throwing into a render; a refused write is
@@ -215,7 +215,7 @@ export function createDismissalStore({
       return record;
     },
 
-    // Make `records` this account's whole map — the path the screen uses for
+    // Make `records` this account's whole map — the path the card uses for
     // the records health.js found still hiding a row. Records outside the
     // stored shape are dropped, and an unchanged map writes nothing.
     replace(uid, records) {

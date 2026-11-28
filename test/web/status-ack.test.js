@@ -824,6 +824,17 @@ test('a signed-out Dismiss starts no acknowledgement on the row it was aimed at'
 // and a call's never is, so a condition is not read as a call.
 const codeOnly = (code) => code.replace(/^\s*\/\/.*$/gm, '');
 const callsIn = (code) => [...code.matchAll(/([\w$]+(?:\.[\w$]+)*)(?:\?\.)?\(/g)].map((m) => m[1]);
+// Where a line of `source` begins with `text`, as the index of the newline
+// before it, or -1. A pin slices a function from its declaration, and the
+// first occurrence of one in a file can be a comment quoting it: the slice
+// would then run from that comment to whichever brace closes at the indent the
+// pin names, so the pin reads something else and can pass while the function
+// goes unchecked. Searched for as the start of a line, only a declaration
+// matches — no comment line begins with one. The indentation is part of `text`.
+const lineStarting = (source, text) => source.indexOf(`\n${text}`);
+// Every name a stretch of code gives a card: the list itself (`hosts`) and
+// what is reached through one (`host.paint`).
+const cardsIn = (code) => code.match(/\bhosts?\.\w+|\bhosts\b/g) || [];
 
 test('the Dismiss click calls nothing that writes to Firestore', () => {
   // The control's one promise is that it is purely client-side: a record in
@@ -851,7 +862,7 @@ test('the Dismiss click calls nothing that writes to Firestore', () => {
   );
   const control = /if \(dismiss\.show\) \{([\s\S]*?)\n {4}\}\n/.exec(source);
   assert.ok(control, 'screens/health-card.js builds the Dismiss control in one block');
-  const start = source.indexOf('function dismissRow(');
+  const start = lineStarting(source, '  function dismissRow(');
   assert.ok(start >= 0, 'screens/health-card.js declares dismissRow');
   const end = source.indexOf('\n  }\n', start);
   assert.ok(end > start, 'screens/health-card.js closes dismissRow');
@@ -897,20 +908,70 @@ test('the Dismiss click calls nothing that writes to Firestore', () => {
   // alias or a callback is caught with the call. What is not caught is anything
   // the list does not know — a helper that reaches one of these, a write path
   // imported later — which is why the two units above are allow-listed.
-  for (const [declaration, closing] of [
-    ['function renderHealth()', '\n}\n'],
-    ['function paint(state)', '\n  }\n'],
-  ]) {
-    const at = source.indexOf(declaration);
-    assert.ok(at >= 0, `screens/health-card.js declares ${declaration}`);
+  //
+  // The hop between the two is the card module's own, and it is one object:
+  // `renderHealth` paints nothing; it hands the report to every host through
+  // `host.paint`, and which functions a host has is settled only where the
+  // factory ends — past `paint`'s closing brace, in no unit above. A write
+  // there names nothing these two forbid: a `paint` wrapped where the host is
+  // made, a member added and called in the loop, a helper on the hop, a second
+  // object on the list. So the list is held to that host, and the host to the
+  // `paint` pinned above:
+  //
+  //   — in `renderHealth`, a card is named only in the hand-off: the list,
+  //     then `paint` directly;
+  //   — after the rebuild closes, the factory makes the host from its four
+  //     functions, registers it and returns it, and does nothing else;
+  //   — and nowhere else in the module is a card named but as listed.
+  //
+  // A function's code, comments dropped, and where the brace that closes it
+  // ends.
+  const unit = (declaration, closing) => {
+    const at = lineStarting(source, declaration);
+    assert.ok(at >= 0, `screens/health-card.js declares ${declaration.trim()}`);
     const close = source.indexOf(closing, at);
-    assert.ok(close > at, `screens/health-card.js closes ${declaration}`);
+    assert.ok(close > at, `screens/health-card.js closes ${declaration.trim()}`);
+    return { code: codeOnly(source.slice(at, close)), after: close + closing.length };
+  };
+  const report = unit('export function renderHealth()', '\n}\n');
+  const rebuild = unit('  function paint(state)', '\n  }\n');
+  for (const [what, { code }] of [
+    ['renderHealth', report],
+    ['paint', rebuild],
+  ]) {
     const reached =
-      codeOnly(source.slice(at, close)).match(
-        /\backs\.start\b|\backNotification\b|\bsendCommand\b|\bpostCommand\b|\bsend\b/g,
-      ) || [];
-    assert.deepEqual(reached, [], `${declaration} names no write path`);
+      code.match(/\backs\.start\b|\backNotification\b|\bsendCommand\b|\bpostCommand\b|\bsend\b/g) ||
+      [];
+    assert.deepEqual(reached, [], `${what} names no write path`);
   }
+  assert.deepEqual(
+    cardsIn(report.code).sort(),
+    ['host.paint', 'hosts'],
+    'renderHealth hands the report to paint directly, and to nothing else',
+  );
+  // From the rebuild's closing brace to the factory's — the next at the left
+  // margin — the code is exactly the host.
+  assert.equal(
+    codeOnly(source.slice(rebuild.after, source.indexOf('\n}\n', rebuild.after)))
+      .replace(/\s+/g, ' ')
+      .trim(),
+    'const host = { paint, repaintRow, retry, reset }; hosts.push(host); return host;',
+    'after the rebuild closes, the factory only makes, registers and returns the host',
+  );
+  assert.deepEqual(
+    cardsIn(codeOnly(source)).sort(),
+    [
+      'host.paint',
+      'host.repaintRow',
+      'host.reset',
+      'hosts', // the list itself: made once, and once per loop over it
+      'hosts',
+      'hosts',
+      'hosts',
+      'hosts.push', // the one way in
+    ],
+    'a card is named nowhere in the module but as listed',
+  );
 });
 
 test('dismissing a row mid-acknowledgement ends the wait and strands no focus', async (t) => {
