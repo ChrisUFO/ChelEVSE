@@ -71,6 +71,7 @@ import {
   showHistorySettings,
   showHistoryStatus,
 } from './js/screens/history.js';
+import { initHealth } from './js/screens/health.js';
 import {
   activateSchedule,
   enterSchedule,
@@ -429,6 +430,10 @@ async function main() {
   }
 
   initStatus();
+  // The Health tab's card is the Health painter's second host, beside the
+  // Status screen's. Both are made here, before the session's first report
+  // can paint either.
+  initHealth();
   initHistory();
   initSchedule();
   initConfig();

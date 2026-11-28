@@ -125,7 +125,7 @@ export function initNetwork() {
   paintNet();
 }
 
-// ---------- four-tab shell ----------
+// ---------- five-tab shell ----------
 
 // Every route the hash can name, with its document title. `config` is the
 // Settings list; the four routes after it are the screens its cards open, each
@@ -133,6 +133,7 @@ export function initNetwork() {
 const ROUTES = {
   status: 'Status',
   history: 'History',
+  health: 'Health',
   config: 'Settings',
   schedule: 'Charge schedule',
   prices: 'Prices and charger address',
