@@ -407,21 +407,42 @@ const card = (route) => element(`settings-state-${route}`);
 const view = (route) => ({ text: card(route).textContent, tone: card(route).dataset.tone || '' });
 const CARDS = ['schedule', 'prices', 'notifications', 'charger'];
 
+// Every card's line at once, keyed by route.
+const listLines = () => Object.fromEntries(CARDS.map((route) => [route, view(route)]));
+
+// Runs `paint` and checks that it changed `route`'s line and no other card's.
+// The other three get a line of their own first, so a second write shows even
+// when it would repeat what a card already said — three failed reads in a row
+// all write "Couldn’t load".
+function paintsOnly(route, expected, paint) {
+  const others = {};
+  for (const other of CARDS) {
+    if (other === route) continue;
+    others[other] = { text: 'its own line', tone: 'own' };
+    card(other).textContent = others[other].text;
+    card(other).dataset.tone = others[other].tone;
+  }
+  paint();
+  assert.deepEqual(listLines(), { ...others, [route]: expected }, `only ${route} changes`);
+}
+
 test('each snapshot paints its own card and no other', () => {
   resetSettingsList();
-  showListSchedule({ enabled: true, rules: [rule] }, { pendingWrites: false });
-  assert.deepEqual(view('schedule'), { text: 'On · 1 window', tone: 'on' });
-  showListSettings({ rate: 0.31, currency: 'USD' }, { fromCache: false });
-  assert.deepEqual(view('prices'), { text: 'One rate · USD 0.31 per kWh', tone: '' });
+  paintsOnly('schedule', { text: 'On · 1 window', tone: 'on' }, () =>
+    showListSchedule({ enabled: true, rules: [rule] }, { pendingWrites: false }),
+  );
+  paintsOnly('prices', { text: 'One rate · USD 0.31 per kWh', tone: '' }, () =>
+    showListSettings({ rate: 0.31, currency: 'USD' }, { fromCache: false }),
+  );
   const snapshot = {
     hostname: 'garage',
     updated_at: { toDate: () => new Date('2026-11-27T13:26:00') },
   };
-  showListConfig(snapshot);
   // The screen's one label, with its clock in the viewer's locale.
-  assert.deepEqual(view('charger'), { text: syncedLabel(snapshot), tone: '' });
-  showListNotifications({ kind: 'granted', tokenPhase: 'saved' });
-  assert.deepEqual(view('notifications'), { text: 'On', tone: 'on' });
+  paintsOnly('charger', { text: syncedLabel(snapshot), tone: '' }, () => showListConfig(snapshot));
+  paintsOnly('notifications', { text: 'On', tone: 'on' }, () =>
+    showListNotifications({ kind: 'granted', tokenPhase: 'saved' }),
+  );
   // Exactly the four state lines exist, and nothing else was written.
   assert.deepEqual(
     [...elements.keys()].sort(),
@@ -430,27 +451,29 @@ test('each snapshot paints its own card and no other', () => {
 });
 
 test('a failed read names its card, and the next snapshot replaces it', () => {
-  showListSchedule({ enabled: false, rules: [] });
-  showListScheduleError();
-  assert.deepEqual(view('schedule'), { text: COULDNT_LOAD, tone: 'err' });
-  showListSettingsError();
-  assert.deepEqual(view('prices'), { text: COULDNT_LOAD, tone: 'err' });
-  showListConfigError();
-  assert.deepEqual(view('charger'), { text: COULDNT_LOAD, tone: 'err' });
+  paintsOnly('schedule', { text: COULDNT_LOAD, tone: 'err' }, () => {
+    showListSchedule({ enabled: false, rules: [] });
+    showListScheduleError();
+  });
+  paintsOnly('prices', { text: COULDNT_LOAD, tone: 'err' }, showListSettingsError);
+  paintsOnly('charger', { text: COULDNT_LOAD, tone: 'err' }, showListConfigError);
 
   // Recovery: the copy returns and the error tone goes with it — the
   // attribute is removed, not left at its last value.
-  showListSchedule({ enabled: false, rules: [] });
-  assert.deepEqual(view('schedule'), { text: 'Off', tone: '' });
+  paintsOnly('schedule', { text: 'Off', tone: '' }, () =>
+    showListSchedule({ enabled: false, rules: [] }),
+  );
   assert.equal('tone' in card('schedule').dataset, false);
-  showListSettings(null, { fromCache: false });
-  assert.deepEqual(view('prices'), { text: 'No prices saved yet', tone: '' });
-  showListConfig(null);
-  assert.deepEqual(view('charger'), { text: 'Not reported yet', tone: '' });
-  showListNotifications({ kind: 'denied' });
-  assert.deepEqual(view('notifications'), { text: 'Blocked', tone: 'warn' });
-  showListNotifications({ kind: 'default' });
-  assert.deepEqual(view('notifications'), { text: 'Off', tone: '' });
+  paintsOnly('prices', { text: 'No prices saved yet', tone: '' }, () =>
+    showListSettings(null, { fromCache: false }),
+  );
+  paintsOnly('charger', { text: 'Not reported yet', tone: '' }, () => showListConfig(null));
+  paintsOnly('notifications', { text: 'Blocked', tone: 'warn' }, () =>
+    showListNotifications({ kind: 'denied' }),
+  );
+  paintsOnly('notifications', { text: 'Off', tone: '' }, () =>
+    showListNotifications({ kind: 'default' }),
+  );
 });
 
 test('the prices card follows a pending write to its acknowledgment', () => {
