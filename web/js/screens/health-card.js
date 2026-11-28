@@ -1,4 +1,4 @@
-// The Health card (#158, #205): a host-scoped painter over one shared report.
+// The Health card: a host-scoped painter over one shared report.
 //
 // The projection, the ordering, the severity pass-through and every string the
 // card shows come from health.js; this paint is deliberately dumb, so the whole
@@ -48,11 +48,9 @@ import { ackControlState, createAckTracker, dismissControlState, healthState } f
 import { createDismissalStore } from '../health-dismissals.js';
 import { auth } from '../firebase.js';
 
-// ---------- the one report every host reads ----------
-
-// status/notifications — the charger-health report's document, kept apart from
-// the listener's failure: an absent document ("health unknown") and a failed
-// read are different facts, and only the second owes a Retry.
+// The one report every card reads. status/notifications — its document, kept
+// apart from the listener's failure: an absent document ("health unknown") and
+// a failed read are different facts, and only the second owes a Retry.
 let health = null;
 let healthError = false;
 
@@ -181,8 +179,6 @@ export function resetHealth() {
   dismissGuardUntil = 0;
   for (const host of hosts) host.reset();
 }
-
-// ---------- one host ----------
 
 // One card in the page, and everything that is its own. What a host supplies,
 // and what it gets back:

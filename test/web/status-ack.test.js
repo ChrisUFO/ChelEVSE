@@ -839,7 +839,7 @@ test('the Dismiss click calls nothing that writes to Firestore', () => {
   // a second listener and a rename that leaves one of these names behind all
   // fail.
   //
-  // The painter is the card module's own now (#225): all three live in
+  // The painter is the card module's own now: all three live in
   // screens/health-card.js, one level deeper than they sat in the Status screen
   // — inside `createHealthCard`, so a block or function closes with its brace
   // at one indent more — and the click's render is two functions:

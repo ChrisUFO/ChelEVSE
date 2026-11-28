@@ -65,10 +65,10 @@ let statusError = false;
 // claimsState, never interpreted here. Null is a real answer (no confident
 // reason), not a missing one.
 let claims = null;
-// The Status screen's Health card (#158, #205): one host of the painter in
-// health-card.js, addressing the card's own ids. The report it paints, the
-// acknowledgement tracker and the dismissal store are that module's and single
-// — this screen holds nothing of them but the instance.
+// The Status screen's Health card: one host of the painter in health-card.js,
+// addressing the card's own ids. The report it paints, the acknowledgement
+// tracker and the dismissal store are that module's and single — this screen
+// holds nothing of them but the instance.
 const healthCard = createHealthCard({
   card: 'health-card',
   meta: 'health-meta',

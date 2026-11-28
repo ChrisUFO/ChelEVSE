@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DISMISSALS_KEY } from '../../web/js/health-dismissals.js';
 
-// Two Health cards over one report (#225 — step 3 of its technical approach).
+// Two Health cards over one report.
 //
 // The card's painter is host-scoped: `createHealthCard`
 // (web/js/screens/health-card.js) makes one card's worth of state — the nodes
