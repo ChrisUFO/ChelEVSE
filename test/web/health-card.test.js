@@ -1,0 +1,561 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { DISMISSALS_KEY } from '../../web/js/health-dismissals.js';
+
+// Two Health cards over one report.
+//
+// The card's painter is host-scoped: `createHealthCard`
+// (web/js/screens/health-card.js) makes one card's worth of state — the nodes
+// it addresses, its row maps, its list signature, its focus ids, its retry flag
+// — while what it paints is the module's and single: the report (the
+// `status/notifications` document and its listener's failure), the
+// acknowledgement tracker, the dismissal store, the account and the
+// double-click guard. The Status screen makes one card. This file makes a
+// second the way the next host will, and pins that the seam is where the
+// module says it is: what must be each card's own is, and what must be one is.
+//
+// The harness is the repo's module-mock-free stub (the one
+// test/web/status-error.test.js proves, with the focus fix-up rule
+// test/web/status-ack.test.js adds): one stub element per id, every lookup
+// deferred to render time, then a plain `await import` of the real modules — so
+// both cards are the shipping ones, and the first is the Status screen's own
+// instance, driven through the Status screen's own functions. What this cannot
+// see: layout, real DOM events, a screen reader.
+//
+// The cases run in order on the one report, as the Status screen's own suites
+// do: nothing here depends on a card made by an earlier case except where a
+// case says so.
+
+const focusLog = [];
+let activeElement = null;
+
+function stubElement(tag = '') {
+  const classes = new Set();
+  const listeners = new Map();
+  const attrs = new Map();
+  let disabled = false;
+  return {
+    tag,
+    classes,
+    listeners,
+    attrs,
+    classList: {
+      add: (name) => classes.add(name),
+      remove: (name) => classes.delete(name),
+      contains: (name) => classes.has(name),
+      toggle(name, on) {
+        if (on) classes.add(name);
+        else classes.delete(name);
+      },
+    },
+    dataset: {},
+    style: { setProperty() {} },
+    children: [],
+    textContent: '',
+    value: '',
+    hidden: false,
+    className: '',
+    id: '',
+    title: '',
+    // The browser's focus fix-up rule, which the real DOM implements: a focused
+    // control that becomes unfocusable loses focus to the nearest focusable
+    // ancestor — <body> here. Without it this harness would let a disabled button
+    // keep focus and hide the click→disable→rebuild timeline the card exists to
+    // handle.
+    get disabled() {
+      return disabled;
+    },
+    set disabled(value) {
+      disabled = Boolean(value);
+      if (disabled && activeElement === this) activeElement = body;
+    },
+    setAttribute(name, value) {
+      attrs.set(name, String(value));
+    },
+    getAttribute: (name) => (attrs.has(name) ? attrs.get(name) : null),
+    replaceChildren(...nodes) {
+      this.children = nodes;
+    },
+    append(...nodes) {
+      this.children.push(...nodes);
+    },
+    addEventListener(type, listener) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(listener);
+    },
+    focus(options) {
+      activeElement = this;
+      this.focused = options;
+      focusLog.push(this.id);
+    },
+  };
+}
+
+const elements = new Map();
+const live = new Set();
+
+function element(id) {
+  let node = elements.get(id);
+  if (!node) {
+    node = stubElement();
+    node.id = id;
+    elements.set(id, node);
+    live.add(node);
+  }
+  return node;
+}
+
+const body = stubElement('body');
+activeElement = body;
+
+globalThis.document = {
+  body,
+  documentElement: { style: { setProperty() {} } },
+  getElementById: (id) => element(id),
+  createElement: (tag) => stubElement(tag),
+  createTextNode: (text) => ({ textContent: text }),
+  get activeElement() {
+    return activeElement;
+  },
+  contains: (node) => live.has(node),
+};
+
+// A localStorage shim over a Map, installed before the card module loads: its
+// dismissal store binds to whatever `localStorage` is at that moment, as it does
+// in the browser. `sets` counts writes, and `refuse` makes each one throw the
+// way a full or private-mode storage does.
+const storage = new Map();
+const localStorageShim = {
+  sets: 0,
+  refuse: false,
+  getItem: (key) => (storage.has(key) ? storage.get(key) : null),
+  setItem(key, value) {
+    if (this.refuse) throw new Error('QuotaExceededError');
+    this.sets += 1;
+    storage.set(key, String(value));
+  },
+  removeItem: (key) => storage.delete(key),
+};
+globalThis.localStorage = localStorageShim;
+
+// The signed-in account both cards read — '' until a dismissal case signs one in.
+const account = { uid: '' };
+
+const { initStatus, leaveStatus, showHealth, showHealthError } =
+  await import('../../web/js/screens/status.js');
+// The module instance the Status screen imported: ES modules are cached by
+// URL, so a card made here shares the one report the Status screen's card reads.
+const { createHealthCard } = await import('../../web/js/screens/health-card.js');
+
+// The listeners the retry case needs on the Status card are initStatus's own.
+initStatus({ uid: () => account.uid });
+
+// The Status screen's card, by the ids its markup gives it (web/index.html).
+const STATUS = {
+  card: 'health-card',
+  meta: 'health-meta',
+  title: 'health-title',
+  detail: 'health-detail',
+  caveat: 'health-caveat',
+  list: 'health-list',
+  retry: 'health-retry',
+};
+
+// A second card, made the way the next host makes one: the same factory, ids of
+// its own, and its Retry wired as every retry-carrying screen wires one.
+const OTHER = {
+  card: 'other-card',
+  meta: 'other-meta',
+  title: 'other-title',
+  detail: 'other-detail',
+  caveat: 'other-caveat',
+  list: 'other-list',
+  retry: 'other-retry',
+};
+const other = createHealthCard(OTHER);
+element('other-retry').addEventListener('click', other.retry);
+
+const at = (year, month, day) => Math.floor(new Date(year, month - 1, day, 12).getTime() / 1000);
+
+// A live, complete report with one recorded advisory — the shape
+// test/web/status-ack.test.js drives the Status card with.
+function doc(overrides = {}) {
+  return {
+    reachable: true,
+    source: 'http',
+    checked_at: Date.now() / 1000 - 60,
+    gates: { settings_known: true, relay_health_known: true },
+    counters: { nogndcount: 7, gfcicount: 0, stuckcount: 0 },
+    advisories: [
+      {
+        id: 'fault.no_ground',
+        category: 'fault',
+        severity: 'critical',
+        firmware_sticky: false,
+        acked: false,
+        first_seen: at(2026, 11, 8),
+        last_seen: Date.now() / 1000,
+        classification: 'historical',
+        corroborated: false,
+        counter_token: 7,
+        first_observed: at(2026, 11, 13),
+      },
+    ],
+    alerted: {},
+    acks: {},
+    ack_command: true,
+    ...overrides,
+  };
+}
+
+// A second advisory, so a case can dismiss one row and watch another.
+const GROUND = {
+  id: 'safety.ground_check',
+  category: 'safety',
+  severity: 'warning',
+  firmware_sticky: false,
+  acked: false,
+  first_seen: at(2026, 11, 1),
+  last_seen: Date.now() / 1000,
+  classification: 'historical',
+  corroborated: false,
+  counter_token: 0,
+  first_observed: at(2026, 11, 1),
+};
+const twoRows = () => doc({ advisories: [...doc().advisories, GROUND] });
+const acknowledged = () => doc({ acks: { 'fault.no_ground': at(2026, 11, 16) } });
+
+const BOTH = [STATUS, OTHER];
+const node = (ids, part) => element(ids[part]);
+const rowsOf = (ids) => node(ids, 'list').children;
+// Every row's third child is its action line: head, meta, actions. It holds the
+// Dismiss button and, on a row the bridge can acknowledge, the Acknowledge
+// button and its failure line.
+const actionChildren = (row) => (row.children[2] || { children: [] }).children;
+const buttonsOf = (row) => actionChildren(row).filter((child) => child.tag === 'button');
+const isDismiss = (button) => String(button.className).split(/\s+/).includes('ghost');
+const dismissOf = (row) => buttonsOf(row).find(isDismiss) || null;
+const ackOf = (row) => buttonsOf(row).find((button) => !isDismiss(button)) || null;
+const messageOf = (row) => actionChildren(row).find((child) => child.tag === 'p') || null;
+const chipOf = (row, className) =>
+  row.children[0].children.find((child) =>
+    String(child.className).split(/\s+/).includes(className),
+  );
+const names = (ids) => rowsOf(ids).map((row) => chipOf(row, 'health-name').textContent);
+
+// Everything a card writes on a report. Two cards compared through this, never
+// against a typed literal: the copy is the projection's (test/web/health.test.js)
+// and its dates are the locale's, so this case reads the same under any.
+const painted = (ids) => ({
+  state: node(ids, 'card').getAttribute('data-state'),
+  tone: node(ids, 'card').getAttribute('data-tone'),
+  meta: node(ids, 'meta').textContent,
+  title: node(ids, 'title').textContent,
+  detail: node(ids, 'detail').textContent,
+  caveat: [node(ids, 'caveat').hidden, node(ids, 'caveat').textContent],
+  listHidden: node(ids, 'list').hidden,
+  rows: rowsOf(ids).map((row) => [
+    row.getAttribute('data-presentation'),
+    row.getAttribute('data-severity'),
+    row.children[0].children.map((chip) => chip.textContent),
+    row.children[1].textContent,
+    buttonsOf(row).map((button) => [button.textContent, button.getAttribute('aria-label')]),
+  ]),
+  retryHidden: node(ids, 'retry').hidden,
+});
+
+// A macrotask turn: the click's write settles off the microtask queue.
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+// An activation of a control. A keyboard one by default — the `click` a
+// focused button fires, which carries no click count; a pointer click passes
+// its own event, that count being what tells the two apart.
+const click = (button, event = { detail: 0 }) => {
+  for (const listener of button.listeners.get('click') || []) listener(event);
+};
+
+// What the next page load would read, exactly as the store wrote it.
+const stored = () => JSON.parse(storage.get(DISMISSALS_KEY) ?? 'null');
+
+let accounts = 0;
+
+// Sign in under a fresh account with an empty store, both cards in their
+// pre-data state; sign back out when the case ends.
+function signIn(t) {
+  const uid = `uid-two-cards-${++accounts}`;
+  account.uid = uid;
+  storage.clear();
+  localStorageShim.refuse = false;
+  localStorageShim.sets = 0;
+  leaveStatus();
+  showHealth(doc());
+  t.after(() => {
+    account.uid = '';
+  });
+  return uid;
+}
+
+test('two cards paint one report, each on nodes of its own', () => {
+  // Every state the card can reach, in turn: the two cards always agree, down
+  // to each chip, each control and each accessible name.
+  for (const report of [doc(), twoRows(), doc({ advisories: [] }), null]) {
+    showHealth(report);
+    assert.deepEqual(painted(OTHER), painted(STATUS));
+  }
+  showHealthError();
+  assert.deepEqual(painted(OTHER), painted(STATUS));
+  assert.equal(node(OTHER, 'title').textContent, 'Health unknown');
+  assert.equal(node(OTHER, 'retry').hidden, false, 'the failure offers Retry on both cards');
+
+  // The agreement is one report written twice, not one set of nodes under two
+  // names: each card is its own node, and builds its own rows and controls.
+  showHealth(twoRows());
+  assert.notEqual(node(OTHER, 'card'), node(STATUS, 'card'));
+  assert.notEqual(node(OTHER, 'title'), node(STATUS, 'title'));
+  assert.deepEqual(names(OTHER), names(STATUS), 'the same report, the same order');
+  const [statusRow] = rowsOf(STATUS);
+  const [otherRow] = rowsOf(OTHER);
+  assert.notEqual(otherRow, statusRow, 'each card builds its own rows');
+  assert.notEqual(dismissOf(otherRow), dismissOf(statusRow));
+  assert.notEqual(ackOf(otherRow), ackOf(statusRow));
+  // Each control is wired once, on the card that built it.
+  assert.equal(dismissOf(otherRow).listeners.get('click').length, 1);
+  assert.equal(ackOf(otherRow).listeners.get('click').length, 1);
+  assert.equal(dismissOf(otherRow).getAttribute('aria-label'), 'Dismiss No ground');
+});
+
+test('a card made after the others have painted builds its own list and disturbs nothing', () => {
+  showHealth(doc());
+  const statusRow = rowsOf(STATUS)[0];
+  const otherRow = rowsOf(OTHER)[0];
+  // The owner's focus is on the Status card's Dismiss control throughout.
+  const dismiss = dismissOf(statusRow);
+  dismiss.focus({ preventScroll: true });
+  focusLog.length = 0;
+
+  // A third card joins — the Health tab's, in the unit that adds it.
+  const LATE = {
+    card: 'late-card',
+    meta: 'late-meta',
+    title: 'late-title',
+    detail: 'late-detail',
+    caveat: 'late-caveat',
+    list: 'late-list',
+    retry: 'late-retry',
+  };
+  createHealthCard(LATE);
+
+  // An unchanged report. The signature is each card's own: the new card has
+  // never painted, so its first paint builds its list, while the two that had
+  // painted keep the very rows they had.
+  showHealth(doc());
+  assert.deepEqual(names(LATE), names(STATUS), 'the new card shows the same report');
+  assert.equal(rowsOf(STATUS)[0], statusRow, 'the Status card did not rebuild');
+  assert.equal(rowsOf(OTHER)[0], otherRow, 'nor did the second card');
+
+  // So are the row maps. The Status card's Dismiss control is the same node it
+  // was, it still holds the focus, and no card was handed anything.
+  assert.equal(dismissOf(rowsOf(STATUS)[0]), dismiss);
+  assert.equal(document.activeElement, dismiss);
+  assert.deepEqual(focusLog, [], 'a card joining moves no focus');
+
+  // A report that changes the list rebuilds every card, and each reads it from
+  // its own maps: the hand-off goes to the one card whose control held the
+  // focus, and to no other.
+  showHealth(acknowledged());
+  for (const ids of [STATUS, OTHER, LATE]) {
+    assert.equal(rowsOf(ids)[0].getAttribute('data-presentation'), 'acknowledged');
+  }
+  assert.deepEqual(focusLog, ['health-title']);
+});
+
+test('one tracker: an acknowledgement started on either card paints both, and keeps its focus on its own card', async () => {
+  showHealth(doc());
+  // A clean log, established rather than assumed: the case before ended on a
+  // hand-off of its own.
+  focusLog.length = 0;
+  const statusRow = rowsOf(STATUS)[0];
+  const otherRow = rowsOf(OTHER)[0];
+  const onStatus = ackOf(statusRow);
+  const onOther = ackOf(otherRow);
+  assert.equal(onStatus.textContent, 'Acknowledge');
+  assert.equal(onOther.textContent, 'Acknowledge');
+
+  // Started from the second card, with the owner's focus on that control.
+  onOther.focus({ preventScroll: true });
+  click(onOther);
+  // One attempt, painted on the control both cards carry for that row — in
+  // place, on the same row nodes (nothing rebuilt).
+  for (const button of [onStatus, onOther]) {
+    assert.equal(button.textContent, 'Acknowledging…');
+    assert.equal(button.disabled, true);
+    assert.equal(button.getAttribute('aria-label'), 'Acknowledging No ground');
+  }
+  assert.equal(rowsOf(STATUS)[0], statusRow);
+  assert.equal(rowsOf(OTHER)[0], otherRow);
+
+  // The write is refused (the SDK is unbound here), so the attempt ends on the
+  // row: both controls come back enabled under the reason…
+  await flush();
+  for (const [row, button] of [
+    [statusRow, onStatus],
+    [otherRow, onOther],
+  ]) {
+    assert.equal(button.disabled, false);
+    assert.equal(button.textContent, 'Acknowledge');
+    assert.equal(messageOf(row).hidden, false);
+  }
+  // …and focus returns to the control the owner activated — the second card's.
+  // No card's title was handed the focus: that is the success path's hand-off.
+  assert.equal(document.activeElement, onOther);
+  assert.deepEqual(
+    focusLog.filter((id) => id.endsWith('-title')),
+    [],
+  );
+
+  // The success path, from the same card: the snapshot flips the row, both
+  // cards rebuild without the control, and focus lands on the title of the card
+  // the acknowledgement was started from.
+  focusLog.length = 0;
+  click(onOther);
+  assert.equal(onOther.textContent, 'Acknowledging…');
+  assert.equal(document.activeElement, body, 'the disable displaced the focus');
+  showHealth(acknowledged());
+  for (const ids of BOTH) {
+    assert.equal(rowsOf(ids)[0].getAttribute('data-presentation'), 'acknowledged');
+    assert.equal(ackOf(rowsOf(ids)[0]), null, 'no Acknowledge control remains');
+    assert.equal(dismissOf(rowsOf(ids)[0]).textContent, 'Dismiss', 'Dismiss remains');
+  }
+  assert.deepEqual(focusLog, ['other-title']);
+});
+
+test('one store: a dismissal recorded through either card hides the row on both', (t) => {
+  const uid = signIn(t);
+  showHealth(twoRows());
+  assert.deepEqual(names(STATUS), ['No ground', 'Ground check']);
+  assert.deepEqual(names(OTHER), ['No ground', 'Ground check']);
+
+  // Nothing focused, established rather than assumed.
+  body.focus({ preventScroll: true });
+  focusLog.length = 0;
+
+  // Dismissed from the second card. The record is written once, under the one
+  // account…
+  click(dismissOf(rowsOf(OTHER)[0]));
+  assert.deepEqual(Object.keys(stored()), [uid]);
+  assert.deepEqual(Object.keys(stored()[uid]), ['fault.no_ground']);
+  // …and the same render has already taken the row off the Status card…
+  assert.deepEqual(names(STATUS), ['Ground check']);
+  assert.deepEqual(names(OTHER), ['Ground check']);
+  // …while the hand-off goes to the card the owner dismissed from, and to no
+  // other: the intent is that card's own.
+  assert.deepEqual(focusLog, ['other-title']);
+
+  // The next report hides it on both still, and writes nothing more: an
+  // unchanged map is no storage write, whoever painted last.
+  const sets = localStorageShim.sets;
+  showHealth(twoRows());
+  assert.deepEqual(names(STATUS), ['Ground check']);
+  assert.deepEqual(names(OTHER), ['Ground check']);
+  assert.equal(localStorageShim.sets, sets);
+
+  // And from the Status card: the last row goes on both, each card shows the
+  // card's existing presentation for an empty list, and the hand-off is the
+  // Status card's this time.
+  body.focus({ preventScroll: true });
+  focusLog.length = 0;
+  click(dismissOf(rowsOf(STATUS)[0]));
+  assert.deepEqual(rowsOf(STATUS), []);
+  assert.deepEqual(rowsOf(OTHER), []);
+  assert.deepEqual(focusLog, ['health-title']);
+  assert.deepEqual(Object.keys(stored()[uid]).sort(), ['fault.no_ground', 'safety.ground_check']);
+  assert.deepEqual(painted(OTHER), painted(STATUS));
+});
+
+test('a dismissal whose storage write is refused still hides the row on every card', (t) => {
+  // The store keeps a refused commit in memory, so the owner's click still
+  // holds for this page. That copy is the one store's, so it answers for every
+  // card — not only the one the owner dismissed from.
+  signIn(t);
+  localStorageShim.refuse = true;
+  showHealth(twoRows());
+
+  click(dismissOf(rowsOf(OTHER)[0]));
+  assert.equal(stored(), null, 'storage never took it');
+  assert.deepEqual(names(OTHER), ['Ground check']);
+  assert.deepEqual(names(STATUS), ['Ground check'], 'and the Status card hides it all the same');
+
+  // Hidden on every later report while the page lives, on both.
+  showHealth(twoRows());
+  showHealth(doc());
+  assert.deepEqual(names(OTHER), []);
+  assert.deepEqual(names(STATUS), []);
+});
+
+test('one double-click guard: a pointer activation on either card opens the window for both', (t) => {
+  signIn(t);
+  showHealth(twoRows());
+  assert.equal(rowsOf(STATUS).length, 2);
+
+  // A pointer click on the second card's first row.
+  click(dismissOf(rowsOf(OTHER)[0]), { detail: 1 });
+  assert.equal(rowsOf(OTHER).length, 1);
+  assert.equal(rowsOf(STATUS).length, 1);
+
+  // The second click of the same gesture, landing on the other card: not a
+  // decision the owner made, so it is ignored there too.
+  click(dismissOf(rowsOf(STATUS)[0]), { detail: 1 });
+  assert.equal(rowsOf(STATUS).length, 1, 'the window one card opened guards the other');
+  assert.deepEqual(names(STATUS), ['Ground check']);
+
+  // The keyboard is never guarded, on any card.
+  click(dismissOf(rowsOf(STATUS)[0]));
+  assert.deepEqual(rowsOf(STATUS), []);
+  assert.deepEqual(rowsOf(OTHER), []);
+});
+
+test('the retry flag is each card’s own, and sign-out resets every card', () => {
+  // Nothing focused, established rather than assumed.
+  body.focus({ preventScroll: true });
+  showHealth(doc());
+  showHealthError();
+  assert.deepEqual(painted(OTHER), painted(STATUS));
+  assert.equal(node(STATUS, 'retry').hidden, false);
+  assert.equal(node(OTHER, 'retry').hidden, false);
+
+  // Retry from the second card alone: its line is cleared for the next answer
+  // and its flag is set; the Status card's are not.
+  focusLog.length = 0;
+  click(element('other-retry'));
+  assert.equal(node(OTHER, 'detail').textContent, '');
+  assert.equal(node(STATUS, 'detail').textContent, 'Couldn’t load charger health.');
+
+  // The report that clears the failure lands focus on the card whose Retry was
+  // pressed, and on no other.
+  showHealth(doc());
+  assert.equal(node(STATUS, 'retry').hidden, true);
+  assert.equal(node(OTHER, 'retry').hidden, true);
+  assert.deepEqual(focusLog, ['other-title']);
+
+  // Sign-out: every card back to the pre-data state, whatever it held.
+  showHealth(twoRows());
+  assert.equal(rowsOf(STATUS).length, 2);
+  assert.equal(rowsOf(OTHER).length, 2);
+  leaveStatus();
+  assert.deepEqual(painted(OTHER), painted(STATUS));
+  assert.equal(node(STATUS, 'title').textContent, 'Health unknown');
+  assert.deepEqual(rowsOf(STATUS), []);
+  assert.deepEqual(rowsOf(OTHER), []);
+  assert.equal(node(OTHER, 'retry').hidden, true);
+
+  // And a retry the ended session asked for is not carried into the next one:
+  // the second card's pending flag goes with the sign-out, so nothing in the
+  // new session moves focus on its behalf.
+  showHealthError();
+  body.focus({ preventScroll: true });
+  click(element('other-retry'));
+  focusLog.length = 0;
+  leaveStatus();
+  showHealth(doc());
+  assert.deepEqual(focusLog, [], 'a retry of the ended session owns no hand-off');
+});

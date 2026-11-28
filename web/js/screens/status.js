@@ -1,8 +1,10 @@
 // Status screen: live charger figures, command feedback, and the command-
 // oriented pause/resume/set-current controls. All rendering and status-specific
-// state lives here so the screen survives tab switches intact.
+// state lives here so the screen survives tab switches intact — with one
+// exception: the Health card's paint is its own module's (`health-card.js`),
+// and this screen hosts one instance of it.
 
-import { $, el, focusAfterRetry, focusFellAway, setText } from '../ui.js';
+import { $, focusAfterRetry, focusFellAway, setText } from '../ui.js';
 import {
   elapsedClock,
   fmtK,
@@ -28,12 +30,16 @@ import {
   statusCostLabel,
   statusCostUncovered,
 } from '../cost.js';
-import { retryStore, ackNotification, sendCommand as postCommand } from '../store.js';
+import { retryStore, sendCommand as postCommand } from '../store.js';
 import { currentCapability } from '../current.js';
-import { ackControlState, createAckTracker, dismissControlState, healthState } from '../health.js';
-import { createDismissalStore } from '../health-dismissals.js';
 import { claimsState } from '../claims.js';
-import { auth } from '../firebase.js';
+import {
+  createHealthCard,
+  renderHealth,
+  resetHealth,
+  setHealthAccountUid,
+  showHealthCommands,
+} from './health-card.js';
 
 const CMD_TEXT = {
   pause: { busy: () => 'Sending stop…', done: () => 'Stop command applied.' },
@@ -54,86 +60,24 @@ let status = null;
 // both, but only this one owes the owner an error and a way back. Cleared by
 // any snapshot, so recovery needs no other bookkeeping.
 let statusError = false;
-// status/notifications — the charger-health projection, kept apart from the
-// listener's failure for the same reason: an absent document ("health unknown")
-// and a failed read are different facts, and only the second owes a Retry.
-let health = null;
-let healthError = false;
-let healthRetryRequested = false;
 // status/claims — the one authoritative reason the charger is not charging
-// (#159). Kept like `health`: the raw document, projected at render time by
+// (#159). Kept like `status`: the raw document, projected at render time by
 // claimsState, never interpreted here. Null is a real answer (no confident
 // reason), not a missing one.
 let claims = null;
-// What the advisory list currently shows, so a snapshot that only moves the
-// document's write stamp does not rebuild the rows under a text selection.
-let healthSignature = null;
-// The last projection the card painted. The ack control's repaint and the
-// Dismiss click read their row from here, by id, rather than from the object
-// their node was built with — which can be older: the list is rebuilt only
-// when something a row renders changes, so a node can outlive a report that
-// moved something a row does not render.
-let healthView = null;
-// The acknowledgement controls themselves (`id → {button, message}`), so a
-// busy row repaints in place instead of rebuilding the list under the pointer.
-let ackNodes = new Map();
-// The Dismiss controls (`id → button`, #205). They have no states to repaint,
-// so the map exists for one thing: a rebuild destroys every row, and a control
-// that still holds the owner's focus is owed the same hand-off an ack control
-// is (`renderHealth`).
-let dismissNodes = new Map();
-// The row whose Dismiss control the owner just activated (#205). Its click
-// handler re-renders synchronously, and that render is the only one that reads
-// the flag — the control is about to be destroyed with its row — so unlike
-// `ackFocusId` it can never outlive the attempt it describes.
-let dismissFocusId = null;
-// Until when a further pointer activation of a Dismiss control is taken for
-// the second half of a double-click and ignored (#205). A dismissal rebuilds
-// the list synchronously, so the next row's Dismiss slides under the pointer
-// inside the same gesture: without this a double-click hides two advisories,
-// the second by accident, with no way back but the manual reset. Only pointer
-// activations are guarded. A keyboard or assistive one carries no click
-// count, and the hand-off above has already taken focus to the card title, so
-// it cannot land on the row that slid up.
-const DISMISS_DOUBLE_CLICK_MS = 500;
-let dismissGuardUntil = 0;
-// The row whose control held the owner's focus when it was disabled. The browser
-// blurs a control the instant it becomes unfocusable (HTML's focus fix-up rule,
-// down to <body> here), so by the time the success rebuild runs
-// `document.activeElement` no longer names it — this records the displacement
-// where it happens. Whichever comes first then spends it and clears it: the
-// rebuild (`renderHealth`, the row flipped) or the row's own repaint when the
-// attempt ends there instead (a failure — `paintAckRow`). Only a live attempt
-// may leave it set, so no later rebuild can read a finished attempt's flag as
-// "my control was destroyed" and pull focus off whatever the owner is on.
-let ackFocusId = null;
-// The acknowledgement state machine (health.js, unit-tested): one click writes
-// one command, the snapshot settles it, and every completion repaints only the
-// row it belongs to.
-const acks = createAckTracker({
-  write: (id) => ackNotification(id),
-  onChange: (id) => {
-    if (!healthView) return;
-    const row = healthView.advisories.find((candidate) => candidate.id === id);
-    if (row) paintAckRow(row);
-  },
+// The Status screen's Health card: one host of the painter in health-card.js,
+// addressing the card's own ids. The report it paints, the acknowledgement
+// tracker and the dismissal store are that module's and single — this screen
+// holds nothing of them but the instance.
+const healthCard = createHealthCard({
+  card: 'health-card',
+  meta: 'health-meta',
+  title: 'health-title',
+  detail: 'health-detail',
+  caveat: 'health-caveat',
+  list: 'health-list',
+  retry: 'health-retry',
 });
-// The account the Health card's dismissals are scoped to (#205): the same
-// accessor screens/notifications.js reads, so the two cards cannot disagree
-// about who is signed in. Empty signed out — and then nothing is read or
-// written, because a record under no account would be every visitor's.
-function currentUid() {
-  return auth && auth.currentUser && typeof auth.currentUser.uid === 'string'
-    ? auth.currentUser.uid
-    : '';
-}
-// The reader the card asks; `initStatus` is where a different one can be handed
-// in.
-let accountUid = currentUid;
-// Dismissal records: durable per-account state (localStorage, kept by the
-// DOM-free store). Sign-out does not clear them — the next session of that
-// account expects to find its rows still hidden.
-const dismissals = createDismissalStore();
 // Set when the owner activates Retry. The render that clears the failure hides
 // the control that had their focus, so that render — and only a render a retry
 // preceded — has to put focus somewhere useful. Any snapshot moves nothing.
@@ -389,272 +333,6 @@ function renderStatus() {
   renderHealth();
 }
 
-// ---------- charger health (#158) ----------
-//
-// The projection, the ordering, the severity pass-through and every string the
-// card shows come from health.js; this paint is deliberately dumb, so the whole
-// state machine is unit-tested without a DOM. The card adds no staleness verdict
-// of its own — the doc is written only on change, and #banner above already owns
-// bridge liveness (D8).
-//
-// The acknowledgement control is the one write this card makes, and it is never
-// optimistic: the click sets a busy state on that row, and the row keeps reading
-// Recorded/Active until the health snapshot lists the advisory as acknowledged
-// (`acks[<id>]`, written by the bridge only after the charger's 2xx — D5 — or
-// the gateway's own `acked` flag at the next 300 s poll). Four things end the
-// wait, and only the first is success: the snapshot, the command settling
-// `failed`, a rejected write, or the bounded wait. A failure paints a short
-// reason and leaves the row exactly as it was.
-//
-// Dismissal (#205) is the card's other control and the opposite kind: a local
-// hide for this account in this browser. It writes no command — nothing here
-// reaches the bridge or Firestore — so there is nothing to wait for: the click
-// records the dismissal and the rebuild it triggers removes the row at once.
-// health.js decides what a record hides and when it is retired; the store
-// keeps them; this file only hands one the other.
-
-// One row: the three facts, the Dismiss control every row carries, and — while
-// the advisory is not acknowledged — the control that mutes it. The ack button
-// is built once per row and repainted in place (`paintAckRow`), so a click
-// never loses the control it started on while the acknowledgement is in
-// flight. Both controls share the row's one action line.
-function healthRow(row) {
-  const item = el('li', 'health-item');
-  item.setAttribute('data-presentation', row.presentation);
-  if (row.severity) item.setAttribute('data-severity', row.severity);
-  const head = el('div', 'health-item-head');
-  head.append(el('span', 'health-name', row.name));
-  head.append(el('span', 'health-chip health-state', row.presentationLabel));
-  if (row.severityLabel) {
-    const severity = el('span', 'health-chip health-severity', row.severityLabel);
-    severity.setAttribute('data-severity', row.severity);
-    head.append(severity);
-  }
-  item.append(head);
-  // The raw id rides the meta line: the owner cross-references it in the
-  // Advanced console and the firmware's own docs, where the friendly name
-  // does not exist.
-  const meta = el('p', 'health-meta');
-  meta.textContent = [row.id, row.seen].filter(Boolean).join(' · ');
-  item.append(meta);
-  const actions = el('div', 'health-actions');
-  const dismiss = dismissControlState(row);
-  if (dismiss.show) {
-    const button = el('button', 'btn small ghost', dismiss.label);
-    button.type = 'button';
-    button.setAttribute('aria-label', dismiss.ariaLabel);
-    // `detail` is the click count: 0 for a keyboard or programmatic
-    // activation, 1 or more from a pointer. The control hands over its row's
-    // id alone — the row itself is read at the click (`dismissRow`).
-    button.addEventListener('click', (event) => dismissRow(row.id, event.detail > 0));
-    actions.append(button);
-    dismissNodes.set(row.id, button);
-  }
-  const control = ackControlState(row);
-  if (control.show) {
-    const button = el('button', 'btn small', control.label);
-    button.type = 'button';
-    button.setAttribute('aria-label', control.ariaLabel);
-    button.disabled = control.disabled;
-    button.addEventListener('click', () => acks.start(row));
-    // The failure line is its own polite region: it appears while the row stays
-    // exactly where it was — still unacknowledged — so it has to be announced.
-    const message = el('p', 'health-ack-message');
-    message.setAttribute('role', 'status');
-    message.hidden = !control.message;
-    message.textContent = control.message;
-    actions.append(button, message);
-    ackNodes.set(row.id, { button, message });
-  }
-  if (actions.children.length) item.append(actions);
-  return item;
-}
-
-// Dismiss one advisory for the signed-in account (#205). The record is written
-// through the store and the rebuild the render below performs is what removes
-// the row — the same paint path a snapshot uses, so nothing can drift between
-// a dismissed row and a listed one. `pointer` says the activation came from a
-// pointer.
-//
-// The row is read from the live projection by its id, never taken from the
-// control's own build. The list is rebuilt only when something a row renders
-// changes, and an acknowledged row does not render whether the charger
-// reports the condition present: it reads Acknowledged either way, so its
-// node outlives the report that flips that fact. The record is keyed on the
-// fact (`isDismissed`), so one written from the older row would match
-// nothing — the click would hide no row, and the render below would discard
-// the record: a Dismiss that silently does nothing for as long as nothing
-// else rebuilds.
-function dismissRow(id, pointer) {
-  // A control dispatched after its row left the projection — its node went
-  // with the rebuild that dropped the advisory — has nothing left to hide.
-  const row = healthView?.advisories.find((candidate) => candidate.id === id);
-  if (!row) return;
-  // The second click of a double-click, landing on the Dismiss that slid
-  // under the pointer when the first click's rebuild removed its row: not a
-  // decision the owner made, so it is ignored. The window is anchored to the
-  // last activation taken and never extended by one ignored.
-  const now = Date.now();
-  if (pointer) {
-    if (now < dismissGuardUntil) return;
-    dismissGuardUntil = now + DISMISS_DOUBLE_CLICK_MS;
-  }
-  // The control this click leaves focus on is destroyed by that rebuild, along
-  // with its row, and the browser's focus fix-up has already dropped focus to
-  // <body> by the time the row is gone. Record the hand-off where it happens,
-  // exactly as `paintAckRow` does for a control it disables.
-  dismissFocusId = id;
-  // Signed out there is no account to scope the dismissal to, so nothing is
-  // recorded — and nothing is applied on the next render either.
-  const uid = accountUid();
-  if (uid) dismissals.dismiss(uid, row);
-  renderHealth();
-}
-
-// Busy and failure, painted onto the control the row already has. Nothing here
-// can change the row's presentation: only the health snapshot does that.
-function paintAckRow(row) {
-  const nodes = ackNodes.get(row.id);
-  if (!nodes) return;
-  const state = acks.state(row.id);
-  const control = ackControlState(row, state);
-  // The row offered the control when it was built, and one whose
-  // `canAcknowledge` has moved is rebuilt rather than repainted, so `show` is
-  // true whenever this runs — it still decides, so the paint has one shape.
-  nodes.button.hidden = !control.show;
-  nodes.button.textContent = control.label;
-  // Disabling the control the owner just activated takes their focus with it
-  // inside the same click dispatch: a focused element that becomes unfocusable
-  // loses focus to the nearest focusable ancestor — <body> here. Record that here,
-  // where it happens, because the rebuild that removes the control cannot see it
-  // any more (`document.activeElement` is already <body>).
-  if (control.disabled && nodes.button === document.activeElement) ackFocusId = row.id;
-  nodes.button.disabled = control.disabled;
-  nodes.button.setAttribute('aria-label', control.ariaLabel);
-  nodes.message.hidden = !control.show || !control.message;
-  setText(nodes.message, control.message);
-  // The attempt ended without a rebuild (a failure): retire the flag here, so it
-  // cannot outlive the attempt it describes.
-  if (!state.pending && ackFocusId === row.id) settleAckFocus(control, nodes);
-}
-
-// The retry end of the hand-off above: an attempt that ends on the row itself —
-// a rejected write, a command settled `failed`, the bounded wait — re-enables
-// the control instead of removing it, so nothing rebuilds and nothing else would
-// ever spend the flag. It is spent here, the moment the attempt is over, and
-// focus settles at the same time: back on the control that came back enabled
-// (the owner's retry target), or the card's title when the row no longer offers
-// one. The shared fell-away test keeps a focus the owner moved somewhere live in
-// the meantime exactly where they put it.
-function settleAckFocus(control, nodes) {
-  ackFocusId = null;
-  if (!focusFellAway()) return;
-  const target = control.show ? nodes.button : $('health-title');
-  target.focus({ preventScroll: true });
-}
-
-function renderHealth() {
-  // Spend the dismiss intent here, on every render: the click handler sets it
-  // and re-renders at once, so a flag read at the top of this function always
-  // describes this render. (A signed-out click records nothing and so rebuilds
-  // nothing — clearing it here is what keeps that flag from sitting around for
-  // an unrelated rebuild to spend.)
-  const dismissed = dismissFocusId;
-  dismissFocusId = null;
-  const uid = accountUid();
-  // Signed out, no record is read, so none is applied: the card lists what the
-  // charger reports, for everyone.
-  const stored = uid ? dismissals.read(uid) : {};
-  const state = healthState({
-    doc: health,
-    error: healthError,
-    nowMs: Date.now(),
-    dismissals: stored,
-  });
-  // Persisting the projection's answer is the screen's whole write path — it
-  // never edits storage itself. The map holds every record this report is no
-  // evidence against: one still hiding a row, or one whose advisory a gate
-  // that may still close keeps the report silent about. `null` (health
-  // unknown) says leave them alone: that state is no evidence an advisory is
-  // gone. An unchanged map writes nothing, so a steady report costs no storage
-  // write.
-  if (uid && state.dismissals) dismissals.replace(uid, state.dismissals);
-  // The snapshot is the only success signal: an advisory it no longer lists as
-  // acknowledgeable ends whatever acknowledgement was waiting on it, and the
-  // row's own rebuild is what makes it read "Acknowledged".
-  acks.snapshot(state.advisories);
-  healthView = state;
-  const card = $('health-card');
-  card.setAttribute('data-state', state.state);
-  card.setAttribute('data-tone', state.tone);
-  setText($('health-meta'), state.meta);
-  // The summary is a polite live region: written on every render, so a changed
-  // state is a fresh mutation the region can announce, and an unchanged one is
-  // a no-op (setText compares first).
-  setText($('health-title'), state.title);
-  setText($('health-detail'), state.detail);
-  const caveat = $('health-caveat');
-  caveat.hidden = !state.caveat;
-  setText(caveat, state.caveat);
-  // The signature carries everything the row renders — including whether it
-  // offers the ack control: the bridge-capability fact can flip beneath an
-  // otherwise identical advisory list (a bridge upgraded under this web), and
-  // a rebuild is what makes the control appear or disappear (#159). It is
-  // taken over the rows that are listed, after dismissals, so a dismissal is
-  // itself a signature change: the row a Dismiss removed, and the one a
-  // changed advisory brought back — a new severity, or the charger reporting
-  // the condition as present or not — each rebuild the list (#205). Whether
-  // the charger reports the condition present is not itself in the signature.
-  // A row that is not acknowledged renders it — as its Active or Recorded
-  // chip, which is in the signature — so a flip there rebuilds. An
-  // acknowledged row reads Acknowledged whichever way it stands, so a flip on
-  // a row that stays listed and is acknowledged rebuilds nothing — which is
-  // why the Dismiss click reads its row from the live projection
-  // (`dismissRow`) and not from its node.
-  const signature = state.advisories
-    .map(
-      (row) =>
-        `${row.id}|${row.presentation}|${row.severity}|${row.name}|${row.seen}|${row.canAcknowledge}`,
-    )
-    .join(';');
-  if (signature !== healthSignature) {
-    healthSignature = signature;
-    // A rebuild recreates every row, so a control the owner was on will not
-    // survive it — this is the acknowledgement's own success path, where the
-    // control disappears because the row now reads Acknowledged, and the
-    // dismissal's, where the whole row goes. Three facts say a focus is about
-    // to be destroyed: a control that still holds it (`heldControl` — a
-    // remote ack, a Dismiss tabbed to, or a control pressed in a browser that
-    // keeps its focus), the control whose disable displaced it (`ackFocusId`,
-    // because the browser had already dropped focus to <body> by now — an
-    // attempt that ends as a failure retires that flag in `paintAckRow`
-    // instead, so one it left here really was in flight), and the Dismiss
-    // control its own click just activated (`dismissed`). Any of them hands
-    // focus to the card's title — the same fell-away policy the Retry screens
-    // use, so focus that is still on a live element is never stolen.
-    const heldControl =
-      [...ackNodes.values()].some((nodes) => nodes.button === document.activeElement) ||
-      [...dismissNodes.values()].includes(document.activeElement);
-    const displaced = ackFocusId || dismissed;
-    ackFocusId = null;
-    ackNodes = new Map();
-    dismissNodes = new Map();
-    $('health-list').replaceChildren(...state.advisories.map(healthRow));
-    if ((heldControl || displaced) && focusFellAway()) {
-      $('health-title').focus({ preventScroll: true });
-    }
-  }
-  $('health-list').hidden = state.advisories.length === 0;
-  for (const row of state.advisories) paintAckRow(row);
-  const retry = $('health-retry');
-  retry.hidden = state.reason !== 'error';
-  // Recovery lands on the card the retry refilled, not at the top of the page.
-  if (retry.hidden && healthRetryRequested) {
-    healthRetryRequested = false;
-    focusAfterRetry(retry, 'health-title');
-  }
-}
-
 // The controls note under the buttons. Its standing line describes the three
 // controls; when they lose their capability that line cannot explain a dimmed
 // Hold, and a `title` on a disabled control is skipped by the keyboard and most
@@ -798,14 +476,12 @@ function stopTicker() {
 
 // ---------- screen lifecycle ----------
 
-// `uid` reads the signed-in account the Health card's dismissals are scoped
-// to. The app passes nothing: the card reads Firebase Auth's current user, the
-// way the notification card does. The option exists because that reader is the
-// one dependency the DOM harness cannot supply any other way — `firebase.js`
-// keeps `auth` unbound until `initFirebase()` runs, and a live binding cannot
-// be handed a value from outside the module.
-export function initStatus({ uid = currentUid } = {}) {
-  accountUid = uid;
+// `uid` hands the Health card the reader of the account its dismissals are
+// scoped to (health-card.js's `setHealthAccountUid`). The app passes nothing:
+// the card reads Firebase Auth's current user, the way the notification card
+// does; the option is the DOM harness's one way in.
+export function initStatus({ uid } = {}) {
+  setHealthAccountUid(uid);
   // First paint: no status/config snapshot has been applied yet, so the
   // current controls start disabled rather than looking usable for the round
   // trip that fills them. `current` is null here, which is the same
@@ -843,9 +519,9 @@ export function initStatus({ uid = currentUid } = {}) {
   });
   // Health's listener shares the one re-subscribe path, and its failure line is
   // the card's own state — so the click clears the detail for the same reason.
+  // The card keeps that half itself (its retry flag and its detail node).
   $('health-retry').addEventListener('click', () => {
-    healthRetryRequested = true;
-    setText($('health-detail'), '');
+    healthCard.retry();
     retryStore();
   });
 }
@@ -876,20 +552,10 @@ export function leaveStatus() {
   // from a failure that belonged to the session that just ended.
   statusError = false;
   retryRequested = false;
-  health = null;
-  healthError = false;
-  healthRetryRequested = false;
-  healthSignature = null;
+  // Sign-out teardown for the Health card — its report, the acknowledgement
+  // tracker and every host's own state — is the card's module's.
+  resetHealth();
   claims = null;
-  // Sign-out teardown: no acknowledgement may outlive the session that started
-  // it — its timers are cancelled and the generation bump drops any settlement
-  // still in flight.
-  acks.reset();
-  ackNodes = new Map();
-  ackFocusId = null;
-  // The next session's first click is no one's double-click.
-  dismissGuardUntil = 0;
-  healthView = null;
   schedule = null;
   settings = null;
   ampsTouched = false;
@@ -955,26 +621,15 @@ export function showStatusError() {
 
 export function showCommands(cmds) {
   renderCommands(cmds);
-  acks.command(cmds);
+  // The acknowledgement tracker settles on this document too: the bridge's
+  // verdict on a pending ack arrives here.
+  showHealthCommands(cmds);
 }
 
-// status/notifications — the health projection. A null document is a real
-// answer ("health unknown"), never a reason to keep the previous card on screen:
-// the bridge only writes this document when the advisory list changes, and an
-// absent one means it has not reported health at all.
-export function showHealth(data) {
-  health = data && typeof data === 'object' ? data : null;
-  healthError = false;
-  renderHealth();
-}
-
-export function showHealthError() {
-  // A failed listener has no projection left to show, and the card must not go
-  // on presenting the last one as if it were current.
-  health = null;
-  healthError = true;
-  renderHealth();
-}
+// status/notifications — the charger-health report, which the Health card
+// paints. These two stay on the Status screen's public surface because that is
+// where app.js wires the listener; the card's module owns them.
+export { showHealth, showHealthError } from './health-card.js';
 
 // status/claims — the one authoritative reason line. A null document (absent,
 // or the listener failed and app.js passes the failure through here) is a real
