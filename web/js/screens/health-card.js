@@ -68,8 +68,8 @@ const acks = createAckTracker({
 });
 
 // The account the Health card's dismissals are scoped to (#205): the same
-// accessor screens/notifications.js reads, so the two cards cannot disagree
-// about who is signed in. Empty signed out — and then nothing is read or
+// accessor screens/notifications.js reads, so the Health card and the
+// Notifications card cannot disagree about who is signed in. Empty signed out — and then nothing is read or
 // written, because a record under no account would be every visitor's.
 function currentUid() {
   return auth && auth.currentUser && typeof auth.currentUser.uid === 'string'
@@ -192,6 +192,12 @@ export function resetHealth() {
 //   repaintRow(id) repaint one row from the tracker's state — the tracker's call
 //   retry()        the Retry click's half that is the card's own
 //   reset()        sign-out: the card's transient state back to pre-data
+//
+// A host paints nothing when it is made. The next report paints it, and so
+// does every status snapshot, because `renderStatus()` ends in `renderHealth`.
+// So a host must exist before the report it is meant to show: one made lazily
+// would sit on its static markup until the next poll. That markup is the
+// card's pre-paint state.
 //
 // The two listeners a screen wires itself, the way every retry-carrying screen
 // does: its Retry button calls `retry()` and then `retryStore()`.
