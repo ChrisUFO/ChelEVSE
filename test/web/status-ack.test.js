@@ -1426,9 +1426,12 @@ test('the Dismiss click calls nothing that writes to Firestore', () => {
       rebuild.code.indexOf('$(ids.list).hidden = false') < rebuild.code.indexOf('const signature'),
     'paint shows the list for the rows a Restore brings back before they are built',
   );
+  // The anchor is asserted present first, as the show's edge does: a renamed
+  // hand-off would leave `indexOf` at -1, which every hide position beats.
+  const handOffAt = rebuild.code.indexOf('$(focusId).focus');
   assert.ok(
-    rebuild.code.indexOf('$(ids.list).hidden = state.advisories.length === 0') >
-      rebuild.code.indexOf('$(focusId).focus'),
+    handOffAt >= 0 &&
+      rebuild.code.indexOf('$(ids.list).hidden = state.advisories.length === 0') > handOffAt,
     'paint hides the list only after the hand-off that could need the focus it holds',
   );
 
