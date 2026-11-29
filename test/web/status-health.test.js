@@ -896,7 +896,7 @@ test('index.html ships the card twice: hidden on Status, shown on the Health tab
     );
     assert.equal(
       openTag(`${prefix}-dismissed-toggle`),
-      `<button id="${prefix}-dismissed-toggle" class="btn small ghost" type="button" aria-expanded="false" aria-controls="${prefix}-dismissed" hidden>`,
+      `<button id="${prefix}-dismissed-toggle" class="btn small ghost health-dismissed-toggle" type="button" aria-expanded="false" aria-controls="${prefix}-dismissed" hidden>`,
     );
     assert.match(
       source,
@@ -906,6 +906,24 @@ test('index.html ships the card twice: hidden on Status, shown on the Health tab
       openTag(`${prefix}-dismissed`),
       `<ul class="health-list health-dismissed" id="${prefix}-dismissed" aria-label="Dismissed advisories" hidden>`,
     );
+    // The join between the stylesheet and the markup: the disclosure's rules
+    // select by class, and a class a node does not carry is a rule that styles
+    // nothing — which no stub DOM can show. (It shipped once: a toggle with no
+    // class, and a margin rule that matched nothing on either card.) So each
+    // node is held to carrying the class its rules are held to selecting.
+    const styles = readFileSync(new URL('../../web/styles.css', import.meta.url), 'utf8');
+    for (const [part, cls] of [
+      ['dismissed-count', 'health-dismissed-count'],
+      ['dismissed-toggle', 'health-dismissed-toggle'],
+      ['dismissed', 'health-dismissed'],
+    ]) {
+      assert.match(styles, new RegExp(`\\.${cls}[\\s.{:]`), `styles.css has a rule for .${cls}`);
+      assert.match(
+        openTag(`${prefix}-${part}`),
+        new RegExp(` class="[^"]*\\b${cls}\\b[^"]*"`),
+        `#${prefix}-${part} carries .${cls}, the class its styles select`,
+      );
+    }
     // In the card's order: the list, then the count line and the toggle, then
     // the panel the toggle owns — it is the next thing after its control — and
     // the Retry last, where it was.

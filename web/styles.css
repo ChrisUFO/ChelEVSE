@@ -1013,20 +1013,41 @@ input[type='range']::-moz-range-thumb {
 /* The dismissal disclosure (#227): the count line, the toggle that owns the
    dismissed panel, and the panel. The line is a live region that is in the
    page from the start; empty, it must take no space, or the Retry below would
-   sit lower for nothing. The toggle keeps the small button's 44 px target, and
-   its margin pulls that target up to the line above instead of leaving the
-   target's own padding as the gap. The panel is set apart by a dashed rail and
-   a lighter bed — a place rows are kept, not the list — and rises the way the
-   Hold panel does. Its rows keep a list row's own surface, chips and colour: a
-   dismissed row still reads as the advisory it is. */
-.health-dismissed-count {
+   sit lower for nothing. (It is a `.block-sub`, a rule declared further down,
+   so its margin is set under both classes to outrank it.) The toggle keeps
+   the small button's 44 px target, and its margin pulls that target up to the
+   line above instead of leaving the target's own padding as the gap. Its caret
+   is the History period toggle's, turned by `aria-expanded`: with the label it
+   is the whole of the toggle's open state, and nothing else about it changes
+   when the panel opens, so nothing shifts under the finger. The panel is set
+   apart by a dashed rail and a lighter bed — a place rows are kept, not the
+   list — and rises the way the Hold panel does. Its rows keep a list row's own
+   surface, chips and colour: a dismissed row still reads as the advisory it
+   is. */
+.block-sub.health-dismissed-count {
   margin-top: 12px;
 }
-.health-dismissed-count:empty {
+.block-sub.health-dismissed-count:empty {
   margin-top: 0;
 }
 .health-dismissed-toggle {
-  margin-top: -6px;
+  display: inline-flex;
+  align-items: center;
+  margin-top: -8px;
+}
+.health-dismissed-toggle::after {
+  content: '';
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-left: 7px;
+  border-right: 1.5px solid var(--muted);
+  border-bottom: 1.5px solid var(--muted);
+  transform: translateY(-2px) rotate(45deg);
+  transition: transform 0.15s ease;
+}
+.health-dismissed-toggle[aria-expanded='true']::after {
+  transform: translateY(1px) rotate(225deg);
 }
 .health-dismissed {
   margin-top: 0;
