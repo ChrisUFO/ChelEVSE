@@ -360,21 +360,24 @@ class NotificationsLoopTests(unittest.TestCase):
         self.assertEqual(writes[1][3]["advisories"][0]["first_observed"], 2000)
 
     def test_a_capability_flip_writes_once_and_then_goes_quiet(self):
-        # The #181 scenario end to end, through the loop: 8.2.3 never answers
-        # ``$GL`` so the first write projects the capability as unsupported, a
-        # mid-loop config poll reports newer firmware -- exactly one more write
-        # flips ``relay_health_supported``, and the steady poll after it writes
-        # nothing (the flip is never write-deduped, never re-announced).
-        live = observations(config={**CONFIG, "firmware": "8.2.3"})
+        # The #181 scenario end to end, through the loop: the gateway's
+        # `d9_support` flag is `false`, so the first write projects the
+        # capability as unsupported; a mid-loop config poll reports the flag
+        # `true` -- exactly one more write flips `relay_health_supported`, and
+        # the steady poll after it writes nothing (the flip is never
+        # write-deduped, never re-announced).
+        live = observations(
+            config={**CONFIG, "firmware": "9.4.3.core", "d9_support": False}
+        )
 
-        def upgrade_firmware():
-            live.note_config({**CONFIG, "firmware": "9.0.0"})
+        def enable_d9():
+            live.note_config({**CONFIG, "firmware": "9.4.3.core", "d9_support": True})
 
         db, _ = self.run_loop(
             [FakeResponse(200, payload([advisory()]))] * 3,
             polls=3,
             live=live,
-            on_wait=upgrade_firmware,
+            on_wait=enable_d9,
         )
 
         writes = self.health_writes(db)

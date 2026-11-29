@@ -97,16 +97,6 @@ RELAY_HEALTH_KEYS = (
     "relay_thermal_warning_level",
     "relay_stuck_recovery_count",
 )
-# Firmware strings of controller generations that never answer ``$GL``, so
-# their relay-health gate is a capability fact rather than a transient one
-# (#181). Maintenance rule: exact-match, and a string is added only for a
-# verified fact -- a wrong "never reports" claim would mute a gate the firmware
-# may yet close, which is worse than the amber incomplete it replaces.
-# Everything not listed (``None`` before ``/config`` answers, ``"master"``, any
-# unlisted version) means *may report*, so the gate keeps its transient
-# meaning. Data still beats the table: a relay block that arrives closes the
-# gate regardless.
-RELAY_HEALTH_UNSUPPORTED_FIRMWARE = frozenset({"8.2.3"})
 # The projection's counter order, and the fault-counter names ``parse_status``
 # carries in the raw ``/status`` reply.
 COUNTER_FIELDS = ("nogndcount", "gfcicount", "stuckcount")
@@ -144,6 +134,30 @@ def _flag(value):
     return None
 
 
+# ``$GL`` is capability-gated inside the gateway's own OpenEVSE_Lib:
+# ``getRelayHealth()`` returns "feature not supported" without sending the
+# command unless the controller's RAPI protocol is >= 6.0.0, and the gateway
+# publishes that verdict in ``/config`` as ``d9_support``
+# (``evse.isD9Supported()``, ``app_config.cpp``; first in gateway v6.0.0). So
+# the flag is the firmware's own answer, not an inference from a version string
+# (#181). It reads ``false`` during boot on any controller until ``$GV`` is
+# answered -- the reply that fills ``firmware`` and sets that protocol -- hence
+# the non-empty ``firmware`` guard. Data still beats the flag: a relay block
+# that arrives closes ``relay_health_known`` regardless.
+def relay_health_supported(config):
+    """Whether this controller can ever report relay health (#181).
+
+    ``False`` only when the controller has answered ``$GV`` (a non-empty
+    ``firmware`` string) and the gateway's ``d9_support`` flag is an explicit
+    ``False`` -- its own ``$GL`` gate (RAPI >= 6.0.0) is closed, so the relay
+    block can never arrive. Everything else -- no firmware yet, a gateway that
+    publishes no flag, a non-boolean -- means *may report*.
+    """
+    return not (
+        bool(config.get("firmware")) and _flag(config.get("d9_support")) is False
+    )
+
+
 def gates(config):
     """The two firmware gates and the relay capability, as projected.
 
@@ -155,11 +169,11 @@ def gates(config):
     list is only evidence of health when both gates are closed *false*.
 
     ``relay_health_supported`` is the capability fact beside them: whether this
-    firmware generation ever answers ``$GL`` at all, matched exactly against the
-    same written ``/config`` view's ``firmware`` string
-    (:data:`RELAY_HEALTH_UNSUPPORTED_FIRMWARE`). It never feeds
+    controller ever answers ``$GL`` at all, from the same written ``/config``
+    view's ``d9_support`` flag once its ``firmware`` shows the controller has
+    answered (:func:`relay_health_supported`). It never feeds
     ``relay_health_known``, which stays pure parse presence -- data beats the
-    table.
+    flag.
     """
     config = config if isinstance(config, dict) else {}
     return {
@@ -169,8 +183,7 @@ def gates(config):
         "relay_health_known": all(
             config.get(key) is not None for key in RELAY_HEALTH_KEYS
         ),
-        "relay_health_supported": config.get("firmware")
-        not in RELAY_HEALTH_UNSUPPORTED_FIRMWARE,
+        "relay_health_supported": relay_health_supported(config),
     }
 
 
