@@ -598,7 +598,9 @@ test('every row offers Dismiss: with the capability fact, without it, and once a
   click(dismissOf(rowOf()));
   assert.deepEqual(rows(), []);
   assert.equal(element('health-card').getAttribute('data-tone'), 'muted');
-  assert.equal(element('health-title').textContent, 'No advisories');
+  // The emptied list is no longer read as "the charger lists none" (#227):
+  // the row is hidden, and the summary says so.
+  assert.equal(element('health-title').textContent, '1 dismissed advisory');
 });
 
 test('activating Dismiss removes the row at once, and the last one empties the card', (t) => {
@@ -607,11 +609,13 @@ test('activating Dismiss removes the row at once, and the last one empties the c
 
   assert.deepEqual(rows(), []);
   assert.equal(element('health-list').hidden, true);
-  // The card's existing presentation for an empty list — nothing new.
-  assert.equal(element('health-title').textContent, 'No advisories');
+  // The list is empty and the report is as quiet as an empty one — `state`
+  // and tone are that report's — but the card does not read as "the charger
+  // lists none" (#227): the summary counts the row that was dismissed.
+  assert.equal(element('health-title').textContent, '1 dismissed advisory');
   assert.equal(
     element('health-detail').textContent,
-    'The charger’s last health check listed none.',
+    'Dismissed on this device, hidden until you restore them or the charger reports them differently.',
   );
   assert.equal(element('health-card').getAttribute('data-state'), 'none');
   assert.equal(element('health-card').getAttribute('data-tone'), 'muted');
@@ -635,7 +639,7 @@ test('activating Dismiss removes the row at once, and the last one empties the c
   click(dismissOf(rowOf()));
   assert.deepEqual(rows(), []);
   assert.equal(element('health-list').hidden, true);
-  assert.equal(element('health-title').textContent, 'No advisories');
+  assert.equal(element('health-title').textContent, '2 dismissed advisories');
 });
 
 test('dismissing from the control hands focus to the card, never to <body>', (t) => {
@@ -686,15 +690,20 @@ test('dismissing the last row takes the card off Status, and a focus that was in
   click(dismiss);
 
   assert.equal(element('health-card').hidden, true, 'nothing left to list, so the card leaves');
-  assert.equal(element('health-title').textContent, 'No advisories', 'hidden with the quiet copy');
-  // The title is inside the card that just hid, so it is never the target.
+  // A complete report with every row dismissed is quiet — `state: 'none'` — so
+  // it is hidden with the quiet copy; but that copy is no longer "the charger
+  // lists none" (#227). The title is inside the card that just hid, so it is never the target.
+  assert.equal(element('health-title').textContent, '1 dismissed advisory');
   assert.equal(focusLog.at(-1), 'panel-status');
   assert.equal(document.activeElement, element('panel-status'));
   assert.deepEqual(element('panel-status').focused, { preventScroll: true });
   assert.notEqual(document.activeElement, body);
-  // The Health tab's card keeps the empty presentation.
+  // The Health tab's card keeps the report: all-dismissed, and saying so. The
+  // disclosure lives there (D9b) — the count line and the toggle, pinned in
+  // the disclosure block below.
   assert.equal(element('charger-health-card').hidden, false);
-  assert.equal(element('charger-health-title').textContent, 'No advisories');
+  assert.equal(element('charger-health-title').textContent, '1 dismissed advisory');
+  assert.equal(element('charger-health-card').getAttribute('data-state'), 'none');
 });
 
 test('a Dismiss with nothing focused is still owed a hand-off when the card leaves: the panel, never <body>', (t) => {
@@ -782,12 +791,12 @@ test('Dismiss on the Health tab’s card hides the row on both, and keeps its fo
 
   // The last row, from the same card: it stays, and keeps the focus. The
   // Status card, with nothing left to list, leaves — and moves nothing, since
-  // no focus was in it.
+  // no focus was in it. This card's summary says what became of the two rows.
   dismissOf(tabRows()[0]).focus({ preventScroll: true });
   click(dismissOf(tabRows()[0]));
   assert.deepEqual(tabRows(), []);
   assert.equal(element('charger-health-card').hidden, false);
-  assert.equal(element('charger-health-title').textContent, 'No advisories');
+  assert.equal(element('charger-health-title').textContent, '2 dismissed advisories');
   assert.equal(element('health-card').hidden, true);
   assert.deepEqual(rows(), []);
   assert.equal(focusLog.at(-1), 'charger-health-title');
@@ -894,7 +903,7 @@ test('a record an earlier page load wrote is applied on this one', (t) => {
   showHealth(doc());
 
   assert.deepEqual(rows(), []);
-  assert.equal(element('health-title').textContent, 'No advisories');
+  assert.equal(element('health-title').textContent, '1 dismissed advisory');
 });
 
 test('dismissals are scoped per account', (t) => {
@@ -920,7 +929,7 @@ test('dismissals are scoped per account', (t) => {
   // Back as the first account: still hidden, with nothing done again.
   switchTo(OWNER);
   assert.deepEqual(rows(), []);
-  assert.equal(element('health-title').textContent, 'No advisories');
+  assert.equal(element('health-title').textContent, '1 dismissed advisory');
 });
 
 test('dismissing a row starts no acknowledgement and leaves the other rows alone', async (t) => {
@@ -1205,7 +1214,7 @@ test('dismissing a row mid-acknowledgement ends the wait and strands no focus', 
   // exists: nothing is painted, exactly as when a row leaves the snapshot.
   await flush();
   assert.deepEqual(rows(), []);
-  assert.equal(element('health-title').textContent, 'No advisories');
+  assert.equal(element('health-title').textContent, '1 dismissed advisory');
   assert.equal(element('feedback').textContent, '');
 
   // It was the dismissal that ended the wait, though — not that refusal
@@ -1393,7 +1402,7 @@ test('health unknown leaves the records alone', (t) => {
   // The report is back: the row is still hidden.
   showHealth(doc());
   assert.deepEqual(rows(), []);
-  assert.equal(element('health-title').textContent, 'No advisories');
+  assert.equal(element('health-title').textContent, '1 dismissed advisory');
 });
 
 test('a gate that may still close retires nothing, so the row stays hidden when it closes', (t) => {
@@ -1425,7 +1434,7 @@ test('a gate that may still close retires nothing, so the row stays hidden when 
   // The gate closes and the advisory is listed again, unchanged: still hidden.
   showHealth(doc({ advisories: [GROUND] }));
   assert.deepEqual(rows(), []);
-  assert.equal(element('health-title').textContent, 'No advisories');
+  assert.equal(element('health-title').textContent, '1 dismissed advisory');
   assert.deepEqual(stored(), before);
 
   // A complete report that leaves it out is the clearing that retires it.

@@ -71,6 +71,19 @@
 // keying on it would turn a future refinement of that classifier into a
 // silent web behaviour change. Severity, presence and absence are the facts
 // the owner can see.
+//
+// The disclosure (#227) is what the card says about a hidden row. A hide is
+// the owner's own act, so it is never silent: the rows a report lists and a
+// record hides come back on the projection as `hidden` — each the row it was,
+// with the date it was dismissed — beside the `advisories` that are listed,
+// and a count line says how many. Nothing here changes what a record hides or
+// when one is retired. A restore is the record being deleted, and the next
+// report then finds nothing to hide the row with. A complete report whose
+// every row is hidden is still `state: 'none'` — quiet, so it leaves the
+// Status screen — but it no longer reads as "the charger lists none": its
+// title counts the dismissed rows instead. Under an open gate the title stays
+// "Health incomplete" and only the count line is added. An unknown report
+// discloses nothing and, as ever, retires nothing.
 
 import { dateLabel } from './format.js';
 
@@ -189,6 +202,26 @@ export function dismissControlState(row) {
     label: 'Dismiss',
     // Names the advisory, for the same reason the ack control does.
     ariaLabel: `Dismiss ${row.name}`,
+  };
+}
+
+/**
+ * The restore control's state for one dismissed row (#227).
+ *
+ * Only a row a dismissal record hides offers it: `hidden` carries that row
+ * with `restorable` set, and with neither of the listed row's controls — a
+ * dismissed row offers no Acknowledge (restore first) and has nothing left to
+ * Dismiss. The shape mirrors `dismissControlState` for the same reason: the
+ * copy lives here with the card's other copy, unit-tested without a DOM.
+ */
+export function restoreControlState(row) {
+  if (!row || row.restorable !== true) {
+    return { show: false, label: '', ariaLabel: '' };
+  }
+  return {
+    show: true,
+    label: 'Restore',
+    ariaLabel: `Restore ${row.name}`,
   };
 }
 
@@ -471,6 +504,34 @@ function summary(counts) {
   };
 }
 
+// What the card says when a complete report lists rows and a record hides
+// every one (#227). The report is as quiet as an empty one, but it is not an
+// empty one: the title says what is hidden, and the detail says where it went
+// and the two ways it comes back.
+const DISMISSED_DETAIL =
+  'Dismissed on this device, hidden until you restore them or the charger reports them differently.';
+function dismissedSummary(count) {
+  return {
+    title: plural(count, 'dismissed advisory', 'dismissed advisories'),
+    detail: DISMISSED_DETAIL,
+  };
+}
+
+// The disclosure's copy (#227): the count line, and the toggle's two labels.
+// Which label a card shows is that card's own fact — whether its panel is
+// open — so both are the projection's. The line counts rows, not records: a
+// record the report hides nothing with is in no `hidden` list and is not
+// counted.
+function disclosureOf(hidden) {
+  return {
+    line: hidden.length
+      ? plural(hidden.length, 'advisory dismissed.', 'advisories dismissed.')
+      : '',
+    show: 'Show dismissed',
+    hide: 'Hide dismissed',
+  };
+}
+
 // The five reason-specific states are one shape, so the screen paints one
 // thing whichever of them it is.
 function unknownState(reason, checkedAt, nowMs) {
@@ -497,6 +558,9 @@ function unknownState(reason, checkedAt, nowMs) {
     // Not "no records": an unknown state is no evidence that an advisory is
     // gone, so it must never retire one (`healthState`).
     dismissals: null,
+    // Nothing is disclosed of a report that cannot vouch for anything.
+    hidden: [],
+    disclosure: disclosureOf([]),
   };
 }
 
@@ -610,6 +674,30 @@ function isDismissed(records, row) {
   );
 }
 
+// A row a dismissal record hides (#227): the row it was, kept for the card's
+// disclosure. Its facts — presentation, severity, name, first seen — are the
+// snapshot's, read exactly as a listed row reads them, so the card can show
+// it as it was when it was dismissed; what changes is its controls. A
+// dismissed row offers neither of the listed row's, and offers Restore
+// instead (`restoreControlState`). `dismissedAt` is the record's stamp in
+// milliseconds, as the store wrote it. The key is severity and presence
+// (`isDismissed`), so a record with no usable stamp hides its row all the
+// same: the note then reads "Dismissed" with no date rather than the row
+// coming back by accident.
+function dismissedRow(row, record, nowMs) {
+  const stamp =
+    Number.isFinite(record.dismissedAt) && record.dismissedAt > 0 ? record.dismissedAt : null;
+  const day = stamp ? dateLabel(stamp / 1000, nowMs) : '';
+  return {
+    ...row,
+    canAcknowledge: false,
+    dismissible: false,
+    restorable: true,
+    dismissedAt: stamp,
+    dismissedLabel: day ? `Dismissed ${day}` : 'Dismissed',
+  };
+}
+
 // The records that outlive a usable report. A record is retired by evidence
 // that its advisory changed, and by nothing else: the snapshot lists the id at
 // another severity or with the other present state — the record was about the
@@ -638,13 +726,20 @@ function retainedDismissals(records, rows, gateOpen) {
  * default).
  *
  * Returns `{state, reason, tone, title, detail, meta, incomplete, gates,
- * caveat, advisories, counts, dismissals}`:
+ * caveat, advisories, hidden, disclosure, counts, dismissals}`:
  *   state      `unknown` | `incomplete` (gate open, nothing listed) |
  *              `none` (both gates closed, nothing listed) | `advisories`
  *   tone       `muted` | `warn` | `err` | `accent` — the card's marker colour
  *   caveat     the open-gate sentence when advisories are listed beside one
  *              (never at the same time as an `incomplete` headline)
  *   advisories the rows to list — the snapshot's, less the dismissed ones
+ *   hidden     the rows the report lists and a record hides (#227): each the
+ *              row it was, with `restorable`, `dismissedAt` (milliseconds)
+ *              and `dismissedLabel`; none on an unknown report
+ *   disclosure the disclosure's copy (#227): `line` — "N advisories
+ *              dismissed.", or '' when nothing is hidden — and the toggle's
+ *              `show` and `hide` labels, whichever a card's own open state
+ *              calls for
  *   dismissals the records the screen should keep: on a usable report, the
  *              input less every record the report is evidence against — its
  *              advisory is listed at another severity or with the other present
@@ -658,9 +753,20 @@ function retainedDismissals(records, rows, gateOpen) {
  * Dismissals (#205) are applied here, in the same pass, so the card has one
  * notion of what is listed: a row whose record names the severity and the
  * presence the snapshot reports is left out before the counts, the summary,
- * the tone and the state are taken, so an all-dismissed list reads exactly
- * like an empty one. Acknowledgement is no part of that match — a dismissed
- * row stays hidden through one and through its undo.
+ * the tone and the state are taken, so as far as those go an all-dismissed
+ * list reads exactly like an empty one. Acknowledgement is no part of that
+ * match — a dismissed row stays hidden through one and through its undo.
+ *
+ * The hidden rows are not lost, though (#227): the same pass keeps them, each
+ * as the row it was, on `hidden`, and the summary of a complete report whose
+ * every row is hidden counts them — "2 dismissed advisories" — instead of
+ * claiming the charger listed none. The state, the tone and the counts are
+ * taken from the listed rows as before, so that report is still `none` and
+ * still quiet; under an open gate the "Health incomplete" headline stands and
+ * only the count line is added. `hidden` holds what the report lists: a
+ * record for an advisory the report leaves out hides nothing and is disclosed
+ * as nothing, whoever keeps it.
+ *
  * Pruning goes the other way and only on a usable report: an unknown state
  * (absent document, listener error, unreachable, unsupported, unreadable,
  * stale) is not evidence that an advisory is *gone* — a bridge outage would
@@ -729,13 +835,24 @@ export function healthState({ doc, error = false, nowMs = Date.now(), dismissals
   const records =
     dismissals && typeof dismissals === 'object' && !Array.isArray(dismissals) ? dismissals : {};
   const kept = retainedDismissals(records, listed, transientIncomplete);
-  const advisories = listed.filter((row) => !isDismissed(records, row));
+  // One pass sorts the pre-filter rows into the two lists the card shows
+  // (#205, #227): what is listed, and what a record hides — the disclosure's
+  // rows, each kept as the row it was, with the date it was dismissed.
+  const advisories = [];
+  const hidden = [];
+  for (const row of listed) {
+    if (isDismissed(records, row)) hidden.push(dismissedRow(row, records[row.id], nowMs));
+    else advisories.push(row);
+  }
   const counts = countRows(advisories);
   const meta = checkedLabel(checkedAt, nowMs);
+  const disclosure = disclosureOf(hidden);
 
   // Silence under an open gate is incomplete health, never "no advisories".
   // With something listed, the list is the headline and the gate rides the
-  // caveat line instead, so the same sentence never appears twice.
+  // caveat line instead, so the same sentence never appears twice. A row a
+  // record hides changes nothing here: the gate's headline stands, and the
+  // count line beneath it is the disclosure's.
   if (!advisories.length && incomplete) {
     return {
       state: 'incomplete',
@@ -750,12 +867,18 @@ export function healthState({ doc, error = false, nowMs = Date.now(), dismissals
       gates,
       caveat: '',
       advisories,
+      hidden,
+      disclosure,
       counts,
       dismissals: kept,
     };
   }
 
-  const said = summary(counts);
+  // A complete report with nothing listed and something hidden is not "No
+  // advisories" (#227): it counts what the owner dismissed. With a row still
+  // listed the summary is that list's, and the count line does the disclosing.
+  const said =
+    !advisories.length && hidden.length ? dismissedSummary(hidden.length) : summary(counts);
   return {
     state: advisories.length ? 'advisories' : 'none',
     reason: null,
@@ -767,6 +890,8 @@ export function healthState({ doc, error = false, nowMs = Date.now(), dismissals
     gates,
     caveat: advisories.length ? caveat : '',
     advisories,
+    hidden,
+    disclosure,
     counts,
     dismissals: kept,
   };

@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { dateLabel } from '../../web/js/format.js';
 
 // The health card's whole state machine is this projection (#158), so it is
 // driven here with no DOM and no Firebase: unknown versus known, the firmware
@@ -16,6 +17,7 @@ import {
   dismissControlState,
   healthQuiet,
   healthState,
+  restoreControlState,
 } from '../../web/js/health.js';
 
 // Local timestamps, so a fixture reads the same in every timezone (the date
@@ -43,17 +45,29 @@ const NO_FAULT_WORDING = /no faults|all clear|is safe|\bhealthy\b/i;
 // "Safety checks aren't reported" is a fact about the report; a verdict
 // about the charger is what this guards against.
 const NO_SAFETY_CLAIM = /is safe|all clear|\bhealthy\b|no faults/i;
+// The all-dismissed card's detail (#227): the owner's copy, typed once.
+const DISMISSED_DETAIL =
+  'Dismissed on this device, hidden until you restore them or the charger reports them differently.';
 
-// Every string the card can show, flattened for the copy guards.
+// Every string the card can show, flattened for the copy guards — the
+// dismissed rows' and the count line's with the rest (#227).
 function copyOf(state) {
   return [
     state.title,
     state.detail,
     state.meta,
     state.caveat,
+    state.disclosure.line,
     ...state.advisories.flatMap((row) => [
       row.name,
       row.seen,
+      row.presentationLabel,
+      row.severityLabel,
+    ]),
+    ...state.hidden.flatMap((row) => [
+      row.name,
+      row.seen,
+      row.dismissedLabel,
       row.presentationLabel,
       row.severityLabel,
     ]),
@@ -542,22 +556,32 @@ test('the check stamp is a clock time today and a date once ambiguous', () => {
 });
 
 test('every state exposes the same shape for the screen to paint', () => {
+  const FAULT = {
+    id: 'fault.no_ground',
+    severity: 'critical',
+    acked: false,
+    classification: 'historical',
+    corroborated: false,
+  };
+  // A row a record hides: the disclosure's two fields have content here and
+  // nowhere above, so its shape is pinned on each side of that line — on a
+  // complete report, and under an open gate.
+  const hidden = {
+    'fault.no_ground': { severity: 'critical', dismissedAt: NOW, reportedPresent: false },
+  };
   const states = [
     visit(null),
     healthState({ error: true, nowMs: NOW }),
     visit(report()),
     visit(report({ gates: { settings_known: false, relay_health_known: false } })),
+    visit(report({ advisories: [FAULT] })),
+    visit(report({ advisories: [FAULT] }), { dismissals: hidden }),
     visit(
       report({
-        advisories: [
-          {
-            id: 'fault.no_ground',
-            severity: 'critical',
-            acked: false,
-            classification: 'historical',
-          },
-        ],
+        advisories: [FAULT, { ...FAULT, id: 'fault.stuck_relay' }],
+        gates: { settings_known: true, relay_health_known: false },
       }),
+      { dismissals: hidden },
     ),
   ];
   for (const state of states) {
@@ -579,6 +603,32 @@ test('every state exposes the same shape for the screen to paint', () => {
           !Array.isArray(state.dismissals) &&
           Object.getPrototypeOf(state.dismissals) === Object.prototype),
       `${state.state} answers dismissals with a map or null`,
+    );
+    // The disclosure (#227): the hidden rows are an array of the same rows
+    // the list holds, and its copy is one object of three strings — the count
+    // line (empty when nothing is hidden) and the toggle's two labels.
+    assert.ok(Array.isArray(state.hidden), `${state.state} answers hidden with an array`);
+    for (const row of state.hidden) {
+      for (const key of [
+        'id',
+        'name',
+        'presentation',
+        'presentationLabel',
+        'seen',
+        'dismissedLabel',
+      ]) {
+        assert.equal(typeof row[key], 'string', `${key} is a string on a hidden row`);
+      }
+      assert.ok(row.dismissedAt === null || Number.isFinite(row.dismissedAt));
+      assert.equal(typeof row.restorable, 'boolean');
+    }
+    assert.deepEqual(Object.keys(state.disclosure), ['line', 'show', 'hide']);
+    for (const key of ['line', 'show', 'hide']) {
+      assert.equal(typeof state.disclosure[key], 'string', `disclosure.${key} is a string`);
+    }
+    assert.deepEqual(
+      [state.disclosure.show, state.disclosure.hide],
+      ['Show dismissed', 'Hide dismissed'],
     );
     assert.ok(['unknown', 'incomplete', 'none', 'advisories'].includes(state.state));
     assert.ok(['muted', 'warn', 'err', 'accent'].includes(state.tone));
@@ -1417,7 +1467,11 @@ test('a dismissed row leaves the counts, the summary, the tone and the state', (
   assert.equal(one.title, '1 acknowledged advisory');
   assert.equal(one.state, 'advisories');
 
-  // All dismissed: the card's existing presentation for an empty list, exactly.
+  // All dismissed: state, tone, counts and caveat are exactly an empty
+  // list's — so the report is as quiet as one — but it is not empty, and it
+  // no longer reads as "the charger lists none" (#227): the title counts what
+  // is hidden and the detail says how it comes back. The copy in full is
+  // pinned by state in the disclosure block below.
   const all = visit(threeRows(), {
     dismissals: {
       'fault.stuck_relay': record('critical', true),
@@ -1426,8 +1480,8 @@ test('a dismissed row leaves the counts, the summary, the tone and the state', (
     },
   });
   assert.equal(all.state, 'none');
-  assert.equal(all.title, 'No advisories');
-  assert.equal(all.detail, 'The charger’s last health check listed none.');
+  assert.equal(all.title, '3 dismissed advisories');
+  assert.equal(all.detail, DISMISSED_DETAIL);
   assert.equal(all.tone, 'muted');
   assert.equal(all.caveat, '');
   assert.deepEqual(all.counts, { active: 0, recorded: 0, acknowledged: 0 });
@@ -1436,6 +1490,7 @@ test('a dismissed row leaves the counts, the summary, the tone and the state', (
 
   // Under an open gate the same all-dismissed list is incomplete health, as
   // an empty list is — silence under an open gate is never "no advisories".
+  // The headline stands as it was; only the count line is added.
   const gate = { settings_known: true, relay_health_known: false };
   const gated = visit(report({ gates: gate, advisories: [ACTIVE, RECORDED, ACKED] }), {
     dismissals: {
@@ -1453,6 +1508,7 @@ test('a dismissed row leaves the counts, the summary, the tone and the state', (
   );
   assert.equal(gated.caveat, '', 'the headline sentence is not repeated as a caveat');
   assert.equal(gated.tone, 'warn');
+  assert.equal(gated.disclosure.line, '3 advisories dismissed.');
   // With one row left the list is the headline and the gate rides the caveat.
   // The records are the shape a gateway restart leaves: two still hiding rows
   // the report lists, and one for an advisory the open relay gate keeps the
@@ -1507,9 +1563,300 @@ test('an unknown state retires nothing: dismissals is null on every unknown path
     assert.equal(state.state, 'unknown', why);
     assert.equal(state.dismissals, null, `${why} must not retire a record`);
     assert.deepEqual(state.advisories, []);
+    // The same report cannot vouch for a hidden row either, so it discloses
+    // none (#227): no row, no count. The records stand, and with them the
+    // hide — the row is disclosed again by the first report that lists it.
+    assert.deepEqual(state.hidden, [], `${why} discloses nothing`);
+    assert.equal(state.disclosure.line, '');
   }
+  assert.deepEqual(
+    visit(report({ advisories: [RECORDED] }), { dismissals: records }).hidden.map((row) => row.id),
+    ['fault.no_ground'],
+    'the first usable report lists the row as hidden again',
+  );
   // The input is left exactly as it was.
   assert.deepEqual(records, { 'fault.no_ground': record('critical', false) });
+});
+
+// ---------- the disclosure (#227) ----------
+//
+// A dismissal is the owner's own act, so the card never hides a row
+// silently: the projection keeps the rows a record hides, each as the row it
+// was, and says how many there are. What a record hides and when one is
+// retired is settled above, and none of that moves; pinned here is that the
+// hidden rows survive the filter, that the copy is right by state, and that
+// an unknown report adds nothing.
+
+test('a hidden row comes back as the row it was, with the date it was dismissed', () => {
+  // Three records, dismissed at three times: at the fixture's stamp, a
+  // minute ago, and by a record with no stamp at all. The note is the stamp's
+  // own date — built with the formatter the projection reads, never typed, so
+  // the expectation holds in any locale and on any clock.
+  const records = {
+    'fault.stuck_relay': record('critical', true),
+    'fault.no_ground': { severity: 'critical', dismissedAt: NOW - 60_000, reportedPresent: false },
+    'thermal.high_temp': record('warning', false),
+  };
+  const state = visit(threeRows(), { dismissals: records });
+  assert.deepEqual(ids(state), [], 'every row hidden');
+
+  // The same rows, in the list's order, with every fact the snapshot reports:
+  // a hidden row is the listed row plus what the dismissal adds. The control
+  // facts are set to undefined rather than dropped, so both sides compare one
+  // shape.
+  const facts = (row) => ({
+    ...row,
+    canAcknowledge: undefined,
+    dismissible: undefined,
+    restorable: undefined,
+    dismissedAt: undefined,
+    dismissedLabel: undefined,
+  });
+  assert.deepEqual(
+    state.hidden.map(facts),
+    visit(threeRows()).advisories.map(facts),
+    'the row it was, in the order it had',
+  );
+  assert.deepEqual(
+    state.hidden.map((row) => [row.restorable, row.dismissible, row.canAcknowledge]),
+    [
+      [true, false, false],
+      [true, false, false],
+      [true, false, false],
+    ],
+    'a dismissed row offers Restore, and neither Dismiss nor Acknowledge',
+  );
+  assert.deepEqual(
+    state.hidden.map((row) => [row.dismissedAt, row.dismissedLabel]),
+    [
+      [T0, `Dismissed ${dateLabel(T0 / 1000, NOW)}`],
+      [NOW - 60_000, `Dismissed ${dateLabel((NOW - 60_000) / 1000, NOW)}`],
+      [T0, `Dismissed ${dateLabel(T0 / 1000, NOW)}`],
+    ],
+    'the record’s stamp, in milliseconds, and its date on the meta line',
+  );
+
+  // The date is read against the clock the projection is handed: the same
+  // record a year on carries its year, the way every date on this card does.
+  const yearOn = NOW + 365 * 24 * 60 * 60 * 1000;
+  const later = visit(report({ ...threeRows(), checked_at: seconds(yearOn) - 900 }), {
+    nowMs: yearOn,
+    dismissals: records,
+  });
+  assert.equal(later.state, 'none', 'the fixture is a fresh report a year on');
+  assert.equal(later.hidden[0].dismissedLabel, `Dismissed ${dateLabel(T0 / 1000, yearOn)}`);
+  assert.notEqual(
+    later.hidden[0].dismissedLabel,
+    state.hidden[0].dismissedLabel,
+    'a date from another year says so',
+  );
+
+  // The controls, for a hidden row and for a listed one.
+  for (const row of state.hidden) {
+    assert.deepEqual(restoreControlState(row), {
+      show: true,
+      label: 'Restore',
+      ariaLabel: `Restore ${row.name}`,
+    });
+    assert.deepEqual(dismissControlState(row), { show: false, label: '', ariaLabel: '' });
+    assert.equal(ackControlState(row).show, false);
+  }
+  for (const row of visit(threeRows()).advisories) {
+    assert.deepEqual(restoreControlState(row), { show: false, label: '', ariaLabel: '' });
+    assert.equal(row.restorable, undefined, 'a listed row carries no restore fact');
+    assert.equal(row.dismissedLabel, undefined, 'and no dismissed note');
+    assert.equal(dismissControlState(row).show, true, 'Dismiss is still on every listed row');
+  }
+  assert.deepEqual(restoreControlState(null), { show: false, label: '', ariaLabel: '' });
+});
+
+test('a record with no usable stamp hides its row as ever, and its note carries no date', () => {
+  // The key is the severity and the presence (`isDismissed`), never the
+  // stamp, so nothing here tightens the rule: a record in that shape — one the
+  // store would not keep, but one the projection can be handed — hides its
+  // row exactly as before. It just cannot say when.
+  for (const dismissedAt of [undefined, null, 0, -1, Number.NaN, 'yesterday']) {
+    const state = visit(report({ advisories: [RECORDED] }), {
+      dismissals: {
+        'fault.no_ground': { severity: 'critical', dismissedAt, reportedPresent: false },
+      },
+    });
+    assert.deepEqual(ids(state), [], String(dismissedAt));
+    assert.equal(state.title, '1 dismissed advisory');
+    assert.equal(state.hidden.length, 1);
+    assert.equal(state.hidden[0].dismissedAt, null);
+    assert.equal(state.hidden[0].dismissedLabel, 'Dismissed');
+    assert.equal(
+      restoreControlState(state.hidden[0]).show,
+      true,
+      'and it is restorable all the same',
+    );
+  }
+});
+
+test('the disclosure counts rows, not records', () => {
+  // Three records, one row: the other two name advisories this report does
+  // not list, so they hide nothing and are disclosed as nothing. On a
+  // complete report they are retired, exactly as the rule has it — the
+  // disclosure adds no record-keeping of its own.
+  const records = {
+    'fault.no_ground': record('critical', false),
+    'wear.relay_life': record('info', false),
+    'safety.vent_check': record('warning', false),
+  };
+  const state = visit(report({ advisories: [RECORDED] }), { dismissals: records });
+  assert.deepEqual(
+    state.hidden.map((row) => row.id),
+    ['fault.no_ground'],
+  );
+  assert.equal(state.disclosure.line, '1 advisory dismissed.');
+  assert.deepEqual(
+    Object.keys(state.dismissals),
+    ['fault.no_ground'],
+    'only the record still hiding a row stands, as ever on a complete report',
+  );
+  assert.doesNotMatch(`${state.title} ${state.detail} ${state.disclosure.line}`, /listed none/);
+
+  // The count is the hidden rows', and the line is plural exactly when they
+  // are more than one — while a row is still listed, the summary counts that
+  // row and the line counts the other two.
+  const both = visit(threeRows(), {
+    dismissals: { ...records, 'thermal.high_temp': record('warning', false) },
+  });
+  assert.deepEqual(
+    both.hidden.map((row) => row.id),
+    ['fault.no_ground', 'thermal.high_temp'],
+  );
+  assert.equal(both.disclosure.line, '2 advisories dismissed.');
+  assert.equal(both.title, '1 active advisory', 'the summary still counts the listed rows');
+
+  // A record kept through an open gate is the case the rule exists for: the
+  // gateway reports none of that gate's checks, so the record is kept and
+  // still hides nothing — it is not counted.
+  const open = { settings_known: false, relay_health_known: true };
+  const gated = visit(report({ gates: open, advisories: [RECORDED] }), { dismissals: records });
+  assert.deepEqual(
+    gated.hidden.map((row) => row.id),
+    ['fault.no_ground'],
+  );
+  assert.deepEqual(
+    Object.keys(gated.dismissals).sort(),
+    ['fault.no_ground', 'safety.vent_check', 'wear.relay_life'],
+    'the silent record is kept',
+  );
+  assert.equal(gated.disclosure.line, '1 advisory dismissed.', 'and counts for nothing');
+
+  // A record the report contradicts — the advisory re-rated — is retired and
+  // was never a hidden row.
+  const rerated = visit(report({ advisories: [{ ...RECORDED, severity: 'warning' }] }), {
+    dismissals: { 'fault.no_ground': record('critical', false) },
+  });
+  assert.deepEqual(rerated.hidden, []);
+  assert.equal(rerated.disclosure.line, '');
+  assert.deepEqual(rerated.dismissals, {});
+});
+
+test('what the card says about hidden rows, by state', () => {
+  const records = {
+    'fault.stuck_relay': record('critical', true),
+    'fault.no_ground': record('critical', false),
+    'thermal.high_temp': record('warning', false),
+  };
+  const one = { 'fault.no_ground': record('critical', false) };
+  const line = (state) => state.disclosure.line;
+
+  // Nothing hidden: no line, and the summary is exactly what it was.
+  const none = visit(threeRows());
+  assert.deepEqual(none.hidden, []);
+  assert.equal(line(none), '');
+  assert.equal(none.title, '3 advisories');
+  assert.equal(none.detail, '1 active, 1 recorded, 1 acknowledged.');
+  const quiet = visit(report());
+  assert.deepEqual(quiet.hidden, []);
+  assert.equal(line(quiet), '');
+  assert.equal(quiet.title, 'No advisories');
+  assert.equal(quiet.detail, 'The charger’s last health check listed none.');
+
+  // Some rows listed, some hidden: the list is the headline — the summary
+  // counts what is listed, exactly as before — and the count line discloses
+  // the rest.
+  const partial = visit(threeRows(), { dismissals: one });
+  assert.equal(partial.state, 'advisories');
+  assert.equal(partial.title, '2 advisories');
+  assert.equal(partial.detail, '1 active, 1 acknowledged.');
+  assert.equal(line(partial), '1 advisory dismissed.');
+  assert.equal(partial.caveat, '', 'the disclosure is not a caveat');
+
+  // All rows hidden on a complete report: `state` stays `none` and the tone
+  // muted — quiet, so the card leaves Status and the disclosure lives on the
+  // Health tab — but the summary no longer reads as "the charger lists none".
+  const all = visit(threeRows(), { dismissals: records });
+  assert.deepEqual([all.state, all.tone], ['none', 'muted']);
+  assert.equal(all.title, '3 dismissed advisories');
+  assert.equal(all.detail, DISMISSED_DETAIL);
+  assert.equal(line(all), '3 advisories dismissed.');
+  assert.equal(healthQuiet(all), true, 'quiet: hidden rows do not pull the card back onto Status');
+  assert.doesNotMatch(copyOf(all), /listed none/);
+  const single = visit(report({ advisories: [RECORDED] }), { dismissals: one });
+  assert.equal(single.title, '1 dismissed advisory');
+  assert.equal(single.detail, DISMISSED_DETAIL);
+  assert.equal(line(single), '1 advisory dismissed.');
+
+  // Under an open gate the headline is the gate's, and the count line is
+  // added beneath it — on an amber gate, news, the card on Status too.
+  const amber = visit(
+    report({
+      gates: { settings_known: false, relay_health_known: true },
+      advisories: [ACTIVE, RECORDED, ACKED],
+    }),
+    { dismissals: records },
+  );
+  assert.deepEqual(
+    [amber.state, amber.tone, amber.title],
+    ['incomplete', 'warn', 'Health incomplete'],
+  );
+  assert.equal(
+    amber.detail,
+    'Safety checks aren’t reported, so some advisory checks may be missing.',
+  );
+  assert.equal(line(amber), '3 advisories dismissed.');
+  assert.equal(healthQuiet(amber), false);
+
+  // …and on this controller's firmware caveat, the gate that never closes:
+  // muted, so quiet, with the same headline and the same count line.
+  const caveat = visit(
+    report({
+      gates: { settings_known: true, relay_health_known: false, relay_health_supported: false },
+      advisories: [ACTIVE, RECORDED, ACKED],
+    }),
+    { dismissals: records },
+  );
+  assert.deepEqual(
+    [caveat.state, caveat.tone, caveat.title],
+    ['incomplete', 'muted', 'Health incomplete'],
+  );
+  assert.equal(caveat.detail, 'Relay health isn’t reported by this firmware.');
+  assert.equal(line(caveat), '3 advisories dismissed.');
+  assert.equal(healthQuiet(caveat), true);
+
+  // Unknown: nothing added — no row, no line — on every unknown path, and the
+  // records untouched (pinned path by path above).
+  for (const state of [
+    visit(null),
+    healthState({ error: true, nowMs: NOW }),
+    visit(report({ reachable: false })),
+  ]) {
+    assert.deepEqual(state.hidden, []);
+    assert.equal(line(state), '');
+  }
+
+  // The toggle's two labels are the projection's, whichever a card shows.
+  for (const state of [none, all, visit(null)]) {
+    assert.deepEqual(
+      [state.disclosure.show, state.disclosure.hide],
+      ['Show dismissed', 'Hide dismissed'],
+    );
+  }
 });
 
 test('a gate that may still close keeps the records it is silent about', () => {
