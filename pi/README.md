@@ -706,15 +706,22 @@ all, no `$GL` answer means no `wear.*` / `thermal.relay_thermal` rules (and
 gate means **health incomplete**, never "no faults".
 
 `relay_health_supported` is the _capability_ fact beside the two transient
-gates: some controller generations never answer `$GL` at all, so their relay
-gate is a permanent fact rather than a gap that may close. It is an exact-match
-table (`RELAY_HEALTH_UNSUPPORTED_FIRMWARE`) over the written `/config` view's
-`firmware` string — a string is added only for a verified fact, and anything
-unlisted (no firmware yet, `master`, any other version) means _may report_,
-keeping the transient meaning. Data beats the table: a relay block that does
-arrive closes `relay_health_known` whatever the table says. The web renders
-`false` neutrally (muted), never as the amber incomplete a still-waiting gate
-gets (#181).
+gates: some controllers can never answer `$GL` at all, so their relay gate is a
+permanent fact rather than a gap that may close. It is `false` only when the
+written `/config` view's `d9_support` flag — the gateway's own RAPI ≥ 6.0.0 gate
+for `$GL`, which makes `getRelayHealth()` return "feature not supported" without
+sending the command — is an explicit boolean `false` _and_ `firmware` is
+non-empty (the controller has answered `$GV`, the same reply from which the
+gateway takes its protocol; before that the flag is the boot default and means
+nothing). Everything else — no firmware yet, a gateway older than v6.0.0 that
+publishes no flag, a non-boolean — means _may report_, keeping the transient
+meaning. Data beats the flag: a relay block that does arrive closes
+`relay_health_known` whatever it says. Two cases stay amber on purpose: a
+D9-line controller on numbered firmware 9.0.0–9.1.x (protocol 6.0.0, so
+`d9_support: true`, but `$GL` landed after that release and is in no numbered
+release yet), and a gateway older than v6.0.0 (no flag). The web renders `false`
+neutrally (muted), never as the amber incomplete a still-waiting gate gets
+(#181).
 
 **Document.** Merge writes only, and only when the projected content changes:
 

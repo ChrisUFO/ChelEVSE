@@ -287,38 +287,71 @@ class GateTests(unittest.TestCase):
 class RelayCapabilityTests(unittest.TestCase):
     """The relay gate's capability fact (#181): never-reports vs not-yet."""
 
-    def test_the_unsupported_generation_is_marked_so(self):
-        content, _ = project([], facts(config={**CONFIG, "firmware": "8.2.3"}))
+    def test_the_live_controller_is_marked_unsupported(self):
+        # The reference charger's real `/config` shape: 8.2.3.CGMI (8.2.3's
+        # RAPIVER is "5.2.1") and `d9_support: false`, no relay keys. Under the
+        # old exact-match table this case was red.
+        content, _ = project(
+            [],
+            facts(
+                config={**CONFIG, "firmware": "8.2.3.CGMI", "d9_support": False}
+            ),
+        )
 
         self.assertFalse(content["gates"]["relay_health_known"])
         self.assertFalse(content["gates"]["relay_health_supported"])
 
-    def test_relay_data_beats_the_capability_table(self):
+    def test_a_d9_controller_may_report(self):
         content, _ = project(
-            [], facts(config={**CONFIG, **RELAY_BLOCK, "firmware": "8.2.3"})
+            [],
+            facts(config={**CONFIG, "firmware": "9.4.3.core", "d9_support": True}),
+        )
+
+        self.assertTrue(content["gates"]["relay_health_supported"])
+        self.assertFalse(content["gates"]["relay_health_known"])
+
+    def test_relay_data_beats_the_capability_flag(self):
+        content, _ = project(
+            [],
+            facts(
+                config={
+                    **CONFIG,
+                    **RELAY_BLOCK,
+                    "firmware": "8.2.3.CGMI",
+                    "d9_support": False,
+                }
+            ),
         )
 
         self.assertTrue(content["gates"]["relay_health_known"])
         self.assertFalse(content["gates"]["relay_health_supported"])
 
-    def test_every_other_firmware_may_still_report(self):
-        for firmware in (None, "5.1.5", "master", "9.0.0"):
-            with self.subTest(firmware=firmware):
-                content, _ = project([], facts(config={**CONFIG, "firmware": firmware}))
+    def test_everything_else_may_still_report(self):
+        may_report = (
+            # Boot: `$GV` has not been answered, so `d9_support` is the
+            # OpenEVSE_Lib default (`false`) on any controller.
+            {"d9_support": False},
+            # A gateway older than v6.0.0 publishes no flag at all.
+            {"firmware": "8.2.3.CGMI"},
+            # A non-boolean is not the gateway's verdict.
+            {"firmware": "8.2.3.CGMI", "d9_support": "False"},
+        )
+        for extra in may_report:
+            with self.subTest(config=extra):
+                content, _ = project([], facts(config={**CONFIG, **extra}))
 
                 self.assertFalse(content["gates"]["relay_health_known"])
                 self.assertTrue(content["gates"]["relay_health_supported"])
 
-    def test_a_config_with_no_firmware_string_yet_defaults_to_supported(self):
-        # `CONFIG` carries no firmware key at all: the fresh-boot case, before
-        # `/config` has answered.
-        content, _ = project([], facts())
-
-        self.assertTrue(content["gates"]["relay_health_supported"])
-
     def test_comparable_distinguishes_a_capability_flip(self):
-        unsupported, _ = project([], facts(config={**CONFIG, "firmware": "8.2.3"}))
-        supported, _ = project([], facts(config={**CONFIG, "firmware": "9.0.0"}))
+        unsupported, _ = project(
+            [],
+            facts(config={**CONFIG, "firmware": "9.4.3.core", "d9_support": False}),
+        )
+        supported, _ = project(
+            [],
+            facts(config={**CONFIG, "firmware": "9.4.3.core", "d9_support": True}),
+        )
 
         self.assertNotEqual(
             health.comparable(unsupported), health.comparable(supported)
