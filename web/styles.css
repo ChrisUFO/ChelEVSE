@@ -1108,6 +1108,15 @@ input[type='range']::-moz-range-thumb {
   margin-top: 8px;
 }
 
+/* The card's own 20 px top margin is the Status rhythm: the space between it
+   and the controls above. On the Health tab nothing sits above it but the
+   panel head, whose padding already sets the distance of a tab's first block —
+   kept, that margin would start this card 20 px lower than every sibling
+   tab's. */
+#charger-health-card {
+  margin-top: 0;
+}
+
 /* ---------- history ---------- */
 .btn.refresh {
   flex: none;
