@@ -1329,10 +1329,16 @@ class MqttWorkerTests(MqttWorkerBase):
             [write[3]["wh"] for write in session_writes()],
             [1000.0, 2000.0, 3000.0],
         )
-        # The rapid sessions merge into one record (cumulative counters), but
-        # each wrote its own energy: none was folded away unobserved.
-        (session_doc,) = self.db.data["sessions"].values()
-        self.assertEqual((session_doc["wh"], session_doc["elapsed"]), (3000.0, 300))
+        # Each start-stop pair is its own plug-in here (every payload reports
+        # the vehicle gone), so each keeps its own document: a record is never
+        # folded into another plug-in's, whatever the counters say (#229).
+        self.assertEqual(
+            sorted(
+                (doc["wh"], doc["elapsed"])
+                for doc in self.db.data["sessions"].values()
+            ),
+            [(1000.0, 100), (2000.0, 200), (3000.0, 300)],
+        )
         self.assertEqual(self.tracker.state, 1)
 
 

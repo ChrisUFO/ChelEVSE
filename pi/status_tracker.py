@@ -98,9 +98,10 @@ class StatusTracker:
         # cumulative anyway, but a counter reset -- inside an open interval
         # (#195) or between blocks while the plug-in persisted (#212) --
         # makes that cumulative the last epoch's alone, and this total is
-        # then the only energy-complete figure. It restarts only after the
-        # plug-in is observably over (a disconnect was seen), so it never
-        # spans two plug-ins.
+        # then the only energy-complete figure. It restarts at every plug-in
+        # boundary -- a boot, or a disconnect observed since boot -- so it
+        # never spans two plug-ins, whether or not the charger cleared its
+        # counter at the boundary (#229).
         self.session_wh = 0.0
         self.session_wh_reset_seen = False
         # The plug-in this accumulation is summing is still connected:
@@ -109,13 +110,36 @@ class StatusTracker:
         # block boundary -- or lands on exactly 0 -- is a reset the plug-in
         # survived, not a new plug-in: the accumulation rebaselines and
         # keeps every epoch (#212). A disconnect observation clears it, and
-        # the next plug-in's cleared counter then starts fresh (#195).
+        # the next plug-in starts its own accumulation whichever way the
+        # charger's counter went (#195, #229).
         self.plug_in_live = False
         # The accumulation has crossed such a between-blocks reset: the
         # record it closes must span back to the plug-in's observed start
         # (``plug_in_started_at``) so it merges with the pre-reset block's
         # record instead of double-counting it beside it.
         self.session_wh_spanned_reset = False
+        # ``plug_in_live`` as the current tick found it, snapshotted at the
+        # top of ``observe``: ``_track_interval`` clears it on an unplug-close
+        # tick, and ``_finalize_session`` -- which runs after that clear --
+        # still has to know the plug-in was the tracker's own (Half B of
+        # #229).
+        self.plug_in_live_before = False
+        # A disconnect has been observed since boot (#229): a plug-in opened
+        # after it is the one a carried (un-cleared) counter can belong to.
+        # Monotone -- the fact that *a* disconnect was seen is what licenses
+        # the carried test, not how recently; the merge predicate pairs it
+        # with ``plug_in_started_at`` to keep plug-ins apart.
+        self.vehicle_gone_seen = False
+        # This plug-in's counter was carried across an observed replug: it
+        # still holds the previous session's energy, so the plug-in's ``wh``
+        # is its own per-tick growth and never the charger's cumulative.
+        self.session_wh_carried = False
+        # The block being written up has a ``wh`` figure that covers the
+        # whole plug-in -- the per-tick accumulation (a reset was seen, or
+        # the plug-in opened carried), or a counter the charger carried
+        # unchanged into this block. Only then may the merge trust ``max``
+        # without comparing the charger's timers (Half B of #229).
+        self.block_carried = False
         # The wall-clock first charging tick of that plug-in: the earliest
         # instant a spanned record may claim.
         self.plug_in_started_at = None
@@ -210,6 +234,10 @@ class StatusTracker:
 
     def observe(self, data):
         """Track charging state from a successful tick; finalize ended sessions."""
+        # Half B of #229: the plug-in a close tick ends was the tracker's own
+        # if it was live when the tick arrived -- ``_track_interval`` clears
+        # the flag below, before the finalize that needs it.
+        self.plug_in_live_before = self.plug_in_live
         self._flush_pending_session()
         state = data.get("state")
         previous_energy = self.interval_energy
@@ -269,9 +297,12 @@ class StatusTracker:
         transition happened between two polls, so its start is observation
         time, not the aggregate's charger-timer start) and ends when it first
         sees the state leave 3. Each charging tick adds its session_energy
-        growth, which is cumulative per plug-in and cleared at unplug, so the
-        intervals of one session account for its ``wh`` except where a restart,
-        a counter reset or a dropped impossible step intervened.
+        growth, which the charger keeps cumulative per plug-in. It clears that
+        counter at unplug on the tested firmware (v5.1.5) but not reliably
+        (#229): a replug can open on the previous session's figure, and a
+        charger restart mid-plug-in restarts only its own ``elapsed`` timer, so
+        the intervals of one session account for its ``wh`` except where a
+        restart, a counter reset or a dropped impossible step intervened.
 
         A step is only attributed when the charger could have delivered it in
         ``gap`` seconds (``MAX_INTERVAL_POWER_W`` plus a small floor), so an
@@ -297,28 +328,97 @@ class StatusTracker:
         plug-in persisted — no disconnect observed since its first charging
         tick — is the same incident split across the block boundary, so it is
         absorbed the same way: the total keeps the pre-reset epochs and the
-        record spans back to the plug-in's observed start (#212). Only a
-        counter that goes backwards after the plug-in is observably over (a
-        disconnect was seen, or the tracker just booted) restarts the total:
-        that drop is a new plug-in's cleared counter, and a total that spanned
-        two plug-ins would double-count (#195).
+        record spans back to the plug-in's observed start (#212). The total
+        restarts at *every* plug-in boundary — a boot, or a disconnect
+        observed since boot — whether or not the counter went backwards, so it
+        never spans two plug-ins (#195, #229). A plug-in that opens on a
+        counter the charger carried across the disconnect is then carried
+        itself: ``session_wh_carried`` says its ``wh`` is its own growth, and
+        ``block_carried`` says the block being written covers the plug-in, the
+        fact the merge leans on when the charger restarted its timer (Half B).
+
+        Returns the ``delta`` this tick contributed to the open interval (0.0
+        when it attributed nothing), so the archive basis can mirror the
+        observation rather than diff ``session_wh`` across a boundary that
+        restarts it.
         """
         if not charging:
             # A disconnect observation ends the plug-in the accumulation is
-            # summing: whatever charges next is a new plug-in, whose cleared
-            # counter must start the accumulation fresh.
+            # summing: whatever charges next is a new plug-in, whose counter --
+            # cleared or carried -- starts the accumulation fresh (#229).
             if not connected:
+                if self.plug_in_live:
+                    # The single edge the session machinery acts on, logged
+                    # once per plug-in (the vehicle stays gone for many ticks).
+                    # Without it the journal cannot tell a replug from a
+                    # charger that restarted its timer while the vehicle
+                    # stayed plugged in -- the two mechanisms behind an
+                    # over-counted record (#229).
+                    log(
+                        "vehicle gone: the plug-in ended; the next charging "
+                        "block opens a new plug-in's accounting"
+                    )
                 self.plug_in_live = False
-            return
+                self.vehicle_gone_seen = True
+            return 0.0
         # This tick continues the plug-in the accumulation is summing when no
         # disconnect has been observed since its first charging tick; a boot
         # or a replug starts one here.
         same_plug_in = self.plug_in_live
+        current = self.interval_energy
         if not same_plug_in:
             self.plug_in_live = True
             self.plug_in_started_at = _utcnow()
             self.session_wh_spanned_reset = False
-        current = self.interval_energy
+            # Every plug-in starts its own accumulation, whatever the charger
+            # did to its counter across the boundary (#195): the previous
+            # plug-in's energy is never inherited.
+            self.session_wh = 0.0
+            self.session_wh_reset_seen = False
+            # The baseline the carried test reads: the previous tick's charging
+            # reading, or the raw one when there is none -- a boot while
+            # unplugged leaves no charging reading at all.
+            baseline = (
+                previous_energy if _is_number(previous_energy) else self.session_energy
+            )
+            # The counter was carried across an observed replug (#229): the
+            # firmware does not always clear session_energy at unplug, so this
+            # plug-in's first reading can still hold the previous session's
+            # energy. Its figure is then its own growth, never the charger's
+            # cumulative.
+            #
+            # Two bounded readings of the same test. A baseline of zero (or
+            # none) carries nothing -- comparing against it would be vacuous
+            # and would hide a first reading no tick ever stepped from, the one
+            # figure the cumulative exists to carry. And the growth from the
+            # baseline must be one the charger could have delivered in ``gap``,
+            # the same judgement every other step gets: an impossible jump is
+            # not evidence that this is still the previous counter (a corrupt
+            # reading, or a counter that restarted and landed high), so the
+            # cumulative path stays, exactly as before the fix.
+            boundary_allowed = (
+                _interval_step_allowance(gap) if _is_number(gap) else None
+            )
+            self.session_wh_carried = bool(
+                self.vehicle_gone_seen
+                and _is_number(current)
+                and float(current) > 0
+                and _is_number(baseline)
+                and float(baseline) > 0
+                and float(current) >= float(baseline)
+                and (
+                    boundary_allowed is None
+                    or float(current) - float(baseline) <= boundary_allowed
+                )
+            )
+            if self.session_wh_carried:
+                log(
+                    f"session opened on a carried counter: "
+                    f"{float(current):.0f} Wh at or above the previous "
+                    f"session's {float(baseline):.0f} Wh after an observed "
+                    f"disconnect; this plug-in records only its own growth"
+                )
+        step = None
         delta = 0.0
         if _is_number(current) and _is_number(previous_energy):
             step = float(current) - float(previous_energy)
@@ -353,14 +453,9 @@ class StatusTracker:
                         f"charging blocks while still plugged in "
                         f"({step:.0f} Wh, {_gap_seconds(gap)}); rebaselining"
                     )
-                elif step < 0:
-                    # The plug-in is observably over (a disconnect was seen),
-                    # so the drop is a new plug-in's cleared counter and the
-                    # accumulation restarts at this baseline: it must never
-                    # span two plug-ins (#195).
-                    self.session_wh = 0.0
-                    self.session_wh_reset_seen = False
-                    self.session_wh_spanned_reset = False
+                # A drop on a new plug-in's first reading needs no restart of
+                # its own: the plug-in boundary above always starts the
+                # accumulation fresh, cleared counter or not (#229).
             else:
                 # An unmeasurable gap has no allowance to compare against.
                 allowed = _interval_step_allowance(gap) if _is_number(gap) else None
@@ -375,25 +470,30 @@ class StatusTracker:
                         f"wh too, keeping the interval basis"
                     )
         if self.open_interval is None:
-            # A plug-in boundary the step < 0 restart cannot see (#195): a
-            # reset that landed exactly on 0 as the plug-in's last charging
-            # reading leaves the next plug-in's cleared counter stepping 0
-            # against the stale baseline. A counter at 0 mid-accumulation
-            # means the firmware cleared it; whether that clears the
-            # accumulation depends on the plug-in, exactly as the drop
-            # above (#212): while it persisted the reset is absorbed (the
-            # total keeps every epoch and the record will span back to the
-            # observed start), and after a disconnect the accumulation
-            # restarts here too -- a new plug-in must not inherit the dead
-            # plug-in's energy. With the accumulator empty this is a no-op.
+            # A plug-in boundary the step < 0 test cannot see (#195): a reset
+            # that landed exactly on 0 as the plug-in's last charging reading
+            # leaves the next plug-in's counter stepping 0 against the stale
+            # baseline. A counter at 0 mid-accumulation means the firmware
+            # cleared it, and only a plug-in the tracker saw continue can carry
+            # a non-empty accumulation into a block boundary -- a new plug-in
+            # restarted it above -- so the incident it survived is absorbed
+            # (#212): the total keeps every epoch and the record will span back
+            # to the observed start.
             if _is_number(current) and float(current) == 0.0 and self.session_wh:
-                if same_plug_in:
-                    self.session_wh_reset_seen = True
-                    self.session_wh_spanned_reset = True
-                else:
-                    self.session_wh = 0.0
-                    self.session_wh_reset_seen = False
-                    self.session_wh_spanned_reset = False
+                self.session_wh_reset_seen = True
+                self.session_wh_spanned_reset = True
+            # Half B of #229: the figure this block writes covers the whole
+            # plug-in -- the accumulation (a reset was seen, or the plug-in
+            # opened on a carried counter), or the charger's cumulative while
+            # the counter the previous block closed on is still the one in
+            # force. Only a counter that did not step *up* across the boundary
+            # proves that: a positive step is exactly the shape a replug the
+            # bridge missed takes, so continuity is never assumed from it.
+            self.block_carried = bool(
+                self.session_wh_reset_seen
+                or self.session_wh_carried
+                or (_is_number(step) and step <= 0)
+            )
             # The wall clock anchors the stored bounds; the boottime stamp is the
             # same instant on the clock a wall-clock step cannot move, so an
             # interval whose endpoints a step inverts still has a measured span.
@@ -415,6 +515,7 @@ class StatusTracker:
         # a finalized `wh` and the interval list share one observation basis
         # (#195).
         self.session_wh += delta
+        return delta
 
     def _note_stop_stamp(self, data):
         """Record ``charging_stopped_at`` on the charging-state stop edge.
@@ -517,18 +618,24 @@ class StatusTracker:
         """Write (or merge into) the record for a just-ended charging session.
 
         Firmware v5.1.5 keeps session_energy/elapsed cumulative for the whole
-        plug-in event and clears them only when the vehicle disconnects. A
-        pause, scheduled stop, or manual stop therefore ends the charging
-        *state* but not the session, so a second record would double-count the
-        same Wh. Merge into the previous record while the counters keep growing
-        (vehicle still connected / intervals overlap) and write one document.
+        plug-in event and clears them when the vehicle disconnects -- except
+        that it does not always clear them (#229): a replug can open on the
+        previous session's figure, and a charger restart mid-plug-in restarts
+        the ``elapsed`` timer while the counter keeps its value. A pause,
+        scheduled stop, or manual stop ends the charging *state* but not the
+        session, so a record per stop would double-count the same Wh. Merge
+        into the previous record while the counters keep growing (vehicle
+        still connected / intervals overlap / the tracker saw the plug-in
+        continue) and write one document; never across an observed disconnect,
+        where the previous record is a different plug-in's.
 
         The just-closed charging interval is written beside the aggregates. The
-        aggregates keep their meaning exactly: ``wh`` stays the charger's
+        aggregates keep their meaning exactly: ``wh`` is the charger's
         cumulative session_energy — unless a counter reset was observed while
         the plug-in persisted, inside an open interval (#195) or between
-        blocks (#212), when that cumulative covers only the last epoch and
-        ``wh`` becomes the tracker's per-tick accumulation across every epoch,
+        blocks (#212), or the plug-in opened on a counter the charger carried
+        across an observed replug (#229), when that cumulative covers more than
+        this plug-in and ``wh`` becomes the tracker's per-tick accumulation,
         the same deltas the interval list holds — ``elapsed`` its own timer,
         and ``started_at``/``ended_at`` the plug-in span — so an older reader,
         or a session with no interval (a restart that never saw growth), still
@@ -549,12 +656,25 @@ class StatusTracker:
         # A reset seen while the plug-in persisted — inside an open interval
         # (#195) or between blocks (#212) — makes the charger's cumulative the
         # last epoch's alone (the record that read 15.96 kWh beside intervals
-        # summing 48): the accumulated per-tick total across epochs is then
-        # the plug-in's observed energy. With no reset seen, the charger's own
-        # cumulative is written exactly as before.
-        accumulated = self.session_wh if self.session_wh_reset_seen else None
+        # summing 48); a plug-in opened on a carried counter (#229) holds the
+        # previous session's energy in it outright. In both cases the
+        # accumulated per-tick total is this plug-in's observed energy. With
+        # neither, the charger's own cumulative is written exactly as before.
+        accumulated = (
+            self.session_wh
+            if (self.session_wh_reset_seen or self.session_wh_carried)
+            else None
+        )
         if not (_is_number(accumulated) and accumulated > 0):
             accumulated = None
+        if self.session_wh_carried and accumulated is None:
+            # A carried plug-in nothing was ever observed growing in: the
+            # counters still hold the previous session's energy, so there is
+            # no figure this record could own. Writing the cumulative would
+            # be a phantom carrying it into a second document.
+            self.last_charging_energy = None
+            self.last_charging_elapsed = None
+            return
         if energy is None and accumulated is None:
             self.last_charging_energy = None
             self.last_charging_elapsed = None
@@ -590,7 +710,13 @@ class StatusTracker:
             record["intervals"] = intervals
         try:
             merged = _merge_session(
-                self._latest_session(), record, _vehicle_connected(data)
+                self._latest_session(),
+                record,
+                _vehicle_connected(data),
+                plug_in_live=self.plug_in_live_before,
+                block_carried=self.block_carried,
+                plug_in_started_at=self.plug_in_started_at,
+                vehicle_gone_seen=self.vehicle_gone_seen,
             )
         except (TypeError, ValueError) as exc:
             # A corrupt previous record must not cost us the current session.
@@ -719,12 +845,40 @@ def _vehicle_connected(data):
     return _is_number(vehicle) and vehicle != 0
 
 
-def _merge_session(candidate, record, vehicle_connected):
+def _merge_session(
+    candidate,
+    record,
+    vehicle_connected,
+    *,
+    plug_in_live=False,
+    block_carried=False,
+    plug_in_started_at=None,
+    vehicle_gone_seen=False,
+):
     """Merge one session record into the previous one when it is a continuation.
 
     Returns a copy of ``record`` (with the previous ``_id`` when merged) and
     never lowers wh/elapsed, so a merged write cannot double-count or go
     negative.
+
+    Two facts the tracker alone knows steer the decision (#229) and neither is
+    readable from the documents, so both default to the conservative answer for
+    a caller with no tracker (the direct-merge tests, a manual reconstruction):
+    ``vehicle_gone_seen`` -- a disconnect has been observed since boot -- and
+    the plug-in the record was measured in (``plug_in_live`` as the tick found
+    it, ``block_carried`` for the block being written, ``plug_in_started_at``).
+
+    Across an observed replug the previous record is a *different* plug-in's,
+    so there is no merge at all: the charger's counter may still hold that
+    session's energy, and folding this record into its document -- or it into
+    this one -- would count the energy twice. Inside a plug-in the bridge saw
+    continue, a charger that restarted its own timer (a smaller ``elapsed``, or
+    a close tick that also reports the vehicle gone) must not split it:
+    ``block_carried`` says this record's ``wh`` already covers the plug-in's
+    energy -- the per-tick accumulation, or a counter the charger carried
+    unchanged into the block -- so ``max`` is safe without the timer
+    comparison. A boot is never vouched: its plug-in began before the tracker
+    could observe it.
     """
     if not candidate:
         return dict(record)
@@ -735,6 +889,15 @@ def _merge_session(candidate, record, vehicle_connected):
         existing_elapsed = float(candidate.get("elapsed") or 0)
     except (KeyError, TypeError, ValueError):
         return dict(record)
+    if (
+        vehicle_gone_seen
+        and isinstance(plug_in_started_at, datetime)
+        and existing_end < plug_in_started_at
+    ):
+        # The previous record closed before this plug-in opened, and the
+        # disconnect between them was seen: a different plug-in, whose energy
+        # stays in its own document (#229).
+        return dict(record)
     tolerance = timedelta(seconds=SESSION_MERGE_TOLERANCE)
     overlaps = (
         existing_end + tolerance >= record["started_at"]
@@ -743,12 +906,21 @@ def _merge_session(candidate, record, vehicle_connected):
     close_start = abs(record["started_at"] - existing_start) <= tolerance
     # While plugged in the charger counters are cumulative; neither value may
     # shrink (a shrink means a firmware counter reset, i.e. a new session).
+    # The tracker's vouching replaces the timer and vehicle half of that test
+    # for the one case the counters' shape cannot show: a plug-in it watched
+    # from its first charging tick to this close, whose record already holds
+    # the plug-in's whole energy.
+    vouched = (
+        plug_in_live
+        and block_carried
+        and isinstance(plug_in_started_at, datetime)
+        and existing_end >= plug_in_started_at
+    )
     gap = (record["started_at"] - existing_end).total_seconds()
     cumulative = (
-        vehicle_connected
-        and gap <= SESSION_MERGE_MAX_GAP
+        gap <= SESSION_MERGE_MAX_GAP
         and record["wh"] >= existing_wh
-        and record["elapsed"] >= existing_elapsed
+        and (vouched or (vehicle_connected and record["elapsed"] >= existing_elapsed))
     )
     if not (overlaps or close_start or cumulative):
         return dict(record)
@@ -757,9 +929,9 @@ def _merge_session(candidate, record, vehicle_connected):
     merged["ended_at"] = max(existing_end, record["ended_at"])
     # max, not sum: wh on either side already covers the whole plug-in -- the
     # charger's cumulative when no reset was seen, or the per-tick
-    # accumulation across the counter's epochs once one was (#195) -- so the
-    # later record contains the earlier's energy and summing would
-    # double-count.
+    # accumulation across the counter's epochs once one was (#195) or the
+    # plug-in opened on a carried counter (#229) -- so the later record
+    # contains the earlier's energy and summing would double-count.
     merged["wh"] = max(existing_wh, record["wh"])
     merged["elapsed"] = int(max(existing_elapsed, record["elapsed"]))
     intervals = _merge_intervals(
