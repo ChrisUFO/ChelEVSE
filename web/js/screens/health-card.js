@@ -52,8 +52,9 @@
 // is instant, final and local, so without it a row could vanish with nothing
 // left on the card to say so, and no way back. Whenever rows the report lists
 // are hidden the card says how many — a count line — and offers **Show
-// dismissed**; the panel that opens lists them as they were, with the date
-// each was dismissed and a **Restore** where Dismiss sat. Restore deletes that
+// dismissed**; the panel that opens lists them with the date each was
+// dismissed — the severity each was dismissed at, and the presentation the
+// report gives it now — and a **Restore** where Dismiss sat. Restore deletes that
 // row's record, through the store's own `read` and `replace` and nothing
 // else, so the next report finds nothing to hide the row with. Whether the
 // panel is open is each card's own, never stored, and goes with sign-out.
@@ -337,11 +338,13 @@ export function createHealthCard(ids, { hideWhenQuiet = false, focusPanel = null
   // is in flight. Both controls share the row's one action line.
   //
   // A row a dismissal record hides is built by this same function, from the
-  // projection's `hidden` row (#227): the same facts and the same chips, the
-  // date it was dismissed on its meta line, and — because the projection gives
-  // that row neither `dismissible` nor `canAcknowledge` — Restore alone, in
-  // Dismiss's slot. `focusable` makes the row itself take a focus, for the one
-  // build that hands a restore's focus to the row it brought back.
+  // projection's `hidden` row (#227): the same facts and the same chips as a
+  // listed row's — the report's own, so its presentation chip is the current
+  // one — the date it was dismissed on its meta line, and — because the
+  // projection gives that row neither `dismissible` nor `canAcknowledge` —
+  // Restore alone, in Dismiss's slot. `focusable` makes the row itself take a
+  // focus, for the one build that hands a restore's focus to the row it
+  // brought back.
   function healthRow(row, { focusable = false } = {}) {
     const item = el('li', 'health-item');
     item.setAttribute('data-presentation', row.presentation);
@@ -609,7 +612,9 @@ export function createHealthCard(ids, { hideWhenQuiet = false, focusPanel = null
   // the panel the toggle owns, and pay any focus they take away. `restored`
   // says the render is a Restore click's — its hand-off, to the row that came
   // back, is `paint`'s, is paid before the title's own hand-off there, and so
-  // outranks anything here.
+  // outranks anything here. What goes back to `paint` is whether this paint
+  // hid the toggle under the focus, the one fact of the disclosure that cannot
+  // be read after the paint.
   //
   // The count line is a live region that is always in the page and only
   // sometimes says something. That is deliberate: a `role="status"` region
@@ -663,7 +668,16 @@ export function createHealthCard(ids, { hideWhenQuiet = false, focusPanel = null
     setText(toggle, shown ? state.disclosure.hide : state.disclosure.show);
     setText(line, state.disclosure.line);
 
-    if (restored) return;
+    // A Restore's hand-off is `paint`'s, paid to the row it brought back. What
+    // goes back with it is whether this paint hid the toggle under the focus:
+    // read above, before anything moved. Chromium drops the focus in the hide
+    // itself when it is the focused node that hides (for an ancestor it waits
+    // a frame, as `place` records), so there `paint`'s fell-away test already
+    // says yes. An engine that drops it in its own time leaves that test
+    // reading a live toggle, and the hand-off would stand down — to find
+    // <body> a frame later, with nothing left to catch it. On the fact, the
+    // row takes the focus either way.
+    if (restored) return onToggle && hidden.length === 0;
     if (onToggle && !hidden.length) {
       $(ids.title).focus({ preventScroll: true });
     } else if (onRestore) {
@@ -707,8 +721,18 @@ export function createHealthCard(ids, { hideWhenQuiet = false, focusPanel = null
     setText(caveat, state.caveat);
     // The disclosure is painted before the list, so that a Restore's control is
     // gone by the time the row it brought back is built: the hand-off below
-    // then finds the focus fallen away, as every hand-off here does.
-    paintDismissed(state, restored);
+    // then finds the focus fallen away, as every hand-off here does — or is
+    // told the toggle was hidden under the focus, which reads as fallen away
+    // only once the engine's own fix-up has run.
+    const toggleHiddenUnderFocus = paintDismissed(state, restored);
+    // The list is shown or hidden for the rows this report lists before they
+    // are built. The row a Restore brings back is handed its focus as it is
+    // built, and nothing inside a hidden list can take a focus: with every row
+    // dismissed the list was hidden, because it was empty, so shown only
+    // afterwards the hand-off would be a no-op and the focus would stay on
+    // <body>. Hiding it first is the same to the eye — no frame is painted
+    // between this and the rebuild that empties it.
+    $(ids.list).hidden = state.advisories.length === 0;
     // The signature carries everything the row renders — including whether it
     // offers the ack control: the bridge-capability fact can flip beneath an
     // otherwise identical advisory list (a bridge upgraded under this web), and
@@ -775,13 +799,16 @@ export function createHealthCard(ids, { hideWhenQuiet = false, focusPanel = null
       // latest decision. Paid second, the restore found the title already
       // holding the focus — a live element — and stood down. The same
       // fell-away policy: a focus the owner keeps on a live element elsewhere
-      // is left alone.
-      if (back >= 0 && focusFellAway()) items[back].focus({ preventScroll: true });
+      // is left alone. The one focus that is neither live nor yet reading as
+      // fallen away is a toggle this paint has just hidden; the fact stands in
+      // for the test there.
+      if (back >= 0 && (toggleHiddenUnderFocus || focusFellAway())) {
+        items[back].focus({ preventScroll: true });
+      }
       if ((heldRow || heldControl || displaced) && focusFellAway()) {
         $(focusId).focus({ preventScroll: true });
       }
     }
-    $(ids.list).hidden = state.advisories.length === 0;
     for (const row of state.advisories) paintAckRow(row);
     const retry = $(ids.retry);
     retry.hidden = state.reason !== 'error';

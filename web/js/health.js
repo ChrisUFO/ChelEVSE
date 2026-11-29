@@ -74,9 +74,10 @@
 //
 // The disclosure (#227) is what the card says about a hidden row. A hide is
 // the owner's own act, so it is never silent: the rows a report lists and a
-// record hides come back on the projection as `hidden` — each the row it was,
-// with the date it was dismissed — beside the `advisories` that are listed,
-// and a count line says how many. Nothing here changes what a record hides or
+// record hides come back on the projection as `hidden` — each the report's own
+// row, at the severity it was dismissed at, with the date it was dismissed —
+// beside the `advisories` that are listed, and a count line says how many.
+// Nothing here changes what a record hides or
 // when one is retired. A restore is the record being deleted, and the next
 // report then finds nothing to hide the row with. A complete report whose
 // every row is hidden is still `state: 'none'` — quiet, so it leaves the
@@ -674,12 +675,15 @@ function isDismissed(records, row) {
   );
 }
 
-// A row a dismissal record hides (#227): the row it was, kept for the card's
-// disclosure. Its facts — presentation, severity, name, first seen — are the
-// snapshot's, read exactly as a listed row reads them, so the card can show
-// it as it was when it was dismissed; what changes is its controls. A
-// dismissed row offers neither of the listed row's, and offers Restore
-// instead (`restoreControlState`). `dismissedAt` is the record's stamp in
+// A row a dismissal record hides (#227): the report's own row, kept for the
+// card's disclosure. Its facts — presentation, severity, name, first seen —
+// are the snapshot's, read exactly as a listed row reads them; what changes
+// is its controls. So the panel shows the severity the row was dismissed at
+// — the key's own fact (`isDismissed`) — while its presentation chip follows
+// every later snapshot: a row dismissed Active or Recorded reads Acknowledged
+// once the report says so, and stays hidden all the while. A dismissed row
+// offers neither of the listed row's controls, and offers Restore instead
+// (`restoreControlState`). `dismissedAt` is the record's stamp in
 // milliseconds, as the store wrote it. The key is severity and presence
 // (`isDismissed`), so a record with no usable stamp hides its row all the
 // same: the note then reads "Dismissed" with no date rather than the row
@@ -734,8 +738,10 @@ function retainedDismissals(records, rows, gateOpen) {
  *              (never at the same time as an `incomplete` headline)
  *   advisories the rows to list — the snapshot's, less the dismissed ones
  *   hidden     the rows the report lists and a record hides (#227): each the
- *              row it was, with `restorable`, `dismissedAt` (milliseconds)
- *              and `dismissedLabel`; none on an unknown report
+ *              report's own row — the severity it was dismissed at, the
+ *              presentation the report gives it now — with `restorable`,
+ *              `dismissedAt` (milliseconds) and `dismissedLabel`; none on an
+ *              unknown report
  *   disclosure the disclosure's copy (#227): `line` — "N advisories
  *              dismissed.", or '' when nothing is hidden — and the toggle's
  *              `show` and `hide` labels, whichever a card's own open state
@@ -758,7 +764,7 @@ function retainedDismissals(records, rows, gateOpen) {
  * match — a dismissed row stays hidden through one and through its undo.
  *
  * The hidden rows are not lost, though (#227): the same pass keeps them, each
- * as the row it was, on `hidden`, and the summary of a complete report whose
+ * as the report lists it, on `hidden`, and the summary of a complete report whose
  * every row is hidden counts them — "2 dismissed advisories" — instead of
  * claiming the charger listed none. The state, the tone and the counts are
  * taken from the listed rows as before, so that report is still `none` and
@@ -837,7 +843,7 @@ export function healthState({ doc, error = false, nowMs = Date.now(), dismissals
   const kept = retainedDismissals(records, listed, transientIncomplete);
   // One pass sorts the pre-filter rows into the two lists the card shows
   // (#205, #227): what is listed, and what a record hides — the disclosure's
-  // rows, each kept as the row it was, with the date it was dismissed.
+  // rows, each kept as the report lists it, with the date it was dismissed.
   const advisories = [];
   const hidden = [];
   for (const row of listed) {

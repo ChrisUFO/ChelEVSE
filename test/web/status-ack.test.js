@@ -31,11 +31,23 @@ import { dateLabel } from '../../web/js/format.js';
 const focusLog = [];
 let activeElement = null;
 
+// When an engine drops the focus of a node that has just been hidden. `at
+// once` is in the hide itself: what Chromium 156 does for the focused node
+// itself. `deferred` is in the engine's own time, a frame or so later: what
+// this harness has always modelled, and what the card's `place()` was written
+// against — Chromium behaves that way for a hidden ancestor, and no other
+// engine's timing has been observed. A case that turns on the difference runs
+// under both, so a hand-off holds whichever way an engine times its fix-up.
+// Nothing in the stub reads the clock: `deferred` simply never moves the focus
+// for a hide, which is the state the hand-off has to be right about.
+let fixup = 'deferred';
+
 function stubElement(tag = '') {
   const classes = new Set();
   const listeners = new Map();
   const attrs = new Map();
   let disabled = false;
+  let hidden = false;
   return {
     tag,
     classes,
@@ -55,7 +67,13 @@ function stubElement(tag = '') {
     children: [],
     textContent: '',
     value: '',
-    hidden: false,
+    get hidden() {
+      return hidden;
+    },
+    set hidden(value) {
+      hidden = Boolean(value);
+      if (hidden && fixup === 'at once' && activeElement === this) activeElement = body;
+    },
     className: '',
     id: '',
     title: '',
@@ -86,6 +104,11 @@ function stubElement(tag = '') {
       listeners.get(type).push(listener);
     },
     focus(options) {
+      // Only a node the page renders takes a focus. Nothing inside a `hidden`
+      // node is a focusable area, so there `focus()` does nothing: the browser
+      // answers <body> before and after, and a hand-off paid into a hidden
+      // list is lost (`rendered`, below).
+      if (!rendered(this)) return;
       activeElement = this;
       this.focused = options;
       focusLog.push(this.id);
@@ -218,6 +241,28 @@ initHealth();
 const tabRows = () => element(TAB.list).children;
 // Both cards' rows are the document's from here on.
 attached.push(STATUS, TAB);
+
+// Whether the page renders `node`, which is what lets it take a focus: an
+// element is a focusable area only while it is being rendered, and nothing
+// inside a `hidden` node is. The stub has no tree, so the ancestors are the
+// ones `holds` names — a card's own id-nodes, and under a card its two lists,
+// where every row and row control lives. The case this exists for: a row a
+// Restore brings back while the list is still `hidden` from an all-dismissed
+// paint. No browser can focus it there, and before this rule neither could the
+// stub tell that hand-off from a working one.
+function rendered(node) {
+  if (node.hidden) return false;
+  for (const ids of attached) {
+    if (Object.values(ids).includes(node.id)) return !element(ids.card).hidden;
+    for (const key of ['list', 'dismissed']) {
+      const under = (parent) => parent === node || parent.children.some(under);
+      if (under(element(ids[key]))) {
+        return !element(ids.card).hidden && !element(ids[key]).hidden;
+      }
+    }
+  }
+  return true;
+}
 
 const at = (year, month, day) => Math.floor(new Date(year, month - 1, day, 12).getTime() / 1000);
 
@@ -1029,6 +1074,11 @@ test('a signed-out Dismiss starts no acknowledgement on the row it was aimed at'
 // and a call's never is, so a condition is not read as a call.
 const codeOnly = (code) => code.replace(/^\s*\/\/.*$/gm, '');
 const callsIn = (code) => [...code.matchAll(/([\w$]+(?:\.[\w$]+)*)(?:\?\.)?\(/g)].map((m) => m[1]);
+// A tagged template is a call too, and the one `callsIn` cannot see: it has no
+// parenthesis. Its tag ends in a name, a bracket or a parenthesis, so that is
+// what is refused. Not the bare backtick: `paintDismissed` builds its
+// signature with a template literal, which is no call.
+const TAGGED = /[\w$)\]]\s*`/;
 // Where a line of `source` begins with `text`, as the index of the newline
 // before it, or -1. A pin slices a function from its declaration, and the
 // first occurrence of one in a file can be a comment quoting it: the slice
@@ -1152,8 +1202,10 @@ test('the Dismiss click calls nothing that writes to Firestore', () => {
     const code = codeOnly(raw);
     assert.deepEqual(callsIn(code).sort(), calls, `${what} calls only what is listed`);
     // Nothing is called except through a name: a computed member (`x[y](…)`)
-    // or a called result (`f(a)(b)`) would have none to list.
+    // or a called result (`f(a)(b)`) would have none to list, and a tagged
+    // template is a call with no parenthesis for `callsIn` to see.
     assert.doesNotMatch(code, /\]\s*\(|\)\s*\(/, `${what} calls nothing unnamed`);
+    assert.doesNotMatch(code, TAGGED, `${what} calls nothing unnamed`);
   }
 
   // The rebuild is the one place past `dismissRow` that knows a Dismiss just
@@ -1161,13 +1213,17 @@ test('the Dismiss click calls nothing that writes to Firestore', () => {
   // write wired there would ride every Dismiss, unseen. Those two functions are
   // every snapshot's paint too, so their calls are too many and too apt to
   // change to list; what they must never reach is named instead: every write
-  // path there is — the tracker's `start`, `ackNotification` (the name the card
-  // module itself imports, for the tracker's write), `sendCommand` (the Status
-  // screen's command write, which that screen imports as `postCommand`) and that
-  // screen's own `send`. It is the name that is forbidden, call or not, so an
-  // alias or a callback is caught with the call. What is not caught is anything
-  // the list does not know — a helper that reaches one of these, a write path
-  // imported later — which is why the two units above are allow-listed.
+  // path there is — the tracker (`acks`, whose `start` is the write),
+  // `ackNotification` (the name the card module itself imports, for the
+  // tracker's write), `sendCommand` (the Status screen's command write, which
+  // that screen imports as `postCommand`) and that screen's own `send`. It is
+  // the name that is forbidden, call or not, so an alias or a callback is
+  // caught with the call — and so is a spelling: `acks?.start(`, a dot on the
+  // next line, `acks["start"](` and a destructured `start` all name the
+  // tracker without writing `acks.start`, which is why it is `acks` itself
+  // that is matched, not its member. What is not caught is anything the list
+  // does not know — a helper that reaches one of these, a write path imported
+  // later — which is why the two units above are allow-listed.
   //
   // The hop between the two is the card module's own, and it is one object:
   // `renderHealth` paints nothing; it hands the report to every host through
@@ -1213,10 +1269,24 @@ test('the Dismiss click calls nothing that writes to Firestore', () => {
     ['place', visibility],
     ['paintDismissed', disclosure],
   ]) {
+    // The tracker's name is matched bare, so that no spelling of its `start`
+    // passes: as a member written with a literal dot, the pattern let
+    // `acks?.start(`, a dot on the next line, `acks["start"](` and a
+    // destructured `start` through — seen in `paint` and `renderHealth`, the
+    // two of these with no call allow-list behind them. These units may name
+    // the tracker in one use, `renderHealth`'s snapshot, and in nothing else.
     const reached =
-      code.match(/\backs\.start\b|\backNotification\b|\bsendCommand\b|\bpostCommand\b|\bsend\b/g) ||
-      [];
-    assert.deepEqual(reached, [], `${what} names no write path`);
+      code.match(/\backs\b|\backNotification\b|\bsendCommand\b|\bpostCommand\b|\bsend\b/g) || [];
+    assert.deepEqual(
+      reached,
+      what === 'renderHealth' ? ['acks'] : [],
+      `${what} names no write path: the tracker only where the snapshot is`,
+    );
+    assert.equal(
+      (code.match(/\backs\.snapshot\(/g) || []).length,
+      what === 'renderHealth' ? 1 : 0,
+      `${what}: its one use of the tracker, if any, is the snapshot`,
+    );
   }
   assert.deepEqual(
     cardsIn(report.code).sort(),
@@ -1256,6 +1326,7 @@ test('the Dismiss click calls nothing that writes to Firestore', () => {
     'place calls only what is listed',
   );
   assert.doesNotMatch(visibility.code, /\]\s*\(|\)\s*\(/, 'place calls nothing unnamed');
+  assert.doesNotMatch(visibility.code, TAGGED, 'place calls nothing unnamed');
 
   // The disclosure's paint: the three nodes and the card's title, the row map
   // it reads a focus from, the rebuild — and, by name, the one builder a
@@ -1291,6 +1362,7 @@ test('the Dismiss click calls nothing that writes to Firestore', () => {
     'paintDismissed calls only what is listed',
   );
   assert.doesNotMatch(disclosure.code, /\]\s*\(|\)\s*\(/, 'paintDismissed calls nothing unnamed');
+  assert.doesNotMatch(disclosure.code, TAGGED, 'paintDismissed calls nothing unnamed');
   assert.equal(
     (rebuild.code.match(/\bpaintDismissed\(/g) || []).length,
     1,
@@ -1854,7 +1926,7 @@ test('a dismissed row is disclosed: a count line and a Show dismissed toggle, on
   assert.equal(element('charger-health-card').hidden, false, 'and on the Health tab, with it');
 });
 
-test('Show dismissed lists a hidden row as it was, dated, with Restore where Dismiss sat', (t) => {
+test('Show dismissed lists a hidden row with the chips it was dismissed with, dated, with Restore where Dismiss sat', (t) => {
   // The clock is held: the note carries the dismissal's date, and both the
   // stamp and the label are read against it. The expectation is built with the
   // formatter the projection reads, never typed, so it holds in any locale.
@@ -1884,8 +1956,9 @@ test('Show dismissed lists a hidden row as it was, dated, with Restore where Dis
   assert.equal(toggleOf(TAB).textContent, 'Hide dismissed');
   assert.equal(revealedOf(TAB).length, 2);
   revealedOf(TAB).forEach((row, index) => {
-    // The row it was — presentation, severity and chips — with its meta line
-    // ending in the date it was dismissed.
+    // Straight after the dismissal, the row with the presentation, severity
+    // and chips it was dismissed with — and its meta line ending in the date
+    // it was dismissed.
     assert.equal(row.getAttribute('data-presentation'), was[index][0]);
     assert.equal(row.getAttribute('data-severity'), was[index][1]);
     assert.deepEqual(
@@ -1913,6 +1986,52 @@ test('Show dismissed lists a hidden row as it was, dated, with Restore where Dis
   // nothing was written — a panel opening is no fact about the advisories.
   assert.equal(toggleOf(STATUS).getAttribute('aria-expanded'), 'false');
   assert.equal(part(STATUS, 'dismissed').hidden, true);
+
+  // The report then acknowledges both. The rows stay exactly where they were
+  // — hidden, acknowledgement being no part of the key — but what the panel
+  // shows is not a picture stored at the dismissal: the severity is the one
+  // they were dismissed with (the key's own fact), and the presentation chip
+  // is the one the report gives now.
+  showHealth(
+    doc({
+      advisories: [live, GROUND].map((entry) => ({ ...entry, acked: true })),
+    }),
+  );
+  assert.deepEqual(rows(), [], 'still hidden, both');
+  assert.equal(revealedNames(TAB).length, 2, 'and still in the panel');
+  assert.equal(countOf(TAB), '2 advisories dismissed.');
+  revealedOf(TAB).forEach((row) => {
+    // `was` and `byId` are in the listed order the dismissal was read in.
+    const index = chipOf(row, 'health-name').textContent === 'No ground' ? 0 : 1;
+    const dismissedAs = was[index];
+    assert.equal(
+      row.getAttribute('data-presentation'),
+      'acknowledged',
+      `${byId[index]}: the chip the report gives now`,
+    );
+    assert.equal(
+      row.getAttribute('data-severity'),
+      dismissedAs[1],
+      `${byId[index]}: the severity it was dismissed with`,
+    );
+    assert.deepEqual(
+      row.children[0].children.map((chip) => chip.textContent),
+      [dismissedAs[2][0], 'Acknowledged', dismissedAs[2][2]],
+      `${byId[index]}: the name, today's chip, the severity chip it was dismissed with`,
+    );
+    // The meta line's date is the record's still, and the row is restorable.
+    const record = recordsOf(uid)[byId[index]];
+    assert.equal(
+      row.children[1].textContent,
+      `${dismissedAs[3]} · Dismissed ${dateLabel(record.dismissedAt / 1000)}`,
+    );
+    assert.equal(restoreOf(row).textContent, 'Restore');
+  });
+  assert.deepEqual(
+    Object.keys(recordsOf(uid)).sort(),
+    ['fault.no_ground', 'safety.ground_check'],
+    'and the records stand',
+  );
 
   // Hidden again: the panel goes, the rows with it, and the toggle reads as it
   // did — while the rows are as dismissed as before, and still disclosed.
@@ -2302,6 +2421,175 @@ test('a focused restored row hands focus to the title when a later rebuild takes
       null,
       'a focusable row is built for one hand-off only',
     );
+  }
+});
+
+test('a Restore from the all-dismissed card hands focus to the row it brings back', (t) => {
+  // With every row dismissed the list is hidden, because it is empty: the card
+  // the reference charger shows, and the Health tab's whenever the report is
+  // quiet. The row a Restore brings back is handed its focus as it is built,
+  // and nothing inside a hidden list can take a focus (`rendered`, in the
+  // harness). So the list is shown for the rows it is about to hold before
+  // they are built; paid into the hidden list first, the hand-off was silently
+  // lost and the focus stayed on <body>. Every way a Restore is taken lands on
+  // the row — from the control, and from nothing focused.
+  const allDismissed = (uid) => {
+    signIn(t, uid);
+    showHealth(doc());
+    click(dismissOf(rowOf()));
+    assert.deepEqual(rows(), [], 'every row dismissed');
+    assert.equal(element('health-card').hidden, true, 'quiet: off Status');
+    assert.equal(element(TAB.list).hidden, true, 'and nothing listed, so the list is hidden');
+    assert.equal(countOf(TAB), '1 advisory dismissed.');
+    toggle(TAB);
+    assert.equal(part(TAB, 'dismissed').hidden, false, 'the panel is open');
+    assert.equal(revealedOf(TAB).length, 1);
+  };
+
+  // From the control, by keyboard: the rebuild destroys the Restore with its
+  // row, and the restored row takes the focus — in the list that was hidden.
+  allDismissed('uid-from-empty-keyboard');
+  const restore = restoreOf(revealedOf(TAB)[0]);
+  restore.focus({ preventScroll: true });
+  assert.equal(document.activeElement, restore);
+  focusLog.length = 0;
+  click(restore);
+  let back = rowNamed(TAB, 'No ground');
+  assert.equal(document.activeElement, back, 'the restored row, never <body>');
+  assert.deepEqual(back.focused, { preventScroll: true });
+  assert.deepEqual(focusLog, [''], 'one hand-off, to the row');
+  assert.equal(back.getAttribute('tabindex'), '-1');
+  assert.equal(element(TAB.list).hidden, false, 'the list is back, and shown');
+  assert.equal(toggleOf(TAB).hidden, true, 'with nothing left to disclose');
+  assert.equal(part(TAB, 'dismissed').hidden, true);
+  assert.equal(countOf(TAB), '');
+  assert.notEqual(document.activeElement, body);
+
+  // By pointer with nothing focused, as a browser whose press moves no focus
+  // takes it: no control ever held the focus, and the hand-off is still owed.
+  allDismissed('uid-from-empty-pointer');
+  body.focus({ preventScroll: true });
+  assert.equal(document.activeElement, body);
+  focusLog.length = 0;
+  click(restoreOf(revealedOf(TAB)[0]), { detail: 1 });
+  back = rowNamed(TAB, 'No ground');
+  assert.equal(document.activeElement, back, 'the restored row, never <body>');
+  assert.deepEqual(back.focused, { preventScroll: true });
+  assert.deepEqual(focusLog, [''], 'one hand-off, to the row');
+  assert.notEqual(document.activeElement, body);
+});
+
+test('a Restore that hides the toggle under the focus hands it to the restored row', async (t) => {
+  // The panel opened from the toggle, by keyboard, so the focus is on it; a
+  // Restore is then taken by pointer in a browser whose press does not focus a
+  // button, and it is the last hidden row: the paint hides the toggle with the
+  // focus still on it. That focus is the restored row's — the owner's latest
+  // decision. It must land there whether the engine drops a hidden node's
+  // focus in the hide itself (`at once`: Chromium) or in its own time
+  // (`deferred`); in the second case the shared fell-away test still sees the
+  // toggle when the hand-off is paid, so the fact is read before the hide and
+  // carried to `paint`.
+  t.after(() => {
+    fixup = 'deferred';
+  });
+  for (const engine of ['at once', 'deferred']) {
+    fixup = engine;
+    // One row dismissed and two listed, so only the toggle is at issue.
+    signIn(t, `uid-toggle-last-${engine}`);
+    showHealth(threeRows());
+    click(dismissOf(rowNamed(STATUS, 'Ground check')));
+    toggleOf(STATUS).focus({ preventScroll: true });
+    toggle(STATUS);
+    assert.equal(document.activeElement, toggleOf(STATUS), 'the panel opened under the focus');
+    focusLog.length = 0;
+    click(restoreNamed(STATUS, 'Ground check'), { detail: 1 });
+    assert.equal(toggleOf(STATUS).hidden, true, `${engine}: nothing left to disclose`);
+    assert.equal(
+      document.activeElement,
+      rowNamed(STATUS, 'Ground check'),
+      `${engine}: the restored row takes the focus`,
+    );
+    assert.deepEqual(rowNamed(STATUS, 'Ground check').focused, { preventScroll: true });
+    assert.deepEqual(focusLog, [''], `${engine}: one hand-off, to the row`);
+    assert.notEqual(document.activeElement, toggleOf(STATUS));
+    assert.notEqual(document.activeElement, body);
+
+    // Not the last hidden row: the toggle stays, and keeps the focus — a
+    // control the owner is on is never stolen from.
+    signIn(t, `uid-toggle-keeps-${engine}`);
+    showHealth(threeRows());
+    click(dismissOf(rowNamed(STATUS, 'Ground check')));
+    click(dismissOf(rowNamed(STATUS, 'Stuck relay')));
+    toggleOf(STATUS).focus({ preventScroll: true });
+    toggle(STATUS);
+    focusLog.length = 0;
+    click(restoreNamed(STATUS, 'Ground check'), { detail: 1 });
+    assert.equal(toggleOf(STATUS).hidden, false, `${engine}: one row is still dismissed`);
+    assert.equal(document.activeElement, toggleOf(STATUS), `${engine}: the toggle keeps it`);
+    assert.deepEqual(focusLog, [], `${engine}: no hand-off steals a live focus`);
+
+    // Outranking the title: an acknowledgement in flight on another row when
+    // the Restore is taken. That render owes the title a hand-off too, and the
+    // restore's is paid first. (The panel is opened before the attempt, and
+    // the focus is moved back to the toggle with no render in between, so the
+    // flag still stands.)
+    signIn(t, `uid-toggle-outranks-${engine}`);
+    showHealth(threeRows());
+    click(dismissOf(rowNamed(STATUS, 'Ground check')));
+    toggle(STATUS);
+    const ack = ackOf(rowNamed(STATUS, 'No ground'));
+    ack.focus({ preventScroll: true });
+    click(ack);
+    assert.equal(ack.textContent, 'Acknowledging…');
+    toggleOf(STATUS).focus({ preventScroll: true });
+    focusLog.length = 0;
+    click(restoreNamed(STATUS, 'Ground check'), { detail: 1 });
+    assert.equal(toggleOf(STATUS).hidden, true);
+    assert.equal(
+      document.activeElement,
+      rowNamed(STATUS, 'Ground check'),
+      `${engine}: the restored row outranks the title`,
+    );
+    assert.deepEqual(focusLog, [''], `${engine}: the title never took it`);
+    assert.notEqual(document.activeElement, body);
+    // The attempt's refusal then lands on its own row and moves nothing.
+    await flush();
+    assert.equal(document.activeElement, rowNamed(STATUS, 'Ground check'));
+    assert.deepEqual(focusLog, ['']);
+
+    // A focus the owner keeps on a live control elsewhere is left alone.
+    signIn(t, `uid-toggle-live-${engine}`);
+    showHealth(threeRows());
+    click(dismissOf(rowNamed(STATUS, 'Ground check')));
+    toggleOf(STATUS).focus({ preventScroll: true });
+    toggle(STATUS);
+    const elsewhere = element('pause');
+    elsewhere.focus({ preventScroll: true });
+    focusLog.length = 0;
+    click(restoreNamed(STATUS, 'Ground check'), { detail: 1 });
+    assert.deepEqual(
+      named(STATUS),
+      ['No ground', 'Stuck relay', 'Ground check'],
+      'restored all the same',
+    );
+    assert.equal(toggleOf(STATUS).hidden, true);
+    assert.equal(document.activeElement, elsewhere);
+    assert.deepEqual(focusLog, [], `${engine}: no hand-off steals a live focus`);
+
+    // On the all-dismissed card — the two together: the list was hidden, and
+    // the toggle is hidden under the focus by the same paint.
+    signIn(t, `uid-toggle-empty-${engine}`);
+    showHealth(doc());
+    click(dismissOf(rowOf()));
+    assert.equal(element(TAB.list).hidden, true);
+    toggleOf(TAB).focus({ preventScroll: true });
+    toggle(TAB);
+    focusLog.length = 0;
+    click(restoreOf(revealedOf(TAB)[0]), { detail: 1 });
+    assert.equal(toggleOf(TAB).hidden, true);
+    assert.equal(document.activeElement, rowNamed(TAB, 'No ground'), `${engine}: the restored row`);
+    assert.deepEqual(focusLog, ['']);
+    assert.notEqual(document.activeElement, body);
   }
 });
 

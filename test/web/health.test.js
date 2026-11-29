@@ -1344,9 +1344,30 @@ test('acknowledging a row, or taking that back, leaves its dismissal alone', () 
     const state = visit(doc, { dismissals: records });
     assert.deepEqual(ids(state), [], `${why}: the dismissed row stays hidden`);
     assert.deepEqual(state.dismissals, records, `${why}: and its record stands`);
+    // …and is disclosed all the same, reading as the report reads it: a hidden
+    // row is the report's own row, so its presentation chip is the current
+    // one. What the dismissal holds is the severity — the key's own fact.
+    assert.equal(state.hidden.length, 1, `${why}: and the disclosure has the row`);
+    assert.equal(
+      state.hidden[0].presentation,
+      visit(doc).advisories[0].presentation,
+      `${why}: with the presentation the report gives it, Acknowledged`,
+    );
+    assert.equal(
+      state.hidden[0].presentation,
+      'acknowledged',
+      `${why}: the chip reads Acknowledged`,
+    );
+    assert.equal(
+      state.hidden[0].severity,
+      records[state.hidden[0].id].severity,
+      `${why}: at the severity it was dismissed at`,
+    );
   }
 
-  // …and after the acknowledgement is undone, on both kinds of row.
+  // …and after the acknowledgement is undone, on both kinds of row — reading
+  // as the report reads it again, which is the same thing seen from the other
+  // side: nothing of the presentation was stored with the dismissal.
   for (const [entry, records] of [
     [RECORDED, standing],
     [ACTIVE, live],
@@ -1354,6 +1375,11 @@ test('acknowledging a row, or taking that back, leaves its dismissal alone', () 
     const state = visit(report({ advisories: [entry] }), { dismissals: records });
     assert.deepEqual(ids(state), [], entry.id);
     assert.deepEqual(state.dismissals, records, entry.id);
+    assert.equal(
+      state.hidden[0].presentation,
+      visit(report({ advisories: [entry] })).advisories[0].presentation,
+      entry.id,
+    );
   }
   // The input is never mutated.
   assert.deepEqual(standing, { 'fault.no_ground': record('critical', false) });
@@ -1581,13 +1607,13 @@ test('an unknown state retires nothing: dismissals is null on every unknown path
 // ---------- the disclosure (#227) ----------
 //
 // A dismissal is the owner's own act, so the card never hides a row
-// silently: the projection keeps the rows a record hides, each as the row it
-// was, and says how many there are. What a record hides and when one is
+// silently: the projection keeps the rows a record hides, each as the report
+// lists it, and says how many there are. What a record hides and when one is
 // retired is settled above, and none of that moves; pinned here is that the
 // hidden rows survive the filter, that the copy is right by state, and that
 // an unknown report adds nothing.
 
-test('a hidden row comes back as the row it was, with the date it was dismissed', () => {
+test('a hidden row comes back as the report lists it, with the date it was dismissed', () => {
   // Three records, dismissed at three times: at the fixture's stamp, a
   // minute ago, and by a record with no stamp at all. The note is the stamp's
   // own date — built with the formatter the projection reads, never typed, so
@@ -1615,7 +1641,7 @@ test('a hidden row comes back as the row it was, with the date it was dismissed'
   assert.deepEqual(
     state.hidden.map(facts),
     visit(threeRows()).advisories.map(facts),
-    'the row it was, in the order it had',
+    'the report’s own row, in the order it had',
   );
   assert.deepEqual(
     state.hidden.map((row) => [row.restorable, row.dismissible, row.canAcknowledge]),
