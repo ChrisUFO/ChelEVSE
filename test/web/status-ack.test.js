@@ -2001,3 +2001,262 @@ test('the open state is each card’s own, is never stored, and goes with sign-o
   assert.equal(part(TAB, 'dismissed').hidden, true, 'the open state did not outlive the session');
   assert.deepEqual(stored(), before);
 });
+
+// ---------- the disclosure's focus and announcements ----------
+//
+// Every control the disclosure adds appears and disappears under the owner,
+// so each owes a hand-off. The rule is the card's throughout: a focus the
+// paint destroys or hides goes somewhere useful — never <body> — and a focus
+// the owner keeps on a live element is never stolen.
+
+// A third advisory, so a case can leave one listed while two are dismissed.
+const STUCK = { ...doc().advisories[0], id: 'fault.stuck_relay' };
+const threeRows = () => doc({ advisories: [...doc().advisories, GROUND, STUCK] });
+
+test('Restore hands focus to the row it brought back, never to <body>', (t) => {
+  signIn(t);
+  showHealth(twoRows());
+  click(dismissOf(rows()[1]));
+  toggle(STATUS);
+  const restore = restoreOf(revealedOf(STATUS)[0]);
+
+  // Keyboard activation: focus is on the control when the click runs, and the
+  // rebuild that follows destroys it with the panel's row.
+  restore.focus({ preventScroll: true });
+  assert.equal(document.activeElement, restore);
+  focusLog.length = 0;
+  click(restore);
+
+  // The restored row, in the list, on the card the owner was on. (A row has
+  // no id in this harness, so the log holds the empty string for it.)
+  const back = rowNamed(STATUS, 'Ground check');
+  assert.equal(document.activeElement, back);
+  assert.deepEqual(back.focused, { preventScroll: true });
+  assert.deepEqual(focusLog, ['']);
+  assert.notEqual(document.activeElement, body);
+
+  // Focusable for that one build alone: off the tab order, and no other row
+  // is focusable at all.
+  assert.equal(back.getAttribute('tabindex'), '-1');
+  for (const row of rowsOf(STATUS)) {
+    assert.equal(row.getAttribute('tabindex'), row === back ? '-1' : null);
+  }
+
+  // A pointer activation in a browser that does not focus buttons: the
+  // control never held focus, and the hand-off is still owed — to the same row.
+  signIn(t, 'uid-restore-pointer');
+  showHealth(twoRows());
+  click(dismissOf(rows()[1]));
+  toggle(STATUS);
+  body.focus({ preventScroll: true });
+  focusLog.length = 0;
+  assert.equal(document.activeElement, body);
+  click(restoreOf(revealedOf(STATUS)[0]));
+  assert.equal(document.activeElement, rowNamed(STATUS, 'Ground check'));
+  assert.deepEqual(focusLog, ['']);
+
+  // A focus the owner keeps on a live control elsewhere is left alone.
+  signIn(t, 'uid-restore-live');
+  showHealth(twoRows());
+  click(dismissOf(rows()[1]));
+  toggle(STATUS);
+  const elsewhere = element('pause');
+  elsewhere.focus({ preventScroll: true });
+  focusLog.length = 0;
+  click(restoreOf(revealedOf(STATUS)[0]));
+  assert.deepEqual(named(STATUS), ['No ground', 'Ground check'], 'the row is back all the same');
+  assert.equal(document.activeElement, elsewhere);
+  assert.deepEqual(focusLog, [], 'no hand-off steals a live focus');
+});
+
+test('a focused restored row hands focus to the title when a later rebuild takes it', (t) => {
+  signIn(t);
+  showHealth(twoRows());
+  click(dismissOf(rows()[1]));
+  toggle(STATUS);
+  // Restored from the control with the focus on it, so the row starts out
+  // holding it.
+  const restore = restoreOf(revealedOf(STATUS)[0]);
+  restore.focus({ preventScroll: true });
+  click(restore);
+  const back = rowNamed(STATUS, 'Ground check');
+  assert.equal(document.activeElement, back);
+
+  // An unchanged report keeps the row — and the focus on it — exactly where
+  // they are.
+  focusLog.length = 0;
+  showHealth(twoRows());
+  assert.equal(document.activeElement, back, 'the same row node survives an unchanged list');
+  assert.deepEqual(focusLog, []);
+
+  // One that changes the list rebuilds it: the row the owner was on goes with
+  // the rest, and the card's title takes the focus, as it does for any control
+  // a rebuild destroys.
+  showHealth(threeRows());
+  assert.equal(focusLog.at(-1), 'health-title');
+  assert.equal(document.activeElement, element('health-title'));
+  assert.notEqual(document.activeElement, body);
+  // And the rebuilt rows are plain rows again.
+  for (const row of rowsOf(STATUS)) {
+    assert.equal(
+      row.getAttribute('tabindex'),
+      null,
+      'a focusable row is built for one hand-off only',
+    );
+  }
+});
+
+test('under an open gate the last-row Dismiss keeps the card on Status, the toggle beneath its title', (t) => {
+  signIn(t);
+  // A safety gate the gateway has not answered yet: the amber "Health
+  // incomplete", which is news — so the card stays on Status with every row
+  // dismissed.
+  const open = { settings_known: false, relay_health_known: true };
+  showHealth(doc({ gates: open }));
+  const dismiss = dismissOf(rowOf());
+  dismiss.focus({ preventScroll: true });
+  click(dismiss);
+
+  assert.equal(element('health-card').hidden, false, 'an amber gate keeps the card on Status');
+  assert.equal(element('health-title').textContent, 'Health incomplete');
+  assert.equal(countOf(STATUS), '1 advisory dismissed.');
+  assert.equal(toggleOf(STATUS).hidden, false, 'the disclosure sits beneath the headline');
+  // Today's hand-off: the title. From there the next Tab stop is the toggle —
+  // read from the markup in status-health.test.js, as a stub cannot walk a tab
+  // order.
+  assert.equal(focusLog.at(-1), 'health-title');
+  assert.equal(document.activeElement, element('health-title'));
+  assert.deepEqual(element('health-title').focused, { preventScroll: true });
+  assert.notEqual(document.activeElement, body);
+});
+
+test('Hide dismissed pressed while a Restore holds the focus hands it to the toggle', (t) => {
+  signIn(t);
+  showHealth(threeRows());
+  click(dismissOf(rows()[1]));
+  toggle(TAB);
+  const restore = restoreOf(revealedOf(TAB)[0]);
+  restore.focus({ preventScroll: true });
+  assert.equal(document.activeElement, restore);
+
+  // A pointer press on the toggle in a browser that does not focus buttons:
+  // focus is still on the Restore the panel is about to hide.
+  focusLog.length = 0;
+  toggle(TAB, { detail: 1 });
+  assert.equal(part(TAB, 'dismissed').hidden, true);
+  assert.deepEqual(focusLog, ['charger-health-dismissed-toggle']);
+  assert.equal(document.activeElement, toggleOf(TAB));
+  assert.deepEqual(toggleOf(TAB).focused, { preventScroll: true });
+  assert.notEqual(document.activeElement, body);
+
+  // By keyboard, the focus is on the toggle already: the panel opens and
+  // closes and nothing moves. The control announces itself through
+  // `aria-expanded` on the button the owner is on.
+  toggle(TAB);
+  assert.equal(part(TAB, 'dismissed').hidden, false, 'open again');
+  assert.equal(toggleOf(TAB).getAttribute('aria-expanded'), 'true');
+  assert.equal(document.activeElement, toggleOf(TAB), 'the toggle keeps the focus');
+  assert.equal(focusLog.length, 1, 'and no focus moved');
+  toggle(TAB);
+  assert.equal(part(TAB, 'dismissed').hidden, true);
+  assert.equal(toggleOf(TAB).getAttribute('aria-expanded'), 'false');
+  assert.equal(focusLog.length, 1);
+});
+
+test('a snapshot that empties the disclosure under a focused control hands focus to the title', (t) => {
+  const uid = signIn(t);
+  // Under a Restore, with the panel open: the charger re-rates the dismissed
+  // advisory, so it is listed again and there is nothing left to disclose.
+  showHealth(threeRows());
+  click(dismissOf(rowNamed(STATUS, 'Ground check')));
+  toggle(TAB);
+  restoreOf(revealedOf(TAB)[0]).focus({ preventScroll: true });
+  focusLog.length = 0;
+  showHealth(
+    doc({ advisories: [...doc().advisories, { ...GROUND, severity: 'critical' }, STUCK] }),
+  );
+  for (const ids of [STATUS, TAB]) {
+    assert.equal(part(ids, 'dismissed').hidden, true);
+    assert.equal(toggleOf(ids).hidden, true);
+    assert.equal(countOf(ids), '');
+    assert.deepEqual(revealedOf(ids), []);
+  }
+  // The re-rated advisory retired its record, and it was the account's only
+  // one: nothing is left, so the key itself is gone.
+  assert.equal(recordsOf(uid), null);
+  assert.deepEqual(focusLog, ['charger-health-title']);
+  assert.equal(document.activeElement, element('charger-health-title'));
+  assert.notEqual(document.activeElement, body);
+
+  // Under the toggle, with the panel closed: dismissed again at its new
+  // rating, then the charger puts it back — and the toggle goes with the
+  // disclosure it belonged to.
+  click(dismissOf(rowNamed(TAB, 'Ground check')));
+  toggleOf(TAB).focus({ preventScroll: true });
+  assert.equal(toggleOf(TAB).hidden, false);
+  focusLog.length = 0;
+  showHealth(threeRows());
+  assert.equal(toggleOf(TAB).hidden, true);
+  assert.equal(document.activeElement, element('charger-health-title'));
+  assert.deepEqual(focusLog, ['charger-health-title']);
+
+  // A panel rebuilt under a focused Restore — another dismissed row changed,
+  // and the one the owner was on did not. Its control is a new node with the
+  // rebuild all the same, so the title takes the focus, as for any control.
+  click(dismissOf(rowNamed(TAB, 'Ground check')));
+  click(dismissOf(rowNamed(TAB, 'Stuck relay')));
+  toggle(TAB);
+  assert.equal(
+    part(TAB, 'dismissed').hidden,
+    false,
+    'open, as it must be for a Restore to hold focus',
+  );
+  assert.equal(revealedOf(TAB).length, 2);
+  restoreOf(revealedOf(TAB)[1]).focus({ preventScroll: true });
+  assert.equal(document.activeElement.textContent, 'Restore');
+  focusLog.length = 0;
+  showHealth(doc({ advisories: [...doc().advisories, GROUND, { ...STUCK, severity: 'warning' }] }));
+  assert.equal(
+    part(TAB, 'dismissed').hidden,
+    false,
+    'one row is still dismissed, so it stays open',
+  );
+  assert.deepEqual(
+    revealedOf(TAB).map((row) => chipOf(row, 'health-name').textContent),
+    ['Ground check'],
+    'rebuilt with the row that did not change',
+  );
+  assert.equal(document.activeElement, element('charger-health-title'));
+  assert.deepEqual(focusLog, ['charger-health-title']);
+});
+
+test('a card that leaves Status with the focus on the toggle or on a Restore takes it to the panel', (t) => {
+  signIn(t);
+  const open = { settings_known: false, relay_health_known: true };
+  showHealth(doc({ gates: open }));
+  click(dismissOf(rowOf()));
+  assert.equal(element('health-card').hidden, false, 'the amber gate keeps it there');
+
+  // On the toggle, when the gate closes: every row dismissed on a complete
+  // report is quiet, and the card leaves.
+  toggleOf(STATUS).focus({ preventScroll: true });
+  focusLog.length = 0;
+  showHealth(doc());
+  assert.equal(element('health-card').hidden, true);
+  assert.deepEqual(focusLog, ['panel-status']);
+  assert.equal(document.activeElement, element('panel-status'));
+
+  // On a Restore, with the panel open, on the same transition.
+  showHealth(doc({ gates: open }));
+  assert.equal(element('health-card').hidden, false, 'the amber gate brings it back');
+  toggle(STATUS);
+  restoreOf(revealedOf(STATUS)[0]).focus({ preventScroll: true });
+  focusLog.length = 0;
+  showHealth(doc());
+  assert.equal(element('health-card').hidden, true);
+  assert.deepEqual(focusLog, ['panel-status']);
+  assert.equal(document.activeElement, element('panel-status'));
+  // Never the card's own title: it is inside the card that just hid.
+  assert.equal(focusLog.includes('health-title'), false);
+  assert.notEqual(document.activeElement, body);
+});

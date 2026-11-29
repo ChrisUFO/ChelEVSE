@@ -538,6 +538,54 @@ test('a snapshot no retry preceded moves no focus', () => {
   assert.deepEqual(focusLog, []);
 });
 
+test('the count line is a live region that is written and never hidden', async (t) => {
+  // A dismissal is disclosed by a count line (#227). The line is in the page
+  // from the start and only its text changes, and that is the point: a live
+  // region that is revealed and written in the same task is not announced by
+  // every screen reader, while a change inside one that was already there is
+  // (WCAG 4.1.3). So across the life of a disclosure — an outage, and the
+  // report back — this log must show the line's text written and never a
+  // `hidden` flag on it. The toggle beside it is a control, not an
+  // announcement: that one does hide and show.
+  //
+  // This file's screens are made without an account, so one is handed to the
+  // card here; its store has no storage in this harness, which only means a
+  // record lives in memory for the page — enough to hide a row.
+  const { setHealthAccountUid } = await import('../../web/js/screens/health-card.js');
+  setHealthAccountUid(() => 'uid-count-line');
+  t.after(() => setHealthAccountUid(() => ''));
+  const writesTo = (ids, key) => writes.filter(([id]) => id === ids[key]).map(([, kind]) => kind);
+
+  showHealth(LISTED());
+  const dismiss = controlsOf(rows()[0])[0];
+  dismiss.focus({ preventScroll: true });
+  for (const listener of dismiss.listeners.get('click')) listener({ detail: 0 });
+  for (const ids of [STATUS, TAB]) {
+    assert.equal(node(ids, 'count').textContent, '1 advisory dismissed.');
+    assert.equal(
+      node(ids, 'toggle').hidden,
+      false,
+      'open gate: the disclosure is under the headline',
+    );
+    assert.equal(node(ids, 'title').textContent, 'Health incomplete');
+  }
+  writes.length = 0;
+
+  showHealth(null);
+  showHealth(LISTED());
+
+  for (const ids of [STATUS, TAB]) {
+    assert.deepEqual(
+      writesTo(ids, 'count'),
+      ['text', 'text'],
+      `${ids.count}: emptied and refilled by writing it — never hidden`,
+    );
+    assert.equal(node(ids, 'count').hidden, false);
+    assert.deepEqual(writesTo(ids, 'toggle'), ['hidden=true', 'hidden=false']);
+    assert.equal(node(ids, 'count').textContent, '1 advisory dismissed.');
+  }
+});
+
 test('the Status card stays hidden until the session’s first report; the Health tab’s never is', () => {
   // Pre-data: the projection is "Health unknown", and every status snapshot
   // paints it — none of which is a report.
