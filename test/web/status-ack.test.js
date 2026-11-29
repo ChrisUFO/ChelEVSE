@@ -2260,3 +2260,133 @@ test('a card that leaves Status with the focus on the toggle or on a Restore tak
   assert.equal(focusLog.includes('health-title'), false);
   assert.notEqual(document.activeElement, body);
 });
+
+// ---------- the pointer guard, shared ----------
+//
+// The window a Dismiss opens (the double-click guard above) is every local
+// control's: Restore and the disclosure toggle both move something under the
+// pointer at once — the next dismissed row's Restore slides up, and the count
+// line and the toggle move up into an emptied list's place — so a tap that
+// lands twice must not reach what has just arrived. The clock is held in
+// every case here, so the window can be shown to open and to lapse.
+
+test('a double-tap on Restore restores one row, not the one that slides under the pointer', (t) => {
+  mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  t.after(() => mock.timers.reset());
+  const uid = signIn(t);
+  showHealth(threeRows());
+  // Dismissed by keyboard, so no window is open when the case proper begins.
+  click(dismissOf(rowNamed(STATUS, 'Ground check')));
+  click(dismissOf(rowNamed(STATUS, 'Stuck relay')));
+  toggle(TAB);
+  assert.equal(revealedOf(TAB).length, 2);
+
+  // A pointer tap on the first dismissed row's Restore. The panel rebuilds at
+  // once, and the next row's Restore takes its place — where the second tap
+  // of the same gesture lands.
+  click(restoreOf(revealedOf(TAB)[0]), { detail: 1 });
+  assert.equal(revealedOf(TAB).length, 1);
+  const survivor = chipOf(revealedOf(TAB)[0], 'health-name').textContent;
+  click(restoreOf(revealedOf(TAB)[0]), { detail: 1 });
+  assert.equal(revealedOf(TAB).length, 1, 'the second tap of the gesture is ignored');
+  assert.equal(chipOf(revealedOf(TAB)[0], 'health-name').textContent, survivor);
+  assert.equal(countOf(TAB), '1 advisory dismissed.');
+  assert.equal(Object.keys(recordsOf(uid)).length, 1, 'one record gone, one standing');
+
+  // One window for every card: a tap on the other card's Restore is ignored
+  // too, with its panel open and the same row under the pointer.
+  toggle(STATUS);
+  click(restoreOf(revealedOf(STATUS)[0]), { detail: 1 });
+  assert.equal(revealedOf(STATUS).length, 1, 'the window one card opened guards the other');
+  assert.equal(countOf(STATUS), '1 advisory dismissed.');
+
+  // The keyboard is never guarded: taken at once, inside the window.
+  click(restoreOf(revealedOf(TAB)[0]));
+  assert.equal(countOf(TAB), '', 'and with the last row back, nothing is left to disclose');
+
+  // At the window's end the pointer is trusted again.
+  showHealth(doc({ advisories: [] }));
+  showHealth(threeRows());
+  click(dismissOf(rowNamed(STATUS, 'Ground check')));
+  toggle(TAB);
+  mock.timers.tick(500);
+  click(restoreOf(revealedOf(TAB)[0]), { detail: 1 });
+  assert.equal(countOf(TAB), '');
+});
+
+test('a pointer tap on the toggle is ignored inside the window a Dismiss opened', (t) => {
+  mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  t.after(() => mock.timers.reset());
+  signIn(t);
+  showHealth(twoRows());
+  // One row dismissed by keyboard, so that a single pointer tap empties the
+  // list — and moves the count line and the toggle up into its place, under
+  // the pointer.
+  click(dismissOf(tabRows()[0]));
+  assert.deepEqual(named(TAB), ['Ground check'], 'one row left, and it is the one to go');
+  click(dismissOf(tabRows()[0]), { detail: 1 });
+  assert.deepEqual(tabRows(), []);
+  assert.equal(toggleOf(TAB).hidden, false, 'the toggle is now where the list was');
+
+  // The second tap of the same gesture lands on it: not a decision the owner
+  // made, so the panel stays closed — on the other card as well.
+  toggle(TAB, { detail: 1 });
+  assert.equal(part(TAB, 'dismissed').hidden, true);
+  assert.equal(toggleOf(TAB).getAttribute('aria-expanded'), 'false');
+  toggle(STATUS, { detail: 1 });
+  assert.equal(part(STATUS, 'dismissed').hidden, true, 'one window for every card');
+
+  // At the window's end the pointer is trusted again.
+  mock.timers.tick(500);
+  toggle(TAB, { detail: 1 });
+  assert.equal(part(TAB, 'dismissed').hidden, false);
+});
+
+test('a double-tap on the toggle opens the panel once, and the keyboard is never guarded', (t) => {
+  mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  t.after(() => mock.timers.reset());
+  signIn(t);
+  showHealth(twoRows());
+  click(dismissOf(tabRows()[1]));
+
+  // A toggle tapped twice would open its panel and close it again inside one
+  // gesture; the second tap is ignored, and the panel stays open.
+  toggle(TAB, { detail: 1 });
+  assert.equal(part(TAB, 'dismissed').hidden, false);
+  toggle(TAB, { detail: 1 });
+  assert.equal(part(TAB, 'dismissed').hidden, false, 'still open');
+  assert.equal(toggleOf(TAB).getAttribute('aria-expanded'), 'true');
+
+  // The keyboard carries no click count: taken at once, inside the window the
+  // pointer opened — on the toggle and on a Restore alike.
+  toggle(TAB);
+  assert.equal(part(TAB, 'dismissed').hidden, true, 'closed by keyboard, inside the window');
+  toggle(TAB);
+  assert.equal(part(TAB, 'dismissed').hidden, false);
+  click(restoreOf(revealedOf(TAB)[0]));
+  assert.equal(countOf(TAB), '', 'restored by keyboard, inside the window');
+
+  // The pointer again, on a fresh dismissal, at the window's end: trusted.
+  click(dismissOf(tabRows()[1]));
+  assert.equal(toggleOf(TAB).hidden, false);
+  mock.timers.tick(500);
+  toggle(TAB, { detail: 1 });
+  assert.equal(part(TAB, 'dismissed').hidden, false, 'the tap after the window is taken');
+});
+
+test('sign-out drops the guard for the toggle too: the next session’s first tap is taken', (t) => {
+  mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  t.after(() => mock.timers.reset());
+  const uid = signIn(t);
+  showHealth(twoRows());
+  click(dismissOf(tabRows()[0]), { detail: 1 });
+
+  // Sign out and back in inside the window, then tap the toggle: the last
+  // session's gesture guards nothing.
+  switchTo('');
+  switchTo(uid);
+  showHealth(twoRows());
+  assert.equal(countOf(TAB), '1 advisory dismissed.');
+  toggle(TAB, { detail: 1 });
+  assert.equal(part(TAB, 'dismissed').hidden, false, 'the first tap of the session is taken');
+});
