@@ -680,9 +680,14 @@ export function createHealthCard(ids, { hideWhenQuiet = false, focusPanel = null
     if (restored) return onToggle && hidden.length === 0;
     if (onToggle && !hidden.length) {
       $(ids.title).focus({ preventScroll: true });
-    } else if (onRestore) {
+    } else if (onRestore && (rebuilt || !shown)) {
       // A panel that stays open has just had its rows rebuilt under the
-      // control; one that closes keeps the toggle.
+      // control, and one that closes keeps the toggle. A paint that rebuilt
+      // nothing and closed nothing — the snapshot every heartbeat delivers,
+      // changed or not — owes nothing: the Restore the owner is on is still
+      // live, and a focus the owner keeps on a live element is never stolen.
+      // Without the gate every status write took the focus off that control
+      // and put it on the card's title on a timer.
       const target = hidden.length && !shown && !rebuilt ? toggle : $(ids.title);
       target.focus({ preventScroll: true });
     }
@@ -725,14 +730,19 @@ export function createHealthCard(ids, { hideWhenQuiet = false, focusPanel = null
     // told the toggle was hidden under the focus, which reads as fallen away
     // only once the engine's own fix-up has run.
     const toggleHiddenUnderFocus = paintDismissed(state, restored);
-    // The list is shown or hidden for the rows this report lists before they
-    // are built. The row a Restore brings back is handed its focus as it is
-    // built, and nothing inside a hidden list can take a focus: with every row
-    // dismissed the list was hidden, because it was empty, so shown only
-    // afterwards the hand-off would be a no-op and the focus would stay on
-    // <body>. Hiding it first is the same to the eye — no frame is painted
-    // between this and the rebuild that empties it.
-    $(ids.list).hidden = state.advisories.length === 0;
+    // The list is shown for the rows this report lists before they are built.
+    // The row a Restore brings back is handed its focus as it is built, and
+    // nothing inside a hidden list can take a focus: with every row dismissed
+    // the list was hidden, because it was empty, so shown only afterwards the
+    // hand-off would be a no-op and the focus would stay on <body>. Only the
+    // show is early. The hide stays below, after the rebuild and its
+    // hand-offs: no frame is painted between the two either way, and a hide
+    // written up here would put the two reads that decide the title's hand-off
+    // (`heldRow`, `heldControl`) after it — where an engine that dropped a
+    // hidden subtree's focus in the hide itself would read <body>, owe nothing,
+    // and lose the focus with the row it was on. Read before anything moves,
+    // the way `place` reads.
+    if (state.advisories.length) $(ids.list).hidden = false;
     // The signature carries everything the row renders — including whether it
     // offers the ack control: the bridge-capability fact can flip beneath an
     // otherwise identical advisory list (a bridge upgraded under this web), and
@@ -809,6 +819,10 @@ export function createHealthCard(ids, { hideWhenQuiet = false, focusPanel = null
         $(focusId).focus({ preventScroll: true });
       }
     }
+    // Hidden again with the rows built and the hand-offs paid: a report with
+    // nothing listed leaves an empty list, and this keeps the space it would
+    // take out of the layout in the same task, with no frame between.
+    $(ids.list).hidden = state.advisories.length === 0;
     for (const row of state.advisories) paintAckRow(row);
     const retry = $(ids.retry);
     retry.hidden = state.reason !== 'error';
