@@ -1199,10 +1199,12 @@ equality is _not_ universal:
   and in no interval (the seeded baseline starts the new interval at zero);
 - a **carried counter** (#229) — a replug the bridge saw, on a counter the
   charger did not clear — makes `wh` this plug-in's own growth, measured from
-  the tick that opened it: the previous session's share is already in that
-  session's own document, and nothing is written for it here. A carried
-  plug-in that was never seen to grow writes no record (no phantom), and a
-  record written from one never merges into the previous session's (below);
+  the first tick the bridge observed (after a boot with the vehicle unplugged,
+  up to one poll of energy can be short — it replaces a multi-kWh over-count):
+  the previous session's share is already in that session's own document, and
+  nothing is written for it here. A carried plug-in that was never seen to grow
+  writes no record (no phantom), and a record written from one never merges into
+  the previous session's (below);
 - a **counter reset while the plug-in persisted** is accumulated into `wh`
   (#195 in-block, #212 between blocks): once the bridge sees the counter
   reset — inside a block, or between blocks with no disconnect observed since
@@ -1272,8 +1274,8 @@ plugged in (<Δ> Wh, <gap>)` — the same reset observed at a block boundary
   must never span two plug-ins (#195).
 - `interval step dropped: <Δ> Wh in <gap> exceeds the <n> Wh the charger could
 deliver` — the step is physically impossible. The energy stays in the
-  charger's cumulative and the interval stays short; in a reset-seen plug-in
-  `wh` drops it too, keeping the interval basis.
+  charger's cumulative and the interval stays short; in a reset-seen or
+  carried plug-in `wh` drops it too, keeping the interval basis.
 - `interval span derived: wall clock moved back <step>s; <duration>s measured on
 CLOCK_BOOTTIME (<wh> Wh)` — the wall clock was corrected backwards while the
   interval was open. The interval is kept with the measured boottime span as its
@@ -1301,9 +1303,9 @@ growth` — a plug-in opened on a counter the charger did not clear (#229). The
   while the vehicle was gone (nothing is carried), and a figure means it did
   not. The first reading must be non-zero and at or above that figure. No step
   allowance is applied to this test on its own: a boundary step the step rule
-  below drops as undeliverable — a jump no window could deliver — withdraws the
-  carried reading and leaves the plug-in on the cumulative path it had before
-  the fix, so a phantom's lack of growth cannot swallow its record.
+  below drops as undeliverable — a jump larger than the elapsed gap allows —
+  withdraws the carried reading and leaves the plug-in on the cumulative path it
+  had before the fix, so a phantom's lack of growth cannot swallow its record.
 
 A stored interval carries no boottime sample (the document shape has no room for
 one), so a reversed pair read back from Firestore cannot be re-anchored: the
@@ -1362,9 +1364,10 @@ that vouching replaces the timer and vehicle half of the test. A boot is never
 vouched, and that is structural rather than a wall-clock comparison: only a
 block of a plug-in the tracker watched continue can earn it, so a restart
 mid-charge — whose plug-in began before the tracker could observe it — keeps its
-pre-fix path. This is what makes pause/resume and back-to-back scheduled windows
-one record instead of two documents that double-count the same cumulative
-energy.
+pre-fix path in the block the restart opens; its later blocks, after a pause the
+tracker saw, are vouched like any other. This is what makes pause/resume and
+back-to-back scheduled windows one record instead of two documents that
+double-count the same cumulative energy.
 
 It never merges across an observed disconnect (#229). There the previous record
 is a different plug-in's, and the charger's counter may still hold that
@@ -1382,7 +1385,8 @@ discarding the rest, and the drop is logged), and the aggregates still cover the
 whole session even when the cap has folded the oldest blocks.
 
 **Accepted limits (#229).** Two shapes stay on the pre-fix behaviour, because
-nothing the bridge persists can tell them apart from a new session:
+nothing the bridge persists can tell them apart from a new session, and a third
+under-counts on the new path:
 
 - a replug that happens while the bridge is down or the charger unreachable is
   unwitnessed, so the next plug-in opens on whatever the counter says, on the
@@ -1395,7 +1399,10 @@ nothing the bridge persists can tell them apart from a new session:
   and that record's own energy is then lost. Reaching it needs an outage at
   least as long as the previous figure divided by the charger's power (so the
   cleared counter can climb back), and then a coincidence of width equal to the
-  window divided by that figure.
+  window divided by that figure;
+- a false carried reading — the previous figure is tiny, so the replug's first
+  poll has already outgrown it before the clear is seen — under-counts by at
+  most that figure, and so by no more than one poll.
 
 The archive's day verdicts are unaffected either way — they use the per-tick
 interval basis, which never saw the over-count.

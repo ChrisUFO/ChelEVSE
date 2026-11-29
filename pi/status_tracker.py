@@ -498,8 +498,8 @@ class StatusTracker:
                         f"interval step dropped: {step:.0f} Wh in "
                         f"{_gap_seconds(gap)} exceeds the {allowed:.0f} Wh the "
                         f"charger could deliver; energy stays in the charger's "
-                        f"cumulative, and a reset-seen plug-in drops it from "
-                        f"wh too, keeping the interval basis"
+                        f"cumulative, and a reset-seen or carried plug-in "
+                        f"drops it from wh too, keeping the interval basis"
                     )
         if self.open_interval is None:
             # A plug-in boundary the step < 0 test cannot see (#195): a reset
