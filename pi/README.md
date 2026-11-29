@@ -1364,17 +1364,22 @@ that vouching replaces the timer and vehicle half of the test. A boot is never
 vouched, and that is structural rather than a wall-clock comparison: only a
 block of a plug-in the tracker watched continue can earn it, so a restart
 mid-charge — whose plug-in began before the tracker could observe it — keeps its
-pre-fix path in the block the restart opens; its later blocks, after a pause the
-tracker saw, are vouched like any other. This is what makes pause/resume and
-back-to-back scheduled windows one record instead of two documents that
-double-count the same cumulative energy.
+pre-fix path in the block the restart opens: it is not vouched, and its merge
+with its own earlier record is the pre-fix tests' alone; its later blocks, after
+a pause the tracker saw, are vouched like any other. This is what makes
+pause/resume and back-to-back scheduled windows one record instead of two
+documents that double-count the same cumulative energy.
 
-It never merges across an observed disconnect (#229). There the previous record
-is a different plug-in's, and the charger's counter may still hold that
-session's energy: folding one into the other's document would count that energy
-twice (or, on `max`, lose the earlier record's own share). Pause/resume,
-back-to-back windows and a timer restart are all continuations of one plug-in;
-a replug is not.
+It never merges across a disconnect observed _before_ the plug-in opened
+(#229). There the previous record is a different plug-in's, and the charger's
+counter may still hold that session's energy: folding one into the other's
+document would count that energy twice (or, on `max`, lose the earlier record's
+own share). Pause/resume, back-to-back windows and a timer restart are all
+continuations of one plug-in; a replug is not. The disconnect has to come
+first: on the plug-in's own unplug tick the bridge observes it _after_ the
+plug-in began, so that close still merges with the plug-in's earlier record —
+which is why a restart with the car plugged in, closed by the unplug, leaves one
+record and not two.
 
 The merged write keeps the previous document id; a brand-new session uses the
 Unix timestamp of `started_at`.

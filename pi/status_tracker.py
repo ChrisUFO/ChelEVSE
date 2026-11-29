@@ -135,9 +135,20 @@ class StatusTracker:
         # A disconnect has been observed since boot (#229): a plug-in opened
         # after it is the one a carried (un-cleared) counter can belong to.
         # Monotone -- the fact that *a* disconnect was seen is what licenses
-        # the carried test, not how recently; the merge predicate pairs it
-        # with ``plug_in_started_at`` to keep plug-ins apart.
+        # the carried test, not how recently. The merge must not read it
+        # directly: it is already true on a plug-in's *own* unplug tick, which
+        # ``_track_interval`` marks before ``_finalize_session`` runs, so it is
+        # sampled into ``plug_in_opened_after_disconnect`` at each plug-in
+        # boundary instead.
         self.vehicle_gone_seen = False
+        # Whether that disconnect had already been observed when this plug-in
+        # opened (#229): only then is the record before this plug-in a
+        # *different* plug-in's, and only then must nothing merge across it.
+        # A block the bridge booted into did not see the disconnect that ended
+        # the record before it -- the plug-in simply began before the tracker
+        # could watch it -- so it keeps the pre-fix merge test, and a boot
+        # followed by the plug-in's own unplug still writes one record.
+        self.plug_in_opened_after_disconnect = False
         # This plug-in's counter was carried across an observed replug: it
         # still holds the previous session's energy, so the plug-in's ``wh``
         # is its own per-tick growth and never the charger's cumulative.
@@ -388,6 +399,13 @@ class StatusTracker:
             self.plug_in_live = True
             self.plug_in_started_at = _utcnow()
             self.session_wh_spanned_reset = False
+            # The disconnect a carried (un-cleared) counter can follow, and the
+            # one the merge must not cross, is the one seen *before* this
+            # plug-in opened. Sampled here, not read at finalize: the plug-in's
+            # own unplug tick also sets ``vehicle_gone_seen``, and a block the
+            # bridge booted into would then refuse to merge with its own
+            # earlier record (#229).
+            self.plug_in_opened_after_disconnect = self.vehicle_gone_seen
             # Every plug-in starts its own accumulation, whatever the charger
             # did to its counter across the boundary (#195): the previous
             # plug-in's energy is never inherited.
@@ -422,7 +440,7 @@ class StatusTracker:
             # carried reading instead (below), so a jump too large to be this
             # plug-in's own growth never leaves it vouched either.
             self.session_wh_carried = bool(
-                self.vehicle_gone_seen
+                self.plug_in_opened_after_disconnect
                 and _is_number(current)
                 and float(current) > 0
                 and _is_number(baseline)
@@ -670,8 +688,11 @@ class StatusTracker:
         session, so a record per stop would double-count the same Wh. Merge
         into the previous record while the counters keep growing (vehicle
         still connected / intervals overlap / the tracker saw the plug-in
-        continue) and write one document; never across an observed disconnect,
-        where the previous record is a different plug-in's.
+        continue) and write one document; never across a disconnect observed
+        *before* this plug-in opened, where the previous record is a different
+        plug-in's. A block the bridge booted into keeps the pre-fix path: the
+        plug-in began before the tracker could watch it, so its own unplug
+        tick's disconnect is not a boundary the record before it lies across.
 
         The just-closed charging interval is written beside the aggregates. The
         aggregates keep their meaning exactly: ``wh`` is the charger's
@@ -760,7 +781,7 @@ class StatusTracker:
                 plug_in_live=self.plug_in_live_before,
                 block_carried=self.block_carried,
                 plug_in_started_at=self.plug_in_started_at,
-                vehicle_gone_seen=self.vehicle_gone_seen,
+                opened_after_disconnect=self.plug_in_opened_after_disconnect,
             )
         except (TypeError, ValueError) as exc:
             # A corrupt previous record must not cost us the current session.
@@ -897,7 +918,7 @@ def _merge_session(
     plug_in_live=False,
     block_carried=False,
     plug_in_started_at=None,
-    vehicle_gone_seen=False,
+    opened_after_disconnect=False,
 ):
     """Merge one session record into the previous one when it is a continuation.
 
@@ -908,14 +929,19 @@ def _merge_session(
     Two facts the tracker alone knows steer the decision (#229) and neither is
     readable from the documents, so both default to the conservative answer for
     a caller with no tracker (the direct-merge tests, a manual reconstruction):
-    ``vehicle_gone_seen`` -- a disconnect has been observed since boot -- and
-    the plug-in the record was measured in (``plug_in_live`` as the tick found
-    it, ``block_carried`` for the block being written, ``plug_in_started_at``).
+    ``opened_after_disconnect`` -- a disconnect was observed *before* the
+    plug-in this record was measured in opened -- and the plug-in the record was
+    measured in (``plug_in_live`` as the tick found it, ``block_carried`` for
+    the block being written, ``plug_in_started_at``).
 
-    Across an observed replug the previous record is a *different* plug-in's,
-    so there is no merge at all: the charger's counter may still hold that
-    session's energy, and folding this record into its document -- or it into
-    this one -- would count the energy twice. Inside a plug-in the bridge saw
+    Across a disconnect observed *before* this plug-in opened the previous
+    record is a *different* plug-in's, so there is no merge at all: the
+    charger's counter may still hold that session's energy, and folding this
+    record into its document -- or it into this one -- would count the energy
+    twice. The disconnect must precede the plug-in: a block the bridge booted
+    into has its own earlier record from before the restart, and the plug-in's
+    own unplug tick observes a disconnect after the fact, so it keeps the
+    pre-fix tests below. Inside a plug-in the bridge saw
     continue, a charger that restarted its own timer (a smaller ``elapsed``, or
     a close tick that also reports the vehicle gone) must not split it:
     ``block_carried`` says this record's ``wh`` already covers the plug-in's
@@ -936,13 +962,15 @@ def _merge_session(
     except (KeyError, TypeError, ValueError):
         return dict(record)
     if (
-        vehicle_gone_seen
+        opened_after_disconnect
         and isinstance(plug_in_started_at, datetime)
         and existing_end < plug_in_started_at
     ):
         # The previous record closed before this plug-in opened, and the
         # disconnect between them was seen: a different plug-in, whose energy
-        # stays in its own document (#229).
+        # stays in its own document (#229). The flag is per plug-in, so a
+        # disconnect observed on *this* plug-in's close tick -- including a
+        # block the bridge booted into -- does not qualify.
         return dict(record)
     tolerance = timedelta(seconds=SESSION_MERGE_TOLERANCE)
     overlaps = (

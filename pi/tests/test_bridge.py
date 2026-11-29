@@ -1387,6 +1387,63 @@ class IntervalTests(unittest.TestCase):
         self.tick(1, 4000, 2700, vehicle=0, tracker=tracker)
         self.assertEqual(len(self.sessions()), 2)
 
+    def test_a_restart_during_a_pause_writes_one_record_on_the_unplug_tick(self):
+        # The bridge restarted while the vehicle was plugged in between two
+        # blocks (#229): the pre-boot block's record stands, the new process
+        # seeds on the pause, resumes, and the plug-in's own unplug closes it.
+        # The disconnect is observed on that close tick -- after this plug-in
+        # began -- so the record before it is the same plug-in's and the two
+        # must merge: one record of the charger's 4600, not a second one
+        # carrying the pre-boot block's energy again.
+        self.tick(3, 0, 0)
+        self.tick(3, 4000, 7200, step=timedelta(hours=2))
+        self.tick(1, 4000, 7200)  # pause, vehicle still plugged in: 4000 stored
+        self.assertEqual(len(self.sessions()), 1)
+        self.db.data["status"] = {
+            "current": {
+                "state": 1,
+                "session_energy": 4000,
+                "elapsed": 7200,
+                "total_energy": 20.0,
+            }
+        }
+        tracker = bridge.StatusTracker(self.db)
+        self.assertTrue(tracker.seed())
+        self.tick(3, 4600, 7300, step=timedelta(minutes=30), tracker=tracker)
+        self.tick(1, 4600, 7600, vehicle=0, tracker=tracker)
+        self.assertEqual(
+            sorted(record["wh"] for record in self.sessions().values()), [4600.0]
+        )
+        # The plug-in began after a boot that saw no disconnect: nothing
+        # preceded its opening, whatever the close tick went on to observe.
+        self.assertFalse(tracker.plug_in_opened_after_disconnect)
+
+    def test_a_restart_mid_charge_writes_one_record_on_the_unplug_tick(self):
+        # The same restart with charging already resumed across the boot: the
+        # seeded tracker opens a block on the plug-in's counters and the
+        # vehicle-gone tick closes it. The disconnect comes after the plug-in
+        # began, so this block is not a different plug-in's from the pre-boot
+        # record: one record of 4600 -- the pre-fix merge -- not 4000 beside it.
+        self.tick(3, 0, 0)
+        self.tick(3, 4000, 7200, step=timedelta(hours=2))
+        self.tick(1, 4000, 7200)  # pause, vehicle still plugged in: 4000 stored
+        self.tick(3, 4200, 7400, step=timedelta(minutes=30))  # resume pre-boot
+        self.db.data["status"] = {
+            "current": {
+                "state": 3,
+                "session_energy": 4200,
+                "elapsed": 7400,
+                "total_energy": 20.0,
+            }
+        }
+        tracker = bridge.StatusTracker(self.db)
+        self.assertTrue(tracker.seed())
+        self.tick(3, 4600, 8000, tracker=tracker)  # 400 more
+        self.tick(1, 4600, 8000, vehicle=0, tracker=tracker)
+        self.assertEqual(
+            sorted(record["wh"] for record in self.sessions().values()), [4600.0]
+        )
+
     def test_a_counter_cleared_while_the_vehicle_was_gone_is_not_carried(self):
         # The stale-baseline shape (#229): the previous session ended at 8000
         # Wh, the charger cleared its counter while the vehicle was away, and
