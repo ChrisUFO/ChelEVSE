@@ -1167,8 +1167,10 @@ than this plug-in, when `wh` becomes the tracked per-tick deltas summed across
 it, the same observation basis as `intervals`. That happens when the bridge saw
 the counter reset while the plug-in persisted — inside a charging block (#195)
 or between blocks (#212) — so the cumulative is only the last epoch's, and when
-the plug-in opened after an observed disconnect on a counter the charger never
-cleared (#229), so the cumulative still holds the previous session's energy. A
+the plug-in opened after an observed disconnect on a counter the charger did not
+clear (#229 — _carried_: the previous tick's raw reading was a figure, since a
+cleared counter reports `0`, and this plug-in's first reading is at or above
+it), so the cumulative still holds the previous session's energy. A
 carried plug-in that never grew writes no record at all, rather than a phantom
 holding the previous session's figure. `elapsed` is seconds — the charger's own
 timer, which a mid-plug-in restart resets, so read it as the charger's view
@@ -1293,12 +1295,15 @@ plug-in's accounting` — the plug-in's own boundary, logged once per plug-in on
   trustworthy;
 - `session opened on a carried counter: <n> Wh at or above the previous
 session's <m> Wh after an observed disconnect; this plug-in records only its own
-growth` — a plug-in opened on a counter the charger did not clear (#229). Two
-  bounds keep the test honest: the previous figure must be non-zero (a cleared
-  counter carries nothing) and the growth since it must be one the charger could
-  have delivered in the observed gap — an impossible jump is not evidence that
-  the counter is still the previous one, so that case keeps the cumulative path
-  it had before the fix.
+growth` — a plug-in opened on a counter the charger did not clear (#229). The
+  baseline it is read against is the previous tick's **raw** reading, whatever
+  state that tick reported: `0` there means the charger cleared its counter
+  while the vehicle was gone (nothing is carried), and a figure means it did
+  not. The first reading must be non-zero and at or above that figure. No step
+  allowance is applied to this test on its own: a boundary step the step rule
+  below drops as undeliverable — a jump no window could deliver — withdraws the
+  carried reading and leaves the plug-in on the cumulative path it had before
+  the fix, so a phantom's lack of growth cannot swallow its record.
 
 A stored interval carries no boottime sample (the document shape has no room for
 one), so a reversed pair read back from Firestore cannot be re-anchored: the
@@ -1349,12 +1354,17 @@ and both counters grown — including `elapsed`. But a charger that restarted
 mid-plug-in reset only its own timer, so the top-up block closes on a smaller
 `elapsed` and used to be split off as a second document (#229); when the tracker
 watched the plug-in from its first charging tick to this close and the block's
-`wh` already covers the plug-in (the per-tick accumulation, or a counter that
-did not step up across the block boundary), that vouching replaces the timer and
-vehicle half of the test. A boot is never vouched: its plug-in began before the
-tracker could observe it, so the restart-mid-charge path is unchanged. This is
-what makes pause/resume and back-to-back scheduled windows one record instead of
-two documents that double-count the same cumulative energy.
+`wh` already covers the plug-in (the per-tick accumulation, or a counter the
+charger carried into the block at no more than the charger could deliver in one
+observation window — twice the reconcile cadence, ~883 Wh at this charger's
+cabinet limit, which is what the real cases' 0.05–2.1 Wh creep sits far inside),
+that vouching replaces the timer and vehicle half of the test. A boot is never
+vouched, and that is structural rather than a wall-clock comparison: only a
+block of a plug-in the tracker watched continue can earn it, so a restart
+mid-charge — whose plug-in began before the tracker could observe it — keeps its
+pre-fix path. This is what makes pause/resume and back-to-back scheduled windows
+one record instead of two documents that double-count the same cumulative
+energy.
 
 It never merges across an observed disconnect (#229). There the previous record
 is a different plug-in's, and the charger's counter may still hold that
@@ -1371,12 +1381,24 @@ intervals are concatenated in start order (one corrupt entry is dropped without
 discarding the rest, and the drop is logged), and the aggregates still cover the
 whole session even when the cap has folded the oldest blocks.
 
-**Accepted limit (#229).** A replug that happens while the bridge is down, or
-while the charger is unreachable, is witnessed by nothing the bridge persists:
-the next plug-in opens on whatever the counter says, and a carried cumulative it
-cannot recognise is written as the cumulative, exactly as before the fix. The
-archive's day verdicts are unaffected — they use the per-tick interval basis,
-which never saw the over-count.
+**Accepted limits (#229).** Two shapes stay on the pre-fix behaviour, because
+nothing the bridge persists can tell them apart from a new session:
+
+- a replug that happens while the bridge is down or the charger unreachable is
+  unwitnessed, so the next plug-in opens on whatever the counter says, on the
+  pre-fix test: if the counter was carried and its step across the outage is
+  larger than one observation window, the plug-in can still be split off as its
+  own record and the cumulative's previous-session share can still over-count
+  it;
+- after an outage, a counter the charger cleared and then regrew to within one
+  observation window of the previous record's figure merges into that record,
+  and that record's own energy is then lost. Reaching it needs an outage at
+  least as long as the previous figure divided by the charger's power (so the
+  cleared counter can climb back), and then a coincidence of width equal to the
+  window divided by that figure.
+
+The archive's day verdicts are unaffected either way — they use the per-tick
+interval basis, which never saw the over-count.
 
 The last charging tick's `session_energy` / `elapsed` are used (some firmware
 zeros them on the end tick), falling back to the transition tick's values if
