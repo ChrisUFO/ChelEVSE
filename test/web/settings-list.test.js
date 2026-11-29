@@ -839,6 +839,27 @@ test('the screens keep the entry animation and every card tone has its colour', 
   assert.doesNotMatch(css, /\.settings-item:focus(-visible)? \{[^}]*animation/);
 });
 
+test('reduced motion keeps the rise but not its per-block delay', () => {
+  // The blocks' entry delay (`animation-delay: calc(var(--i, 0) * 55ms)`
+  // above) is the one property the duration neutralisers leave standing: a
+  // block would still wait up to 220 ms at opacity 0 before its 0.01 ms rise
+  // (#234). The reset is a negative delay, not zero. Measured in headless
+  // Chromium 156 against the real stylesheet, a block shown with a `0s` reset
+  // still read opacity 0 on its first frame; `-1ms` starts the animation
+  // already finished, so every block reads 1 on the frame it is shown. A bare
+  // `0` is not a valid <time> and the parser drops the declaration whole.
+  const at = css.indexOf('@media (prefers-reduced-motion: reduce)');
+  assert.ok(at > -1, 'the reduced-motion block exists');
+  const block = css.slice(at, css.indexOf('\n}', at) + 2);
+  assert.match(block, /animation-delay: -1ms !important;/);
+  // The three neutralisers it already carried stay.
+  assert.match(block, /animation-duration: 0\.01ms !important;/);
+  assert.match(block, /animation-iteration-count: 1 !important;/);
+  assert.match(block, /transition-duration: 0\.01ms !important;/);
+  // And the staggered rise itself is untouched for everyone else.
+  assert.match(css, /animation-delay: calc\(var\(--i, 0\) \* 55ms\);/);
+});
+
 test('while a screen settles, the app frame outside the panels takes no tap either', () => {
   // The second tap can land outside the opened screen: in a short viewport the
   // list scrolls, and the screen opens at its saved scroll offset — at the top
