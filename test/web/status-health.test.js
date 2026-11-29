@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { dateLabel } from '../../web/js/format.js';
+import { HEALTH_STALE_AFTER_MS } from '../../web/js/health.js';
 
 // The health card's DOM wiring: the paint of the state projection, the
 // listener-failure recovery, the teardown reset, and where each card is shown.
@@ -283,8 +285,19 @@ const said = (ids) => ({
   retryHidden: node(ids, 'retry').hidden,
 });
 
-test('a snapshot renders the card: severity verbatim, the record kept as one', () => {
-  showHealth(liveDoc());
+test('a snapshot renders the card: severity verbatim, the record kept as one', (t) => {
+  // A frozen clock. Two labels below carry a date — the stamp and the row's
+  // first-seen — and the projection formats both against "now": the year joins
+  // a date once it is not the current one, and a stamp reads as a clock time
+  // only while it is from today. Typed against the real clock they went red on
+  // New Year's Day, and for the minute after local midnight, when a stamp a
+  // minute old is yesterday's. The formatting rules are pinned with their own
+  // fixed clock in test/web/health.test.js; this file's question is whether the
+  // screen writes them, so the date-bearing expectation is built with the same
+  // formatter, on the same document.
+  t.mock.timers.enable({ apis: ['Date'], now: at(2026, 11, 28, 14, 32) * 1000 });
+  const doc = liveDoc();
+  showHealth(doc);
 
   const card = element('health-card');
   assert.equal(card.getAttribute('data-state'), 'advisories');
@@ -319,7 +332,10 @@ test('a snapshot renders the card: severity verbatim, the record kept as one', (
   // The raw rule id and the record's date, for cross-referencing.
   const meta = row.children[1];
   assert.equal(meta.tag, 'p');
-  assert.equal(meta.textContent, 'fault.no_ground · First seen 8 Nov');
+  assert.equal(
+    meta.textContent,
+    `fault.no_ground · First seen ${dateLabel(doc.advisories[0].first_seen)}`,
+  );
 
   // The acceptance copy guard: a recorded critical is never an emergency, and
   // charging is not part of anything the card says.
@@ -361,6 +377,51 @@ test('the firmware caveat alone is quiet too: off Status, on the Health tab', ()
   assert.equal(node(TAB, 'detail').textContent, 'Relay health isn’t reported by this firmware.');
   assert.match(node(TAB, 'meta').textContent, /^Checked /, 'with its stamp');
   assert.deepEqual(said(TAB), said(STATUS));
+});
+
+test('a steady report a day on is news again: the card returns to Status, unknown, with no row', () => {
+  // The bridge writes the document only when its content changes, so on a steady
+  // charger nothing refreshes the stamp that dates the last change. The
+  // projection compares that stamp with the clock, so a stamp a day older here
+  // stands for the same document read a day later — at the next status
+  // snapshot, sign-in or reload. An unknown report is news whatever its reason,
+  // stale included: it is not treated as quiet.
+  const dayOn = () => ({
+    ...FIRMWARE_CAVEAT(),
+    checked_at: now() / 1000 - HEALTH_STALE_AFTER_MS / 1000 - 60,
+  });
+  showHealth(FIRMWARE_CAVEAT());
+  assert.equal(node(STATUS, 'card').hidden, true, 'quiet while the report is usable');
+
+  showHealth(dayOn());
+
+  assert.equal(node(STATUS, 'card').hidden, false, 'the card is back on Status');
+  assert.equal(node(TAB, 'card').hidden, false);
+  assert.deepEqual(said(TAB), said(STATUS), 'one report, on both');
+  for (const ids of [STATUS, TAB]) {
+    assert.equal(node(ids, 'card').getAttribute('data-state'), 'unknown');
+    assert.equal(node(ids, 'title').textContent, 'Health unknown');
+    assert.equal(node(ids, 'detail').textContent, 'The last health report is over a day old.');
+    assert.match(node(ids, 'meta').textContent, /^Checked /, 'the old stamp is still shown');
+    assert.equal(node(ids, 'list').hidden, true);
+    assert.deepEqual(
+      node(ids, 'list').children,
+      [],
+      'no row is listed, so there is nothing to dismiss',
+    );
+    assert.equal(node(ids, 'retry').hidden, true, 'and no Retry: the listener is fine');
+  }
+
+  // The same document as a new session's first report: shown, like any unknown.
+  leaveStatus();
+  assert.equal(node(STATUS, 'card').hidden, true, 'pre-data again');
+  showHealth(dayOn());
+  assert.equal(node(STATUS, 'card').hidden, false, 'an unknown first report shows it');
+
+  // It leaves again when the bridge writes, which dates the report afresh.
+  showHealth(FIRMWARE_CAVEAT());
+  assert.equal(node(STATUS, 'card').hidden, true, 'quiet again once the report is usable');
+  assert.equal(node(TAB, 'card').hidden, false);
 });
 
 test('an empty list under an open gate never reads as health', () => {
