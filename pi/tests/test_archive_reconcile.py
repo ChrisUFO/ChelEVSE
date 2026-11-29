@@ -218,6 +218,44 @@ class SessionBasisMirrorTests(ArchiveBase):
         self.assertEqual(self.day_doc("2026-11-20")["kwh"], 1.0)
         self.assertEqual(self.day_doc("2026-11-21")["kwh"], 3.0)
 
+    def test_a_carried_boundary_tick_still_lands_in_the_archive_basis(self):
+        # A replug on an uncleared counter (#229) restarts the tracker's
+        # plug-in accumulation, so its boundary tick's own growth (150 Wh here)
+        # is no longer visible in the difference ``session_wh`` makes across
+        # the tick. The basis must still hold it: it has to stay the interval
+        # list's per-day twin, or the day that drew that energy is verdicted
+        # short against a session archive that recorded it.
+        self.seed_marker()
+        self.tick(_at(20, 9))
+        start = _at(20, 20)
+        self.apply(start, 3, 0, total_kwh=1000.0)
+        self.apply(start + timedelta(hours=1), 3, 4000, total_kwh=1004.0)
+        self.apply(start + timedelta(hours=2), 1, 4000, vehicle=0, total_kwh=1004.0)
+        # The replug opens on the previous session's 4000 Wh plus 150 it drew
+        # before the first poll, then carries on to 5000. Its charger timer
+        # starts at the replug, as the firmware's does.
+        self._scenario_start = None
+        replug = _at(21, 12)
+        self.apply(replug, 3, 4150, total_kwh=1004.15)
+        self.apply(replug + timedelta(hours=1), 3, 5000, total_kwh=1005.0)
+        self.apply(replug + timedelta(hours=2), 1, 5000, vehicle=0, total_kwh=1005.0)
+        with self.sink._lock:
+            basis_20 = self.recon.basis.basis_for_day("2026-11-20")
+            basis_21 = self.recon.basis.basis_for_day("2026-11-21")
+        self.assertAlmostEqual(basis_20, 4000.0)
+        self.assertAlmostEqual(basis_21, 1000.0)
+        first, second = sorted(
+            self.db.data.get("sessions", {}).values(),
+            key=lambda record: record["ended_at"],
+        )
+        # The archive and the basis agree on the carried plug-in, boundary
+        # tick included.
+        self.assertAlmostEqual(first["wh"], 4000.0)
+        self.assertAlmostEqual(second["wh"], basis_21)
+        self.assertAlmostEqual(
+            sum(entry["wh"] for entry in second["intervals"]), basis_21
+        )
+
     def test_the_basis_rides_the_tracker_not_the_document(self):
         # Deltas are attributed at observe time (in memory), so a mid-block
         # state -- the closed hour flushed, the open one still pending --

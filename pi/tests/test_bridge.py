@@ -1239,6 +1239,124 @@ class IntervalTests(unittest.TestCase):
         self.assertAlmostEqual(total, record["wh"])
         self.assertLessEqual(abs(total - record["wh"]), max(250.0, 0.02 * record["wh"]))
 
+    def test_a_replug_on_an_uncleared_counter_records_only_its_own_growth(self):
+        # The issue's own shape (#229): the charger did not clear
+        # session_energy across an observed replug, so the new plug-in's first
+        # reading (11145 Wh) still holds the previous session's 11143.5. The
+        # bridge saw the vehicle gone in between, so the replug is a new
+        # plug-in whose record owns only what it drew -- the cumulative would
+        # put the previous session's energy into a second document.
+        self.tick(3, 0, 0)
+        self.tick(3, 11143.5, 3600, step=timedelta(hours=1))
+        self.tick(1, 11143.5, 3600, vehicle=0)  # unplug: the vehicle was seen gone
+        self.tick(3, 11145, 0, step=timedelta(minutes=10))  # replug, counter carried
+        self.tick(3, 11390.1, 3000)
+        self.tick(1, 11390.1, 3000, vehicle=0)
+        self.assertEqual(len(self.sessions()), 2)
+        first, second = sorted(
+            self.sessions().values(), key=lambda record: record["ended_at"]
+        )
+        # The previous session's document is untouched.
+        self.assertAlmostEqual(first["wh"], 11143.5)
+        # 1.5 Wh observed at the boundary tick, then the 245.1 after it.
+        self.assertAlmostEqual(second["wh"], 246.6)
+        (interval,) = second["intervals"]
+        self.assertAlmostEqual(interval["wh"], 246.6)
+        self.assertAlmostEqual(
+            sum(entry["wh"] for entry in second["intervals"]), second["wh"]
+        )
+
+    def test_a_restarted_charger_timer_does_not_split_a_plug_in_the_bridge_saw_continue(
+        self,
+    ):
+        # The 24 Nov 2026 shape (#229): the vehicle stayed plugged in, the
+        # charger restarted and its elapsed timer with it, so the top-up block
+        # closed on a smaller timer than the block before. The counters never
+        # shrank and no tick reported the vehicle gone, so the bridge watched
+        # one plug-in continue: one session, max(wh), both intervals.
+        self.tick(3, 0, 0)
+        self.tick(3, 6000, 7200, step=timedelta(hours=2))
+        self.tick(1, 6000, 7200)  # pause, vehicle still plugged in
+        # The charger restarted: the counter stands, its timer starts over.
+        self.tick(3, 6000, 0, step=timedelta(minutes=30))
+        self.tick(3, 6500, 600)
+        self.tick(1, 6500, 900)
+        self.assertEqual(len(self.sessions()), 1)
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 6500.0)
+        first, second = record["intervals"]
+        self.assertAlmostEqual(first["wh"], 6000.0)
+        self.assertAlmostEqual(second["wh"], 500.0)
+        self.assertAlmostEqual(
+            sum(entry["wh"] for entry in record["intervals"]), record["wh"]
+        )
+        # The aggregates keep their meaning: the plug-in span, not the timer.
+        self.assertEqual(record["elapsed"], 7200)
+
+    def test_a_carried_plug_in_with_no_growth_writes_no_record(self):
+        # A replug that opens on the previous session's 8000 Wh and ends
+        # without one tick of growth: the counter is still that session's
+        # figure, so there is nothing this plug-in could own. A record here
+        # would price the previous 8 kWh a second time.
+        self.tick(3, 0, 0)
+        self.tick(3, 8000, 2400)
+        self.tick(1, 8000, 2400, vehicle=0)
+        self.tick(3, 8000, 0, step=timedelta(minutes=30))
+        self.tick(1, 8000, 0, vehicle=0)
+        self.assertEqual(len(self.sessions()), 1)
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 8000.0)
+
+    def test_pause_resume_inside_a_carried_plug_in_merges_on_its_own_energy(self):
+        # A carried plug-in's later block must not leak the cumulative into
+        # the merged record: the pause stamps the plug-in's own 3000 Wh, the
+        # resume's 500 adds to it, and the document reads 3500 -- never the
+        # charger's 9500, which still holds the previous session's 6000.
+        self.tick(3, 0, 0)
+        self.tick(3, 6000, 3600)
+        self.tick(1, 6000, 3600, vehicle=0)  # plug-in 1 recorded at 6000
+        self.tick(3, 6100, 0, step=timedelta(minutes=30))  # carried replug, +100
+        self.tick(3, 9000, 1200)  # 2900 more
+        self.tick(1, 9000, 1800)  # pause while plugged in: own energy 3000
+        self.tick(3, 9000, 2400, step=timedelta(minutes=10))  # resume, counter stands
+        self.tick(3, 9500, 3000)  # 500 more
+        self.tick(1, 9500, 3600, vehicle=0)  # the unplug ends the plug-in
+        self.assertEqual(len(self.sessions()), 2)
+        first, second = sorted(
+            self.sessions().values(), key=lambda record: record["ended_at"]
+        )
+        self.assertAlmostEqual(first["wh"], 6000.0)
+        self.assertAlmostEqual(second["wh"], 3500.0)
+        first_interval, second_interval = second["intervals"]
+        self.assertAlmostEqual(first_interval["wh"], 3000.0)
+        self.assertAlmostEqual(second_interval["wh"], 500.0)
+        self.assertAlmostEqual(
+            sum(entry["wh"] for entry in second["intervals"]), second["wh"]
+        )
+
+    def test_a_replug_that_outgrows_its_predecessor_never_merges(self):
+        # The latent predicate path: the replug's carried counter outgrows the
+        # previous record and its timer runs longer, so every counter test the
+        # merge knows says "continuation". Only the observed disconnect says
+        # otherwise, and it wins -- the records stay apart.
+        self.tick(3, 0, 0)
+        self.tick(3, 2000, 1800)
+        self.tick(1, 2000, 1800, vehicle=0)
+        self.tick(3, 2000, 0, step=timedelta(minutes=30))
+        self.tick(3, 15000, 5000, step=timedelta(hours=1))
+        self.tick(1, 15000, 6000)  # pause, vehicle still plugged in
+        self.assertEqual(len(self.sessions()), 2)
+        first, second = sorted(
+            self.sessions().values(), key=lambda record: record["ended_at"]
+        )
+        self.assertAlmostEqual(first["wh"], 2000.0)
+        # Its own growth only, though it now reads larger than the record
+        # before it.
+        self.assertAlmostEqual(second["wh"], 13000.0)
+        self.assertGreater(second["wh"], first["wh"])
+        (interval,) = second["intervals"]
+        self.assertAlmostEqual(interval["wh"], second["wh"])
+
     def test_a_seeded_session_attributes_its_first_step_without_a_gap(self):
         # The seeded baseline predates the tracker (the bridge was down), so the
         # first step has no measurable gap and must not be judged impossible:
