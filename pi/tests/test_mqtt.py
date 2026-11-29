@@ -1278,10 +1278,23 @@ class MqttWorkerTests(MqttWorkerBase):
         # Coalescing may drop only repeated telemetry: each start-stop pair is
         # one session record, so truncating the backlog to the telemetry bound
         # would lose whole sessions even though the final state is right.
+        #
+        # The fixture is physically consistent: the interval clock advances one
+        # poll's seconds (600 s) per reading, so each plug-in's 1000 Wh is a
+        # step the charger could really have delivered between two polls
+        # (~6 kW), not an instantaneous jump the step allowance must drop as
+        # impossible. The carried-counter rule then meets the shape it is for:
+        # 1000 Wh on the counter at a plug-in boundary that an un-cleared
+        # counter carried over from the plug-in before.
         self.source.seed(status_payload(state=1, session_energy=0, elapsed=0))
         busy = threading.Event()
         release = threading.Event()
         parse_snapshot = bridge.parse_snapshot
+        clock = {"now": 1000.0}
+
+        def advancing_clock(*_args):
+            clock["now"] += 600.0
+            return clock["now"]
 
         def blocking_parse(snapshot):
             if not busy.is_set():
@@ -1298,6 +1311,9 @@ class MqttWorkerTests(MqttWorkerBase):
         with (
             mock.patch.object(bridge, "parse_snapshot", blocking_parse),
             mock.patch.object(bridge, "_stop", stop),
+            mock.patch.object(
+                bridge.time, "clock_gettime", advancing_clock, create=True
+            ),
         ):
             thread = threading.Thread(
                 target=bridge.mqtt_status_loop,
@@ -1327,17 +1343,20 @@ class MqttWorkerTests(MqttWorkerBase):
         # transition was evicted, so no session was folded into another.
         self.assertEqual(
             [write[3]["wh"] for write in session_writes()],
-            [1000.0, 2000.0, 3000.0],
+            [1000.0, 1000.0, 1000.0],
         )
         # Each start-stop pair is its own plug-in here (every payload reports
-        # the vehicle gone), so each keeps its own document: a record is never
-        # folded into another plug-in's, whatever the counters say (#229).
+        # the vehicle gone) on a counter the charger never cleared, so each
+        # record owns exactly the 1000 Wh its own plug-in drew -- never the
+        # cumulative's 2000 or 3000 (#229). The charger's uncleared `elapsed`
+        # is not pinned: it is the charger's view, not a per-plug-in duration.
+        self.assertEqual(len(self.db.data["sessions"]), 3)
         self.assertEqual(
-            sorted(
-                (doc["wh"], doc["elapsed"])
-                for doc in self.db.data["sessions"].values()
-            ),
-            [(1000.0, 100), (2000.0, 200), (3000.0, 300)],
+            [doc["wh"] for doc in self.db.data["sessions"].values()],
+            [1000.0, 1000.0, 1000.0],
+        )
+        self.assertAlmostEqual(
+            sum(doc["wh"] for doc in self.db.data["sessions"].values()), 3000.0
         )
         self.assertEqual(self.tracker.state, 1)
 

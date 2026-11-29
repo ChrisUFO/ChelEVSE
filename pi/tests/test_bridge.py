@@ -1269,16 +1269,45 @@ class IntervalTests(unittest.TestCase):
     def test_a_restarted_charger_timer_does_not_split_a_plug_in_the_bridge_saw_continue(
         self,
     ):
-        # The 24 Nov 2026 shape (#229): the vehicle stayed plugged in, the
-        # charger restarted and its elapsed timer with it, so the top-up block
-        # closed on a smaller timer than the block before. The counters never
-        # shrank and no tick reported the vehicle gone, so the bridge watched
-        # one plug-in continue: one session, max(wh), both intervals.
+        # The 24 Nov 2026 shape (#229), with the journal's own numbers: the
+        # vehicle stayed plugged in, the counter carried the session's small
+        # positive creep across the pause (11143.5 -> 11145, +1.5 Wh), the
+        # charger restarted and its elapsed timer with it, and the top-up
+        # closed on a smaller timer than the block before. No tick reported the
+        # vehicle gone, so the bridge watched one plug-in continue and the
+        # 1.5 Wh boundary step is far inside one observation window: one
+        # session, max(wh), both intervals summing to it, started_at the
+        # plug-in's own start rather than the restarted timer's.
+        started = self.tick(3, 0, 0)
+        self.tick(3, 11143.5, 7200, step=timedelta(hours=2))
+        pause = self.tick(1, 11143.5, 7200)  # pause, vehicle still plugged in
+        # The charger restarted: the counter keeps the creep, the timer restarts.
+        self.tick(3, 11145, 0, step=timedelta(minutes=30))
+        self.tick(3, 11390.1, 600)
+        self.tick(1, 11390.1, 900)
+        self.assertEqual(len(self.sessions()), 1)
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 11390.1)
+        first, second = record["intervals"]
+        self.assertEqual(first["started_at"], started)
+        self.assertAlmostEqual(first["wh"], 11143.5)
+        self.assertAlmostEqual(second["wh"], 246.6)
+        self.assertAlmostEqual(
+            sum(entry["wh"] for entry in record["intervals"]), record["wh"]
+        )
+        # The merged record keeps the plug-in's own start -- the first block's
+        # timer origin, the one the plug-in event really began at -- not the
+        # top-up's restarted-timer origin, which reaches back only 900 s.
+        self.assertEqual(record["started_at"], pause - timedelta(seconds=7200))
+
+    def test_a_blip_sized_boundary_step_does_not_split_a_continued_plug_in(self):
+        # A wider creep across the pause -- 120 Wh, still far inside the
+        # window -- with the timer restarted, stays one plug-in too: the rule
+        # is the observation window, not a flat counter.
         self.tick(3, 0, 0)
         self.tick(3, 6000, 7200, step=timedelta(hours=2))
         self.tick(1, 6000, 7200)  # pause, vehicle still plugged in
-        # The charger restarted: the counter stands, its timer starts over.
-        self.tick(3, 6000, 0, step=timedelta(minutes=30))
+        self.tick(3, 6120, 0, step=timedelta(minutes=30))  # timer restarted
         self.tick(3, 6500, 600)
         self.tick(1, 6500, 900)
         self.assertEqual(len(self.sessions()), 1)
@@ -1290,8 +1319,135 @@ class IntervalTests(unittest.TestCase):
         self.assertAlmostEqual(
             sum(entry["wh"] for entry in record["intervals"]), record["wh"]
         )
-        # The aggregates keep their meaning: the plug-in span, not the timer.
-        self.assertEqual(record["elapsed"], 7200)
+
+    def test_a_large_boundary_step_still_merges_on_a_continuous_timer(self):
+        # A boundary step beyond one observation window is exactly the shape a
+        # replug the bridge missed takes, so it never earns the vouching: the
+        # pre-fix continuation test still decides. With the charger's timer
+        # still running and the vehicle plugged in, that test merges.
+        self.tick(3, 0, 0)
+        self.tick(3, 6000, 7200, step=timedelta(hours=2))
+        self.tick(1, 6000, 7200)  # pause, vehicle still plugged in
+        self.tick(3, 9000, 7800, step=timedelta(minutes=30))
+        self.tick(3, 9500, 8400)
+        self.tick(1, 9500, 8700)
+        self.assertEqual(len(self.sessions()), 1)
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 9500.0)
+
+    def test_a_large_boundary_step_with_a_restarted_timer_stays_split(self):
+        # The same step with the timer restarted is not vouched: only the
+        # pre-fix test applies, it needs a grown `elapsed`, and so the two
+        # blocks stay two records -- as they did before #229. This is the
+        # documented limit of an unwitnessed replug, kept rather than guessed
+        # at.
+        self.tick(3, 0, 0)
+        self.tick(3, 6000, 7200, step=timedelta(hours=2))
+        self.tick(1, 6000, 7200)  # pause, vehicle still plugged in
+        self.tick(3, 9000, 0, step=timedelta(minutes=30))  # timer restarted
+        self.tick(3, 9500, 600)
+        self.tick(1, 9500, 900)
+        self.assertEqual(len(self.sessions()), 2)
+        self.assertEqual(
+            sorted(record["wh"] for record in self.sessions().values()),
+            [6000.0, 9500.0],
+        )
+
+    def test_a_booted_trackers_first_tick_is_never_a_vouched_block(self):
+        # A restart mid-charge seeds the counters, so the first charging tick
+        # can step 0 against the seeded baseline -- the shape a `step <= 0`
+        # rule vouches. A boot's plug-in began before the tracker could see it,
+        # so it must never be vouched; only a block of a plug-in the tracker
+        # watched continue may be, which is structural rather than a wall-clock
+        # comparison a crash reboot with the clock behind defeats.
+        earlier = datetime(2026, 1, 4, 8, 0, tzinfo=UTC)
+        self.db.data["sessions"] = {
+            "earlier": {
+                "started_at": earlier,
+                "ended_at": earlier + timedelta(hours=2),
+                "wh": 4000.0,
+                "elapsed": 7200,
+            }
+        }
+        self.db.data["status"] = {
+            "current": {
+                "state": 3,
+                "session_energy": 4000,
+                "elapsed": 2400,
+                "total_energy": 20.0,
+            }
+        }
+        tracker = bridge.StatusTracker(self.db)
+        self.assertTrue(tracker.seed())
+        self.tick(3, 4000, 2700, tracker=tracker)
+        self.assertFalse(tracker.block_carried)
+        self.assertFalse(tracker.session_wh_carried)
+        # And the close cannot fold this plug-in into the stored one, which is
+        # a different plug-in's record.
+        self.tick(1, 4000, 2700, vehicle=0, tracker=tracker)
+        self.assertEqual(len(self.sessions()), 2)
+
+    def test_a_counter_cleared_while_the_vehicle_was_gone_is_not_carried(self):
+        # The stale-baseline shape (#229): the previous session ended at 8000
+        # Wh, the charger cleared its counter while the vehicle was away, and
+        # the replug's first reading (9500 Wh, the energy its own plug-in drew
+        # while the bridge could not see it) is that plug-in's own figure on a
+        # cleared counter -- not the previous session's 8000 grown. A baseline
+        # taken from the last *charging* reading cannot see the clear; the
+        # previous tick's raw 0 can.
+        self.tick(3, 0, 0)
+        self.tick(3, 8000, 2400)
+        self.tick(1, 0, 2400, vehicle=0)  # the counter was cleared while gone
+        self.tick(3, 9500, 0)  # replug on the cleared counter
+        self.tick(3, 11000, 900)  # 1500 more
+        self.tick(1, 11000, 900, vehicle=0)
+        self.assertEqual(len(self.sessions()), 2)
+        first, second = sorted(
+            self.sessions().values(), key=lambda record: record["ended_at"]
+        )
+        self.assertAlmostEqual(first["wh"], 8000.0)
+        # The plug-in's own 11000 Wh, never the 3000 a carried reading
+        # accumulates from a stale 8000 baseline.
+        self.assertAlmostEqual(second["wh"], 11000.0)
+        self.assertGreater(second["wh"], first["wh"])
+
+    def test_each_replug_on_a_cleared_counter_keeps_its_own_record(self):
+        # Three plug-ins in a row, each cleared at the unplug tick and each
+        # first seen at its own 1000 Wh: every one is a fresh counter, so every
+        # one keeps its own record of 1000 -- a stale baseline reading the
+        # previous session's 1000 would call the counter carried, see no growth
+        # and write nothing, losing the plug-in entirely.
+        for _ in range(3):
+            self.tick(3, 1000, 600)
+            self.tick(1, 0, 600, vehicle=0)
+        self.assertEqual(len(self.sessions()), 3)
+        self.assertEqual(
+            [record["wh"] for record in self.sessions().values()],
+            [1000.0, 1000.0, 1000.0],
+        )
+        self.assertAlmostEqual(
+            sum(record["wh"] for record in self.sessions().values()), 3000.0
+        )
+
+    def test_a_dropped_boundary_step_is_not_carried(self):
+        # A replug after an observed disconnect whose first reading jumps
+        # further than the charger could have delivered in the gap: the
+        # boundary step is dropped, and a dropped jump is no evidence that the
+        # counter is still the previous session's. The carried reading is
+        # withdrawn and the cumulative is written -- the no-phantom rule must
+        # not swallow the record of a plug-in whose only reading was the jump.
+        self.tick(3, 0, 0)
+        self.tick(3, 2000, 1800)
+        self.tick(1, 2000, 1800, vehicle=0)
+        self.tick(3, 15000, 0, step=timedelta(seconds=60))  # carried figure, jump
+        self.tick(1, 15000, 60, vehicle=0)
+        self.assertFalse(self.tracker.session_wh_carried)
+        self.assertEqual(len(self.sessions()), 2)
+        first, second = sorted(
+            self.sessions().values(), key=lambda record: record["ended_at"]
+        )
+        self.assertAlmostEqual(first["wh"], 2000.0)
+        self.assertAlmostEqual(second["wh"], 15000.0)
 
     def test_a_carried_plug_in_with_no_growth_writes_no_record(self):
         # A replug that opens on the previous session's 8000 Wh and ends
