@@ -392,7 +392,9 @@
                with #banner above — this card adds no second verdict (D8).
                Shown here only while the report has something to say; it ships
                hidden, because "Health unknown" before the first report is not
-               something to say. The Health tab is where the record always is. -->
+               something to say. The Health tab is where the record always is.
+               A dismissed row is never hidden silently (#227): while any are,
+               the card says how many and offers them back. -->
           <section
             class="card-block health-card"
             id="health-card"
@@ -423,6 +425,33 @@
             </div>
             <p class="health-caveat" id="health-caveat" hidden></p>
             <ul class="health-list" id="health-list" hidden></ul>
+            <!-- Dismissed advisories (#227). The count line is a status message
+                 that is in the page from the start and empty while nothing is
+                 hidden: a live region revealed and written in the same moment
+                 is not announced by every screen reader, while a change inside
+                 one that was already there is. The toggle owns the panel after
+                 it; the toggle and the panel are hidden whenever no row is. -->
+            <p
+              class="block-sub health-dismissed-count"
+              id="health-dismissed-count"
+              role="status"
+            ></p>
+            <button
+              id="health-dismissed-toggle"
+              class="btn small ghost"
+              type="button"
+              aria-expanded="false"
+              aria-controls="health-dismissed"
+              hidden
+            >
+              Show dismissed
+            </button>
+            <ul
+              class="health-list health-dismissed"
+              id="health-dismissed"
+              aria-label="Dismissed advisories"
+              hidden
+            ></ul>
             <button id="health-retry" class="btn small" type="button" hidden>Try again</button>
           </section>
         </section>
@@ -613,7 +642,10 @@
              own, as the last block of Status — one shared painter with two
              hosts (js/screens/health.js). Shown in every state, the quiet
              reports that leave Status included, and repainted by every status
-             and health snapshot, so this screen owns no subscription. -->
+             and health snapshot, so this screen owns no subscription. It is
+             where a dismissed advisory is disclosed and restored (#227): the
+             Status card leaves once every listed row is dismissed, and this
+             one keeps the count line and the Show dismissed toggle. -->
         <section
           id="panel-health"
           class="panel"
@@ -652,6 +684,29 @@
             </div>
             <p class="health-caveat" id="charger-health-caveat" hidden></p>
             <ul class="health-list" id="charger-health-list" hidden></ul>
+            <!-- Dismissed advisories (#227): the count line, the toggle and the
+                 panel it owns, as on the Status card. -->
+            <p
+              class="block-sub health-dismissed-count"
+              id="charger-health-dismissed-count"
+              role="status"
+            ></p>
+            <button
+              id="charger-health-dismissed-toggle"
+              class="btn small ghost"
+              type="button"
+              aria-expanded="false"
+              aria-controls="charger-health-dismissed"
+              hidden
+            >
+              Show dismissed
+            </button>
+            <ul
+              class="health-list health-dismissed"
+              id="charger-health-dismissed"
+              aria-label="Dismissed advisories"
+              hidden
+            ></ul>
             <button id="charger-health-retry" class="btn small" type="button" hidden>
               Try again
             </button>

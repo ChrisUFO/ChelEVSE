@@ -1010,6 +1010,32 @@ input[type='range']::-moz-range-thumb {
 .health-ack-message[hidden] {
   display: none;
 }
+/* The dismissal disclosure (#227): the count line, the toggle that owns the
+   dismissed panel, and the panel. The line is a live region that is in the
+   page from the start; empty, it must take no space, or the Retry below would
+   sit lower for nothing. The toggle keeps the small button's 44 px target, and
+   its margin pulls that target up to the line above instead of leaving the
+   target's own padding as the gap. The panel is set apart by a dashed rail and
+   a lighter bed — a place rows are kept, not the list — and rises the way the
+   Hold panel does. Its rows keep a list row's own surface, chips and colour: a
+   dismissed row still reads as the advisory it is. */
+.health-dismissed-count {
+  margin-top: 12px;
+}
+.health-dismissed-count:empty {
+  margin-top: 0;
+}
+.health-dismissed-toggle {
+  margin-top: -6px;
+}
+.health-dismissed {
+  margin-top: 0;
+  padding: 10px;
+  border: 1px dashed var(--line);
+  border-radius: 14px;
+  background: color-mix(in oklab, var(--surface-2) 55%, transparent);
+  animation: rise 0.25s cubic-bezier(0.2, 0.7, 0.3, 1) both;
+}
 
 /* ---------- shared section bits ---------- */
 .sr-only {

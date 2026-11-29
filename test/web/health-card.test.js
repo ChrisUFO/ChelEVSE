@@ -161,6 +161,9 @@ const STATUS = {
   detail: 'health-detail',
   caveat: 'health-caveat',
   list: 'health-list',
+  count: 'health-dismissed-count',
+  toggle: 'health-dismissed-toggle',
+  dismissed: 'health-dismissed',
   retry: 'health-retry',
 };
 // It ships hidden, and nothing shows it on Status until a report arrives; the
@@ -168,19 +171,22 @@ const STATUS = {
 element('health-card').hidden = true;
 
 // `contains` for a card stub. The stub has no tree, so a card's nodes are
-// named: its own id-nodes, and — recursively — whatever its list holds, which
-// is where every row control comes from. Read afresh on each ask, because a
-// rebuild replaces the rows.
+// named: its own id-nodes, and — recursively — whatever its two lists hold,
+// which is where every row control comes from: the advisory list's, and the
+// dismissed panel's. Read afresh on each ask, because a rebuild replaces the
+// rows.
 function holds(ids) {
   return (node) => {
     const held = new Set(Object.values(ids).map(element));
-    const walk = (parent) => {
-      for (const child of parent.children) {
-        held.add(child);
-        walk(child);
-      }
-    };
-    walk(element(ids.list));
+    for (const list of [ids.list, ids.dismissed]) {
+      const walk = (parent) => {
+        for (const child of parent.children) {
+          held.add(child);
+          walk(child);
+        }
+      };
+      walk(element(list));
+    }
     return held.has(node);
   };
 }
@@ -195,6 +201,9 @@ const OTHER = {
   detail: 'other-detail',
   caveat: 'other-caveat',
   list: 'other-list',
+  count: 'other-count',
+  toggle: 'other-toggle',
+  dismissed: 'other-dismissed',
   retry: 'other-retry',
 };
 const other = createHealthCard(OTHER);
@@ -282,9 +291,19 @@ const chipOf = (row, className) =>
   );
 const names = (ids) => rowsOf(ids).map((row) => chipOf(row, 'health-name').textContent);
 
+// One row as a card paints it.
+const rowShape = (row) => [
+  row.getAttribute('data-presentation'),
+  row.getAttribute('data-severity'),
+  row.children[0].children.map((chip) => chip.textContent),
+  row.children[1].textContent,
+  buttonsOf(row).map((button) => [button.textContent, button.getAttribute('aria-label')]),
+];
 // Everything a card writes on a report. Two cards compared through this, never
 // against a typed literal: the copy is the projection's (test/web/health.test.js)
-// and its dates are the locale's, so this case reads the same under any.
+// and its dates are the locale's, so this case reads the same under any. The
+// disclosure is in it — the count line, the toggle and the panel's rows —
+// though only a signed-in case ever fills it (test/web/status-ack.test.js).
 const painted = (ids) => ({
   state: node(ids, 'card').getAttribute('data-state'),
   tone: node(ids, 'card').getAttribute('data-tone'),
@@ -293,13 +312,17 @@ const painted = (ids) => ({
   detail: node(ids, 'detail').textContent,
   caveat: [node(ids, 'caveat').hidden, node(ids, 'caveat').textContent],
   listHidden: node(ids, 'list').hidden,
-  rows: rowsOf(ids).map((row) => [
-    row.getAttribute('data-presentation'),
-    row.getAttribute('data-severity'),
-    row.children[0].children.map((chip) => chip.textContent),
-    row.children[1].textContent,
-    buttonsOf(row).map((button) => [button.textContent, button.getAttribute('aria-label')]),
-  ]),
+  rows: rowsOf(ids).map(rowShape),
+  disclosure: {
+    line: node(ids, 'count').textContent,
+    toggle: [
+      node(ids, 'toggle').hidden,
+      node(ids, 'toggle').textContent,
+      node(ids, 'toggle').getAttribute('aria-expanded'),
+    ],
+    panelHidden: node(ids, 'dismissed').hidden,
+    rows: node(ids, 'dismissed').children.map(rowShape),
+  },
   retryHidden: node(ids, 'retry').hidden,
 });
 
@@ -380,6 +403,9 @@ test('a card made after the others have painted builds its own list and disturbs
     detail: 'late-detail',
     caveat: 'late-caveat',
     list: 'late-list',
+    count: 'late-count',
+    toggle: 'late-toggle',
+    dismissed: 'late-dismissed',
     retry: 'late-retry',
   };
   createHealthCard(LATE);
@@ -555,6 +581,55 @@ test('one double-click guard: a pointer activation on either card opens the wind
   click(dismissOf(rowsOf(STATUS)[0]));
   assert.deepEqual(rowsOf(STATUS), []);
   assert.deepEqual(rowsOf(OTHER), []);
+});
+
+test('one record, one restore: the disclosure is each card’s to open and every card’s to show', (t) => {
+  // What must be each card's own is the open state; what must be one is the
+  // report, the record and the restore (#227). Nothing is typed from the
+  // projection: the two cards are read through each other.
+  const uid = signIn(t);
+  showHealth(twoRows());
+  click(dismissOf(rowsOf(STATUS)[1]));
+  const restoreOf = (row) => buttonsOf(row).find((button) => button.textContent === 'Restore');
+  for (const ids of BOTH) {
+    assert.deepEqual(names(ids), ['No ground'], 'the row is hidden on both');
+    assert.equal(node(ids, 'count').textContent, '1 advisory dismissed.');
+    assert.equal(node(ids, 'toggle').hidden, false);
+    assert.equal(node(ids, 'toggle').textContent, 'Show dismissed');
+    assert.equal(node(ids, 'toggle').getAttribute('aria-expanded'), 'false');
+    assert.equal(node(ids, 'dismissed').hidden, true);
+  }
+  assert.deepEqual(Object.keys(stored()[uid]), ['safety.ground_check']);
+
+  // Opened on the second card alone: the Status card's panel stays closed.
+  click(node(OTHER, 'toggle'));
+  assert.equal(node(OTHER, 'dismissed').hidden, false);
+  assert.equal(node(STATUS, 'dismissed').hidden, true);
+  assert.deepEqual(
+    [node(OTHER, 'toggle').textContent, node(STATUS, 'toggle').textContent],
+    ['Hide dismissed', 'Show dismissed'],
+    'each card reads its own open state',
+  );
+
+  // Restored from the second card: on every card the row is back and the
+  // disclosure gone — the one record is no card's to keep.
+  click(restoreOf(node(OTHER, 'dismissed').children[0]));
+  for (const ids of BOTH) {
+    assert.deepEqual(names(ids), ['No ground', 'Ground check']);
+    assert.equal(node(ids, 'count').textContent, '');
+    assert.equal(node(ids, 'toggle').hidden, true);
+    assert.equal(node(ids, 'dismissed').hidden, true);
+  }
+  assert.equal(stored(), null, 'the account has no record left, so no key');
+
+  // Hidden again and left open on the second card: sign-out closes it there
+  // too, whatever a card owes nothing else.
+  click(dismissOf(rowsOf(OTHER)[1]));
+  click(node(OTHER, 'toggle'));
+  assert.equal(node(OTHER, 'dismissed').hidden, false);
+  leaveStatus();
+  assert.equal(node(OTHER, 'dismissed').hidden, true, 'the open state goes with the session');
+  assert.equal(node(OTHER, 'toggle').hidden, true, 'and an unknown report discloses nothing');
 });
 
 test('the retry flag is each card’s own, and sign-out resets every card', () => {

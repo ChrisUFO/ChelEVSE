@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DISMISSALS_KEY, createDismissalStore } from '../../web/js/health-dismissals.js';
+import { dateLabel } from '../../web/js/format.js';
 
 // The health card's acknowledgement wiring (#158, PR-6), pinned the repo's way:
 // the module-mock-free DOM stub (one element per id, every lookup deferred to
@@ -149,19 +150,22 @@ const { initStatus, leaveStatus, showHealth, showHealthError, showCommands } =
 initStatus({ uid: () => account.uid });
 
 // `contains` for a card stub. The stub has no tree, so a card's nodes are
-// named: its own id-nodes, and — recursively — whatever its list holds, which
-// is where every row control comes from. Read afresh on each ask, because a
-// rebuild replaces the rows.
+// named: its own id-nodes, and — recursively — whatever its two lists hold,
+// which is where every row control comes from: the advisory list's, and the
+// dismissed panel's. Read afresh on each ask, because a rebuild replaces the
+// rows.
 function holds(ids) {
   return (node) => {
     const held = new Set(Object.values(ids).map(element));
-    const walk = (parent) => {
-      for (const child of parent.children) {
-        held.add(child);
-        walk(child);
-      }
-    };
-    walk(element(ids.list));
+    for (const list of [ids.list, ids.dismissed]) {
+      const walk = (parent) => {
+        for (const child of parent.children) {
+          held.add(child);
+          walk(child);
+        }
+      };
+      walk(element(list));
+    }
     return held.has(node);
   };
 }
@@ -174,6 +178,9 @@ const STATUS = {
   detail: 'health-detail',
   caveat: 'health-caveat',
   list: 'health-list',
+  count: 'health-dismissed-count',
+  toggle: 'health-dismissed-toggle',
+  dismissed: 'health-dismissed',
   retry: 'health-retry',
 };
 // It ships hidden: nothing shows it on Status until a report arrives.
@@ -190,6 +197,9 @@ const TAB = {
   detail: 'charger-health-detail',
   caveat: 'charger-health-caveat',
   list: 'charger-health-list',
+  count: 'charger-health-dismissed-count',
+  toggle: 'charger-health-dismissed-toggle',
+  dismissed: 'charger-health-dismissed',
   retry: 'charger-health-retry',
 };
 initHealth();
@@ -1031,6 +1041,10 @@ test('the Dismiss click calls nothing that writes to Firestore', () => {
   // a second listener and a rename that leaves one of these names behind all
   // fail.
   //
+  // Restore and the disclosure's toggle (#227) are local controls of the same
+  // promise, and are pinned the same way: a restore must write a record out,
+  // never anything in, and a panel that opens must write nothing at all.
+  //
   // The painter is the card module's own now: all three live in
   // screens/health-card.js, one level deeper than they sat in the Status screen
   // — inside `createHealthCard`, so a block or function closes with its brace
@@ -1041,18 +1055,29 @@ test('the Dismiss click calls nothing that writes to Firestore', () => {
     new URL('../../web/js/screens/health-card.js', import.meta.url),
     'utf8',
   );
-  const control = /if \(dismiss\.show\) \{([\s\S]*?)\n {4}\}\n/.exec(source);
-  assert.ok(control, 'screens/health-card.js builds the Dismiss control in one block');
-  const start = lineStarting(source, '  function dismissRow(');
-  assert.ok(start >= 0, 'screens/health-card.js declares dismissRow');
-  const end = source.indexOf('\n  }\n', start);
-  assert.ok(end > start, 'screens/health-card.js closes dismissRow');
+  // A control's block in the row builder: from its `if (<control>.show) {` to
+  // the brace that closes it, at the row builder's indent.
+  const controlBlock = (control) => {
+    const match = new RegExp(`if \\(${control}\\.show\\) \\{([\\s\\S]*?)\\n {4}\\}\\n`).exec(
+      source,
+    );
+    assert.ok(match, `screens/health-card.js builds the ${control} control in one block`);
+    return match[1];
+  };
+  // A function's body, from its opening brace to the text that closes it.
+  const bodyOf = (declaration, closing) => {
+    const start = lineStarting(source, declaration);
+    assert.ok(start >= 0, `screens/health-card.js declares ${declaration.trim()}`);
+    const end = source.indexOf(closing, start);
+    assert.ok(end > start, `screens/health-card.js closes ${declaration.trim()}`);
+    return source.slice(source.indexOf('{', start), end + closing.length);
+  };
   for (const [what, raw, calls] of [
     // The control's block: the button, its accessible name, one click
     // listener, its place in the row and in the focus map.
     [
       'the Dismiss control',
-      control[1],
+      controlBlock('dismiss'),
       [
         'actions.append',
         'button.addEventListener',
@@ -1062,12 +1087,52 @@ test('the Dismiss click calls nothing that writes to Firestore', () => {
         'el',
       ],
     ],
-    // The click: the live lookup, the double-click guard's clock, the record,
-    // the account it is scoped to, and the rebuild that removes the row.
+    // The click: the live lookup, the shared guard, the record, the account it
+    // is scoped to, and the rebuild that removes the row.
     [
       'dismissRow',
-      source.slice(source.indexOf('{', start), end + 4),
-      ['Date.now', 'accountUid', 'advisories.find', 'dismissals.dismiss', 'renderHealth'],
+      bodyOf('  function dismissRow(', '\n  }\n'),
+      ['accountUid', 'advisories.find', 'dismissals.dismiss', 'pointerTaken', 'renderHealth'],
+    ],
+    // Restore (#227) is the same shape, held as tightly: its block, and a
+    // click that reaches the hidden rows for its row, the same guard, and the
+    // store's own `read` and `replace` — the record dropped, and nothing else.
+    [
+      'the Restore control',
+      controlBlock('restore'),
+      [
+        'actions.append',
+        'button.addEventListener',
+        'button.setAttribute',
+        'el',
+        'restoreNodes.set',
+        'restoreRow',
+      ],
+    ],
+    [
+      'restoreRow',
+      bodyOf('  function restoreRow(', '\n  }\n'),
+      [
+        'Object.entries',
+        'Object.fromEntries',
+        'accountUid',
+        'dismissals.read',
+        'dismissals.replace',
+        'filter',
+        'hidden.find',
+        'pointerTaken',
+        'renderHealth',
+      ],
+    ],
+    // The guard every local control passes through — it reaches the clock and
+    // its own window, which is no call — and the disclosure's toggle, which
+    // reaches the guard and the rebuild and nothing of the store at all: a
+    // panel opening changes no fact.
+    ['pointerTaken', bodyOf('function pointerTaken(', '\n}\n'), ['Date.now']],
+    [
+      'toggleDismissed',
+      bodyOf('  function toggleDismissed(', '\n  }\n'),
+      ['pointerTaken', 'renderHealth'],
     ],
   ]) {
     const code = codeOnly(raw);
@@ -1124,10 +1189,15 @@ test('the Dismiss click calls nothing that writes to Firestore', () => {
   const report = unit('export function renderHealth()', '\n}\n');
   const rebuild = unit('  function paint(state)', '\n  }\n');
   const visibility = unit('  function place(state)', '\n  }\n');
+  // The disclosure's paint is a step on the same path — every Dismiss, Restore
+  // and toggle press ends in a render that runs it — so it is held like the
+  // others: no write path named, and only the calls listed.
+  const disclosure = unit('  function paintDismissed(state, restored)', '\n  }\n');
   for (const [what, { code }] of [
     ['renderHealth', report],
     ['paint', rebuild],
     ['place', visibility],
+    ['paintDismissed', disclosure],
   ]) {
     const reached =
       code.match(/\backs\.start\b|\backNotification\b|\bsendCommand\b|\bpostCommand\b|\bsend\b/g) ||
@@ -1172,6 +1242,76 @@ test('the Dismiss click calls nothing that writes to Firestore', () => {
     'place calls only what is listed',
   );
   assert.doesNotMatch(visibility.code, /\]\s*\(|\)\s*\(/, 'place calls nothing unnamed');
+
+  // The disclosure's paint: the three nodes and the card's title, the row map
+  // it reads a focus from, the rebuild, the one attribute, the two lines of
+  // copy and the two focus calls — a hand-off to the title and one to the
+  // toggle. It never reaches the store or the tracker: a panel opening,
+  // closing or emptying writes no fact.
+  assert.deepEqual(
+    callsIn(disclosure.code).sort(),
+    [
+      '$',
+      '$',
+      '$',
+      '$',
+      '$',
+      'Map',
+      'String',
+      'focus',
+      'hidden.map',
+      'includes',
+      'join',
+      'map',
+      'paintDismissed',
+      'panel.replaceChildren',
+      'restoreNodes.values',
+      'setText',
+      'setText',
+      'target.focus',
+      'toggle.setAttribute',
+    ],
+    'paintDismissed calls only what is listed',
+  );
+  assert.doesNotMatch(disclosure.code, /\]\s*\(|\)\s*\(/, 'paintDismissed calls nothing unnamed');
+  assert.equal(
+    (rebuild.code.match(/\bpaintDismissed\(/g) || []).length,
+    1,
+    'paint paints the disclosure once, before the list is rebuilt',
+  );
+
+  // The store is asked for nothing its own interface does not hold (#227:
+  // restore is `read` plus `replace`, and health-dismissals.js is unchanged).
+  // The import line names the module, not a member, and is no call.
+  assert.deepEqual(
+    [...new Set(codeOnly(source).match(/(?<![\w-])dismissals\.\w+/g) || [])].sort(),
+    ['dismissals.dismiss', 'dismissals.read', 'dismissals.replace'],
+    'the dismissal store is reached by dismiss, read and replace alone',
+  );
+
+  // The card's listeners: one per control it builds — Dismiss, Acknowledge,
+  // Restore — and the disclosure's toggle, which is not built per row and so
+  // is wired once where the card is made. That statement is the one listener
+  // no unit above allow-lists (the Acknowledge control's block is the write
+  // path, and is deliberately not listed), so the module is held to exactly
+  // four, and the toggle's to exactly this shape: the click count, and the
+  // handler the allow-list above already holds.
+  const wired = codeOnly(source);
+  assert.equal(
+    (wired.match(/\baddEventListener\(/g) || []).length,
+    4,
+    'the card registers exactly four click listeners',
+  );
+  assert.equal(
+    (wired.match(/\$\(ids\.toggle\)/g) || []).length,
+    2,
+    'the toggle is looked up where it is wired and where it is painted, and nowhere else',
+  );
+  assert.match(
+    wired,
+    /\$\(ids\.toggle\)\.addEventListener\('click', \(event\) => toggleDismissed\(event\.detail > 0\)\);/,
+    'the toggle hands its handler the click count, as Dismiss does',
+  );
   assert.equal(
     (codeOnly(source).match(/\bhealthArrived\b/g) || []).length,
     5,
@@ -1610,4 +1750,254 @@ test('sign-out drops the Dismiss guard: the next session’s first click is take
   assert.equal(rows().length, 1, 'the first row is still dismissed');
   click(dismissOf(rowOf()), { detail: 1 });
   assert.deepEqual(rows(), []);
+});
+
+// ---------- the disclosure (#227) ----------
+//
+// A Dismiss is instant and local, so the card says when it is hiding rows and
+// offers them back. On the same harness and the same signed-in account: what
+// the card writes for a hidden row, what the toggle reveals, and what a
+// restore does to the one record it names. What a record hides and when one
+// is retired is not touched by any of it (health.test.js, and the block
+// above); here it is that the disclosure is wired the way those rules assume.
+
+// The disclosure's nodes, on either card.
+const part = (ids, key) => element(ids[key]);
+const countOf = (ids) => part(ids, 'count').textContent;
+const toggleOf = (ids) => part(ids, 'toggle');
+const revealedOf = (ids) => part(ids, 'dismissed').children;
+const rowsOf = (ids) => element(ids.list).children;
+const named = (ids) => rowsOf(ids).map((row) => chipOf(row, 'health-name').textContent);
+const rowNamed = (ids, name) =>
+  rowsOf(ids).find((row) => chipOf(row, 'health-name').textContent === name) || null;
+// A row's Restore button, by its label — the one control a revealed row has,
+// and one no listed row has. (`ackOf` means "the button that is not Dismiss's
+// quiet variant", which on a revealed row is Restore: it is no Acknowledge.)
+const restoreOf = (row) => buttonsOf(row).find((node) => node.textContent === 'Restore') || null;
+// An activation of the toggle: a keyboard one by default.
+const toggle = (ids, event = { detail: 0 }) => click(toggleOf(ids), event);
+// The all-dismissed card's detail (#227): the owner's copy.
+const DISMISSED_DETAIL =
+  'Dismissed on this device, hidden until you restore them or the charger reports them differently.';
+// What the store holds for an account, or null when it holds nothing.
+const recordsOf = (uid) => stored()?.[uid] ?? null;
+
+test('a dismissed row is disclosed: a count line and a Show dismissed toggle, on both cards', (t) => {
+  signIn(t);
+  // Nothing hidden: no line, no toggle, no panel — on either card.
+  for (const ids of [STATUS, TAB]) {
+    assert.equal(countOf(ids), '');
+    assert.equal(toggleOf(ids).hidden, true);
+    assert.equal(part(ids, 'dismissed').hidden, true);
+    assert.deepEqual(revealedOf(ids), []);
+  }
+
+  // One row dismissed, one still listed: the summary counts what is listed,
+  // exactly as before, and the count line says what is not.
+  showHealth(twoRows());
+  click(dismissOf(rows()[1]));
+  for (const ids of [STATUS, TAB]) {
+    assert.deepEqual(named(ids), ['No ground']);
+    assert.equal(countOf(ids), '1 advisory dismissed.');
+    assert.equal(toggleOf(ids).hidden, false);
+    assert.equal(toggleOf(ids).textContent, 'Show dismissed');
+    assert.equal(toggleOf(ids).getAttribute('aria-expanded'), 'false');
+    assert.equal(part(ids, 'dismissed').hidden, true, 'closed until the owner opens it');
+  }
+  assert.equal(element('health-title').textContent, '1 recorded advisory');
+
+  // Both dismissed, on a complete report: the summary says so instead of
+  // reading as "the charger lists none", and the report is still quiet —
+  // `state: 'none'`, muted — so the card leaves Status. The disclosure lives
+  // on the Health tab's card (D9b): hidden rows do not pull it back.
+  click(dismissOf(rowOf()));
+  for (const ids of [STATUS, TAB]) {
+    assert.equal(countOf(ids), '2 advisories dismissed.');
+    assert.equal(toggleOf(ids).hidden, false);
+    assert.equal(part(ids, 'card').getAttribute('data-state'), 'none');
+    assert.equal(part(ids, 'card').getAttribute('data-tone'), 'muted');
+    assert.equal(part(ids, 'title').textContent, '2 dismissed advisories');
+    assert.equal(part(ids, 'detail').textContent, DISMISSED_DETAIL);
+    assert.doesNotMatch(
+      `${part(ids, 'title').textContent} ${part(ids, 'detail').textContent}`,
+      /listed none/,
+    );
+  }
+  assert.equal(element('health-card').hidden, true, 'quiet: off Status');
+  assert.equal(element('charger-health-card').hidden, false, 'and on the Health tab, with it');
+});
+
+test('Show dismissed lists a hidden row as it was, dated, with Restore where Dismiss sat', (t) => {
+  // The clock is held: the note carries the dismissal's date, and both the
+  // stamp and the label are read against it. The expectation is built with the
+  // formatter the projection reads, never typed, so it holds in any locale.
+  mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  t.after(() => mock.timers.reset());
+  const uid = signIn(t);
+  // One live critical and one recorded warning, each to be dismissed as it
+  // stands — the two kinds of row whose chips and colour must come back intact.
+  const live = { ...doc().advisories[0], classification: 'active', corroborated: true };
+  showHealth(doc({ advisories: [live, GROUND] }));
+  const was = rows().map((row) => [
+    row.getAttribute('data-presentation'),
+    row.getAttribute('data-severity'),
+    row.children[0].children.map((chip) => chip.textContent),
+    row.children[1].textContent,
+  ]);
+  const byId = ['fault.no_ground', 'safety.ground_check'];
+  click(dismissOf(rows()[0]));
+  click(dismissOf(rowOf()));
+  assert.deepEqual(rows(), []);
+
+  // Opened on the Health tab's card — the Status card is away, every row
+  // being dismissed and the report quiet.
+  toggle(TAB);
+  assert.equal(part(TAB, 'dismissed').hidden, false);
+  assert.equal(toggleOf(TAB).getAttribute('aria-expanded'), 'true');
+  assert.equal(toggleOf(TAB).textContent, 'Hide dismissed');
+  assert.equal(revealedOf(TAB).length, 2);
+  revealedOf(TAB).forEach((row, index) => {
+    // The row it was — presentation, severity and chips — with its meta line
+    // ending in the date it was dismissed.
+    assert.equal(row.getAttribute('data-presentation'), was[index][0]);
+    assert.equal(row.getAttribute('data-severity'), was[index][1]);
+    assert.deepEqual(
+      row.children[0].children.map((chip) => chip.textContent),
+      was[index][2],
+    );
+    const record = recordsOf(uid)[byId[index]];
+    assert.equal(
+      row.children[1].textContent,
+      `${was[index][3]} · Dismissed ${dateLabel(record.dismissedAt / 1000)}`,
+    );
+    // Restore alone, in Dismiss's slot: no Dismiss, no Acknowledge, no failure
+    // line — a dismissed row is restored before anything else is done to it.
+    const restore = restoreOf(row);
+    assert.deepEqual(actionChildren(row), [restore]);
+    assert.equal(restore.type, 'button');
+    assert.equal(restore.textContent, 'Restore');
+    assert.equal(restore.getAttribute('aria-label'), `Restore ${was[index][2][0]}`);
+    assert.equal(restore.disabled, false);
+    assert.deepEqual(buttonsOf(row), [restore], 'no Dismiss and no Acknowledge');
+    assert.equal(messageOf(row), null);
+  });
+
+  // The open state is the card's own: the Status card is still closed, and
+  // nothing was written — a panel opening is no fact about the advisories.
+  assert.equal(toggleOf(STATUS).getAttribute('aria-expanded'), 'false');
+  assert.equal(part(STATUS, 'dismissed').hidden, true);
+
+  // Hidden again: the panel goes, the rows with it, and the toggle reads as it
+  // did — while the rows are as dismissed as before, and still disclosed.
+  toggle(TAB);
+  assert.equal(part(TAB, 'dismissed').hidden, true);
+  assert.equal(toggleOf(TAB).getAttribute('aria-expanded'), 'false');
+  assert.equal(toggleOf(TAB).textContent, 'Show dismissed');
+  assert.equal(countOf(TAB), '2 advisories dismissed.');
+});
+
+test('Restore brings the row back on both cards, deletes its record, and the next report does not hide it again', (t) => {
+  const uid = signIn(t);
+  showHealth(twoRows());
+  click(dismissOf(rows()[1]));
+  toggle(STATUS);
+  const restore = restoreOf(revealedOf(STATUS)[0]);
+  assert.equal(restore.getAttribute('aria-label'), 'Restore Ground check');
+
+  // One change to storage, and it is a removal: no record is left for the
+  // account, so there is no entry to keep, and the key itself goes.
+  localStorageShim.sets = 0;
+  click(restore);
+
+  assert.equal(
+    stored(),
+    null,
+    'no record names the row — and no key, the account having none left',
+  );
+  assert.equal(localStorageShim.sets, 0, 'the store wrote nothing; it removed');
+  for (const ids of [STATUS, TAB]) {
+    assert.deepEqual(named(ids), ['No ground', 'Ground check'], 'the row is back on both cards');
+    const back = rowNamed(ids, 'Ground check');
+    assert.equal(back.getAttribute('data-presentation'), 'recorded');
+    assert.equal(chipOf(back, 'health-severity').textContent, 'Warning');
+    // The row it was, with the controls a listed row carries — and no note.
+    assert.equal(dismissOf(back).textContent, 'Dismiss');
+    assert.equal(ackOf(back).textContent, 'Acknowledge');
+    assert.equal(restoreOf(back), null);
+    assert.doesNotMatch(back.children[1].textContent, /Dismissed/);
+    // With nothing hidden, the whole disclosure is gone.
+    assert.equal(countOf(ids), '');
+    assert.equal(toggleOf(ids).hidden, true);
+    assert.equal(part(ids, 'dismissed').hidden, true);
+    assert.deepEqual(revealedOf(ids), []);
+  }
+  // The summary is the list's own again: two records, named as the one class
+  // they are.
+  assert.equal(element('health-title').textContent, '2 recorded advisories');
+
+  // The next reports find no record to hide it with.
+  showHealth(twoRows());
+  showHealth(doc());
+  assert.deepEqual(named(STATUS), ['No ground']);
+  assert.equal(stored(), null);
+
+  // So it is a listed row again, and dismissible like any other.
+  click(dismissOf(rowOf()));
+  assert.deepEqual(rows(), []);
+  assert.deepEqual(Object.keys(recordsOf(uid)), ['fault.no_ground']);
+});
+
+test('an unknown report discloses nothing and retires nothing', (t) => {
+  signIn(t);
+  click(dismissOf(rowOf()));
+  toggle(TAB);
+  assert.equal(part(TAB, 'dismissed').hidden, false);
+  const before = stored();
+  localStorageShim.sets = 0;
+
+  // An outage of any kind: the disclosure goes with the report that supported
+  // it — no line, no toggle, no panel, closed — and the records stand.
+  for (const lost of [() => showHealth(null), showHealthError]) {
+    lost();
+    for (const ids of [STATUS, TAB]) {
+      assert.equal(countOf(ids), '');
+      assert.equal(toggleOf(ids).hidden, true);
+      assert.equal(part(ids, 'dismissed').hidden, true);
+      assert.deepEqual(revealedOf(ids), []);
+      assert.equal(toggleOf(ids).getAttribute('aria-expanded'), 'false');
+    }
+  }
+  assert.deepEqual(stored(), before, 'the records stand');
+  assert.equal(localStorageShim.sets, 0, 'and nothing is written');
+
+  // The report is back: the row is disclosed again, on a closed panel — the
+  // open state lasted only while there was something to show.
+  showHealth(doc());
+  assert.equal(countOf(STATUS), '1 advisory dismissed.');
+  assert.equal(toggleOf(STATUS).hidden, false);
+  assert.equal(part(STATUS, 'dismissed').hidden, true);
+  assert.equal(toggleOf(STATUS).getAttribute('aria-expanded'), 'false');
+});
+
+test('the open state is each card’s own, is never stored, and goes with sign-out', (t) => {
+  signIn(t);
+  click(dismissOf(rowOf()));
+  const before = stored();
+  const sets = localStorageShim.sets;
+
+  toggle(TAB);
+  assert.equal(part(TAB, 'dismissed').hidden, false);
+  assert.equal(part(STATUS, 'dismissed').hidden, true, 'the other card is as it was');
+  assert.deepEqual(stored(), before, 'opening a panel writes nothing');
+  assert.equal(localStorageShim.sets, sets);
+
+  // Sign-out: the next session finds the panel closed and the record where it
+  // was.
+  leaveStatus();
+  assert.equal(part(TAB, 'dismissed').hidden, true);
+  showHealth(doc());
+  assert.equal(countOf(TAB), '1 advisory dismissed.');
+  assert.equal(toggleOf(TAB).hidden, false);
+  assert.equal(part(TAB, 'dismissed').hidden, true, 'the open state did not outlive the session');
+  assert.deepEqual(stored(), before);
 });

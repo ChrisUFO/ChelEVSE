@@ -20,6 +20,9 @@ export function initHealth() {
     detail: 'charger-health-detail',
     caveat: 'charger-health-caveat',
     list: 'charger-health-list',
+    count: 'charger-health-dismissed-count',
+    toggle: 'charger-health-dismissed-toggle',
+    dismissed: 'charger-health-dismissed',
     retry: 'charger-health-retry',
   });
   // Health's listener shares the one re-subscribe path, and its failure line is
