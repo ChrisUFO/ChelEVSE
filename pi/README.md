@@ -1149,20 +1149,30 @@ bracket the archive between the charger's meters and the sessions store:
 ### Charging sessions
 
 The charger keeps `session_energy` (Wh) and `elapsed` cumulative for the whole
-plug-in event and clears them only when the vehicle disconnects. A pause, a
-scheduled-window end, or a manual stop ends the charging _state_ but not the
-session. The bridge therefore treats a session as one plug-in event and writes
-one document:
+plug-in event, and the tested firmware (v5.1.5) usually clears them when the
+vehicle disconnects — but not reliably (#229). A replug can open on the previous
+session's figure, and a charger restart mid-plug-in restarts its own `elapsed`
+timer while the counter keeps its value, so neither counter is a trustworthy
+plug-in boundary on its own. The bridge keys on the one edge it observes itself,
+the vehicle-gone tick, and treats a pause, a scheduled-window end or a manual
+stop as the charging _state_ ending, not the session. A session is therefore one
+plug-in event, written as one document:
 
 ```
 sessions/1792345678   { started_at, ended_at, wh, elapsed, intervals? }
 ```
 
-`wh` is the charger's `session_energy` — unless the bridge saw the counter
-reset while the plug-in persisted, inside a charging block (#195) or between
-blocks (#212), when that cumulative covers only the last epoch and `wh`
-becomes the accumulated per-tick deltas across every epoch, the same
-observation basis as `intervals`. `elapsed` is seconds.
+`wh` is the charger's `session_energy` — unless that cumulative covers more
+than this plug-in, when `wh` becomes the tracked per-tick deltas summed across
+it, the same observation basis as `intervals`. That happens when the bridge saw
+the counter reset while the plug-in persisted — inside a charging block (#195)
+or between blocks (#212) — so the cumulative is only the last epoch's, and when
+the plug-in opened after an observed disconnect on a counter the charger never
+cleared (#229), so the cumulative still holds the previous session's energy. A
+carried plug-in that never grew writes no record at all, rather than a phantom
+holding the previous session's figure. `elapsed` is seconds — the charger's own
+timer, which a mid-plug-in restart resets, so read it as the charger's view
+rather than a plug-in-cumulative duration.
 `ended_at` is the stop time and `started_at` comes from the charger's own timer
 (`ended_at - elapsed`), never from when the bridge booted.
 
@@ -1185,6 +1195,12 @@ equality is _not_ universal:
 
 - a **restart mid-charge** leaves the energy drawn before it in the aggregate
   and in no interval (the seeded baseline starts the new interval at zero);
+- a **carried counter** (#229) — a replug the bridge saw, on a counter the
+  charger did not clear — makes `wh` this plug-in's own growth, measured from
+  the tick that opened it: the previous session's share is already in that
+  session's own document, and nothing is written for it here. A carried
+  plug-in that was never seen to grow writes no record (no phantom), and a
+  record written from one never merges into the previous session's (below);
 - a **counter reset while the plug-in persisted** is accumulated into `wh`
   (#195 in-block, #212 between blocks): once the bridge sees the counter
   reset — inside a block, or between blocks with no disconnect observed since
@@ -1265,6 +1281,25 @@ CLOCK_BOOTTIME (<wh> Wh)` — the wall clock was corrected backwards while the
   — the same step, but the interval clock measured nothing to re-anchor the pair
   with. Nothing is written for that interval; its energy stays in the aggregate.
 
+Two further lines name the plug-in edges the session machinery keys on (#229),
+neither of them a step:
+
+- `vehicle gone: the plug-in ended; the next charging block opens a new
+plug-in's accounting` — the plug-in's own boundary, logged once per plug-in on
+  the first tick that reports the vehicle gone (the vehicle stays gone for many
+  ticks, so it is not repeated). Until #229 the journal could not tell a replug
+  from a charger that restarted its timer while the vehicle stayed plugged in;
+  this line is the discriminator, and it is what makes the carried test below
+  trustworthy;
+- `session opened on a carried counter: <n> Wh at or above the previous
+session's <m> Wh after an observed disconnect; this plug-in records only its own
+growth` — a plug-in opened on a counter the charger did not clear (#229). Two
+  bounds keep the test honest: the previous figure must be non-zero (a cleared
+  counter carries nothing) and the growth since it must be one the charger could
+  have delivered in the observed gap — an impossible jump is not evidence that
+  the counter is still the previous one, so that case keeps the cumulative path
+  it had before the fix.
+
 A stored interval carries no boottime sample (the document shape has no room for
 one), so a reversed pair read back from Firestore cannot be re-anchored: the
 merge path still drops it and says so on the unusable-entry line below. The
@@ -1307,16 +1342,41 @@ Nothing is written for the part of the session the bridge never observed.
 On every `state 3 → non-3` edge the bridge looks up the most recent session. It
 **merges** the new record into it (keeping the earlier `started_at`, the later
 `ended_at`, and `max(wh)` / `max(elapsed)`) when the previous interval still
-touches the new one, the start is within 120 s, or the vehicle is still plugged
-in and both cumulative counters kept growing (with the previous record less
-than 48 hours old). This is what makes pause/resume and
-back-to-back scheduled windows one record instead of two documents that
-double-count the same cumulative energy. The merged write keeps the previous
-document id; a brand-new session uses the Unix timestamp of `started_at`.
+touches the new one, the start is within 120 s, or the counters kept growing
+while the plug-in continued (with the previous record less than 48 hours old).
+That third test has two readings. Normally it needs the vehicle still plugged in
+and both counters grown — including `elapsed`. But a charger that restarted
+mid-plug-in reset only its own timer, so the top-up block closes on a smaller
+`elapsed` and used to be split off as a second document (#229); when the tracker
+watched the plug-in from its first charging tick to this close and the block's
+`wh` already covers the plug-in (the per-tick accumulation, or a counter that
+did not step up across the block boundary), that vouching replaces the timer and
+vehicle half of the test. A boot is never vouched: its plug-in began before the
+tracker could observe it, so the restart-mid-charge path is unchanged. This is
+what makes pause/resume and back-to-back scheduled windows one record instead of
+two documents that double-count the same cumulative energy.
+
+It never merges across an observed disconnect (#229). There the previous record
+is a different plug-in's, and the charger's counter may still hold that
+session's energy: folding one into the other's document would count that energy
+twice (or, on `max`, lose the earlier record's own share). Pause/resume,
+back-to-back windows and a timer restart are all continuations of one plug-in;
+a replug is not.
+
+The merged write keeps the previous document id; a brand-new session uses the
+Unix timestamp of `started_at`.
+
 `wh` is never negative and never lowered by a merge. A merged record's
 intervals are concatenated in start order (one corrupt entry is dropped without
 discarding the rest, and the drop is logged), and the aggregates still cover the
 whole session even when the cap has folded the oldest blocks.
+
+**Accepted limit (#229).** A replug that happens while the bridge is down, or
+while the charger is unreachable, is witnessed by nothing the bridge persists:
+the next plug-in opens on whatever the counter says, and a carried cumulative it
+cannot recognise is written as the cumulative, exactly as before the fix. The
+archive's day verdicts are unaffected — they use the per-tick interval basis,
+which never saw the over-count.
 
 The last charging tick's `session_energy` / `elapsed` are used (some firmware
 zeros them on the end tick), falling back to the transition tick's values if
