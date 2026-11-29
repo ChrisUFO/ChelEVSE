@@ -608,7 +608,8 @@ export function createHealthCard(ids, { hideWhenQuiet = false, focusPanel = null
   // Write the disclosure for `state` (#227): the count line, the toggle and
   // the panel the toggle owns, and pay any focus they take away. `restored`
   // says the render is a Restore click's — its hand-off, to the row that came
-  // back, is `paint`'s and outranks anything here.
+  // back, is `paint`'s, is paid before the title's own hand-off there, and so
+  // outranks anything here.
   //
   // The count line is a live region that is always in the page and only
   // sometimes says something. That is deliberate: a `role="status"` region
@@ -649,7 +650,11 @@ export function createHealthCard(ids, { hideWhenQuiet = false, focusPanel = null
     if (rebuilt) {
       dismissedSignature = signature;
       restoreNodes = new Map();
-      panel.replaceChildren(...hidden.map(healthRow));
+      // Called by name, not handed to `map`: the suite's no-write pin reads
+      // the calls this paint makes, and a callback passed by reference is one
+      // it cannot see. The arrow also keeps `map`'s index out of the
+      // builder's options.
+      panel.replaceChildren(...hidden.map((row) => healthRow(row)));
     }
     panel.hidden = !shown;
     dismissedShown = shown;
@@ -739,8 +744,10 @@ export function createHealthCard(ids, { hideWhenQuiet = false, focusPanel = null
       // attempt that ends as a failure retires that flag in `paintAckRow`
       // instead, so one it left here really was in flight), and the Dismiss
       // control its own click just activated (`dismissed`). Any of them hands
-      // focus to the card's title — the same fell-away policy the Retry screens
-      // use, so focus that is still on a live element is never stolen.
+      // focus to the card's title — unless the render is itself a Restore's,
+      // whose hand-off, to the row it brought back, is paid first, below —
+      // under the same fell-away policy the Retry screens use, so focus that
+      // is still on a live element is never stolen.
       const list = $(ids.list);
       const heldRow = [...list.children].includes(document.activeElement);
       const heldControl =
@@ -757,14 +764,22 @@ export function createHealthCard(ids, { hideWhenQuiet = false, focusPanel = null
         healthRow(row, { focusable: index === back }),
       );
       list.replaceChildren(...items);
+      // A Restore hands focus to the row it brought back (#227): the row is
+      // where the owner's action went, and reading it is reading what came
+      // back. It is paid before the title's hand-off, because one render can
+      // owe both: a restore pressed while an acknowledgement is in flight on
+      // another row (`displaced`), or — in a browser whose pointer press does
+      // not focus a button — with the focus resting on a row, or a listed
+      // row's control, that this rebuild takes (`heldRow`, `heldControl`).
+      // Those facts describe an earlier moment; the restore is the owner's
+      // latest decision. Paid second, the restore found the title already
+      // holding the focus — a live element — and stood down. The same
+      // fell-away policy: a focus the owner keeps on a live element elsewhere
+      // is left alone.
+      if (back >= 0 && focusFellAway()) items[back].focus({ preventScroll: true });
       if ((heldRow || heldControl || displaced) && focusFellAway()) {
         $(focusId).focus({ preventScroll: true });
       }
-      // A Restore hands focus to the row it brought back (#227): the row is
-      // where the owner's action went, and reading it is reading what came
-      // back. The same fell-away policy — a focus the owner keeps on a live
-      // element elsewhere is left alone.
-      if (back >= 0 && focusFellAway()) items[back].focus({ preventScroll: true });
     }
     $(ids.list).hidden = state.advisories.length === 0;
     for (const row of state.advisories) paintAckRow(row);

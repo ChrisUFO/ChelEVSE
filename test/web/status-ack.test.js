@@ -110,6 +110,12 @@ function element(id) {
 const body = stubElement('body');
 activeElement = body;
 
+// The cards whose rows the document holds, named as the screens make them
+// below. No row control is an id-node — every one is made by `createElement`
+// — so what keeps a row, and anything it carries, in the document is its
+// place under a card's list, and a rebuild is what takes it out again.
+const attached = [];
+
 globalThis.document = {
   body,
   documentElement: { style: { setProperty() {} } },
@@ -119,7 +125,13 @@ globalThis.document = {
   get activeElement() {
     return activeElement;
   },
-  contains: (node) => live.has(node),
+  // Whether the document holds `node`: an id-node, or a row or a row's
+  // control under a card's two lists. Read afresh on each ask, because a
+  // rebuild detaches the rows it replaces. `focusFellAway` reads it to tell a
+  // focus the owner keeps on a live element from one left on a node the
+  // document no longer contains — the difference between a focus resting on a
+  // row and one that row's rebuild has just taken.
+  contains: (node) => live.has(node) || attached.some((ids) => holds(ids)(node)),
 };
 
 // A localStorage shim over a Map, installed before the screen loads: its
@@ -204,6 +216,8 @@ const TAB = {
 };
 initHealth();
 const tabRows = () => element(TAB.list).children;
+// Both cards' rows are the document's from here on.
+attached.push(STATUS, TAB);
 
 const at = (year, month, day) => Math.floor(new Date(year, month - 1, day, 12).getTime() / 1000);
 
@@ -1244,10 +1258,12 @@ test('the Dismiss click calls nothing that writes to Firestore', () => {
   assert.doesNotMatch(visibility.code, /\]\s*\(|\)\s*\(/, 'place calls nothing unnamed');
 
   // The disclosure's paint: the three nodes and the card's title, the row map
-  // it reads a focus from, the rebuild, the one attribute, the two lines of
-  // copy and the two focus calls — a hand-off to the title and one to the
-  // toggle. It never reaches the store or the tracker: a panel opening,
-  // closing or emptying writes no fact.
+  // it reads a focus from, the rebuild — and, by name, the one builder a
+  // rebuilt panel calls for each hidden row, which handing the builder to
+  // `map` by reference left unseen — the one attribute, the two lines of copy
+  // and the two focus calls: a hand-off to the title and one to the toggle.
+  // It never reaches the store or the tracker: a panel opening, closing or
+  // emptying writes no fact.
   assert.deepEqual(
     callsIn(disclosure.code).sort(),
     [
@@ -1259,6 +1275,7 @@ test('the Dismiss click calls nothing that writes to Firestore', () => {
       'Map',
       'String',
       'focus',
+      'healthRow',
       'hidden.map',
       'includes',
       'join',
@@ -1774,6 +1791,16 @@ const rowNamed = (ids, name) =>
 // and one no listed row has. (`ackOf` means "the button that is not Dismiss's
 // quiet variant", which on a revealed row is Restore: it is no Acknowledge.)
 const restoreOf = (row) => buttonsOf(row).find((node) => node.textContent === 'Restore') || null;
+// The Restore of the revealed row named `name`. By name, never by place: the
+// panel keeps the report's order, which puts the severer advisory first.
+const restoreNamed = (ids, name) => {
+  const row = revealedOf(ids).find(
+    (candidate) => chipOf(candidate, 'health-name').textContent === name,
+  );
+  return row ? restoreOf(row) : null;
+};
+// The names of the rows a card's panel reveals.
+const revealedNames = (ids) => revealedOf(ids).map((row) => chipOf(row, 'health-name').textContent);
 // An activation of the toggle: a keyboard one by default.
 const toggle = (ids, event = { detail: 0 }) => click(toggleOf(ids), event);
 // The all-dismissed card's detail (#227): the owner's copy.
@@ -2067,6 +2094,178 @@ test('Restore hands focus to the row it brought back, never to <body>', (t) => {
   assert.deepEqual(named(STATUS), ['No ground', 'Ground check'], 'the row is back all the same');
   assert.equal(document.activeElement, elsewhere);
   assert.deepEqual(focusLog, [], 'no hand-off steals a live focus');
+});
+
+// ---------- a Restore outranks the card's other hand-offs ----------
+//
+// The restore hand-off is the owner's latest decision, so it is paid first.
+// Two paths used to let the title's hand-off win the same render: the
+// acknowledgement flag a live attempt on another row leaves behind, and — in
+// a browser whose pointer press does not focus a button — a focus resting on
+// a row or a listed row's control that the rebuild takes. Once the title had
+// the focus, the restore hand-off saw a live element and stood down.
+
+test('a Restore outranks the title: an acknowledgement in flight on another row', async (t) => {
+  signIn(t);
+  showHealth(threeRows());
+  // Two dismissed, so the panel stays open after a restore, and a listed row
+  // (No ground) keeps its own Acknowledge.
+  click(dismissOf(rowNamed(STATUS, 'Ground check')));
+  click(dismissOf(rowNamed(STATUS, 'Stuck relay')));
+  toggle(STATUS);
+  assert.deepEqual(revealedNames(STATUS), ['Stuck relay', 'Ground check']);
+
+  // An attempt started from its own control, still in flight: the control's
+  // disable displaced the focus, and the flag for it is the card's.
+  const ack = ackOf(rowNamed(STATUS, 'No ground'));
+  ack.focus({ preventScroll: true });
+  click(ack);
+  assert.equal(ack.textContent, 'Acknowledging…');
+  assert.equal(document.activeElement, body, 'the disable displaced the focus');
+
+  // The owner then moves to a Restore and presses Enter: the row that came
+  // back takes the focus, not the card's title.
+  const restore = restoreNamed(STATUS, 'Ground check');
+  restore.focus({ preventScroll: true });
+  focusLog.length = 0;
+  click(restore);
+  const back = rowNamed(STATUS, 'Ground check');
+  assert.deepEqual(named(STATUS), ['No ground', 'Ground check'], 'the row is back');
+  assert.equal(document.activeElement, back, 'the restored row outranks the title');
+  assert.deepEqual(back.focused, { preventScroll: true });
+  assert.deepEqual(focusLog, [''], 'one hand-off, to the row: the title never took it');
+  assert.equal(back.getAttribute('tabindex'), '-1');
+  assert.notEqual(document.activeElement, body);
+
+  // The attempt's refusal then lands on its own row — read from the row the
+  // rebuild just made, since the restore took the node it started on.
+  await flush();
+  const settled = ackOf(rowNamed(STATUS, 'No ground'));
+  assert.notEqual(settled, ack, 'a rebuilt row, so a new control');
+  assert.equal(settled.textContent, 'Acknowledge');
+  assert.equal(settled.disabled, false);
+  assert.equal(messageOf(rowNamed(STATUS, 'No ground')).hidden, false, 'the reason is shown');
+  // Nothing rebuilds for it, and a live focus is not stolen.
+  assert.equal(document.activeElement, back, 'the refusal moves nothing');
+  assert.deepEqual(focusLog, [''], 'and nothing else moved');
+
+  // A focus the owner keeps on a live element elsewhere is never stolen, with
+  // the same flag standing: the Restore is taken by pointer, as a browser
+  // that does not focus buttons takes it.
+  signIn(t, 'uid-outranks-live');
+  showHealth(threeRows());
+  click(dismissOf(rowNamed(STATUS, 'Ground check')));
+  click(dismissOf(rowNamed(STATUS, 'Stuck relay')));
+  toggle(STATUS);
+  const flying = ackOf(rowNamed(STATUS, 'No ground'));
+  flying.focus({ preventScroll: true });
+  click(flying);
+  assert.equal(flying.textContent, 'Acknowledging…');
+  const elsewhere = element('pause');
+  elsewhere.focus({ preventScroll: true });
+  focusLog.length = 0;
+  click(restoreNamed(STATUS, 'Ground check'), { detail: 1 });
+  assert.deepEqual(named(STATUS), ['No ground', 'Ground check'], 'restored all the same');
+  assert.equal(document.activeElement, elsewhere);
+  assert.deepEqual(focusLog, [], 'no hand-off steals a live focus');
+
+  // The same flag, and the last hidden row: the panel closes under the
+  // restore, and the row still takes the focus.
+  signIn(t, 'uid-outranks-last');
+  showHealth(threeRows());
+  click(dismissOf(rowNamed(STATUS, 'Ground check')));
+  toggle(STATUS);
+  const lastAck = ackOf(rowNamed(STATUS, 'No ground'));
+  lastAck.focus({ preventScroll: true });
+  click(lastAck);
+  assert.equal(lastAck.textContent, 'Acknowledging…');
+  const last = restoreNamed(STATUS, 'Ground check');
+  last.focus({ preventScroll: true });
+  focusLog.length = 0;
+  click(last);
+  assert.equal(part(STATUS, 'dismissed').hidden, true, 'the panel closed with its last row');
+  assert.equal(toggleOf(STATUS).hidden, true);
+  assert.equal(countOf(STATUS), '');
+  assert.deepEqual(
+    named(STATUS),
+    ['No ground', 'Stuck relay', 'Ground check'],
+    'the whole list is back',
+  );
+  assert.equal(document.activeElement, rowNamed(STATUS, 'Ground check'));
+  assert.deepEqual(focusLog, ['']);
+  assert.notEqual(document.activeElement, body);
+  await flush();
+  assert.equal(
+    document.activeElement,
+    rowNamed(STATUS, 'Ground check'),
+    'the refusal lands and nothing moves',
+  );
+  assert.deepEqual(focusLog, ['']);
+});
+
+test('a Restore outranks the title: a focus resting on a row or control the rebuild takes', (t) => {
+  // The clock is held, so the pointer guard's window can be shown to lapse
+  // between two pointer restores.
+  mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  t.after(() => mock.timers.reset());
+  signIn(t);
+  showHealth(threeRows());
+  // Dismissed by keyboard, so no window is open when the case proper begins.
+  click(dismissOf(rowNamed(STATUS, 'Ground check')));
+  click(dismissOf(rowNamed(STATUS, 'Stuck relay')));
+  toggle(STATUS);
+  assert.deepEqual(revealedNames(STATUS), ['Stuck relay', 'Ground check']);
+
+  // A pointer press in a browser that does not focus a button, with nothing
+  // focused: the control never holds the focus, and the first restore is
+  // still owed its hand-off.
+  body.focus({ preventScroll: true });
+  focusLog.length = 0;
+  click(restoreNamed(STATUS, 'Ground check'), { detail: 1 });
+  const first = rowNamed(STATUS, 'Ground check');
+  assert.equal(document.activeElement, first);
+  assert.equal(first.getAttribute('tabindex'), '-1');
+  assert.deepEqual(focusLog, ['']);
+
+  // The focus rests on that row — the browser has not moved it — while the
+  // next Restore is pressed by pointer, past the guard's window. The rebuild
+  // takes the first row with the rest of the list, and the row that just came
+  // back takes the focus.
+  mock.timers.tick(700);
+  focusLog.length = 0;
+  click(restoreNamed(STATUS, 'Stuck relay'), { detail: 1 });
+  const second = rowNamed(STATUS, 'Stuck relay');
+  assert.deepEqual(named(STATUS), ['No ground', 'Stuck relay', 'Ground check']);
+  assert.equal(document.activeElement, second, 'the row that just came back');
+  assert.deepEqual(second.focused, { preventScroll: true });
+  assert.deepEqual(focusLog, [''], 'one hand-off, to the row');
+  assert.equal(second.getAttribute('tabindex'), '-1');
+  // The first row is a plain row again: focusable for one build alone. Read
+  // from the list, which was rebuilt — `first` is the node that went.
+  const again = rowNamed(STATUS, 'Ground check');
+  assert.notEqual(again, first, 'the list was rebuilt');
+  assert.equal(again.getAttribute('tabindex'), null);
+  for (const row of rowsOf(STATUS)) {
+    assert.equal(row.getAttribute('tabindex'), row === second ? '-1' : null);
+  }
+  assert.notEqual(document.activeElement, body);
+  assert.equal(countOf(STATUS), '', 'nothing left to disclose');
+
+  // The same, with the focus resting on a listed row's own control: the
+  // rebuild destroys that Dismiss, and the restored row still takes it.
+  signIn(t, 'uid-outranks-control');
+  showHealth(threeRows());
+  click(dismissOf(rowNamed(STATUS, 'Ground check')));
+  toggle(STATUS);
+  const dismiss = dismissOf(rowNamed(STATUS, 'No ground'));
+  dismiss.focus({ preventScroll: true });
+  assert.equal(document.activeElement, dismiss);
+  focusLog.length = 0;
+  click(restoreNamed(STATUS, 'Ground check'), { detail: 1 });
+  assert.deepEqual(named(STATUS), ['No ground', 'Stuck relay', 'Ground check']);
+  assert.equal(document.activeElement, rowNamed(STATUS, 'Ground check'));
+  assert.deepEqual(focusLog, ['']);
+  assert.notEqual(document.activeElement, body);
 });
 
 test('a focused restored row hands focus to the title when a later rebuild takes it', (t) => {
