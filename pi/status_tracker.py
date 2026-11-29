@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 
 from firebase_admin import firestore
 
+from env_config import MQTT_RECONCILE_SEC
 from history_accumulator import HistoryAccumulator
 from parsing import (
     _gap_seconds,
@@ -53,6 +54,13 @@ SESSION_MERGE_TOLERANCE = 120
 # scheduled charging); beyond this the previous record is too old to assume the
 # same plug-in event and is left as its own session.
 SESSION_MERGE_MAX_GAP = 48 * 3600
+# The counter step across a block boundary that still reads as one continuous
+# counter: the energy the charger could deliver in one observation window, two
+# reconcile cadences wide (~883 Wh at 25 kW and a 60 s cadence), so a boundary
+# the bridge saw within one cadence on either side of it fits (#229, Half B).
+# The real carried cases creep 0.05-2.1 Wh across the boundary, and a replug
+# the bridge missed moves the counter far more than a window can deliver.
+BOUNDARY_STEP_WINDOW_S = 2 * MQTT_RECONCILE_SEC
 # Charging intervals kept per session record. A merge appends the newly closed
 # interval and folds anything past this many into the oldest retained one, so the
 # retained list still accounts for the session's whole energy while the document
@@ -136,9 +144,11 @@ class StatusTracker:
         self.session_wh_carried = False
         # The block being written up has a ``wh`` figure that covers the
         # whole plug-in -- the per-tick accumulation (a reset was seen, or
-        # the plug-in opened carried), or a counter the charger carried
-        # unchanged into this block. Only then may the merge trust ``max``
-        # without comparing the charger's timers (Half B of #229).
+        # the plug-in opened carried), or a counter the charger carried into
+        # this block at most one observation window's growth and only on a
+        # block of a plug-in the tracker watched continue. Only then may the
+        # merge trust ``max`` without comparing the charger's timers (Half B
+        # of #229); a boot therefore never earns it.
         self.block_carried = False
         # The wall-clock first charging tick of that plug-in: the earliest
         # instant a spanned record may claim.
@@ -333,9 +343,17 @@ class StatusTracker:
         observed since boot — whether or not the counter went backwards, so it
         never spans two plug-ins (#195, #229). A plug-in that opens on a
         counter the charger carried across the disconnect is then carried
-        itself: ``session_wh_carried`` says its ``wh`` is its own growth, and
+        itself: ``session_wh_carried`` says its ``wh`` is its own growth (the
+        carried fact is the previous tick's raw reading — 0 means the charger
+        cleared its counter while the vehicle was away, a figure means it did
+        not — and a boundary step the allowance drops withdraws it), and
         ``block_carried`` says the block being written covers the plug-in, the
         fact the merge leans on when the charger restarted its timer (Half B).
+        That block's boundary step may carry the charger's own creep but no more
+        than one observation window can deliver
+        (``_interval_step_allowance(BOUNDARY_STEP_WINDOW_S)``), and only on a
+        block of a plug-in the tracker watched continue — a boot is never
+        vouched.
 
         Returns the ``delta`` this tick contributed to the open interval (0.0
         when it attributed nothing), so the archive basis can mirror the
@@ -375,11 +393,18 @@ class StatusTracker:
             # plug-in's energy is never inherited.
             self.session_wh = 0.0
             self.session_wh_reset_seen = False
-            # The baseline the carried test reads: the previous tick's charging
-            # reading, or the raw one when there is none -- a boot while
-            # unplugged leaves no charging reading at all.
+            # The baseline the carried test reads: the previous tick's *raw*
+            # reading, whatever state it reported, falling back to the last
+            # charging reading only when that tick had no reading at all. The
+            # raw one is what tells a cleared counter from a carried one: the
+            # charger that cleared it while the vehicle was away reports 0 on
+            # the unplug ticks, and one that did not keeps the figure -- the
+            # last *charging* reading cannot see that difference, because it
+            # predates the unplug (#229).
             baseline = (
-                previous_energy if _is_number(previous_energy) else self.session_energy
+                self.session_energy
+                if _is_number(self.session_energy)
+                else previous_energy
             )
             # The counter was carried across an observed replug (#229): the
             # firmware does not always clear session_energy at unplug, so this
@@ -387,18 +412,15 @@ class StatusTracker:
             # energy. Its figure is then its own growth, never the charger's
             # cumulative.
             #
-            # Two bounded readings of the same test. A baseline of zero (or
-            # none) carries nothing -- comparing against it would be vacuous
-            # and would hide a first reading no tick ever stepped from, the one
-            # figure the cumulative exists to carry. And the growth from the
-            # baseline must be one the charger could have delivered in ``gap``,
-            # the same judgement every other step gets: an impossible jump is
-            # not evidence that this is still the previous counter (a corrupt
-            # reading, or a counter that restarted and landed high), so the
-            # cumulative path stays, exactly as before the fix.
-            boundary_allowed = (
-                _interval_step_allowance(gap) if _is_number(gap) else None
-            )
+            # A baseline of zero (or none) carries nothing -- a cleared counter
+            # is a fresh start, and comparing against 0 would be vacuous and
+            # would hide a first reading no tick ever stepped from, the one
+            # figure the cumulative exists to carry. The first reading must
+            # also be at or above that baseline: a counter that dropped is not
+            # the previous one. No step allowance is applied here: a boundary
+            # step the step rule later drops as undeliverable clears the
+            # carried reading instead (below), so a jump too large to be this
+            # plug-in's own growth never leaves it vouched either.
             self.session_wh_carried = bool(
                 self.vehicle_gone_seen
                 and _is_number(current)
@@ -406,10 +428,6 @@ class StatusTracker:
                 and _is_number(baseline)
                 and float(baseline) > 0
                 and float(current) >= float(baseline)
-                and (
-                    boundary_allowed is None
-                    or float(current) - float(baseline) <= boundary_allowed
-                )
             )
             if self.session_wh_carried:
                 log(
@@ -462,6 +480,20 @@ class StatusTracker:
                 if allowed is None or step <= allowed:
                     delta = step
                 else:
+                    if not same_plug_in:
+                        # This tick opened the plug-in, so the dropped jump is
+                        # the boundary step: too large to be one window's
+                        # growth, it is no evidence that the counter is still
+                        # the previous session's -- a cleared counter that
+                        # regrew, or a corrupt reading. The carried reading is
+                        # withdrawn and the plug-in keeps the cumulative path
+                        # it had before #229, rather than writing no record at
+                        # all for a phantom's lack of growth. A jump inside an
+                        # opened plug-in cannot withdraw it: the carried
+                        # figure was already established at this plug-in's
+                        # boundary, and the cumulative would put the previous
+                        # session's energy back into the record.
+                        self.session_wh_carried = False
                     log(
                         f"interval step dropped: {step:.0f} Wh in "
                         f"{_gap_seconds(gap)} exceeds the {allowed:.0f} Wh the "
@@ -486,13 +518,25 @@ class StatusTracker:
             # plug-in -- the accumulation (a reset was seen, or the plug-in
             # opened on a carried counter), or the charger's cumulative while
             # the counter the previous block closed on is still the one in
-            # force. Only a counter that did not step *up* across the boundary
-            # proves that: a positive step is exactly the shape a replug the
-            # bridge missed takes, so continuity is never assumed from it.
+            # force. Only a block of a plug-in the tracker watched continue can
+            # be vouched, so a boot -- whose plug-in began before the tracker
+            # could see it, and whose first tick's step is measured against a
+            # seeded reading -- never earns it structurally, whatever the
+            # wall clock says. On such a block the boundary step may carry the
+            # charger's own creep (the real cases move 0.05-2.1 Wh across the
+            # pause, and a restart restarts only its own timer), so it must be
+            # no more than the charger could deliver in one observation
+            # window; a replug the bridge missed moves the counter far more
+            # than a window can deliver, and a step in that shape already fell
+            # to the step allowance above.
             self.block_carried = bool(
                 self.session_wh_reset_seen
                 or self.session_wh_carried
-                or (_is_number(step) and step <= 0)
+                or (
+                    same_plug_in
+                    and _is_number(step)
+                    and step <= _interval_step_allowance(BOUNDARY_STEP_WINDOW_S)
+                )
             )
             # The wall clock anchors the stored bounds; the boottime stamp is the
             # same instant on the clock a wall-clock step cannot move, so an
@@ -876,9 +920,11 @@ def _merge_session(
     a close tick that also reports the vehicle gone) must not split it:
     ``block_carried`` says this record's ``wh`` already covers the plug-in's
     energy -- the per-tick accumulation, or a counter the charger carried
-    unchanged into the block -- so ``max`` is safe without the timer
-    comparison. A boot is never vouched: its plug-in began before the tracker
-    could observe it.
+    into the block at no more than one observation window's growth -- so
+    ``max`` is safe without the timer comparison. A boot is never vouched,
+    structurally: the tracker only sets ``block_carried`` on a block of a
+    plug-in it watched continue, and a boot's plug-in began before it could
+    observe it.
     """
     if not candidate:
         return dict(record)
