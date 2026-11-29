@@ -15,6 +15,7 @@ import { DAY_NAMES } from '../../web/js/schedule.js';
 test('routeFor accepts known hashes and canonicalises the rest', () => {
   assert.equal(routeFor('#status'), 'status');
   assert.equal(routeFor('#History'), 'history');
+  assert.equal(routeFor('#Health'), 'health');
   // The Settings list and the four screens its cards open (#228). #schedule
   // keeps resolving: a link saved before the move must still open the editor.
   assert.equal(routeFor('#config'), 'config');
@@ -168,13 +169,13 @@ test('buildDayPicker leaves the label and per-chip aria off unless asked', () =>
 // `hashchange` is dispatched by hand, exactly as the browser would deliver
 // it.
 //
-// The bar holds four tabs (#228): Status, History, Settings, Advanced. The
-// Settings list is the Settings tab's own route (`config`), and the four
+// The bar holds five tabs (#225): Status, History, Health, Settings, Advanced.
+// The Settings list is the Settings tab's own route (`config`), and the four
 // screens its cards open are views inside that tabpanel — `panel-<route>`.
 // The guard cases below sit on `prices`, the screen the dirty form moved to.
 
 // The tabs the shipped bar holds, in its order.
-const ROUTES = ['status', 'history', 'config', 'advanced'];
+const ROUTES = ['status', 'history', 'health', 'config', 'advanced'];
 
 function makeShell() {
   const shell = {
@@ -225,7 +226,14 @@ function makeShell() {
     },
   }));
   const panels = {};
-  const tabbar = { listeners: new Map(), addEventListener() {} };
+  // The bar's own listener is the arrow/Home/End one, captured the way a
+  // tab's click is.
+  const tabbar = {
+    listeners: new Map(),
+    addEventListener(type, listener) {
+      this.listeners.set(type, listener);
+    },
+  };
   // Screens wire buttons by id (initConfig below needs more than `hidden`).
   // Every id under `panel-` is a view the router shows; `settings-list` and
   // `settings-card-<route>` are the list and its cards. A control names the
@@ -330,6 +338,7 @@ function makeShell() {
   return {
     shell,
     tabs,
+    tabbar,
     panels,
     go,
     fireHash,
@@ -674,14 +683,13 @@ test('a rejected confirmation keeps the current route, restores its hash and fre
 // reader naming the region (docs/VALIDATION.md, S rows).
 
 const SETTINGS_ROUTES = ['schedule', 'prices', 'notifications', 'charger'];
-const VIEW_ROUTES = ['status', 'history', 'config', 'advanced', ...SETTINGS_ROUTES];
 
 test('each route shows one tabpanel and, inside Settings, exactly one view', () => {
   const { panels, go } = makeShell();
   initTabbar({ onRoute: () => {} });
   const shown = (routes) => routes.filter((route) => !panels[`panel-${route}`].hidden);
-  // The four tabs' own tabpanels, and the five views inside the Settings one.
-  const TABS = ['status', 'history', 'config', 'advanced'];
+  // The five tabs' own tabpanels, and the five views inside the Settings one.
+  const TABS = ['status', 'history', 'health', 'config', 'advanced'];
   const views = () => [
     ...SETTINGS_ROUTES.filter((route) => !panels[`panel-${route}`].hidden),
     ...(panels['settings-list'].hidden ? [] : ['settings-list']),
@@ -724,9 +732,9 @@ test('a Settings screen keeps the Settings tab selected and names itself in the 
   for (const [route, title] of Object.entries(titles)) {
     go(route);
     assert.equal(selected('config'), true, `${route} selects the Settings tab`);
-    assert.equal(selected('status'), false);
-    assert.equal(selected('history'), false);
-    assert.equal(selected('advanced'), false);
+    for (const tab of ['status', 'history', 'health', 'advanced']) {
+      assert.equal(selected(tab), false, `${route} leaves ${tab} unselected`);
+    }
     assert.deepEqual(tabStops(), ['config'], `${route} leaves one Tab stop, on Settings`);
     assert.equal(shell.title, title);
   }
@@ -735,6 +743,115 @@ test('a Settings screen keeps the Settings tab selected and names itself in the 
   go('history');
   assert.equal(selected('config'), false);
   assert.deepEqual(tabStops(), ['history']);
+});
+
+test('the Health tab is a tab like the others: one panel, its own title, one Tab stop', () => {
+  const { shell, tabs, panels, go, selected, tabVisible } = makeShell();
+  initTabbar({ onRoute: () => {} });
+  const shown = () =>
+    Object.keys(panels).filter((id) => id.startsWith('panel-') && !panels[id].hidden);
+
+  // A tab activation pushes its route; the hashchange it fires applies it.
+  const healthTab = tabs.find((tab) => tab.dataset.route === 'health');
+  healthTab.click();
+  assert.equal(globalThis.location.hash, '#health');
+  go('health');
+  assert.equal(tabVisible('health'), true);
+  assert.deepEqual(shown(), ['panel-health'], 'Health is the one visible tabpanel');
+  assert.equal(selected('health'), true);
+  assert.equal(shell.title, 'Health — ChelEVSE');
+  assert.deepEqual(
+    tabs.filter((tab) => tab.tabIndex === 0).map((tab) => tab.dataset.route),
+    ['health'],
+    'Health is the one Tab stop',
+  );
+
+  // Leaving it for a Settings screen hides it with the rest, and Back or
+  // Forward onto it — a hash move the router did not make — shows it again.
+  go('schedule');
+  assert.equal(tabVisible('health'), false);
+  go('health');
+  assert.equal(tabVisible('health'), true);
+  assert.equal(selected('health'), true);
+  // Settings' own views stay hidden under it.
+  assert.deepEqual(
+    SETTINGS_ROUTES.filter((route) => !panels[`panel-${route}`].hidden),
+    [],
+  );
+});
+
+test('a reload or a typed link on #health opens the Health tab, never Status', () => {
+  // The route is applied by initTabbar's own first render, exactly as for a
+  // Settings screen: the tab is already open when the app shows its shell.
+  const { shell, tabVisible, selected } = makeShell();
+  globalThis.location.hash = '#health';
+  const routes = [];
+  initTabbar({ onRoute: (name) => routes.push(name) });
+
+  assert.equal(tabVisible('health'), true, 'shown by the first render');
+  assert.equal(tabVisible('status'), false, 'never Status');
+  assert.equal(selected('health'), true);
+  assert.equal(shell.title, 'Health — ChelEVSE');
+  assert.deepEqual(routes, ['health'], 'the entry hook runs once for the opened tab');
+  // Nothing was activated: the first render places no focus of its own.
+  assert.deepEqual(shell.focusLog, []);
+});
+
+test('the arrow, Home and End keys move focus across all five tabs and select nothing', () => {
+  // Manual activation, the APG tabs pattern: arrows, Home and End move focus
+  // only; Enter or Space selects, as a click does. So the hash stays put and
+  // no tab changes selection, whichever key is pressed and wherever focus was.
+  const { shell, tabbar, tabs, selected } = makeShell();
+  initTabbar({ onRoute: () => {} });
+  // One key press on the tab named `from`: where focus lands, how many tabs
+  // the bar moved it to, and whether it took the key.
+  const press = (from, key) => {
+    globalThis.document.activeElement = tabs.find((tab) => tab.dataset.route === from);
+    const before = shell.focusLog.length;
+    const result = { moved: 0, prevented: false, focus: null };
+    tabbar.listeners.get('keydown')({
+      key,
+      preventDefault: () => (result.prevented = true),
+    });
+    if (shell.focusLog.length > before) result.moved = shell.focusLog.length - before;
+    result.focus = result.moved ? shell.focused : null;
+    return result;
+  };
+  const around = (key, step) => {
+    for (const [index, from] of ROUTES.entries()) {
+      assert.deepEqual(
+        press(from, key),
+        {
+          focus: ROUTES[(index + step + ROUTES.length) % ROUTES.length],
+          moved: 1,
+          prevented: true,
+        },
+        `${key} from ${from}`,
+      );
+    }
+  };
+  around('ArrowRight', 1);
+  around('ArrowDown', 1);
+  around('ArrowLeft', -1);
+  around('ArrowUp', -1);
+  for (const from of ROUTES) {
+    assert.deepEqual(press(from, 'Home'), { focus: 'status', moved: 1, prevented: true }, from);
+    assert.deepEqual(press(from, 'End'), { focus: 'advanced', moved: 1, prevented: true }, from);
+    // Any other key is the page's: focus moves nowhere.
+    assert.deepEqual(press(from, 'Enter'), { focus: null, moved: 0, prevented: false }, from);
+  }
+  // Focus off the tabs: the bar leaves the key alone.
+  globalThis.document.activeElement = undefined;
+  const before = shell.focusLog.length;
+  tabbar.listeners.get('keydown')({
+    key: 'ArrowRight',
+    preventDefault: () => assert.fail('a key the bar does not own is not taken'),
+  });
+  assert.equal(shell.focusLog.length, before);
+
+  assert.equal(globalThis.location.hash, '#status', 'no key press navigated');
+  assert.equal(selected('status'), true);
+  globalThis.document.activeElement = undefined;
 });
 
 test('the first render opens a direct link on its Settings screen, never Status', () => {

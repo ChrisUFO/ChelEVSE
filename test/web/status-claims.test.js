@@ -89,6 +89,10 @@ const { showClaims, showStatus, showStatusError, leaveStatus } =
   await import('../../web/js/screens/status.js');
 const { CHARGING_STALE_AFTER_MS, IDLE_STALE_AFTER_MS } = await import('../../web/js/format.js');
 
+// The Status screen's Health card ships hidden (web/index.html), and nothing
+// here reports health: it is never shown, so only its hidden state is painted.
+element('health-card').hidden = true;
+
 // The status snapshot the banner's freshness computation reads (the
 // status-error.test.js shape): a fresh, online, charging charger by default.
 const snapshot = (overrides = {}) => ({

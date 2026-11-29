@@ -23,6 +23,9 @@ import { DISMISSALS_KEY, createDismissalStore } from '../../web/js/health-dismis
 // module. `initStatus` takes the account reader for exactly that, and the
 // localStorage shim is installed before the screen loads so its store writes
 // where these tests can read it back.
+//
+// The Health tab's card is made here too, by its own screen: the controls are
+// driven on either card, since one tracker and one store answer for both.
 
 const focusLog = [];
 let activeElement = null;
@@ -144,6 +147,53 @@ const { initStatus, leaveStatus, showHealth, showHealthError, showCommands } =
 
 // The listeners the click cases need are the ones initStatus itself registers.
 initStatus({ uid: () => account.uid });
+
+// `contains` for a card stub. The stub has no tree, so a card's nodes are
+// named: its own id-nodes, and — recursively — whatever its list holds, which
+// is where every row control comes from. Read afresh on each ask, because a
+// rebuild replaces the rows.
+function holds(ids) {
+  return (node) => {
+    const held = new Set(Object.values(ids).map(element));
+    const walk = (parent) => {
+      for (const child of parent.children) {
+        held.add(child);
+        walk(child);
+      }
+    };
+    walk(element(ids.list));
+    return held.has(node);
+  };
+}
+
+// The Status screen's card, by the ids its markup gives it (web/index.html).
+const STATUS = {
+  card: 'health-card',
+  meta: 'health-meta',
+  title: 'health-title',
+  detail: 'health-detail',
+  caveat: 'health-caveat',
+  list: 'health-list',
+  retry: 'health-retry',
+};
+// It ships hidden: nothing shows it on Status until a report arrives.
+element('health-card').hidden = true;
+element('health-card').contains = holds(STATUS);
+
+// The Health tab's card: the shipping second host, made by its own screen the
+// way the app makes it at boot. It is shown in every state.
+const { initHealth } = await import('../../web/js/screens/health.js');
+const TAB = {
+  card: 'charger-health-card',
+  meta: 'charger-health-meta',
+  title: 'charger-health-title',
+  detail: 'charger-health-detail',
+  caveat: 'charger-health-caveat',
+  list: 'charger-health-list',
+  retry: 'charger-health-retry',
+};
+initHealth();
+const tabRows = () => element(TAB.list).children;
 
 const at = (year, month, day) => Math.floor(new Date(year, month - 1, day, 12).getTime() / 1000);
 
@@ -589,7 +639,10 @@ test('activating Dismiss removes the row at once, and the last one empties the c
 });
 
 test('dismissing from the control hands focus to the card, never to <body>', (t) => {
+  // Two rows, so one is left and the card stays on Status: what happens to the
+  // focus when the last row goes is the next cases.
   signIn(t);
+  showHealth(twoRows());
   const dismiss = dismissOf(rowOf());
   // Keyboard activation: focus is on the control when the click runs, and the
   // rebuild that follows destroys it with its row.
@@ -609,8 +662,9 @@ test('dismissing from the control hands focus to the card, never to <body>', (t)
 test('a Dismiss activated with nothing focused does not leave focus on <body>', (t) => {
   // A mouse click in a browser that does not focus buttons: the control never
   // held focus, so only the click's own record of what it activated can owe
-  // the hand-off.
+  // the hand-off. Two rows, so the card stays to take it.
   signIn(t);
+  showHealth(twoRows());
   // Nothing focused, established rather than assumed: an earlier case may have
   // left focus on the card title.
   body.focus({ preventScroll: true });
@@ -621,6 +675,123 @@ test('a Dismiss activated with nothing focused does not leave focus on <body>', 
 
   assert.equal(document.activeElement, element('health-title'));
   assert.deepEqual(focusLog, ['health-title']);
+});
+
+test('dismissing the last row takes the card off Status, and a focus that was in it to the panel', (t) => {
+  signIn(t);
+  const dismiss = dismissOf(rowOf());
+  dismiss.focus({ preventScroll: true });
+  assert.equal(document.activeElement, dismiss);
+
+  click(dismiss);
+
+  assert.equal(element('health-card').hidden, true, 'nothing left to list, so the card leaves');
+  assert.equal(element('health-title').textContent, 'No advisories', 'hidden with the quiet copy');
+  // The title is inside the card that just hid, so it is never the target.
+  assert.equal(focusLog.at(-1), 'panel-status');
+  assert.equal(document.activeElement, element('panel-status'));
+  assert.deepEqual(element('panel-status').focused, { preventScroll: true });
+  assert.notEqual(document.activeElement, body);
+  // The Health tab's card keeps the empty presentation.
+  assert.equal(element('charger-health-card').hidden, false);
+  assert.equal(element('charger-health-title').textContent, 'No advisories');
+});
+
+test('a Dismiss with nothing focused is still owed a hand-off when the card leaves: the panel, never <body>', (t) => {
+  signIn(t);
+  body.focus({ preventScroll: true });
+  focusLog.length = 0;
+
+  click(dismissOf(rowOf()));
+
+  assert.equal(element('health-card').hidden, true);
+  assert.deepEqual(focusLog, ['panel-status']);
+  assert.equal(document.activeElement, element('panel-status'));
+
+  // A focus the owner keeps on a live control is another matter: the card
+  // leaves and takes nothing.
+  signIn(t, 'uid-live-focus');
+  const elsewhere = element('pause');
+  elsewhere.focus({ preventScroll: true });
+  focusLog.length = 0;
+  click(dismissOf(rowOf()));
+  assert.equal(element('health-card').hidden, true);
+  assert.deepEqual(focusLog, []);
+  assert.equal(document.activeElement, elsewhere);
+});
+
+test('Acknowledge on the Health tab’s card behaves as on the Status card’s, and lands on its own title', async (t) => {
+  signIn(t);
+  showHealth(twoRows());
+  const onTab = ackOf(tabRows()[0]);
+  const onStatus = ackOf(rowOf());
+
+  // Started from the tab's card, with the owner's focus on that control. One
+  // attempt, painted on the control both cards carry for that row.
+  onTab.focus({ preventScroll: true });
+  click(onTab);
+  for (const button of [onTab, onStatus]) {
+    assert.equal(button.textContent, 'Acknowledging…');
+    assert.equal(button.disabled, true);
+  }
+
+  // The write is refused, so the attempt ends on the row: both controls come
+  // back enabled under the reason, and focus returns to the one the owner
+  // activated — the tab card's, not the Status card's.
+  await flush();
+  for (const button of [onTab, onStatus]) {
+    assert.equal(button.disabled, false);
+    assert.equal(button.textContent, 'Acknowledge');
+  }
+  assert.equal(document.activeElement, onTab);
+
+  // The success path from the same card: both cards rebuild without the
+  // control, and focus lands on the title of the card the acknowledgement was
+  // started from — never on <body>, and never on the other card.
+  click(onTab);
+  assert.equal(document.activeElement, body, 'the disable displaced the focus');
+  showHealth(doc({ acks: { 'fault.no_ground': at(2026, 11, 16) } }));
+  for (const ids of [STATUS, TAB]) {
+    assert.equal(element(ids.list).children[0].getAttribute('data-presentation'), 'acknowledged');
+    assert.equal(ackOf(element(ids.list).children[0]), null);
+    assert.equal(dismissOf(element(ids.list).children[0]).textContent, 'Dismiss');
+  }
+  assert.equal(focusLog.at(-1), 'charger-health-title');
+  assert.equal(document.activeElement, element('charger-health-title'));
+  assert.equal(focusLog.includes('health-title'), false, 'the Status card took nothing');
+  assert.notEqual(document.activeElement, body);
+});
+
+test('Dismiss on the Health tab’s card hides the row on both, and keeps its focus on that card', (t) => {
+  const uid = signIn(t);
+  showHealth(twoRows());
+  const named = (ids) =>
+    element(ids.list).children.map((row) => chipOf(row, 'health-name').textContent);
+
+  // One row, from the tab's card, with the focus on its control.
+  const dismiss = dismissOf(tabRows()[0]);
+  dismiss.focus({ preventScroll: true });
+  click(dismiss);
+  assert.deepEqual(named(TAB), ['Ground check']);
+  assert.deepEqual(named(STATUS), ['Ground check'], 'hidden on the Status card too');
+  assert.deepEqual(Object.keys(stored()[uid]), ['fault.no_ground']);
+  // The hand-off went to the card the owner dismissed from.
+  assert.equal(focusLog.at(-1), 'charger-health-title');
+  assert.equal(document.activeElement, element('charger-health-title'));
+  assert.notEqual(document.activeElement, body);
+
+  // The last row, from the same card: it stays, and keeps the focus. The
+  // Status card, with nothing left to list, leaves — and moves nothing, since
+  // no focus was in it.
+  dismissOf(tabRows()[0]).focus({ preventScroll: true });
+  click(dismissOf(tabRows()[0]));
+  assert.deepEqual(tabRows(), []);
+  assert.equal(element('charger-health-card').hidden, false);
+  assert.equal(element('charger-health-title').textContent, 'No advisories');
+  assert.equal(element('health-card').hidden, true);
+  assert.deepEqual(rows(), []);
+  assert.equal(focusLog.at(-1), 'charger-health-title');
+  assert.equal(document.activeElement, element('charger-health-title'));
 });
 
 test('a Dismiss control the owner tabbed to hands focus over when a remote change rebuilds', (t) => {
@@ -653,10 +824,11 @@ test('a spent Dismiss leaves no flag for a later rebuild to spend', (t) => {
   signIn(t);
   // Nothing is focused when the owner activates Dismiss — a mouse click in a
   // browser that does not focus buttons — so the hand-off the click owes is
-  // paid by the rebuild the click itself triggers.
+  // paid by the rebuild the click itself triggers. The last row went, so the
+  // card left Status, and the hand-off landed on the panel in its place.
   body.focus({ preventScroll: true });
   click(dismissOf(rowOf()));
-  assert.equal(document.activeElement, element('health-title'));
+  assert.equal(document.activeElement, element('panel-status'));
 
   // The owner then clicked the card's text: focus fell to <body>, so nothing
   // in the list is holding it any more.
@@ -924,6 +1096,13 @@ test('the Dismiss click calls nothing that writes to Firestore', () => {
   //     functions, registers it and returns it, and does nothing else;
   //   — and nowhere else in the module is a card named but as listed.
   //
+  // The card's visibility is a step on the same path: every Dismiss ends in a
+  // render that runs it, so a write wired there would ride every Dismiss
+  // exactly as one in the rebuild would. It is one small unit, `place`, which
+  // `paint` calls before anything else — so it is allow-listed like the
+  // control and the click, and `paint` is held to reaching it through
+  // nothing else.
+  //
   // A function's code, comments dropped, and where the brace that closes it
   // ends.
   const unit = (declaration, closing) => {
@@ -935,9 +1114,11 @@ test('the Dismiss click calls nothing that writes to Firestore', () => {
   };
   const report = unit('export function renderHealth()', '\n}\n');
   const rebuild = unit('  function paint(state)', '\n  }\n');
+  const visibility = unit('  function place(state)', '\n  }\n');
   for (const [what, { code }] of [
     ['renderHealth', report],
     ['paint', rebuild],
+    ['place', visibility],
   ]) {
     const reached =
       code.match(/\backs\.start\b|\backNotification\b|\bsendCommand\b|\bpostCommand\b|\bsend\b/g) ||
@@ -972,6 +1153,36 @@ test('the Dismiss click calls nothing that writes to Firestore', () => {
     ],
     'a card is named nowhere in the module but as listed',
   );
+
+  // The visibility step: the card, the one quiet rule, the focus read before
+  // the hide, and the one focus call. The session's fact is read here too —
+  // a module variable, so not a call — and nowhere on this path but here.
+  assert.deepEqual(
+    callsIn(visibility.code).sort(),
+    ['$', '$', 'card.contains', 'focus', 'healthQuiet', 'place'],
+    'place calls only what is listed',
+  );
+  assert.doesNotMatch(visibility.code, /\]\s*\(|\)\s*\(/, 'place calls nothing unnamed');
+  assert.equal(
+    (codeOnly(source).match(/\bhealthArrived\b/g) || []).length,
+    5,
+    'the session’s fact is declared, set by each report, cleared with the report, and read once',
+  );
+  // `paint` reaches it through `place` alone: the rule and the fact are not
+  // read again there, no other function hides a card, and the flag it answers
+  // is declared once and spent once — as the focus target of both hand-offs.
+  assert.equal((rebuild.code.match(/\bplace\(/g) || []).length, 1, 'paint calls place once');
+  assert.doesNotMatch(
+    rebuild.code,
+    /\bhealthQuiet\b|\bhealthArrived\b|\bcard\.(hidden|contains)\b/,
+    'paint reads neither the rule nor the session’s fact, and hides nothing itself',
+  );
+  assert.equal((rebuild.code.match(/\bleft\b/g) || []).length, 2, 'declared once, spent once');
+  assert.equal(
+    (rebuild.code.match(/\bfocusId\b/g) || []).length,
+    3,
+    'and both hand-offs take that one focus target',
+  );
 });
 
 test('dismissing a row mid-acknowledgement ends the wait and strands no focus', async (t) => {
@@ -984,10 +1195,11 @@ test('dismissing a row mid-acknowledgement ends the wait and strands no focus', 
 
   click(dismissOf(rowOf()));
 
-  // The row is gone and focus went to the card, not back to <body>.
+  // The row is gone — the last one, so the card left Status — and focus went
+  // with it to the panel, not back to <body>.
   assert.deepEqual(rows(), []);
-  assert.equal(focusLog.at(-1), 'health-title');
-  assert.equal(document.activeElement, element('health-title'));
+  assert.equal(focusLog.at(-1), 'panel-status');
+  assert.equal(document.activeElement, element('panel-status'));
 
   // The write's refusal lands a microtask later on a row that no longer
   // exists: nothing is painted, exactly as when a row leaves the snapshot.

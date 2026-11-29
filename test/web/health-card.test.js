@@ -1,26 +1,29 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { DISMISSALS_KEY } from '../../web/js/health-dismissals.js';
 
-// Two Health cards over one report.
+// Health cards over one report.
 //
 // The card's painter is host-scoped: `createHealthCard`
 // (web/js/screens/health-card.js) makes one card's worth of state — the nodes
 // it addresses, its row maps, its list signature, its focus ids, its retry flag
 // — while what it paints is the module's and single: the report (the
-// `status/notifications` document and its listener's failure), the
-// acknowledgement tracker, the dismissal store, the account and the
-// double-click guard. The Status screen makes one card. This file makes a
-// second the way the next host will, and pins that the seam is where the
-// module says it is: what must be each card's own is, and what must be one is.
+// `status/notifications` document and its listener's failure), whether it has
+// arrived this session, the acknowledgement tracker, the dismissal store, the
+// account and the double-click guard. Two screens make one card each; those
+// two are driven together in test/web/status-health.test.js and
+// test/web/status-ack.test.js. This file makes more, with ids of their own, to
+// pin that the seam is where the module says it is — what must be each card's
+// own is, and what must be one is — and the factory's contract for a host.
 //
 // The harness is the repo's module-mock-free stub (the one
 // test/web/status-error.test.js proves, with the focus fix-up rule
 // test/web/status-ack.test.js adds): one stub element per id, every lookup
 // deferred to render time, then a plain `await import` of the real modules — so
-// both cards are the shipping ones, and the first is the Status screen's own
-// instance, driven through the Status screen's own functions. What this cannot
-// see: layout, real DOM events, a screen reader.
+// every card here is made by the shipping factory, and the first is the Status
+// screen's own instance, driven through the Status screen's own functions.
+// What this cannot see: layout, real DOM events, a screen reader.
 //
 // The cases run in order on the one report, as the Status screen's own suites
 // do: nothing here depends on a card made by an earlier case except where a
@@ -160,6 +163,28 @@ const STATUS = {
   list: 'health-list',
   retry: 'health-retry',
 };
+// It ships hidden, and nothing shows it on Status until a report arrives; the
+// second card ships shown.
+element('health-card').hidden = true;
+
+// `contains` for a card stub. The stub has no tree, so a card's nodes are
+// named: its own id-nodes, and — recursively — whatever its list holds, which
+// is where every row control comes from. Read afresh on each ask, because a
+// rebuild replaces the rows.
+function holds(ids) {
+  return (node) => {
+    const held = new Set(Object.values(ids).map(element));
+    const walk = (parent) => {
+      for (const child of parent.children) {
+        held.add(child);
+        walk(child);
+      }
+    };
+    walk(element(ids.list));
+    return held.has(node);
+  };
+}
+element('health-card').contains = holds(STATUS);
 
 // A second card, made the way the next host makes one: the same factory, ids of
 // its own, and its Retry wired as every retry-carrying screen wires one.
@@ -173,6 +198,20 @@ const OTHER = {
   retry: 'other-retry',
 };
 const other = createHealthCard(OTHER);
+// Every write to this card's `hidden` flag, for the host that must never get
+// one.
+const hiddenWrites = [];
+{
+  let hidden = false;
+  Object.defineProperty(element(OTHER.card), 'hidden', {
+    get: () => hidden,
+    set: (value) => {
+      hidden = Boolean(value);
+      hiddenWrites.push(hidden);
+    },
+    configurable: true,
+  });
+}
 element('other-retry').addEventListener('click', other.retry);
 
 const at = (year, month, day) => Math.floor(new Date(year, month - 1, day, 12).getTime() / 1000);
@@ -333,7 +372,7 @@ test('a card made after the others have painted builds its own list and disturbs
   dismiss.focus({ preventScroll: true });
   focusLog.length = 0;
 
-  // A third card joins — the Health tab's, in the unit that adds it.
+  // A third card joins, after the others have painted.
   const LATE = {
     card: 'late-card',
     meta: 'late-meta',
@@ -459,17 +498,21 @@ test('one store: a dismissal recorded through either card hides the row on both'
   assert.deepEqual(names(OTHER), ['Ground check']);
   assert.equal(localStorageShim.sets, sets);
 
-  // And from the Status card: the last row goes on both, each card shows the
-  // card's existing presentation for an empty list, and the hand-off is the
-  // Status card's this time.
+  // And from the Status card: the last row goes on both. The second card keeps
+  // the card's existing presentation for an empty list; the Status card has
+  // nothing left to say there, so it leaves its screen — and the hand-off the
+  // click owes lands on the Status panel, since the card title is hidden with
+  // it.
   body.focus({ preventScroll: true });
   focusLog.length = 0;
   click(dismissOf(rowsOf(STATUS)[0]));
   assert.deepEqual(rowsOf(STATUS), []);
   assert.deepEqual(rowsOf(OTHER), []);
-  assert.deepEqual(focusLog, ['health-title']);
-  assert.deepEqual(Object.keys(stored()[uid]).sort(), ['fault.no_ground', 'safety.ground_check']);
+  assert.deepEqual(focusLog, ['panel-status']);
+  assert.equal(node(STATUS, 'card').hidden, true);
+  assert.equal(node(OTHER, 'card').hidden, false);
   assert.deepEqual(painted(OTHER), painted(STATUS));
+  assert.deepEqual(Object.keys(stored()[uid]).sort(), ['fault.no_ground', 'safety.ground_check']);
 });
 
 test('a dismissal whose storage write is refused still hides the row on every card', (t) => {
@@ -558,4 +601,50 @@ test('the retry flag is each card’s own, and sign-out resets every card', () =
   leaveStatus();
   showHealth(doc());
   assert.deepEqual(focusLog, [], 'a retry of the ended session owns no hand-off');
+});
+
+test('a host made without the options is shown in every state', () => {
+  // Nothing is ever written to its `hidden` flag — not by the pre-data
+  // projection, a quiet report, a failure, or sign-out — while the Status
+  // card, made with them, is hidden by the same reports.
+  showHealth(doc());
+  hiddenWrites.length = 0;
+
+  leaveStatus();
+  showHealth(doc());
+  showHealth(doc({ advisories: [] }));
+  assert.equal(node(STATUS, 'card').hidden, true, 'the Status card is hidden on the quiet report');
+  showHealthError();
+  leaveStatus();
+
+  assert.deepEqual(hiddenWrites, []);
+  assert.equal(node(OTHER, 'card').hidden, false);
+  assert.equal(
+    node(OTHER, 'title').textContent,
+    'Health unknown',
+    'shown, and painted like every card',
+  );
+});
+
+test('the factory’s contract for where a card is shown is two options, and the rule is read once', () => {
+  // Pinned from source (the store.test.js pattern): the options are the whole
+  // of a host's say in its visibility — whether it hides when quiet, and the
+  // panel that takes a focus the hide displaces — and the quiet rule is read
+  // through `healthQuiet` alone, never derived again from what a card shows.
+  const source = readFileSync(
+    new URL('../../web/js/screens/health-card.js', import.meta.url),
+    'utf8',
+  );
+  assert.match(
+    source,
+    /\nexport function createHealthCard\(ids, \{ hideWhenQuiet = false, focusPanel = null \} = \{\}\) \{\n/,
+    'a host takes exactly these two options',
+  );
+  const code = source.replace(/^\s*\/\/.*$/gm, '');
+  assert.equal((code.match(/\bhealthQuiet\(/g) || []).length, 1, 'the rule is read in one place');
+  assert.doesNotMatch(
+    code,
+    /\bstate\.state\s*[!=]==|\bstate\.tone\s*[!=]==|\.dataset\.(state|tone)\b|\bdata-(state|tone)['"]\s*\)/,
+    'and never derived again from the projection or from a card’s own attributes',
+  );
 });

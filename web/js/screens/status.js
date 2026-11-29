@@ -2,7 +2,8 @@
 // oriented pause/resume/set-current controls. All rendering and status-specific
 // state lives here so the screen survives tab switches intact — with one
 // exception: the Health card's paint is its own module's (`health-card.js`),
-// and this screen hosts one instance of it.
+// and this screen hosts one instance of it, shown only while the charger's
+// health report has something to say.
 
 import { $, focusAfterRetry, focusFellAway, setText } from '../ui.js';
 import {
@@ -69,15 +70,24 @@ let claims = null;
 // addressing the card's own ids. The report it paints, the acknowledgement
 // tracker and the dismissal store are that module's and single — this screen
 // holds nothing of them but the instance.
-const healthCard = createHealthCard({
-  card: 'health-card',
-  meta: 'health-meta',
-  title: 'health-title',
-  detail: 'health-detail',
-  caveat: 'health-caveat',
-  list: 'health-list',
-  retry: 'health-retry',
-});
+//
+// It is on this screen only while it has something to say. A quiet report —
+// no advisories, or the firmware caveat alone — leaves it to the Health tab,
+// and until the session's first report arrives nothing shows it here. A focus
+// inside the card when it leaves lands on the panel, the target this screen's
+// own retry recovery uses.
+const healthCard = createHealthCard(
+  {
+    card: 'health-card',
+    meta: 'health-meta',
+    title: 'health-title',
+    detail: 'health-detail',
+    caveat: 'health-caveat',
+    list: 'health-list',
+    retry: 'health-retry',
+  },
+  { hideWhenQuiet: true, focusPanel: 'panel-status' },
+);
 // Set when the owner activates Retry. The render that clears the failure hides
 // the control that had their focus, so that render — and only a render a retry
 // preceded — has to put focus somewhere useful. Any snapshot moves nothing.

@@ -144,7 +144,7 @@ test('an unreadable or wrong-shaped store reads as empty, never throws', () => {
 
 test('a record says whether the charger reported the advisory as present', () => {
   // The third part of a dismissal's key (health.js's rule), kept from the row
-  // the screen hands over — `true` for a live condition, `false` for a record
+  // the card hands over — `true` for a live condition, `false` for a record
   // — and read back by a later store.
   const { dismissals, storage } = store();
   const live = dismissals.dismiss('uid-a', active('fault.no_ground', 'critical'));
@@ -315,8 +315,9 @@ test('a page whose write storage took reads storage again and sees another page�
   tabA.dismiss('uid-a', recorded('fault.no_ground', 'critical'));
   assert.deepEqual(Object.keys(persisted(storage)['uid-a']), ['fault.no_ground']);
 
-  // Tab B's report no longer lists it: the screen hands the projection's
-  // pruned — here empty — map back, which retires the account's entry.
+  // Tab B's report no longer lists it: the card's render hands the
+  // projection's pruned — here empty — map back, which retires the account's
+  // entry.
   assert.deepEqual(tabB.replace('uid-a', {}), {});
   assert.equal(storage.getItem(DISMISSALS_KEY), null);
 

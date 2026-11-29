@@ -1058,9 +1058,11 @@ input[type='range']::-moz-range-thumb {
   color: var(--accent);
 }
 /* Informational notes added with the Config/Advanced screens need AA contrast
-   on the dark surfaces; the older History/Schedule counters keep --faint. */
+   on the dark surfaces; the older History/Schedule counters keep --faint. The
+   Health card's stamp is on both of its hosts, Status and the Health tab. */
 #config-updated,
 #health-meta,
+#charger-health-meta,
 .advanced-note {
   color: var(--muted);
 }
@@ -1095,13 +1097,24 @@ input[type='range']::-moz-range-thumb {
 /* The Retry that a failed read reveals directly under that box: with a 0 px
    junction the box's 1 px border and rounded corner run into the pill's, and
    two abutting bordered shapes read as a bolt-on. Status, the pattern's
-   reference, separates them. One rule keeps the three surfaces in step —
-   the inline styles in index.html are animation stagger only. */
+   reference, separates them. One rule keeps the surfaces in step — the
+   Health card's Retry on each of its two hosts with them — and the inline
+   styles in index.html are animation stagger only. */
 #schedule-retry,
 #config-retry,
 #rapi-log-retry,
-#health-retry {
+#health-retry,
+#charger-health-retry {
   margin-top: 8px;
+}
+
+/* The card's own 20 px top margin is the Status rhythm: the space between it
+   and the controls above. On the Health tab nothing sits above it but the
+   panel head, whose padding already sets the distance of a tab's first block —
+   kept, that margin would start this card 20 px lower than every sibling
+   tab's. */
+#charger-health-card {
+  margin-top: 0;
 }
 
 /* ---------- history ---------- */

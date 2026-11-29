@@ -87,6 +87,10 @@ globalThis.document = {
 };
 
 const { initStatus, showStatus, showStatusError } = await import('../../web/js/screens/status.js');
+
+// The Status screen's Health card ships hidden (web/index.html), and nothing
+// here reports health: it is never shown, so only its hidden state is painted.
+element('health-card').hidden = true;
 const { retryStore } = await import('../../web/js/store.js');
 
 // The listeners the Retry case needs are the ones initStatus itself registers.

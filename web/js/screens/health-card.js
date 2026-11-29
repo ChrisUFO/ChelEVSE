@@ -9,9 +9,10 @@
 // Two kinds of state live here, and which is which is the module's design:
 //
 //   Single — one per page, shared by every card: the report's inputs
-//   (`health`, `healthError`), the acknowledgement tracker (`acks`), the
-//   dismissal store (`dismissals`), the account the dismissals are scoped to
-//   and the Dismiss double-click guard. Every card reads one report, one
+//   (`health`, `healthError`) and whether it has arrived at all this session
+//   (`healthArrived`), the acknowledgement tracker (`acks`), the dismissal
+//   store (`dismissals`), the account the dismissals are scoped to and the
+//   Dismiss double-click guard. Every card reads one report, one
 //   acknowledgement and one set of records: a row acknowledged or dismissed on
 //   one card is so on all of them.
 //
@@ -22,9 +23,13 @@
 //   is a card's own transient UI state belongs there too, with nothing to
 //   re-plumb: a host is one closure, and `renderHealth` already paints them all.
 //
-// `createHealthCard(ids)` makes a host. `showHealth`, `showHealthError`,
-// `showHealthCommands` and `resetHealth` feed the one report, which repaints
-// every host. The Status screen holds one instance.
+// `createHealthCard(ids, { hideWhenQuiet, focusPanel })` makes a host.
+// `showHealth`, `showHealthError`, `showHealthCommands` and `resetHealth` feed
+// the one report, which repaints every host. Two screens hold one each. The
+// Health tab's is the record's home and is shown in every state; the Status
+// screen's hides when the report is quiet (`healthQuiet`, the one rule, in
+// health.js), so that a card on the main screen is always worth reading and
+// the full record stays one tab away.
 //
 // The acknowledgement control is the one write this card makes, and it is never
 // optimistic: the click sets a busy state on that row, and the row keeps reading
@@ -44,7 +49,13 @@
 
 import { $, el, focusAfterRetry, focusFellAway, setText } from '../ui.js';
 import { ackNotification } from '../store.js';
-import { ackControlState, createAckTracker, dismissControlState, healthState } from '../health.js';
+import {
+  ackControlState,
+  createAckTracker,
+  dismissControlState,
+  healthQuiet,
+  healthState,
+} from '../health.js';
 import { createDismissalStore } from '../health-dismissals.js';
 import { auth } from '../firebase.js';
 
@@ -53,6 +64,14 @@ import { auth } from '../firebase.js';
 // a failed read are different facts, and only the second owes a Retry.
 let health = null;
 let healthError = false;
+
+// Whether the listener has reported at all this session — a document, an
+// absent one or a failure. A host that hides when quiet stays hidden until it
+// has: the pre-data projection is "Health unknown", and every status snapshot
+// paints it, but it is no report — shown for it, the card would go up and come
+// down again on every load of a quiet charger. The first report shows it
+// unless that report is quiet. Cleared with the report, so sign-out resets it.
+let healthArrived = false;
 
 // Every card, in the order they were made. A report paints them all.
 const hosts = [];
@@ -148,6 +167,7 @@ export function setHealthAccountUid(uid = currentUid) {
 export function showHealth(data) {
   health = data && typeof data === 'object' ? data : null;
   healthError = false;
+  healthArrived = true;
   renderHealth();
 }
 
@@ -156,6 +176,7 @@ export function showHealthError() {
   // on presenting the last one as if it were current.
   health = null;
   healthError = true;
+  healthArrived = true;
   renderHealth();
 }
 
@@ -171,6 +192,7 @@ export function showHealthCommands(commands) {
 export function resetHealth() {
   health = null;
   healthError = false;
+  healthArrived = false;
   // Sign-out teardown: no acknowledgement may outlive the session that started
   // it — its timers are cancelled and the generation bump drops any settlement
   // still in flight.
@@ -188,6 +210,12 @@ export function resetHealth() {
 //         never cached, so the stub-DOM harness keeps its contract and a host
 //         is only ever a name for nodes its screen owns.
 //
+//   hideWhenQuiet, focusPanel   optional. A host made with `hideWhenQuiet` is
+//         shown only once the session's first report has arrived and that
+//         report is not quiet; `focusPanel` is the id of its screen's panel,
+//         which takes any focus the card's leaving displaces. A host made
+//         without them is shown in every state.
+//
 //   paint(state)   write one projection on the card — `renderHealth`'s call
 //   repaintRow(id) repaint one row from the tracker's state — the tracker's call
 //   retry()        the Retry click's half that is the card's own
@@ -197,11 +225,11 @@ export function resetHealth() {
 // does every status snapshot, because `renderStatus()` ends in `renderHealth`.
 // So a host must exist before the report it is meant to show: one made lazily
 // would sit on its static markup until the next poll. That markup is the
-// card's pre-paint state.
+// card's pre-paint state: hidden, for a host that hides when quiet.
 //
 // The two listeners a screen wires itself, the way every retry-carrying screen
 // does: its Retry button calls `retry()` and then `retryStore()`.
-export function createHealthCard(ids) {
+export function createHealthCard(ids, { hideWhenQuiet = false, focusPanel = null } = {}) {
   // What this card's advisory list currently shows, so a snapshot that only
   // moves the document's write stamp does not rebuild the rows under a text
   // selection.
@@ -411,6 +439,39 @@ export function createHealthCard(ids) {
     healthView = null;
   }
 
+  // Show or hide this card for `state`, by its host's own policy, and say
+  // whether it has just left its screen. Only a host that hides when quiet
+  // calls it: the Health tab's card is the record's home, shown in every
+  // state, so nothing is ever written to its `hidden`.
+  //
+  // A hiding host is shown only once the session's first report has arrived
+  // and that report is not quiet. Until then the pre-data projection must not
+  // show it, whatever a status snapshot paints; an unknown first report does.
+  //
+  // The reveal unhides before the copy is written, so the polite live region
+  // can announce it. The quiet transition hides first, for the mirror reason:
+  // the quiet copy written into a shown region would be announced as the card
+  // leaves.
+  //
+  // A focus inside the card goes to the panel at once, on the fact read
+  // before the hide rather than through the shared fell-away test. The
+  // browser's focus fix-up waits for its next frame: straight after the hide
+  // `document.activeElement` still names a control inside the card, the test
+  // calls that a live focus, and a frame later it drops to <body> with nothing
+  // left to catch it. The read is the whole card, so it covers the title,
+  // Retry and every control a row carries, whichever way the card leaves: the
+  // Dismiss that empties the list, a snapshot that leaves nothing to list, the
+  // recovery its own Retry triggered.
+  function place(state) {
+    const card = $(ids.card);
+    const shown = healthArrived && !healthQuiet(state);
+    const left = !shown && !card.hidden;
+    const inside = left && card.contains(document.activeElement);
+    card.hidden = !shown;
+    if (inside) $(focusPanel).focus({ preventScroll: true });
+    return left;
+  }
+
   // Write one report on this card. `state` is the projection `renderHealth` took
   // for every host, so two cards can never show two reports.
   function paint(state) {
@@ -423,6 +484,11 @@ export function createHealthCard(ids) {
     dismissFocusId = null;
     healthView = state;
     const card = $(ids.card);
+    const left = hideWhenQuiet && place(state);
+    // The two hand-offs below land on the card's title — unless the card has
+    // just left its screen, when that title is inside the hidden card and the
+    // panel takes them instead.
+    const focusId = left ? focusPanel : ids.title;
     card.setAttribute('data-state', state.state);
     card.setAttribute('data-tone', state.tone);
     setText($(ids.meta), state.meta);
@@ -479,7 +545,7 @@ export function createHealthCard(ids) {
       dismissNodes = new Map();
       $(ids.list).replaceChildren(...state.advisories.map(healthRow));
       if ((heldControl || displaced) && focusFellAway()) {
-        $(ids.title).focus({ preventScroll: true });
+        $(focusId).focus({ preventScroll: true });
       }
     }
     $(ids.list).hidden = state.advisories.length === 0;
@@ -489,7 +555,7 @@ export function createHealthCard(ids) {
     // Recovery lands on the card the retry refilled, not at the top of the page.
     if (retry.hidden && healthRetryRequested) {
       healthRetryRequested = false;
-      focusAfterRetry(retry, ids.title);
+      focusAfterRetry(retry, focusId);
     }
   }
 

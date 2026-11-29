@@ -14,6 +14,7 @@ import {
   advisoryName,
   createAckTracker,
   dismissControlState,
+  healthQuiet,
   healthState,
 } from '../../web/js/health.js';
 
@@ -583,6 +584,114 @@ test('every state exposes the same shape for the screen to paint', () => {
     assert.ok(['muted', 'warn', 'err', 'accent'].includes(state.tone));
     assert.doesNotMatch(copyOf(state), NO_SAFETY_CLAIM, `${state.state} makes no safety claim`);
   }
+});
+
+// ---------- the quiet predicate ----------
+//
+// Whether a report leaves the Status screen for the Health tab is
+// `healthQuiet`'s alone, read from the two fields of the projection above. The
+// whole state × tone grid is pinned first — no cell is decided by accident —
+// and then every cell the projection reaches is tied to a report that
+// produces it, so the grid is not an abstraction drifting from the projection.
+
+test('only "No advisories" and the muted incomplete report are quiet: the whole state × tone grid', () => {
+  const STATES = ['none', 'incomplete', 'unknown', 'advisories'];
+  const TONES = ['muted', 'warn', 'err', 'accent'];
+  for (const state of STATES) {
+    for (const tone of TONES) {
+      const quiet = state === 'none' || (state === 'incomplete' && tone === 'muted');
+      assert.equal(healthQuiet({ state, tone }), quiet, `${state} × ${tone}`);
+    }
+  }
+  // Neither field settles it alone: `incomplete` is also amber, and `muted` is
+  // the tone of every unknown report.
+  assert.equal(healthQuiet({ state: 'incomplete', tone: 'warn' }), false);
+  assert.equal(healthQuiet({ state: 'unknown', tone: 'muted' }), false);
+});
+
+test('every report the projection reaches is quiet exactly as the grid says', () => {
+  const FAULT = {
+    id: 'fault.no_ground',
+    severity: 'critical',
+    acked: false,
+    first_seen: seconds(at(2026, 11, 8)),
+    classification: 'historical',
+    corroborated: false,
+  };
+  const listed = (entry) => report({ advisories: [entry] });
+  const active = (entry) => ({ ...entry, classification: 'active', corroborated: true });
+
+  // The two quiet reports: nothing listed on a complete check, and the only
+  // open gate one this firmware never reports.
+  for (const [cell, state] of [
+    [['none', 'muted'], visit(report())],
+    [
+      ['incomplete', 'muted'],
+      visit(
+        report({
+          gates: { settings_known: true, relay_health_known: false, relay_health_supported: false },
+        }),
+      ),
+    ],
+  ]) {
+    assert.deepEqual([state.state, state.tone], cell, 'the fixture reaches the cell it names');
+    assert.equal(healthQuiet(state), true, `${cell.join(' × ')} is quiet`);
+  }
+
+  // Everything else is news: an amber gate, every unknown reason, and any
+  // undismissed row — Active, Recorded or Acknowledged, at any severity.
+  const news = [
+    visit(report({ gates: { settings_known: true, relay_health_known: false } })),
+    visit(report({ gates: { settings_known: false, relay_health_known: true } })),
+    visit(null),
+    healthState({ doc: report(), error: true, nowMs: NOW }),
+    visit(report({ reachable: false })),
+    visit(report({ source: 'unsupported', reachable: false })),
+    visit(report({ reachable: undefined })),
+    visit(report({ checked_at: undefined })),
+    visit(report({ checked_at: seconds(NOW - HEALTH_STALE_AFTER_MS - 1000) })),
+    visit(listed({ ...FAULT, acked: true, classification: 'acknowledged' })),
+    visit(listed(FAULT)),
+    visit(listed({ ...FAULT, severity: 'info' })),
+    visit(listed({ ...FAULT, severity: 'info', acked: true, classification: 'acknowledged' })),
+    visit(listed(active({ ...FAULT, severity: 'info' }))),
+    visit(listed(active({ ...FAULT, severity: 'warning' }))),
+    visit(listed(active(FAULT))),
+  ];
+  const reached = new Set();
+  for (const state of news) {
+    reached.add(`${state.state}×${state.tone}`);
+    assert.equal(
+      healthQuiet(state),
+      false,
+      `${state.state} × ${state.tone} keeps the card on Status`,
+    );
+  }
+  // Each of the other six reachable cells has a report here.
+  assert.deepEqual([...reached].sort(), [
+    'advisories×accent',
+    'advisories×err',
+    'advisories×muted',
+    'advisories×warn',
+    'incomplete×warn',
+    'unknown×muted',
+  ]);
+
+  // Dismissed rows count as nothing listed: an all-dismissed complete report
+  // is quiet, and under an amber gate it is still incomplete and still news.
+  const dismissed = {
+    'fault.no_ground': { severity: 'critical', dismissedAt: NOW, reportedPresent: false },
+  };
+  assert.equal(healthQuiet(visit(listed(FAULT), { dismissals: dismissed })), true);
+  assert.equal(
+    healthQuiet(
+      visit(
+        report({ gates: { settings_known: true, relay_health_known: false }, advisories: [FAULT] }),
+        { dismissals: dismissed },
+      ),
+    ),
+    false,
+  );
 });
 
 // ---------- acknowledgement (#158, PR-6) ----------

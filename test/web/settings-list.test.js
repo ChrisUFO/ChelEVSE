@@ -627,22 +627,23 @@ const SCREENS = [
   ],
 ];
 
-test('the bar holds four tabs in order, and Schedule is no longer one of them', () => {
+test('the bar holds five tabs in order, and Schedule is no longer one of them', () => {
   const tabs = [...html.matchAll(/<button\b[^>]*\bclass="tab"[^>]*>[\s\S]*?<\/button>/g)].map(
     (m) => m[0],
   );
+  // Health took the slot the charge schedule vacated.
   assert.deepEqual(
     tabs.map((tab) => /\bid="tab-([^"]+)"/.exec(tab)[1]),
-    ['status', 'history', 'config', 'advanced'],
+    ['status', 'history', 'health', 'config', 'advanced'],
   );
   assert.deepEqual(
     tabs.map((tab) => /\bdata-route="([^"]+)"/.exec(tab)[1]),
-    ['status', 'history', 'config', 'advanced'],
+    ['status', 'history', 'health', 'config', 'advanced'],
     'the router selects by these; a Settings screen is a route, not a tab',
   );
   assert.deepEqual(
     tabs.map((tab) => /<span>([^<]+)<\/span>/.exec(tab)[1].trim()),
-    ['Status', 'History', 'Settings', 'Advanced'],
+    ['Status', 'History', 'Health', 'Settings', 'Advanced'],
   );
   // The Settings tab keeps the id the guard's Stay refocuses and names the
   // one tabpanel the four screens are views inside.

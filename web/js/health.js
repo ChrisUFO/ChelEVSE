@@ -1,9 +1,11 @@
-// Charger health presentation for the Status screen (#158).
+// Charger health presentation (#158): the Health card on the Health tab, and
+// on the Status screen while the report has something to say.
 //
 // Pure and DOM-free: `healthState` projects the bridge's `status/notifications`
 // document — the gateway's live advisory ring in the three-fact model — into
 // exactly what the health card paints. `test/web/health.test.js` drives it
-// directly; `screens/health-card.js` only writes the result into the DOM.
+// directly; `screens/health-card.js` only writes the result into the DOM, and
+// `healthQuiet` says whether a report leaves the Status screen.
 //
 // The three facts are never merged into one verdict:
 //
@@ -768,4 +770,25 @@ export function healthState({ doc, error = false, nowMs = Date.now(), dismissals
     counts,
     dismissals: kept,
   };
+}
+
+/**
+ * Whether a report is *quiet* — worth no place on the Status screen, where
+ * the card has to have something to say. The Health tab shows it either way.
+ *
+ * A pure function of the `healthState()` result, and the only place this rule
+ * lives: a card never reads it back off its own `data-state` / `data-tone`.
+ * Quiet iff `state === 'none'`, or `state === 'incomplete'` and `tone ===
+ * 'muted'`: a complete report with nothing listed, or one whose only open gate
+ * is relay health on a firmware that never reports it — a capability fact,
+ * neither an error nor a warning. Neither field settles it alone: `incomplete`
+ * is also the amber state of a gate still waiting, and `muted` is the tone of
+ * every unknown report.
+ *
+ * Everything else is news and keeps the card on Status: any undismissed row,
+ * Active, Recorded or Acknowledged, at any severity; an amber gate; and any
+ * unknown report, whatever its reason.
+ */
+export function healthQuiet(state) {
+  return state.state === 'none' || (state.state === 'incomplete' && state.tone === 'muted');
 }

@@ -98,6 +98,10 @@ process.env.TZ = 'America/Denver';
 const { showStatus, showSettings, showConfig, leaveStatus, initStatus } =
   await import('../../web/js/screens/status.js');
 
+// The Status screen's Health card ships hidden (web/index.html), and nothing
+// here reports health: it is never shown, so only its hidden state is painted.
+element('health-card').hidden = true;
+
 // The one init the page runs: it wires the click handlers and paints the
 // controls' pre-snapshot state. Run it before any test, so the first test can
 // assert that paint and the later click fixtures dispatch the real wiring.

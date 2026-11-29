@@ -54,6 +54,10 @@ globalThis.document = {
 
 const { showStatus } = await import('../../web/js/screens/status.js');
 
+// The Status screen's Health card ships hidden (web/index.html), and nothing
+// here reports health: it is never shown, so only its hidden state is painted.
+element('health-card').hidden = true;
+
 function snapshot(overrides) {
   return {
     exists: () => true,
