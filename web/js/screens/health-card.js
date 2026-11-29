@@ -18,8 +18,9 @@
 //
 //   Per host — one per card, private to the instance `createHealthCard`
 //   returns: the nodes it addresses (the ids its screen hands in), the row maps
-//   (`ackNodes`, `dismissNodes`), the list signature, the ack and dismiss focus
-//   ids, the last projection it painted and the retry flag. Anything else that
+//   (`ackNodes`, `dismissNodes`, `restoreNodes`), the list signature, the ack,
+//   dismiss and restore focus ids, the last projection it painted, the retry
+//   flag, and whether the card's dismissed panel is open. Anything else that
 //   is a card's own transient UI state belongs there too, with nothing to
 //   re-plumb: a host is one closure, and `renderHealth` already paints them all.
 //
@@ -46,6 +47,17 @@
 // records the dismissal and the rebuild it triggers removes the row at once.
 // health.js decides what a record hides and when it is retired; the store
 // keeps them; this file only hands one the other.
+//
+// The disclosure (#227) is the card's answer to its own silence. A dismissal
+// is instant, final and local, so without it a row could vanish with nothing
+// left on the card to say so, and no way back. Whenever rows the report lists
+// are hidden the card says how many — a count line — and offers **Show
+// dismissed**; the panel that opens lists them with the date each was
+// dismissed — the severity each was dismissed at, and the presentation the
+// report gives it now — and a **Restore** where Dismiss sat. Restore deletes that
+// row's record, through the store's own `read` and `replace` and nothing
+// else, so the next report finds nothing to hide the row with. Whether the
+// panel is open is each card's own, never stored, and goes with sign-out.
 
 import { $, el, focusAfterRetry, focusFellAway, setText } from '../ui.js';
 import { ackNotification } from '../store.js';
@@ -55,6 +67,7 @@ import {
   dismissControlState,
   healthQuiet,
   healthState,
+  restoreControlState,
 } from '../health.js';
 import { createDismissalStore } from '../health-dismissals.js';
 import { auth } from '../firebase.js';
@@ -105,19 +118,40 @@ let accountUid = currentUid;
 // account expects to find its rows still hidden.
 const dismissals = createDismissalStore();
 
-// Until when a further pointer activation of a Dismiss control is taken for
-// the second half of a double-click and ignored (#205). A dismissal rebuilds
-// the list synchronously, so the next row's Dismiss slides under the pointer
-// inside the same gesture: without this a double-click hides two advisories,
-// the second by accident, with no way back but the manual reset. Only pointer
-// activations are guarded. A keyboard or assistive one carries no click
-// count, and the Dismiss hand-off has already taken focus to the card title,
-// so it cannot land on the row that slid up.
+// Until when a further pointer activation of one of the card's local controls
+// — Dismiss, Restore, the disclosure toggle — is taken for the second half of
+// a double-click and ignored (#205, #227). A dismissal rebuilds the list
+// synchronously, so the next row's Dismiss slides under the pointer inside
+// the same gesture: without this a double-click hides two advisories, the
+// second by accident. Only pointer activations are guarded. A keyboard or
+// assistive one carries no click count, and the Dismiss and Restore hand-offs
+// have already taken focus to the card, so neither can land on the row that
+// slid up.
 //
 // One window for every card: it is the owner's one gesture that is guarded,
-// whichever card an activation lands on.
+// whichever card an activation lands on. `pointerTaken` is the one way through
+// it.
 const DISMISS_DOUBLE_CLICK_MS = 500;
 let dismissGuardUntil = 0;
+
+// Take one pointer activation through the double-click guard: false for the
+// second half of a double-click, which is not a decision the owner made. A
+// keyboard or assistive activation is always taken and opens no window. For a
+// pointer the window is anchored to the last activation taken, and never
+// extended by one ignored.
+//
+// Each of the three controls moves something under the pointer at once, which
+// is why all three go through here. Dismiss slides the next row's control up —
+// and, for the last listed row, the count line and the toggle into the list's
+// place. Restore slides the next dismissed row's Restore up. A toggle tapped
+// twice would open its panel and close it again.
+function pointerTaken(pointer) {
+  if (!pointer) return true;
+  const now = Date.now();
+  if (now < dismissGuardUntil) return false;
+  dismissGuardUntil = now + DISMISS_DOUBLE_CLICK_MS;
+  return true;
+}
 
 // One report, painted on every card. The projection is taken once per render
 // and the two shared side effects — the store's write-back and the tracker's
@@ -205,10 +239,13 @@ export function resetHealth() {
 // One card in the page, and everything that is its own. What a host supplies,
 // and what it gets back:
 //
-//   ids   { card, meta, title, detail, caveat, list, retry } — the ids of the
-//         card's seven nodes. They are looked up when they are written and
-//         never cached, so the stub-DOM harness keeps its contract and a host
-//         is only ever a name for nodes its screen owns.
+//   ids   { card, meta, title, detail, caveat, list, count, toggle, dismissed,
+//         retry } — the ids of the card's ten nodes, in the order its markup
+//         holds them. They are looked up when they are written and never
+//         cached, so the stub-DOM harness keeps its contract and a host is
+//         only ever a name for nodes its screen owns. One lookup is not
+//         deferred: the disclosure toggle's click listener is wired when the
+//         card is made, the way a screen wires its Retry.
 //
 //   hideWhenQuiet, focusPanel   optional. A host made with `hideWhenQuiet` is
 //         shown only once the session's first report has arrived and that
@@ -253,6 +290,27 @@ export function createHealthCard(ids, { hideWhenQuiet = false, focusPanel = null
   // the flag — the control is about to be destroyed with its row — so unlike
   // `ackFocusId` it can never outlive the attempt it describes.
   let dismissFocusId = null;
+  // Whether this card's dismissed panel is open (#227). Each card's own — one
+  // report can be open on one card and closed on the other — and never
+  // stored: it is how the owner is looking, not a fact about the advisories,
+  // and it goes with sign-out like every other transient state here. It means
+  // something only while rows are hidden; the paint that finds none closes it.
+  let dismissedOpen = false;
+  // Whether the last paint showed that panel. The markup ships it hidden, and
+  // a hidden panel holds no focus — so one of its controls is owed a hand-off
+  // only if the panel was shown when the paint began.
+  let dismissedShown = false;
+  // What the dismissed panel's rows currently show, for the same reason the
+  // list has a signature: a report that moves only its stamp rebuilds nothing.
+  let dismissedSignature = null;
+  // The Restore controls (`id → button`, #227), for the same reason
+  // `dismissNodes` is: a paint that hides or rebuilds the panel destroys them,
+  // and one that still holds the owner's focus is owed a hand-off.
+  let restoreNodes = new Map();
+  // The row whose Restore control the owner just activated (#227). Like
+  // `dismissFocusId`, it is read by one render only — the click's own — and
+  // can never outlive the attempt it describes.
+  let restoreFocusId = null;
   // The row whose control held the owner's focus when it was disabled. The browser
   // blurs a control the instant it becomes unfocusable (HTML's focus fix-up rule,
   // down to <body> here), so by the time the success rebuild runs
@@ -268,12 +326,26 @@ export function createHealthCard(ids, { hideWhenQuiet = false, focusPanel = null
   // preceded — has to put focus somewhere useful. Any snapshot moves nothing.
   let healthRetryRequested = false;
 
-  // One row: the three facts, the Dismiss control every row carries, and — while
-  // the advisory is not acknowledged — the control that mutes it. The ack button
-  // is built once per row and repainted in place (`paintAckRow`), so a click
-  // never loses the control it started on while the acknowledgement is in
-  // flight. Both controls share the row's one action line.
-  function healthRow(row) {
+  // The disclosure's toggle is the card's own control, so the card wires it
+  // itself: once, when it is made. The click count tells a pointer from a
+  // keyboard, as it does on Dismiss.
+  $(ids.toggle).addEventListener('click', (event) => toggleDismissed(event.detail > 0));
+
+  // One row: the three facts, the Dismiss control every listed row carries,
+  // and — while the advisory is not acknowledged — the control that mutes it.
+  // The ack button is built once per row and repainted in place (`paintAckRow`),
+  // so a click never loses the control it started on while the acknowledgement
+  // is in flight. Both controls share the row's one action line.
+  //
+  // A row a dismissal record hides is built by this same function, from the
+  // projection's `hidden` row (#227): the same facts and the same chips as a
+  // listed row's — the report's own, so its presentation chip is the current
+  // one — the date it was dismissed on its meta line, and — because the
+  // projection gives that row neither `dismissible` nor `canAcknowledge` —
+  // Restore alone, in Dismiss's slot. `focusable` makes the row itself take a
+  // focus, for the one build that hands a restore's focus to the row it
+  // brought back.
+  function healthRow(row, { focusable = false } = {}) {
     const item = el('li', 'health-item');
     item.setAttribute('data-presentation', row.presentation);
     if (row.severity) item.setAttribute('data-severity', row.severity);
@@ -288,9 +360,10 @@ export function createHealthCard(ids, { hideWhenQuiet = false, focusPanel = null
     item.append(head);
     // The raw id rides the meta line: the owner cross-references it in the
     // Advanced console and the firmware's own docs, where the friendly name
-    // does not exist.
+    // does not exist. On a dismissed row the line ends with when it was
+    // dismissed.
     const meta = el('p', 'health-meta');
-    meta.textContent = [row.id, row.seen].filter(Boolean).join(' · ');
+    meta.textContent = [row.id, row.seen, row.dismissedLabel].filter(Boolean).join(' · ');
     item.append(meta);
     const actions = el('div', 'health-actions');
     const dismiss = dismissControlState(row);
@@ -304,6 +377,19 @@ export function createHealthCard(ids, { hideWhenQuiet = false, focusPanel = null
       button.addEventListener('click', (event) => dismissRow(row.id, event.detail > 0));
       actions.append(button);
       dismissNodes.set(row.id, button);
+    }
+    // Restore takes Dismiss's slot on a dismissed row (#227). It is the row's
+    // one action and the reason the panel exists, so it wears the small
+    // button's own surface rather than Dismiss's quiet variant. The count is
+    // read the same way, and the row is read at the click (`restoreRow`).
+    const restore = restoreControlState(row);
+    if (restore.show) {
+      const button = el('button', 'btn small', restore.label);
+      button.type = 'button';
+      button.setAttribute('aria-label', restore.ariaLabel);
+      button.addEventListener('click', (event) => restoreRow(row.id, event.detail > 0));
+      actions.append(button);
+      restoreNodes.set(row.id, button);
     }
     const control = ackControlState(row);
     if (control.show) {
@@ -322,6 +408,9 @@ export function createHealthCard(ids, { hideWhenQuiet = false, focusPanel = null
       ackNodes.set(row.id, { button, message });
     }
     if (actions.children.length) item.append(actions);
+    // Off the tab order and programmatically focusable: the hand-off a restore
+    // leaves on this row, for this build alone.
+    if (focusable) item.setAttribute('tabindex', '-1');
     return item;
   }
 
@@ -347,13 +436,8 @@ export function createHealthCard(ids, { hideWhenQuiet = false, focusPanel = null
     if (!row) return;
     // The second click of a double-click, landing on the Dismiss that slid
     // under the pointer when the first click's rebuild removed its row: not a
-    // decision the owner made, so it is ignored. The window is anchored to the
-    // last activation taken and never extended by one ignored.
-    const now = Date.now();
-    if (pointer) {
-      if (now < dismissGuardUntil) return;
-      dismissGuardUntil = now + DISMISS_DOUBLE_CLICK_MS;
-    }
+    // decision the owner made, so it is ignored (`pointerTaken`).
+    if (!pointerTaken(pointer)) return;
     // The control this click leaves focus on is destroyed by that rebuild, along
     // with its row, and the browser's focus fix-up has already dropped focus to
     // <body> by the time the row is gone. Record the hand-off where it happens,
@@ -365,6 +449,50 @@ export function createHealthCard(ids, { hideWhenQuiet = false, focusPanel = null
     if (uid) dismissals.dismiss(uid, row);
     // Every card repaints from the one report, so the row goes on all of them;
     // only this card owes the focus hand-off.
+    renderHealth();
+  }
+
+  // Restore one dismissed advisory (#227): `dismissRow`'s opposite, and local
+  // in the same way — nothing here reaches the bridge or Firestore, and the
+  // store gains no method for it. The record is dropped through the store's
+  // own two calls: `read` the account's map, then `replace` it with itself
+  // less this id. The rebuild the render below performs puts the row back on
+  // every card, through the same paint path a snapshot uses. No record names
+  // the row afterwards, so the next report finds nothing to hide it with: a
+  // restore is not a pause.
+  //
+  // The row is read from the live projection by its id — on `hidden`, this
+  // time — because a control dispatched after its row left the disclosure
+  // (restored from the other card, or re-rated by a report) has nothing left
+  // to bring back. A dismissed row exists only under a signed-in account, so
+  // there is one to read; `read` and `replace` guard the account themselves.
+  // The pointer guard is Dismiss's: a restore slides the next dismissed row's
+  // Restore under the pointer exactly as a dismissal slides the next Dismiss.
+  function restoreRow(id, pointer) {
+    const row = healthView?.hidden.find((candidate) => candidate.id === id);
+    if (!row) return;
+    if (!pointerTaken(pointer)) return;
+    restoreFocusId = id;
+    const uid = accountUid();
+    const records = dismissals.read(uid);
+    dismissals.replace(
+      uid,
+      Object.fromEntries(Object.entries(records).filter(([key]) => key !== id)),
+    );
+    renderHealth();
+  }
+
+  // Show or hide this card's dismissed panel (#227). The toggle is a
+  // disclosure: it announces itself through `aria-expanded` on the button the
+  // owner is on, so focus stays there and the panel is simply the next thing
+  // in the tab order. It is the one control on the card that changes no fact —
+  // the report, the records and every other card are as they were — so its
+  // render is this card's open state turning over and nothing else. It shares
+  // the pointer guard: a double-tap leaves the panel open, instead of opening
+  // it and closing it again inside one gesture.
+  function toggleDismissed(pointer) {
+    if (!pointerTaken(pointer)) return;
+    dismissedOpen = !dismissedOpen;
     renderHealth();
   }
 
@@ -437,6 +565,14 @@ export function createHealthCard(ids, { hideWhenQuiet = false, focusPanel = null
     ackNodes = new Map();
     ackFocusId = null;
     healthView = null;
+    // The disclosure goes with the session: a panel the ended session left
+    // open starts the next one closed, and no restore flag of the one may be
+    // spent by the other's first render.
+    dismissedOpen = false;
+    dismissedShown = false;
+    dismissedSignature = null;
+    restoreNodes = new Map();
+    restoreFocusId = null;
   }
 
   // Show or hide this card for `state`, by its host's own policy, and say
@@ -472,6 +608,91 @@ export function createHealthCard(ids, { hideWhenQuiet = false, focusPanel = null
     return left;
   }
 
+  // Write the disclosure for `state` (#227): the count line, the toggle and
+  // the panel the toggle owns, and pay any focus they take away. `restored`
+  // says the render is a Restore click's — its hand-off, to the row that came
+  // back, is `paint`'s, is paid before the title's own hand-off there, and so
+  // outranks anything here. What goes back to `paint` is whether this paint
+  // hid the toggle under the focus, the one fact of the disclosure that cannot
+  // be read after the paint.
+  //
+  // The count line is a live region that is always in the page and only
+  // sometimes says something. That is deliberate: a `role="status"` region
+  // that is revealed and written in the same task is not announced by every
+  // screen reader, while a change inside one that was already there is
+  // (WCAG 4.1.3). So the line is never hidden — empty while nothing is
+  // hidden, which takes no space — and its first words are a change. The
+  // toggle and the panel are hidden instead: they are controls, and a control
+  // that is not there must not be a tab stop.
+  //
+  // Two hand-offs are owed here, both read before anything moves — for the
+  // reason `place` reads before its hide: Chromium's focus fix-up for a
+  // hidden ancestor waits a frame, so asked afterwards this would see a live
+  // focus and then find <body> a frame later with nothing left to catch it.
+  // A snapshot that takes the last hidden row away under the toggle, or under
+  // a Restore, leaves the owner on the card's title; a panel closed while a
+  // Restore held the focus, with rows still dismissed, leaves it on the toggle
+  // — the control that closed it. A card that has just left its screen owes
+  // nothing here: `place` has already taken any focus inside it to the panel,
+  // so no control of the disclosure holds one now.
+  function paintDismissed(state, restored) {
+    const line = $(ids.count);
+    const toggle = $(ids.toggle);
+    const panel = $(ids.dismissed);
+    const hidden = state.hidden;
+    // The open state lasts only while there is something to show.
+    if (!hidden.length) dismissedOpen = false;
+    const shown = dismissedOpen;
+    const onRestore = dismissedShown && [...restoreNodes.values()].includes(document.activeElement);
+    const onToggle = document.activeElement === toggle;
+    const signature = hidden
+      .map(
+        (row) =>
+          `${row.id}|${row.presentation}|${row.severity}|${row.name}|${row.seen}|${row.dismissedLabel}`,
+      )
+      .join(';');
+    const rebuilt = signature !== dismissedSignature;
+    if (rebuilt) {
+      dismissedSignature = signature;
+      restoreNodes = new Map();
+      // Called by name, not handed to `map`: the suite's no-write pin reads
+      // the calls this paint makes, and a callback passed by reference is one
+      // it cannot see. The arrow also keeps `map`'s index out of the
+      // builder's options.
+      panel.replaceChildren(...hidden.map((row) => healthRow(row)));
+    }
+    panel.hidden = !shown;
+    dismissedShown = shown;
+    toggle.hidden = hidden.length === 0;
+    toggle.setAttribute('aria-expanded', String(shown));
+    setText(toggle, shown ? state.disclosure.hide : state.disclosure.show);
+    setText(line, state.disclosure.line);
+
+    // A Restore's hand-off is `paint`'s, paid to the row it brought back. What
+    // goes back with it is whether this paint hid the toggle under the focus:
+    // read above, before anything moved. Chromium drops the focus in the hide
+    // itself when it is the focused node that hides (for an ancestor it waits
+    // a frame, as `place` records), so there `paint`'s fell-away test already
+    // says yes. An engine that drops it in its own time leaves that test
+    // reading a live toggle, and the hand-off would stand down — to find
+    // <body> a frame later, with nothing left to catch it. On the fact, the
+    // row takes the focus either way.
+    if (restored) return onToggle && hidden.length === 0;
+    if (onToggle && !hidden.length) {
+      $(ids.title).focus({ preventScroll: true });
+    } else if (onRestore && (rebuilt || !shown)) {
+      // A panel that stays open has just had its rows rebuilt under the
+      // control, and one that closes keeps the toggle. A paint that rebuilt
+      // nothing and closed nothing — the snapshot every heartbeat delivers,
+      // changed or not — owes nothing: the Restore the owner is on is still
+      // live, and a focus the owner keeps on a live element is never stolen.
+      // Without the gate every status write took the focus off that control
+      // and put it on the card's title on a timer.
+      const target = hidden.length && !shown && !rebuilt ? toggle : $(ids.title);
+      target.focus({ preventScroll: true });
+    }
+  }
+
   // Write one report on this card. `state` is the projection `renderHealth` took
   // for every host, so two cards can never show two reports.
   function paint(state) {
@@ -479,15 +700,18 @@ export function createHealthCard(ids, { hideWhenQuiet = false, focusPanel = null
     // and re-renders at once, so a flag read at the top of this function always
     // describes this render. (A signed-out click records nothing and so rebuilds
     // nothing — clearing it here is what keeps that flag from sitting around for
-    // an unrelated rebuild to spend.)
+    // an unrelated rebuild to spend.) The restore intent is spent the same way.
     const dismissed = dismissFocusId;
     dismissFocusId = null;
+    const restored = restoreFocusId;
+    restoreFocusId = null;
     healthView = state;
     const card = $(ids.card);
     const left = hideWhenQuiet && place(state);
-    // The two hand-offs below land on the card's title — unless the card has
-    // just left its screen, when that title is inside the hidden card and the
-    // panel takes them instead.
+    // The hand-offs below land on the card's title — unless the card has just
+    // left its screen, when that title is inside the hidden card and the panel
+    // takes them instead. (A restore's lands on the row it brought back, which
+    // cannot be in a card that just left: a card with a listed row stays.)
     const focusId = left ? focusPanel : ids.title;
     card.setAttribute('data-state', state.state);
     card.setAttribute('data-tone', state.tone);
@@ -500,6 +724,25 @@ export function createHealthCard(ids, { hideWhenQuiet = false, focusPanel = null
     const caveat = $(ids.caveat);
     caveat.hidden = !state.caveat;
     setText(caveat, state.caveat);
+    // The disclosure is painted before the list, so that a Restore's control is
+    // gone by the time the row it brought back is built: the hand-off below
+    // then finds the focus fallen away, as every hand-off here does — or is
+    // told the toggle was hidden under the focus, which reads as fallen away
+    // only once the engine's own fix-up has run.
+    const toggleHiddenUnderFocus = paintDismissed(state, restored);
+    // The list is shown for the rows this report lists before they are built.
+    // The row a Restore brings back is handed its focus as it is built, and
+    // nothing inside a hidden list can take a focus: with every row dismissed
+    // the list was hidden, because it was empty, so shown only afterwards the
+    // hand-off would be a no-op and the focus would stay on <body>. Only the
+    // show is early. The hide stays below, after the rebuild and its
+    // hand-offs: no frame is painted between the two either way, and a hide
+    // written up here would put the two reads that decide the title's hand-off
+    // (`heldRow`, `heldControl`) after it — where an engine that dropped a
+    // hidden subtree's focus in the hide itself would read <body>, owe nothing,
+    // and lose the focus with the row it was on. Read before anything moves,
+    // the way `place` reads.
+    if (state.advisories.length) $(ids.list).hidden = false;
     // The signature carries everything the row renders — including whether it
     // offers the ack control: the bridge-capability fact can flip beneath an
     // otherwise identical advisory list (a bridge upgraded under this web), and
@@ -526,16 +769,21 @@ export function createHealthCard(ids, { hideWhenQuiet = false, focusPanel = null
       // A rebuild recreates every row, so a control the owner was on will not
       // survive it — this is the acknowledgement's own success path, where the
       // control disappears because the row now reads Acknowledged, and the
-      // dismissal's, where the whole row goes. Three facts say a focus is about
+      // dismissal's, where the whole row goes. Four facts say a focus is about
       // to be destroyed: a control that still holds it (`heldControl` — a
       // remote ack, a Dismiss tabbed to, or a control pressed in a browser that
-      // keeps its focus), the control whose disable displaced it (`ackFocusId`,
+      // keeps its focus), the row itself holding it (`heldRow` — where a
+      // restore left it), the control whose disable displaced it (`ackFocusId`,
       // because the browser had already dropped focus to <body> by now — an
       // attempt that ends as a failure retires that flag in `paintAckRow`
       // instead, so one it left here really was in flight), and the Dismiss
       // control its own click just activated (`dismissed`). Any of them hands
-      // focus to the card's title — the same fell-away policy the Retry screens
-      // use, so focus that is still on a live element is never stolen.
+      // focus to the card's title — unless the render is itself a Restore's,
+      // whose hand-off, to the row it brought back, is paid first, below —
+      // under the same fell-away policy the Retry screens use, so focus that
+      // is still on a live element is never stolen.
+      const list = $(ids.list);
+      const heldRow = [...list.children].includes(document.activeElement);
       const heldControl =
         [...ackNodes.values()].some((nodes) => nodes.button === document.activeElement) ||
         [...dismissNodes.values()].includes(document.activeElement);
@@ -543,11 +791,37 @@ export function createHealthCard(ids, { hideWhenQuiet = false, focusPanel = null
       ackFocusId = null;
       ackNodes = new Map();
       dismissNodes = new Map();
-      $(ids.list).replaceChildren(...state.advisories.map(healthRow));
-      if ((heldControl || displaced) && focusFellAway()) {
+      // The row a restore brought back is the one row built focusable, for the
+      // hand-off below.
+      const back = restored ? state.advisories.findIndex((row) => row.id === restored) : -1;
+      const items = state.advisories.map((row, index) =>
+        healthRow(row, { focusable: index === back }),
+      );
+      list.replaceChildren(...items);
+      // A Restore hands focus to the row it brought back (#227): the row is
+      // where the owner's action went, and reading it is reading what came
+      // back. It is paid before the title's hand-off, because one render can
+      // owe both: a restore pressed while an acknowledgement is in flight on
+      // another row (`displaced`), or — in a browser whose pointer press does
+      // not focus a button — with the focus resting on a row, or a listed
+      // row's control, that this rebuild takes (`heldRow`, `heldControl`).
+      // Those facts describe an earlier moment; the restore is the owner's
+      // latest decision. Paid second, the restore found the title already
+      // holding the focus — a live element — and stood down. The same
+      // fell-away policy: a focus the owner keeps on a live element elsewhere
+      // is left alone. The one focus that is neither live nor yet reading as
+      // fallen away is a toggle this paint has just hidden; the fact stands in
+      // for the test there.
+      if (back >= 0 && (toggleHiddenUnderFocus || focusFellAway())) {
+        items[back].focus({ preventScroll: true });
+      }
+      if ((heldRow || heldControl || displaced) && focusFellAway()) {
         $(focusId).focus({ preventScroll: true });
       }
     }
+    // Hidden again with the rows built and the hand-offs paid: a report with
+    // nothing listed leaves an empty list, and this keeps the space it would
+    // take out of the layout in the same task, with no frame between.
     $(ids.list).hidden = state.advisories.length === 0;
     for (const row of state.advisories) paintAckRow(row);
     const retry = $(ids.retry);

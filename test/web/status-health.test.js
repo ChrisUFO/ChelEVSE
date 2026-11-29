@@ -139,19 +139,22 @@ initStatus();
 initHealth();
 
 // `contains` for a card stub. The stub has no tree, so a card's nodes are
-// named: its own id-nodes, and — recursively — whatever its list holds, which
-// is where every row control comes from. Read afresh on each ask, because a
-// rebuild replaces the rows.
+// named: its own id-nodes, and — recursively — whatever its two lists hold,
+// which is where every row control comes from: the advisory list's, and the
+// dismissed panel's. Read afresh on each ask, because a rebuild replaces the
+// rows.
 function holds(ids) {
   return (node) => {
     const held = new Set(Object.values(ids).map(element));
-    const walk = (parent) => {
-      for (const child of parent.children) {
-        held.add(child);
-        walk(child);
-      }
-    };
-    walk(element(ids.list));
+    for (const list of [ids.list, ids.dismissed]) {
+      const walk = (parent) => {
+        for (const child of parent.children) {
+          held.add(child);
+          walk(child);
+        }
+      };
+      walk(element(list));
+    }
     return held.has(node);
   };
 }
@@ -164,6 +167,9 @@ const STATUS = {
   detail: 'health-detail',
   caveat: 'health-caveat',
   list: 'health-list',
+  count: 'health-dismissed-count',
+  toggle: 'health-dismissed-toggle',
+  dismissed: 'health-dismissed',
   retry: 'health-retry',
 };
 const TAB = {
@@ -173,6 +179,9 @@ const TAB = {
   detail: 'charger-health-detail',
   caveat: 'charger-health-caveat',
   list: 'charger-health-list',
+  count: 'charger-health-dismissed-count',
+  toggle: 'charger-health-dismissed-toggle',
+  dismissed: 'charger-health-dismissed',
   retry: 'charger-health-retry',
 };
 const node = (ids, part) => element(ids[part]);
@@ -264,9 +273,20 @@ const LISTED = () =>
     ],
   });
 
+// One row as a card paints it.
+const rowShape = (row) => [
+  row.getAttribute('data-presentation'),
+  row.getAttribute('data-severity'),
+  row.children[0].children.map((chip) => chip.textContent),
+  row.children[1].textContent,
+  controlsOf(row).map((button) => [button.textContent, button.getAttribute('aria-label')]),
+];
 // What a card says, everything but where it is shown. Two cards are compared
 // through this, never against a typed literal: the copy is the projection's
-// and its dates are the locale's.
+// and its dates are the locale's. The disclosure is in it — the count line,
+// the toggle and the panel's rows — though nothing signs in in this file, so
+// only the empty disclosure is ever compared here; the filled one is
+// test/web/status-ack.test.js's.
 const said = (ids) => ({
   state: node(ids, 'card').getAttribute('data-state'),
   tone: node(ids, 'card').getAttribute('data-tone'),
@@ -275,13 +295,17 @@ const said = (ids) => ({
   detail: node(ids, 'detail').textContent,
   caveat: [node(ids, 'caveat').hidden, node(ids, 'caveat').textContent],
   listHidden: node(ids, 'list').hidden,
-  rows: node(ids, 'list').children.map((row) => [
-    row.getAttribute('data-presentation'),
-    row.getAttribute('data-severity'),
-    row.children[0].children.map((chip) => chip.textContent),
-    row.children[1].textContent,
-    controlsOf(row).map((button) => [button.textContent, button.getAttribute('aria-label')]),
-  ]),
+  rows: node(ids, 'list').children.map(rowShape),
+  disclosure: {
+    line: node(ids, 'count').textContent,
+    toggle: [
+      node(ids, 'toggle').hidden,
+      node(ids, 'toggle').textContent,
+      node(ids, 'toggle').getAttribute('aria-expanded'),
+    ],
+    panelHidden: node(ids, 'dismissed').hidden,
+    rows: node(ids, 'dismissed').children.map(rowShape),
+  },
   retryHidden: node(ids, 'retry').hidden,
 });
 
@@ -512,6 +536,54 @@ test('a snapshot no retry preceded moves no focus', () => {
   showHealth(liveDoc());
   showHealth(liveDoc({ advisories: [] }));
   assert.deepEqual(focusLog, []);
+});
+
+test('the count line is a live region that is written and never hidden', async (t) => {
+  // A dismissal is disclosed by a count line (#227). The line is in the page
+  // from the start and only its text changes, and that is the point: a live
+  // region that is revealed and written in the same task is not announced by
+  // every screen reader, while a change inside one that was already there is
+  // (WCAG 4.1.3). So across the life of a disclosure — an outage, and the
+  // report back — this log must show the line's text written and never a
+  // `hidden` flag on it. The toggle beside it is a control, not an
+  // announcement: that one does hide and show.
+  //
+  // This file's screens are made without an account, so one is handed to the
+  // card here; its store has no storage in this harness, which only means a
+  // record lives in memory for the page — enough to hide a row.
+  const { setHealthAccountUid } = await import('../../web/js/screens/health-card.js');
+  setHealthAccountUid(() => 'uid-count-line');
+  t.after(() => setHealthAccountUid(() => ''));
+  const writesTo = (ids, key) => writes.filter(([id]) => id === ids[key]).map(([, kind]) => kind);
+
+  showHealth(LISTED());
+  const dismiss = controlsOf(rows()[0])[0];
+  dismiss.focus({ preventScroll: true });
+  for (const listener of dismiss.listeners.get('click')) listener({ detail: 0 });
+  for (const ids of [STATUS, TAB]) {
+    assert.equal(node(ids, 'count').textContent, '1 advisory dismissed.');
+    assert.equal(
+      node(ids, 'toggle').hidden,
+      false,
+      'open gate: the disclosure is under the headline',
+    );
+    assert.equal(node(ids, 'title').textContent, 'Health incomplete');
+  }
+  writes.length = 0;
+
+  showHealth(null);
+  showHealth(LISTED());
+
+  for (const ids of [STATUS, TAB]) {
+    assert.deepEqual(
+      writesTo(ids, 'count'),
+      ['text', 'text'],
+      `${ids.count}: emptied and refilled by writing it — never hidden`,
+    );
+    assert.equal(node(ids, 'count').hidden, false);
+    assert.deepEqual(writesTo(ids, 'toggle'), ['hidden=true', 'hidden=false']);
+    assert.equal(node(ids, 'count').textContent, '1 advisory dismissed.');
+  }
 });
 
 test('the Status card stays hidden until the session’s first report; the Health tab’s never is', () => {
@@ -800,6 +872,86 @@ test('index.html ships the card twice: hidden on Status, shown on the Health tab
     // The card opens in the unknown state, never in a "no advisories" one: the
     // static markup must not claim health before a report has arrived.
     assert.doesNotMatch(source, new RegExp(`id="${prefix}-title"[^>]*>No advisories`));
+
+    // The disclosure (#227), the same on both cards. The count line is a
+    // status message that ships empty and is never hidden: a live region has
+    // to be in the page before it changes, for the change to be announced.
+    // The toggle owns the panel after it (`aria-controls`) and ships collapsed;
+    // the panel ships hidden — a list of its own, with a name.
+    const countTag = openTag(`${prefix}-dismissed-count`);
+    assert.equal(
+      countTag,
+      `<p class="block-sub health-dismissed-count" id="${prefix}-dismissed-count" role="status">`,
+    );
+    assert.doesNotMatch(countTag, /\bhidden\b/, `${prefix}-dismissed-count is never hidden`);
+    // Empty: whitespace alone within the tag and between it and its close (the
+    // markup is wrapped across lines), never text or a child — so the card's
+    // first words on it are a change.
+    assert.match(
+      markup.replace(/<!--[\s\S]*?-->/g, '').replace(/\s+/g, ' '),
+      new RegExp(
+        `<p class="block-sub health-dismissed-count" id="${prefix}-dismissed-count" role="status"\\s*>\\s*</p>`,
+      ),
+      `${prefix}-dismissed-count ships empty`,
+    );
+    assert.equal(
+      openTag(`${prefix}-dismissed-toggle`),
+      `<button id="${prefix}-dismissed-toggle" class="btn small ghost health-dismissed-toggle" type="button" aria-expanded="false" aria-controls="${prefix}-dismissed" hidden>`,
+    );
+    assert.match(
+      source,
+      new RegExp(`id="${prefix}-dismissed-toggle"[^>]*>\\s*Show dismissed\\s*</button>`),
+    );
+    assert.equal(
+      openTag(`${prefix}-dismissed`),
+      `<ul class="health-list health-dismissed" id="${prefix}-dismissed" aria-label="Dismissed advisories" hidden>`,
+    );
+    // The join between the stylesheet and the markup: the disclosure's rules
+    // select by class, and a class a node does not carry is a rule that styles
+    // nothing — which no stub DOM can show. (It shipped once: a toggle with no
+    // class, and a margin rule that matched nothing on either card.) So each
+    // node is held to carrying the class its rules are held to selecting.
+    const styles = readFileSync(new URL('../../web/styles.css', import.meta.url), 'utf8');
+    for (const [part, cls] of [
+      ['dismissed-count', 'health-dismissed-count'],
+      ['dismissed-toggle', 'health-dismissed-toggle'],
+      ['dismissed', 'health-dismissed'],
+    ]) {
+      assert.match(styles, new RegExp(`\\.${cls}[\\s.{:]`), `styles.css has a rule for .${cls}`);
+      assert.match(
+        openTag(`${prefix}-${part}`),
+        new RegExp(` class="[^"]*\\b${cls}\\b[^"]*"`),
+        `#${prefix}-${part} carries .${cls}, the class its styles select`,
+      );
+    }
+    // In the card's order: the list, then the count line and the toggle, then
+    // the panel the toggle owns — it is the next thing after its control — and
+    // the Retry last, where it was.
+    const order = ['-list', '-dismissed-count', '-dismissed-toggle', '-dismissed', '-retry'].map(
+      (part) => at(`id="${prefix}${part}"`),
+    );
+    assert.deepEqual(
+      order,
+      [...order].sort((a, b) => a - b),
+      `${prefix}: list, count line, toggle, panel, retry`,
+    );
+    // The toggle is the next Tab stop after the title when the list is empty —
+    // where a last-row Dismiss leaves the focus (D9): between the two, the
+    // title's own tabindex is the only tab stop and there is no control of any
+    // kind. (With rows listed, their controls come first, as they always did.)
+    // The stub cannot walk a tab order, so it is read from the markup;
+    // comments dropped first, so one cannot hide a control.
+    const between = source
+      .slice(
+        source.lastIndexOf('<p', at(`id="${prefix}-title"`)),
+        source.lastIndexOf('<button', at(`id="${prefix}-dismissed-toggle"`)),
+      )
+      .replace(/<!--[\s\S]*?-->/g, '');
+    assert.deepEqual(
+      between.match(/<button|<a\s|<input|<select|<textarea|tabindex/g),
+      ['tabindex'],
+      `${prefix}: nothing focusable between the title and the toggle`,
+    );
   }
 
   // The Status card is the last block of its panel, below the controls.
@@ -860,6 +1012,9 @@ test('index.html ships the card twice: hidden on Status, shown on the Health tab
       'charger-health-detail',
       'charger-health-caveat',
       'charger-health-list',
+      'charger-health-dismissed-count',
+      'charger-health-dismissed-toggle',
+      'charger-health-dismissed',
       'charger-health-retry',
     ],
     'the panel carries the card’s ids and no others',
