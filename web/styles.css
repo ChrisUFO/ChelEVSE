@@ -3966,13 +3966,14 @@ input[aria-invalid='true']:focus-visible {
   }
 }
 
-/* Reduced motion still keeps the rise's end state: the durations above are a
+/* Reduced motion still keeps the rise's end state: the durations below are a
    hundredth of a millisecond, but the entry animation's per-block delay
    (`animation-delay: calc(var(--i, 0) * 55ms)` at the top of this file) would
    still hold a block at opacity 0 for up to 220 ms. Zeroing it is not enough —
-   a delay of 0 leaves the animation pending on the first frame, and a bare
-   `0` is not a valid <time>. A negative delay starts it already finished, so
-   every block is at full opacity on the first frame it is shown. */
+   with a `0s` delay a block still reads opacity 0 on the first frame it is
+   shown, and a bare `0` is not a valid <time>. A negative delay starts it
+   already finished, so every block is at full opacity on the first frame it
+   is shown. */
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
