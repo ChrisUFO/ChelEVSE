@@ -58,6 +58,14 @@ SESSION_MERGE_MAX_GAP = 48 * 3600
 # counter: the energy the charger could deliver in one observation window, two
 # reconcile cadences wide (~883 Wh at 25 kW and a 60 s cadence), so a boundary
 # the bridge saw within one cadence on either side of it fits (#229, Half B).
+# The two cadences are the *default* one, deliberately not the configured
+# MQTT_RECONCILE_SEC: this is a constant bound, not a reading of the live
+# observation gap, which is the charger's own MQTT publish stream in MQTT mode
+# and the status interval otherwise -- no configured cadence states it. So a
+# reconcile cadence wider than the default only raises the MQTT stream's upper
+# bound, and a restarted-timer block whose creep outgrows this window is then
+# split; a narrower one admits a step up to twice the default window. Derive
+# this from the configured cadence if that ever needs matching.
 # The real carried cases creep 0.05-2.1 Wh across the boundary, and a replug
 # the bridge missed moves the counter far more than a window can deliver.
 BOUNDARY_STEP_WINDOW_S = 2 * MQTT_RECONCILE_SEC
