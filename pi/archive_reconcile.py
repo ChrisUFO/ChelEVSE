@@ -183,14 +183,16 @@ class SessionBasisTracker(StatusTracker):
     """A :class:`StatusTracker` that mirrors every allowed session delta.
 
     The one-line seam between the tracker and the reconciler's basis: the
-    per-tick delta ``_track_interval`` attributes to the open interval (and
-    to ``session_wh``) is observed here at the same instant, by diffing the
-    plug-in total across the call -- ``session_wh`` moves only by
-    ``+= delta`` and the reset-to-zero branches (a new plug-in's cleared
-    counter, which always land on a zero-delta tick), so the diff is exactly
-    the tracker's attributed delta, by construction the same observation
-    basis the stored intervals hold. Constructed by ``bridge.run``; the
-    basis is injectable so the tests drive it without Firestore.
+    per-tick delta ``_track_interval`` attributes to the open interval (and to
+    ``session_wh``) is observed here at the same instant, in the value the
+    tracker returns -- by construction the same observation basis the stored
+    intervals hold. Diffing ``session_wh`` across the call used to give the
+    same answer because the total only ever moved by ``+= delta``, but a
+    plug-in boundary now restarts it at zero before the tick's own step is
+    added (#229), so the diff reads negative there and would silently drop
+    that tick's energy from the basis; the returned delta cannot.
+    Constructed by ``bridge.run``; the basis is injectable so the tests drive
+    it without Firestore.
     """
 
     def __init__(self, db, history=None, counter=None, basis=None):
@@ -198,11 +200,10 @@ class SessionBasisTracker(StatusTracker):
         self.basis = basis
 
     def _track_interval(self, charging, previous_energy, gap, connected):
-        before = self.session_wh
-        super()._track_interval(charging, previous_energy, gap, connected)
-        delta = self.session_wh - before
+        delta = super()._track_interval(charging, previous_energy, gap, connected)
         if self.basis is not None and delta > 0:
             self.basis.observe(delta, _localnow())
+        return delta
 
 
 def _next_local_midnight(moment, zone):
