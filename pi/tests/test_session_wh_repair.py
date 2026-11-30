@@ -1,10 +1,12 @@
-"""Repair-decision tests for legacy under-recorded session ``wh`` (#195).
+"""Repair-decision tests for stored session ``wh`` (#195, #229).
 
-No Firestore, bridge or web import: the decision is pure, so every criterion,
-boundary and classification is tested on plain dicts — the shapes
+No Firestore, bridge or web import: the decisions are pure, so every
+criterion, boundary and classification is tested on plain dicts — the shapes
 ``.to_dict()`` returns, datetimes and numbers included. The live documents
-that motivated the repair (November 2026, written before the fix) appear here
-as fixtures so the exact production cases stay pinned.
+that motivated the repairs (November 2026) appear here as fixtures so the
+exact production cases stay pinned: the eight undercounts the legacy mode
+repairs (#195), and the seven over-counted records the carried mode corrects
+(#229) with their evidencing figures.
 """
 
 import math
@@ -18,15 +20,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from session_wh_repair import (  # noqa: E402
     AFTER_BOUND,
     BAD_WH,
+    CARRIED_CHANGED,
+    CARRIED_CORRECTED,
+    CARRIED_MISSING,
+    CARRIED_WRITE,
     INTERVALS_SHORT,
     NO_INTERVALS,
     RECONCILE,
     REPAIR,
     UNUSABLE_INTERVALS,
+    classify_carried,
     classify_session,
     energy_tolerance,
     parse_before,
+    parse_carried_targets,
     repair_wh,
+    same_at_journal_precision,
     usable_interval,
 )
 
@@ -420,6 +429,223 @@ class RepairContract(unittest.TestCase):
         ]:
             with self.subTest(document=document):
                 self.assertIsNone(repair_wh(document))
+
+
+class CarriedRecords(unittest.TestCase):
+    """The seven over-counted records (#229, DoD 2).
+
+    Each recorded ``wh`` carries the previous session's energy because the
+    charger never cleared its counter; the repair writes the record's own
+    energy = the journal's recorded ``wh`` (the *original*) minus the previous
+    record's closing ``wh`` (the *baseline*). The figures are the evidenced
+    ones: the journal's ``session recorded: <id> (<wh:g> Wh)`` lines.
+    """
+
+    RECORDS = [
+        ("1793445062", 12197.2, 12194.7, 2.5),
+        ("1793541882", 7237.31, 7226.82, 10.49),
+        ("1795281665", 14890.8, 2629.64, 12261.16),
+        ("1795341292", 14893.5, 14890.8, 2.7),
+        ("1795443319", 7323.35, 7320.45, 2.9),
+        ("1795512899", 11390.1, 11143.5, 246.6),
+        ("1795687051", 15923.2, 15285.9, 637.3),
+    ]
+
+    def test_a_matching_original_proposes_original_minus_baseline(self):
+        for doc_id, original, baseline, own in self.RECORDS:
+            with self.subTest(session=doc_id):
+                decision = classify_carried(
+                    {"wh": original, "intervals": split(own)}, original, baseline
+                )
+                self.assertEqual(decision.classification, CARRIED_WRITE)
+                self.assertAlmostEqual(decision.proposed_wh, own, places=6)
+                self.assertEqual(decision.stored_wh, original)
+                self.assertEqual(decision.original, original)
+                self.assertEqual(decision.baseline, baseline)
+
+    def test_a_corrected_document_is_skipped(self):
+        for doc_id, original, baseline, _own in self.RECORDS:
+            with self.subTest(session=doc_id):
+                corrected = original - baseline
+                decision = classify_carried({"wh": corrected}, original, baseline)
+                self.assertEqual(decision.classification, CARRIED_CORRECTED)
+                self.assertIsNone(decision.proposed_wh)
+
+    def test_a_corrected_wh_still_above_its_baseline_is_skipped(self):
+        # The trap: 1795281665 corrects to ~12261 Wh, far above its ~2630 Wh
+        # baseline, so a `wh <= baseline` idempotency test would subtract
+        # again. Only the original-value match makes the rerun a no-op.
+        original, baseline = 14890.8, 2629.64
+        corrected = original - baseline
+        self.assertGreater(corrected, baseline)
+        for stored in (corrected, 12261.16):
+            with self.subTest(stored=stored):
+                decision = classify_carried({"wh": stored}, original, baseline)
+                self.assertEqual(decision.classification, CARRIED_CORRECTED)
+                self.assertIsNone(decision.proposed_wh)
+
+    def test_a_changed_document_is_skipped(self):
+        for stored in (14000.0, 14890.0, 14891.0, 0.0, 2629.64):
+            with self.subTest(stored=stored):
+                decision = classify_carried({"wh": stored}, 14890.8, 2629.64)
+                self.assertEqual(decision.classification, CARRIED_CHANGED)
+                self.assertIsNone(decision.proposed_wh)
+                self.assertEqual(decision.stored_wh, stored)
+
+    def test_a_g_equal_but_not_byte_equal_original_matches(self):
+        # The journal logs %g (six significant digits), so a stored float
+        # carrying binary noise is the same evidence as the logged figure.
+        decision = classify_carried(
+            {"wh": 14890.800000000001}, 14890.8, 2629.64
+        )
+        self.assertEqual(decision.classification, CARRIED_WRITE)
+        self.assertAlmostEqual(decision.proposed_wh, 12261.16, places=6)
+        # An int aggregate is the same figure as its float rendering.
+        decision = classify_carried({"wh": 7320}, 7320.0, 7000.0)
+        self.assertEqual(decision.classification, CARRIED_WRITE)
+
+    def test_the_comparison_is_the_journals_own_precision(self):
+        self.assertTrue(same_at_journal_precision(14890.800000000001, 14890.8))
+        self.assertFalse(same_at_journal_precision(14891.0, 14890.8))
+        self.assertFalse(same_at_journal_precision(None, 14890.8))
+        self.assertFalse(same_at_journal_precision("14890.8", 14890.8))
+        self.assertFalse(same_at_journal_precision(math.inf, math.inf))
+
+    def test_the_interval_sum_is_a_cross_check_only(self):
+        # 1795281665's intervals sum to ~5.3 kWh — a bridge restart and a
+        # charger outage left ~6.9 kWh unticked — so the aggregate, not the
+        # list, is the figure to write.
+        decision = classify_carried(
+            {"wh": 14890.8, "intervals": split(5300)}, 14890.8, 2629.64
+        )
+        self.assertEqual(decision.interval_sum, 5300.0)
+        self.assertAlmostEqual(decision.proposed_wh, 12261.16, places=6)
+
+    def test_an_unusable_interval_list_reports_no_sum(self):
+        for intervals in (None, [], [{"wh": 0}], "many"):
+            with self.subTest(intervals=intervals):
+                decision = classify_carried(
+                    {"wh": 14890.8, "intervals": intervals}, 14890.8, 2629.64
+                )
+                self.assertIsNone(decision.interval_sum)
+                self.assertEqual(decision.classification, CARRIED_WRITE)
+
+    def test_an_unusable_stored_wh_is_changed(self):
+        for stored in (None, "14890.8", math.inf, math.nan, True, -1):
+            with self.subTest(stored=stored):
+                decision = classify_carried({"wh": stored}, 14890.8, 2629.64)
+                self.assertEqual(decision.classification, CARRIED_CHANGED)
+                self.assertIsNone(decision.proposed_wh)
+
+    def test_a_missing_document_is_missing(self):
+        decision = classify_carried(None, 14890.8, 2629.64)
+        self.assertEqual(decision.classification, CARRIED_MISSING)
+        self.assertIsNone(decision.stored_wh)
+        self.assertIsNone(decision.proposed_wh)
+
+    def test_a_non_dict_document_is_changed(self):
+        for document in ("sessions/1", [1], 7):
+            with self.subTest(document=document):
+                self.assertEqual(
+                    classify_carried(document, 14890.8, 2629.64).classification,
+                    CARRIED_CHANGED,
+                )
+
+    def test_the_carried_shapes_stay_out_of_the_legacy_repair(self):
+        # The legacy mode's charter is the opposite defect: it files a list
+        # short of wh as intervals-short and proposes nothing, whatever the
+        # era. That is why the carried records need their own mode.
+        for doc_id, original, baseline, own in self.RECORDS:
+            with self.subTest(session=doc_id):
+                decision = classify_session(session(original, split(own)))
+                self.assertEqual(decision.classification, INTERVALS_SHORT)
+                self.assertIsNone(decision.repaired_wh)
+                self.assertEqual(decision.wh, float(original))
+
+
+class CarriedTargetParsing(unittest.TestCase):
+    """``--carried ID=ORIGINAL/BASELINE``: one target, comma lists, repeats."""
+
+    def test_one_target_parses_its_three_figures(self):
+        (target,) = parse_carried_targets(["1795512899=11390.1/11143.5"])
+        self.assertEqual(target.session_id, "1795512899")
+        self.assertEqual(target.original, 11390.1)
+        self.assertEqual(target.baseline, 11143.5)
+
+    def test_the_documented_invocation_parses_to_the_seven_targets(self):
+        # The table the operator pastes is one comma-separated argument.
+        text = ",".join(
+            f"{doc_id}={original}/{baseline}"
+            for doc_id, original, baseline, _own in CarriedRecords.RECORDS
+        )
+        targets = parse_carried_targets([text])
+        self.assertEqual(
+            [target.session_id for target in targets],
+            [record[0] for record in CarriedRecords.RECORDS],
+        )
+        self.assertEqual(
+            [target.original for target in targets],
+            [record[1] for record in CarriedRecords.RECORDS],
+        )
+        self.assertEqual(
+            [target.baseline for target in targets],
+            [record[2] for record in CarriedRecords.RECORDS],
+        )
+
+    def test_a_comma_list_and_repeated_flags_both_work(self):
+        targets = parse_carried_targets(
+            [
+                "1793445062=12197.2/12194.7, 1793541882=7237.31/7226.82",
+                "1795512899=11390.1/11143.5",
+            ]
+        )
+        self.assertEqual(
+            [target.session_id for target in targets],
+            ["1793445062", "1793541882", "1795512899"],
+        )
+
+    def test_no_targets_is_an_empty_list(self):
+        self.assertEqual(parse_carried_targets([]), [])
+
+    def test_malformed_targets_are_rejected_with_the_item_named(self):
+        cases = {
+            "1795512899": "expected ID=ORIGINAL/BASELINE",
+            "1795512899=": "expected ID=ORIGINAL/BASELINE",
+            "=11390.1/11143.5": "expected ID=ORIGINAL/BASELINE",
+            "1795512899=11390.1": "expected ID=ORIGINAL/BASELINE",
+            "1795512899=11390.1/": "must be numbers",
+            "1795512899=11390.1/11143.5/1": "expected ID=ORIGINAL/BASELINE",
+            "1795512899=abc/11143.5": "must be numbers",
+            "1795512899=11390.1/abc": "must be numbers",
+            "1795512899=nan/11143.5": "must be finite",
+            "1795512899=inf/11143.5": "must be finite",
+            "1795512899=11390.1/0": "positive and below the original",
+            "1795512899=11390.1/11390.1": "positive and below the original",
+            "1795512899=11390.1/12000": "positive and below the original",
+        }
+        for item, message in cases.items():
+            with self.subTest(item=item):
+                with self.assertRaises(ValueError) as raised:
+                    parse_carried_targets([item])
+                self.assertIn(message, str(raised.exception))
+                self.assertIn(item, str(raised.exception))
+
+    def test_an_empty_item_is_rejected(self):
+        for value in ("", " ", "1795512899=11390.1/11143.5,"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError) as raised:
+                    parse_carried_targets([value])
+                self.assertIn("empty target", str(raised.exception))
+
+    def test_the_same_session_named_twice_is_rejected(self):
+        with self.assertRaises(ValueError) as raised:
+            parse_carried_targets(
+                [
+                    "1795512899=11390.1/11143.5",
+                    "1795512899=11390.1/11000",
+                ]
+            )
+        self.assertIn("duplicate target for session 1795512899", str(raised.exception))
 
 
 if __name__ == "__main__":

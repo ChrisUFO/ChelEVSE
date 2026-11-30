@@ -1,4 +1,4 @@
-"""CLI write-contract tests for ``repair_session_wh.py`` (#195).
+"""CLI write-contract tests for ``repair_session_wh.py`` (#195, #229).
 
 The out-of-repo fake-Firestore smoke, ported in-repo against
 ``pi/tests/fakes.py``: this is a production-write tool, so its write
@@ -6,7 +6,10 @@ contract is pinned here — dry-run writes nothing, ``--apply`` touches only
 the ``wh`` field through single-field ``update()`` (never ``set()``), a
 rerun finds nothing to repair, and every refusal path exits non-zero
 without building a client. The era bound (``--before``) and the
-GAC-vs-bridge-key project refusal are pinned end to end.
+GAC-vs-bridge-key project refusal are pinned end to end for the legacy mode,
+and the carried mode (``--carried``, #229) is pinned to the same contract
+plus its own: it bypasses ``--before``, reports the evidencing figures, and
+writes nothing on a second run.
 """
 
 import io
@@ -30,6 +33,9 @@ UTC = timezone.utc
 DEPLOY = datetime(2026, 11, 20, 18, 41, 52, tzinfo=UTC)
 PRE_FIX_END = datetime(2026, 11, 19, 6, 30, tzinfo=UTC)  # strictly before it
 POST_FIX_END = datetime(2026, 11, 20, 19, 12, tzinfo=UTC)  # after it
+# A carried-counter record (#229) closed long after every bound the legacy
+# mode could be given for the pre-#195 era.
+CARRIED_END = datetime(2026, 11, 24, 20, 22, tzinfo=UTC)
 
 
 class RepairDB(FakeDB):
@@ -69,6 +75,58 @@ def seeded_db():
             "sessions": {
                 "s_legacy": undercount(PRE_FIX_END),
                 "s_post": undercount(POST_FIX_END),
+            }
+        }
+    )
+
+
+def carried_doc(wh, interval_total=5300.0, ended_at=CARRIED_END):
+    """One carried-counter record (#229): the stored ``wh`` includes the
+    previous session's energy, and the interval list is a cross-check only."""
+    start = ended_at - timedelta(hours=4)
+    return {
+        "started_at": start,
+        "ended_at": ended_at,
+        "wh": wh,
+        "intervals": [
+            {
+                "started_at": start,
+                "ended_at": start + timedelta(minutes=30),
+                "wh": interval_total,
+            }
+        ],
+    }
+
+
+# The seven records' invocation, as the operator pastes it (the subset the
+# fake stores is in CARRIED_IN_DB).
+CARRIED_TARGETS = ",".join(
+    [
+        "1793445062=12197.2/12194.7",
+        "1793541882=7237.31/7226.82",
+        "1795281665=14890.8/2629.64",
+        "1795341292=14893.5/14890.8",
+        "1795443319=7323.35/7320.45",
+        "1795512899=11390.1/11143.5",
+        "1795687051=15923.2/15285.9",
+    ]
+)
+CARRIED_IN_DB = (
+    "1793445062",
+    "1795281665",
+    "1795512899",
+)
+
+
+def carried_db():
+    """The three stored carried shapes: a 2.5 Wh top-up, the re-run trap and
+    the issue's own record."""
+    return RepairDB(
+        {
+            "sessions": {
+                "1793445062": carried_doc(12197.2, interval_total=2.5),
+                "1795281665": carried_doc(14890.8),
+                "1795512899": carried_doc(11390.1, interval_total=5400.0),
             }
         }
     )
@@ -215,6 +273,177 @@ class WriteContract(unittest.TestCase):
         )
 
 
+class CarriedWriteContract(unittest.TestCase):
+    """--carried (#229): dry run writes nothing, --apply writes only wh.
+
+    The evidence-tied contract: a write is proposed only while the stored
+    ``wh`` still equals the journal's recorded figure, so the second run of
+    the same invocation proposes nothing.
+    """
+
+    def setUp(self):
+        self.db = carried_db()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.key = write_key(tmp.name)
+
+    def test_the_dry_run_writes_nothing_and_prints_the_figures(self):
+        code, out = run_cli(
+            ["--carried", "1795281665=14890.8/2629.64"], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertIn("DRY RUN", out)
+        self.assertIn("carried mode: 1 named session(s)", out)
+        self.assertIn("--before does not apply", out)
+        # Stored wh, interval sum, baseline, original, proposed wh, verdict.
+        self.assertIn(
+            f"{'1795281665':<20} {'write':<18} {'14890.8':>12} "
+            f"{'5300.00':>12} {'2629.64':>10} {'14890.80':>10} {'12261.16':>12}",
+            out,
+        )
+        self.assertIn("1 to write", out)
+
+    def test_apply_writes_only_wh_of_the_named_ids(self):
+        code, _ = run_cli(
+            ["--apply", "--carried", CARRIED_TARGETS], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual({w[2] for w in self.db.writes}, set(CARRIED_IN_DB))
+        for kind, collection, _doc_id, data, _merge in self.db.writes:
+            self.assertEqual(kind, "update", f"a {kind}() was issued")
+            self.assertEqual(collection, "sessions")
+            self.assertEqual(set(data), {"wh"})
+        written = {w[2]: w[3]["wh"] for w in self.db.writes}
+        self.assertAlmostEqual(written["1795281665"], 12261.16, places=6)
+        self.assertAlmostEqual(written["1795512899"], 246.6, places=6)
+        self.assertAlmostEqual(written["1793445062"], 2.5, places=6)
+        # Every other field — the interval list included — is untouched.
+        self.assertEqual(
+            self.db.data["sessions"]["1795281665"]["intervals"],
+            carried_doc(14890.8)["intervals"],
+        )
+
+    def test_a_corrected_document_is_reported_and_not_rewritten(self):
+        self.db.data["sessions"]["1795281665"]["wh"] = 14890.8 - 2629.64
+        code, out = run_cli(
+            ["--apply", "--carried", "1795281665=14890.8/2629.64"],
+            self.db,
+            self.key,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertIn("already-corrected", out)
+        self.assertIn("0 to write", out)
+
+    def test_a_changed_document_is_reported_and_not_written(self):
+        self.db.data["sessions"]["1795512899"]["wh"] = 11390.0
+        code, out = run_cli(
+            ["--apply", "--carried", "1795512899=11390.1/11143.5"],
+            self.db,
+            self.key,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertEqual(self.db.data["sessions"]["1795512899"]["wh"], 11390.0)
+        self.assertIn("changed", out)
+
+    def test_carried_bypasses_the_before_bound(self):
+        # Every carried record closed after the #195 bound, so the legacy
+        # mode would file it after-bound and never write it.
+        legacy = carried_db()
+        code, out = run_cli(["--apply"], legacy, self.key)
+        self.assertEqual(code, 0)
+        self.assertEqual(legacy.writes, [])
+        self.assertIn("after-bound", out)
+        # The carried mode ignores the bound (and says so) and writes.
+        code, out = run_cli(
+            ["--apply", "--carried", "1795281665=14890.8/2629.64"],
+            self.db,
+            self.key,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual({w[2] for w in self.db.writes}, {"1795281665"})
+        self.assertNotIn("era bound:", out)
+        self.assertIn("--before does not apply", out)
+
+    def test_an_explicit_before_bound_is_ignored_too(self):
+        # An explicit bound is ignored in either direction: a legacy-era bound
+        # that would exclude the record and one that would include it.
+        for bound in ("2020-01-01T00:00:00Z", "2026-12-01T00:00:00Z"):
+            with self.subTest(bound=bound):
+                db = carried_db()
+                code, out = run_cli(
+                    [
+                        "--apply",
+                        "--before",
+                        bound,
+                        "--carried",
+                        "1795281665=14890.8/2629.64",
+                    ],
+                    db,
+                    self.key,
+                )
+                self.assertEqual(code, 0)
+                self.assertEqual({w[2] for w in db.writes}, {"1795281665"})
+                self.assertNotIn("era bound:", out)
+
+    def test_a_second_run_proposes_nothing(self):
+        run_cli(["--apply", "--carried", CARRIED_TARGETS], self.db, self.key)
+        first_run = list(self.db.writes)
+        code, out = run_cli(
+            ["--apply", "--carried", CARRIED_TARGETS], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, first_run)
+        self.assertIn("0 to write", out)
+        for doc_id in CARRIED_IN_DB:
+            self.assertIn(f"{doc_id:<20} {'already-corrected':<18}", out)
+
+    def test_a_named_absent_document_is_reported_not_written(self):
+        code, out = run_cli(
+            ["--apply", "--carried", "1790000000=100.0/90.0"], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertIn(
+            f"{'1790000000':<20} {'missing':<18} {'n/a':>12}", out
+        )
+
+    def test_a_write_failure_is_reported_and_exits_1(self):
+        self.db.fail_writes = True
+        code, out = run_cli(
+            ["--apply", "--carried", "1795281665=14890.8/2629.64"],
+            self.db,
+            self.key,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAILED sessions/1795281665", out)
+        self.assertIn("1 write(s) failed", out)
+
+    def test_the_missing_key_refusal_applies_to_the_carried_mode(self):
+        missing = self.key.parent / "absent.json"
+        for argv in (
+            ["--carried", "1795281665=14890.8/2629.64"],
+            ["--apply", "--carried", "1795281665=14890.8/2629.64"],
+        ):
+            with self.subTest(mode="apply" if argv[0] == "--apply" else "dry-run"):
+                err = io.StringIO()
+                with (
+                    redirect_stderr(err),
+                    mock.patch.object(
+                        cli, "resolve_service_account_key", return_value=missing
+                    ),
+                ):
+                    code = cli.main(argv)
+                self.assertEqual(code, 1)
+                self.assertIn("no service-account key", err.getvalue())
+                self.assertEqual(
+                    "--apply refused" in err.getvalue(), argv[0] == "--apply"
+                )
+                self.assertEqual(self.db.writes, [])
+
+
 class ArgumentContract(unittest.TestCase):
     """argparse: the exit-2 refusals and the --before bound."""
 
@@ -251,6 +480,46 @@ class ArgumentContract(unittest.TestCase):
         self.assertEqual(
             args.before, datetime(2026, 11, 1, tzinfo=UTC).timestamp() * 1000.0
         )
+
+    def test_no_carried_targets_leaves_the_legacy_mode(self):
+        self.assertEqual(cli.parse_args([]).carried, [])
+
+    def test_a_carried_target_parses_into_the_args(self):
+        args = cli.parse_args(
+            [
+                "--carried",
+                "1795512899=11390.1/11143.5, 1793445062=12197.2/12194.7",
+            ]
+        )
+        self.assertEqual(
+            [(t.session_id, t.original, t.baseline) for t in args.carried],
+            [
+                ("1795512899", 11390.1, 11143.5),
+                ("1793445062", 12197.2, 12194.7),
+            ],
+        )
+
+    def test_a_malformed_carried_target_exits_2_with_the_item_named(self):
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as raised, redirect_stderr(err):
+            cli.parse_args(["--carried", "1795512899=11390.1"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("expected ID=ORIGINAL/BASELINE", err.getvalue())
+        self.assertIn("1795512899=11390.1", err.getvalue())
+
+    def test_a_duplicate_carried_target_exits_2(self):
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as raised, redirect_stderr(err):
+            cli.parse_args(
+                [
+                    "--carried",
+                    "1795512899=11390.1/11143.5",
+                    "--carried",
+                    "1795512899=11390.1/11000",
+                ]
+            )
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("duplicate target for session 1795512899", err.getvalue())
 
 
 class ProjectMismatchRefusal(unittest.TestCase):
@@ -313,6 +582,24 @@ class ProjectMismatchRefusal(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("DRY RUN", out)
         self.assertEqual(db.writes, [])
+
+    def test_differing_projects_refuse_in_the_carried_mode_too(self):
+        gac = self.key("deploy.json", "deploy-proj")
+        fsa = self.key("bridge.json", "bridge-proj")
+        guard = mock.MagicMock(side_effect=AssertionError("client built"))
+        for argv in (
+            ["--carried", "1795281665=14890.8/2629.64"],
+            ["--apply", "--carried", "1795281665=14890.8/2629.64"],
+        ):
+            with self.subTest(mode="apply" if argv[0] == "--apply" else "dry-run"):
+                code, _, err, _ = self.run_with_environ(
+                    argv, self.environ(gac, fsa), client=guard
+                )
+                self.assertEqual(code, 1)
+                self.assertIn(str(gac), err)
+                self.assertIn(str(fsa), err)
+                self.assertIn("unset GOOGLE_APPLICATION_CREDENTIALS", err)
+        guard.assert_not_called()
 
     def test_gac_alone_still_wins_without_a_refusal(self):
         # No second key, no cross-check: the exported variable is the
