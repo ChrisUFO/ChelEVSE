@@ -1590,7 +1590,9 @@ The evidenced table (issue #229 — own energy = recorded `wh` − baseline):
    is not the charger's own day counter, which read about 2.25 kWh and which
    the archive never matched. Day verdicts do not move — they use the
    per-tick basis (`gap_wh`), which never saw the over-count — so only the
-   session-attributed figures change.
+   session-attributed figures change: 24 Nov's History summary also carries a
+   coverage caption, because its sessions now attribute less energy than the
+   day document holds.
 
 The credential rules are the same for both modes. The tool refuses `--apply`
 without a service-account key, printing the expected
