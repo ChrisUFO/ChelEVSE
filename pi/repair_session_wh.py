@@ -1,25 +1,28 @@
 #!/usr/bin/env python3
-"""One-time repair for legacy under-recorded session ``wh`` (#195).
+"""Owner-run repair for stored session ``wh`` (#195, #229).
 
-Sessions written before the bridge accumulated every counter epoch's
-per-tick deltas into ``wh`` can carry the last epoch's cumulative beside an
-energy-complete interval list — `wh` 15956 against a list summing 48038.
-The web's guard (`web/js/cost.js` `sessionIntervalsValid`) refuses to price
-such a list, so the session falls back to pro-rating a bounded undercount.
-This tool repairs exactly those documents: it sets `wh` to the interval sum
-when the sum exceeds `wh` by more than the guard's own `max(250 Wh, 2%)`
-band (decision logic in `session_wh_repair.py`), and touches nothing else.
+Two modes, both dry-run by default with ``--apply`` as the only write mode;
+each writes only the ``wh`` field of the documents it selects and nothing
+else.
 
-Owner-run maintenance, dry-run by default; `--apply` is the only write mode
-and writes only the `wh` field of the documents the criteria select. The
-decision is idempotent: once `wh` equals the interval sum the document
+**The legacy mode (the default) — issue #195.** Sessions written before the
+bridge accumulated every counter epoch's per-tick deltas into ``wh`` can carry
+the last epoch's cumulative beside an energy-complete interval list — `wh`
+15956 against a list summing 48038. The web's guard (`web/js/cost.js`
+`sessionIntervalsValid`) refuses to price such a list, so the session falls
+back to pro-rating a bounded undercount. This mode repairs exactly those
+documents: it sets `wh` to the interval sum when the sum exceeds `wh` by more
+than the guard's own `max(250 Wh, 2%)` band (decision logic in
+`session_wh_repair.py`), and touches nothing else.
+
+The decision is idempotent: once `wh` equals the interval sum the document
 reconciles (`|sum - wh| == 0`), so a rerun classifies it `reconcile` and
 writes nothing. Every other shape — intervals short, no intervals, unusable
 intervals, already reconciling — is reported and left alone. Deliberately
 not an automatic backfill: detection-only reconciliation (#161) is the
 standing policy; this is the one-time cleanup of the pre-#195 documents.
 
-The repair is era-bounded to that charter: only sessions whose `ended_at`
+This mode is era-bounded to that charter: only sessions whose `ended_at`
 is strictly before `--before` (default `2026-11-20T18:41:52Z`, the instant
 the Pi restarted onto the #195 bridge) are eligible, and a document with no
 parseable `ended_at` — a live session, or anything the bridge has not
@@ -30,6 +33,22 @@ but the same-plug-in "reset-to-exactly-0" resume documented in
 ARCHITECTURE §4 legitimately has an interval list that exceeds `wh` — there
 `wh` is the better figure — and only the era bound keeps the tool off it.
 Same-day pre-fix closes before the restart instant remain eligible.
+
+**The carried mode — `--carried ID=ORIGINAL/BASELINE` (#229, DoD 2).**
+Records written by a bridge before #229 can carry the previous session's
+energy: the charger did not clear its counter across the plug-in boundary, so
+the cumulative `session_energy` the record closed with includes the whole
+previous charge. Each target names the record, the `wh` the journal recorded
+for it (`session recorded: <id> (<wh:g> Wh)`) and the baseline — the previous
+record's closing `wh`. A write is proposed only while the document's stored
+`wh` still equals the evidenced original, compared at the journal's own
+precision (`%g`); the new `wh` is `original - baseline`. That match, not a
+`wh <= baseline` test, is what makes the mode idempotent: 1795281665 is
+corrected to ~12261 against a baseline of ~2629, so a rerun must recognise
+the corrected figure (~12261.2 at journal precision) and skip it. A document
+carrying anything else has already been corrected or has changed, is reported
+as such, and is never written. `--before` does not apply to these records —
+they closed long after that bound.
 
 Credentials resolve the way the bridge's tooling does —
 `GOOGLE_APPLICATION_CREDENTIALS` (the deploy guard's variable), else
@@ -46,6 +65,8 @@ Run on the Pi with the venv that has google-cloud-firestore:
 
     pi/.venv/bin/python pi/repair_session_wh.py            # dry run (default)
     pi/.venv/bin/python pi/repair_session_wh.py --apply
+    pi/.venv/bin/python pi/repair_session_wh.py \\
+        --carried 1795512899=11390.1/11143.5             # one named record
 """
 
 import argparse
@@ -60,14 +81,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from session_wh_repair import (  # noqa: E402
     AFTER_BOUND,
     BAD_WH,
+    CARRIED_CHANGED,
+    CARRIED_CORRECTED,
+    CARRIED_MISSING,
+    CARRIED_WRITE,
     INTERVALS_SHORT,
     NO_INTERVALS,
     RECONCILE,
     REPAIR,
     UNUSABLE_INTERVALS,
     _endpoint_ms,
+    classify_carried,
     classify_session,
     parse_before,
+    parse_carried_targets,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -106,12 +133,17 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(
         prog="repair_session_wh.py",
         description=(
-            "One-time repair of legacy under-recorded session wh (#195): "
-            "sets wh to the interval sum when the sum exceeds wh by more "
-            "than max(250 Wh, 2%). Dry-run by default; --apply writes only "
-            "the wh field of the selected documents."
+            "Owner-run repair of stored session wh. Legacy mode (#195): sets "
+            "wh to the interval sum when the sum exceeds wh by more than "
+            "max(250 Wh, 2%), era-bounded by --before. Carried mode (#229): "
+            "for each --carried target, sets wh to original - baseline while "
+            "the stored wh still equals original. Dry-run by default; "
+            "--apply writes only the wh field of the selected documents."
         ),
-        epilog="Idempotent: repaired documents reconcile and are skipped on rerun.",
+        epilog=(
+            "Idempotent in both modes: repaired documents reconcile (legacy) "
+            "or carry the corrected figure (carried) and are skipped on rerun."
+        ),
         allow_abbrev=False,
     )
     mode = parser.add_mutually_exclusive_group()
@@ -141,10 +173,31 @@ def parse_args(argv):
             "written: post-#195 the same-plug-in reset-to-exactly-0 resume "
             "(ARCHITECTURE §4) legitimately exceeds wh, and there wh is the "
             "better figure. Same-day pre-fix closes before the bound stay "
-            "eligible."
+            "eligible. Does not apply to --carried targets."
         ),
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--carried",
+        metavar="ID=ORIGINAL/BASELINE",
+        action="append",
+        default=[],
+        help=(
+            "repair a named record that carries the previous session's "
+            "energy (#229) instead of running the era-bounded legacy "
+            "classification. ID is the session id, ORIGINAL the wh the "
+            "journal recorded for it and BASELINE the previous record's "
+            "closing wh; a write is proposed only while the stored wh still "
+            "equals ORIGINAL and sets it to ORIGINAL - BASELINE. Comma lists "
+            "and repeated flags both work; --before does not apply."
+        ),
+    )
+    args = parser.parse_args(argv)
+    try:
+        args.carried = parse_carried_targets(args.carried)
+    except ValueError as error:
+        # A usage error, exit 2, before any credential or collection is read.
+        parser.error(str(error))
+    return args
 
 
 def load_env_file(path):
@@ -405,6 +458,164 @@ def apply_repairs(db, rows):
     return failures
 
 
+def collect_carried(db, targets):
+    """The verdict for every named target, in the operator's order.
+
+    One read of the collection — it holds one document per completed plug-in,
+    so a whole-collection snapshot is cheap and gives every verdict the same
+    evidence snapshot. A named id that is absent is reported, not guessed.
+    """
+    documents = {}
+    for snapshot in db.collection(SESSIONS).stream():
+        documents[snapshot.id] = snapshot.to_dict() or {}
+    return [
+        (
+            target.session_id,
+            classify_carried(
+                documents.get(target.session_id), target.original, target.baseline
+            ),
+        )
+        for target in targets
+    ]
+
+
+def _raw_figure(value):
+    """A stored value exactly as Firestore returned it (or ``n/a``)."""
+    return "n/a" if value is None else str(value)
+
+
+def _energy(value):
+    """A figure the operator compares with the evidenced table: hundredths of
+    a Wh, which is the precision that table carries."""
+    return f"{value:.2f}"
+
+
+def print_carried_report(rows):
+    """The carried mode's table: per named record, the stored ``wh``, the
+    interval sum (a cross-check only), the baseline, the evidenced original,
+    the proposed ``wh`` and the verdict."""
+    header = (
+        f"{'session':<20} {'verdict':<18} {'stored wh':>12} {'int. sum':>12} "
+        f"{'baseline':>10} {'original':>10} {'proposed wh':>12}"
+    )
+    print(header)
+    print("-" * len(header))
+    for doc_id, decision in rows:
+        total = (
+            _energy(decision.interval_sum)
+            if decision.interval_sum is not None
+            else "n/a"
+        )
+        proposed = (
+            _energy(decision.proposed_wh) if decision.proposed_wh is not None else "-"
+        )
+        print(
+            f"{doc_id:<20} {decision.classification:<18} "
+            f"{_raw_figure(decision.stored_wh):>12} {total:>12} "
+            f"{_energy(decision.baseline):>10} {_energy(decision.original):>10} "
+            f"{proposed:>12}"
+        )
+
+
+def print_carried_summary(rows):
+    counts = {}
+    for _, decision in rows:
+        counts[decision.classification] = (
+            counts.get(decision.classification, 0) + 1
+        )
+    skipped = ", ".join(
+        f"{counts.get(name, 0)} {name}"
+        for name in (CARRIED_CORRECTED, CARRIED_CHANGED, CARRIED_MISSING)
+    )
+    print(
+        f"summary: {counts.get(CARRIED_WRITE, 0)} to write, "
+        f"{len(rows) - counts.get(CARRIED_WRITE, 0)} skipped ({skipped})"
+    )
+
+
+def apply_carried(db, rows):
+    """Write only the wh field of each 'write' row; log every write.
+
+    Returns ``(applied, failed)`` — what actually happened, not what the plan
+    proposed, so the apply-mode summary can report the outcome.
+    """
+    applied = 0
+    failures = 0
+    for doc_id, decision in rows:
+        if decision.classification != CARRIED_WRITE:
+            continue
+        try:
+            # A single-field update: every other field — intervals included —
+            # is untouched, and no document is ever replaced.
+            db.collection(SESSIONS).document(doc_id).update(
+                {"wh": decision.proposed_wh}
+            )
+        except Exception as error:  # noqa: BLE001 — report and keep going
+            failures += 1
+            print(f"FAILED sessions/{doc_id}: {error}")
+            continue
+        applied += 1
+        print(
+            f"applied sessions/{doc_id}: wh {_raw_figure(decision.stored_wh)} -> "
+            f"{_energy(decision.proposed_wh)}"
+        )
+    return applied, failures
+
+
+def print_carried_outcome(rows, applied, failed):
+    """The apply mode's summary: what the writes did, not what the plan said.
+
+    The pre-write plan's ``N to write`` goes stale the moment one write fails
+    (every row it counted was a ``write`` when it printed), so apply mode
+    restates the outcome instead: how many writes landed, how many failed, and
+    which rows were skipped for reasons no write could change.
+    """
+    counts = {}
+    for _, decision in rows:
+        counts[decision.classification] = (
+            counts.get(decision.classification, 0) + 1
+        )
+    skipped = ", ".join(
+        f"{counts.get(name, 0)} {name}"
+        for name in (CARRIED_CORRECTED, CARRIED_CHANGED, CARRIED_MISSING)
+    )
+    print(
+        f"summary: {applied} applied, {failed} failed, "
+        f"{len(rows) - counts.get(CARRIED_WRITE, 0)} skipped ({skipped})"
+    )
+
+
+def run_carried(db, key_file, args):
+    """The carried mode's run: its own report and summary, --before unused."""
+    mode = (
+        "APPLY - writing only the wh field of 'write' rows"
+        if args.apply
+        else "DRY RUN - no writes"
+    )
+    print(mode)
+    print(f"project {db.project} / collection {SESSIONS} / key {key_file}")
+    print(
+        f"carried mode: {len(args.carried)} named session(s); "
+        "--before does not apply"
+    )
+    print()
+
+    rows = collect_carried(db, args.carried)
+    print_carried_report(rows)
+    print()
+    if args.apply:
+        applied, failures = apply_carried(db, rows)
+        if failures:
+            print(f"\n{failures} write(s) failed")
+        print()
+        print_carried_outcome(rows, applied, failures)
+        return 1 if failures else 0
+    print("dry run: no writes. Re-run with --apply to write the proposed wh.")
+    print()
+    print_carried_summary(rows)
+    return 0
+
+
 def main(argv=None):
     args = parse_args(argv)
     mismatch = project_mismatch(dict(os.environ))
@@ -418,6 +629,9 @@ def main(argv=None):
     except RuntimeError as error:
         print(f"repair_session_wh: {error}", file=sys.stderr)
         return 1
+
+    if args.carried:
+        return run_carried(db, key_file, args)
 
     bound = datetime.fromtimestamp(args.before / 1000.0, tz=timezone.utc)
     mode = (

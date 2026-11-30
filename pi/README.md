@@ -1204,7 +1204,9 @@ equality is _not_ universal:
   the previous session's share is already in that session's own document, and
   nothing is written for it here. A carried plug-in that was never seen to grow
   writes no record (no phantom), and a record written from one never merges into
-  the previous session's (below);
+  the previous session's (below). Records written before #229 hold the whole
+  carried cumulative; the seven known ones are corrected by the repair tool's
+  `--carried` mode (Maintenance);
 - a **counter reset while the plug-in persisted** is accumulated into `wh`
   (#195 in-block, #212 between blocks): once the bridge sees the counter
   reset — inside a block, or between blocks with no disconnect observed since
@@ -1432,19 +1434,24 @@ temperatures no longer reach it (#159): they are parsed from the live
 
 ### Maintenance: repairing legacy session energy
 
-`pi/repair_session_wh.py` is the one-time, owner-run repair for the
-pre-#195 documents above: sessions whose `wh` carries only the last counter
-epoch's cumulative while their interval list is energy-complete (live
+`pi/repair_session_wh.py` is the owner-run repair for the two ways a stored
+session `wh` can misstate a record's own energy. Both modes are dry-run by
+default, `--apply` is the only write mode, and each writes only the `wh`
+field of the documents it selects.
+
+**The legacy undercount (#195).** Sessions whose `wh` carries only the last
+counter epoch's cumulative while their interval list is energy-complete (live
 examples: 15956 Wh against a list summing 48038). The web's guard refuses to
 price such a list — the session falls back to pro-rating a bounded
 undercount — so the repair sets `wh` to the interval sum. Run it when that
 pre-#195 population shows up (the undercount shows as the coverage
-disclosure or `intervals-short`-style pricing); documents written since #195
-never need it — and the tool enforces that charter itself: it repairs only
-sessions whose `ended_at` is **strictly before** `--before`, which defaults
-to `2026-11-20T18:41:52Z`, the instant the Pi restarted onto the #195
-bridge. Sessions with no parseable `ended_at` (live ones included) and
-sessions closed at or after the bound are skipped as `after-bound` and
+disclosure or `intervals-short`-style pricing). A record written since #195
+never needs _that_ repair — the bridge's aggregate reconciles with its
+interval list by construction — and the tool enforces the charter itself: it
+repairs only sessions whose `ended_at` is **strictly before** `--before`,
+which defaults to `2026-11-20T18:41:52Z`, the instant the Pi restarted onto
+the #195 bridge. Sessions with no parseable `ended_at` (live ones included)
+and sessions closed at or after the bound are skipped as `after-bound` and
 never written.
 
 ```bash
@@ -1483,7 +1490,112 @@ fence, not the only one**: sessions closed by the post-fix bridge reconcile
 by construction and are never repairable anyway. Same-day pre-fix closes
 before the restart instant remain eligible.
 
-It refuses `--apply` without a service-account key, printing the expected
+**The carried over-count (#229) — `--carried`.** A record written by a bridge
+before #229 can carry the previous session's energy: the charger did not
+clear its counter across the plug-in boundary, so the cumulative
+`session_energy` the record closed with includes the whole previous charge.
+Seven such records exist (issue #229, DoD 2). They are **not** a legacy-mode
+case: their interval lists are short of `wh` — a bridge restart and a charger
+outage left energy unticked, or the over-count lives in `wh` alone — so the
+default mode files them `intervals-short` and never touches them, whatever
+`--before` says. The carried mode names each record together with its
+evidence:
+
+```bash
+CARRIED="1793445062=12197.2/12194.7,1793541882=7237.31/7226.82,1795281665=14890.8/2629.64,\
+1795341292=14893.5/14890.8,1795443319=7323.35/7320.45,1795512899=11390.1/11143.5,\
+1795687051=15923.2/15285.9"
+
+# Always dry-run first (the default) and compare every row with the table below.
+GOOGLE_APPLICATION_CREDENTIALS=private/service-account.json \
+  pi/.venv/bin/python pi/repair_session_wh.py --carried "$CARRIED"
+# Then write — only the wh field of the rows whose verdict is "write".
+GOOGLE_APPLICATION_CREDENTIALS=private/service-account.json \
+  pi/.venv/bin/python pi/repair_session_wh.py --apply --carried "$CARRIED"
+```
+
+Each target is `ID=ORIGINAL/BASELINE`; the three parts may carry surrounding
+whitespace (the figures always could, so `5 = 100/5` is accepted as session
+`5`). The flag repeats and one argument may list several comma-separated
+targets, so the seven-record invocation is a single paste; a malformed target,
+an id with whitespace or `/` inside it, a non-number, a baseline that is not
+positive and below the original, or the same session named twice is a usage
+error (exit 2, before anything is read).
+
+- **ORIGINAL** is the `wh` on the **last** `session recorded: <id> (<wh:g> Wh)`
+  line the journal holds for that record. The bridge logs that line on every
+  successful session write, not only when it closes a plug-in — 1795281665
+  has two, the second written after a bridge restart rewrote the record — so
+  the last one is the record's closing figure. It is the only evidence the
+  repair has, and it is what the comparison is made at: the journal prints
+  `%g` (six significant digits), so both sides are formatted that way, and a
+  stored float carrying binary noise (`14890.800000000001`) is the same
+  evidence as the logged `14890.8`.
+- **BASELINE** is the previous record's closing `wh` as **its own last
+  `session recorded` line shows it before any repair** — the energy this
+  session did not itself deliver. Read it from the journal, never from the
+  console: after `--apply` the console holds the corrected figure (1795281665
+  reads 12261.16), and re-deriving 1795341292's baseline from it would propose
+  2632.34 Wh instead of 2.7. Both figures are the journal's
+  six-significant-digit renderings, the precision the dry run matches at.
+- The written `wh` is `ORIGINAL - BASELINE`.
+
+**Evidence-tied and idempotent.** A row is written only while the document's
+stored `wh` still equals ORIGINAL at that precision; only then is its verdict
+`write`. A document already carrying the corrected figure is
+`already-corrected`, one carrying anything else is `changed`, and a named id
+with no document is `missing` — none of those is ever written. That match,
+not a `wh <= baseline` test, is what makes every rerun a no-op: 1795281665 is
+corrected to 12261.16 Wh against a 2629.64 Wh baseline, so a rerun under such
+a test would subtract again.
+
+The dry run prints, per named record: the stored `wh` (raw, as Firestore
+returned it), the interval sum, the baseline, the evidenced original, the
+proposed `wh` and the verdict. The interval sum is a **cross-check only** —
+for 1795281665 it reads about 5.3 kWh against an own energy of about
+12.26 kWh because a bridge restart and a charger outage left about 6.9 kWh
+unticked — so the aggregate, never the sum, is the figure written. `--before`
+does not apply to these records: they closed long after that bound.
+
+The evidenced table (issue #229 — own energy = recorded `wh` − baseline):
+
+| record id  | recorded `wh` | baseline | written `wh` |
+| ---------- | ------------- | -------- | ------------ |
+| 1793445062 | 12197.2       | 12194.7  | 2.5          |
+| 1793541882 | 7237.31       | 7226.82  | 10.49        |
+| 1795281665 | 14890.8       | 2629.64  | 12261.16     |
+| 1795341292 | 14893.5       | 14890.8  | 2.7          |
+| 1795443319 | 7323.35       | 7320.45  | 2.9          |
+| 1795512899 | 11390.1       | 11143.5  | 246.6        |
+| 1795687051 | 15923.2       | 15285.9  | 637.3        |
+
+**Procedure** (on the Pi, as the owner):
+
+1. Dry run the seven-record invocation above and compare every row's proposed
+   `wh` with the table. Every row must read `write`; anything else means the
+   stored document is not the evidenced one — investigate before writing.
+2. Run the same invocation with `--apply`. Only the `wh` field of the `write`
+   rows changes; the interval lists and every other field stay exactly as
+   they were. That run ends with the outcome — how many writes landed, how
+   many failed and how many rows were skipped — rather than the plan it
+   started from; a rejected write prints `FAILED sessions/<id>` and exits 1,
+   leaving the rows that did land `already-corrected` for the re-run below.
+3. Re-run the dry run: every id must now report `already-corrected` and the
+   summary `0 to write`. That is the idempotency check, and the proof no row
+   will be written twice.
+4. Check History: 24 Nov falls by about 11.1 kWh — 1795512899 reads 246.6 Wh
+   where it read 11390.1. What is left there and in the day follows the
+   sessions archive's own basis: under a rate schedule a day prints the energy
+   its sessions attribute to it, pro-rated overnight intervals included. That
+   is not the charger's own day counter, which read about 2.25 kWh and which
+   the archive never matched. Day verdicts do not move — they use the
+   per-tick basis (`gap_wh`), which never saw the over-count — so only the
+   session-attributed figures change: 24 Nov's History summary also carries a
+   coverage caption, because its sessions now attribute less energy than the
+   day document holds.
+
+The credential rules are the same for both modes. The tool refuses `--apply`
+without a service-account key, printing the expected
 paths (`GOOGLE_APPLICATION_CREDENTIALS`, `FIREBASE_SERVICE_ACCOUNT` from
 `private/bridge.env`, or `private/service-account.json`). It also refuses
 to run at all — dry-run included, exit 1 — when
