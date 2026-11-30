@@ -534,7 +534,12 @@ def print_carried_summary(rows):
 
 
 def apply_carried(db, rows):
-    """Write only the wh field of each 'write' row; log every write."""
+    """Write only the wh field of each 'write' row; log every write.
+
+    Returns ``(applied, failed)`` — what actually happened, not what the plan
+    proposed, so the apply-mode summary can report the outcome.
+    """
+    applied = 0
     failures = 0
     for doc_id, decision in rows:
         if decision.classification != CARRIED_WRITE:
@@ -549,11 +554,35 @@ def apply_carried(db, rows):
             failures += 1
             print(f"FAILED sessions/{doc_id}: {error}")
             continue
+        applied += 1
         print(
             f"applied sessions/{doc_id}: wh {_raw_figure(decision.stored_wh)} -> "
             f"{_energy(decision.proposed_wh)}"
         )
-    return failures
+    return applied, failures
+
+
+def print_carried_outcome(rows, applied, failed):
+    """The apply mode's summary: what the writes did, not what the plan said.
+
+    The pre-write plan's ``N to write`` goes stale the moment one write fails
+    (every row it counted was a ``write`` when it printed), so apply mode
+    restates the outcome instead: how many writes landed, how many failed, and
+    which rows were skipped for reasons no write could change.
+    """
+    counts = {}
+    for _, decision in rows:
+        counts[decision.classification] = (
+            counts.get(decision.classification, 0) + 1
+        )
+    skipped = ", ".join(
+        f"{counts.get(name, 0)} {name}"
+        for name in (CARRIED_CORRECTED, CARRIED_CHANGED, CARRIED_MISSING)
+    )
+    print(
+        f"summary: {applied} applied, {failed} failed, "
+        f"{len(rows) - counts.get(CARRIED_WRITE, 0)} skipped ({skipped})"
+    )
 
 
 def run_carried(db, key_file, args):
@@ -574,16 +603,17 @@ def run_carried(db, key_file, args):
     rows = collect_carried(db, args.carried)
     print_carried_report(rows)
     print()
-    failures = 0
     if args.apply:
-        failures = apply_carried(db, rows)
+        applied, failures = apply_carried(db, rows)
         if failures:
             print(f"\n{failures} write(s) failed")
-    else:
-        print("dry run: no writes. Re-run with --apply to write the proposed wh.")
+        print()
+        print_carried_outcome(rows, applied, failures)
+        return 1 if failures else 0
+    print("dry run: no writes. Re-run with --apply to write the proposed wh.")
     print()
     print_carried_summary(rows)
-    return 1 if args.apply and failures else 0
+    return 0
 
 
 def main(argv=None):

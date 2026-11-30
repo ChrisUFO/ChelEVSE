@@ -604,6 +604,31 @@ class CarriedTargetParsing(unittest.TestCase):
             ["1793445062", "1793541882", "1795512899"],
         )
 
+    def test_surrounding_whitespace_is_stripped_from_all_three_parts(self):
+        # The figures already tolerated it ("5=100 / 50"); the id did not, so
+        # "5 = 100/5" parsed an id of "5 " that never matched a stored "5".
+        for item in ("5 = 100/5", "5\t=100/5", " 5 = 100 / 5 "):
+            with self.subTest(item=item):
+                (target,) = parse_carried_targets([item])
+                self.assertEqual(target.session_id, "5")
+                self.assertEqual(target.original, 100.0)
+                self.assertEqual(target.baseline, 5.0)
+
+    def test_an_id_with_inner_whitespace_or_a_slash_is_rejected(self):
+        for item in ("5 4=100/5", "a/b=100/5"):
+            with self.subTest(item=item):
+                with self.assertRaises(ValueError) as raised:
+                    parse_carried_targets([item])
+                self.assertIn("session id must not contain", str(raised.exception))
+                self.assertIn(item, str(raised.exception))
+
+    def test_spaced_spellings_of_one_id_are_still_a_duplicate(self):
+        # "5=100/5, 5 = 200/5" slipped past the duplicate check as '5' and
+        # '5 ', naming one session twice.
+        with self.assertRaises(ValueError) as raised:
+            parse_carried_targets(["5=100/5, 5 = 200/5"])
+        self.assertIn("duplicate target for session 5", str(raised.exception))
+
     def test_no_targets_is_an_empty_list(self):
         self.assertEqual(parse_carried_targets([]), [])
 

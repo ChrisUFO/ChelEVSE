@@ -1514,9 +1514,11 @@ GOOGLE_APPLICATION_CREDENTIALS=private/service-account.json \
   pi/.venv/bin/python pi/repair_session_wh.py --apply --carried "$CARRIED"
 ```
 
-Each target is `ID=ORIGINAL/BASELINE`. The flag repeats and one argument may
-list several comma-separated targets, so the seven-record invocation is a
-single paste; a malformed target, a non-number, a baseline that is not
+Each target is `ID=ORIGINAL/BASELINE`; the three parts may carry surrounding
+whitespace (the figures always could, so `5 = 100/5` is accepted as session
+`5`). The flag repeats and one argument may list several comma-separated
+targets, so the seven-record invocation is a single paste; a malformed target,
+an id with whitespace or `/` inside it, a non-number, a baseline that is not
 positive and below the original, or the same session named twice is a usage
 error (exit 2, before anything is read).
 
@@ -1574,7 +1576,10 @@ The evidenced table (issue #229 — own energy = recorded `wh` − baseline):
    stored document is not the evidenced one — investigate before writing.
 2. Run the same invocation with `--apply`. Only the `wh` field of the `write`
    rows changes; the interval lists and every other field stay exactly as
-   they were.
+   they were. That run ends with the outcome — how many writes landed, how
+   many failed and how many rows were skipped — rather than the plan it
+   started from; a rejected write prints `FAILED sessions/<id>` and exits 1,
+   leaving the rows that did land `already-corrected` for the re-run below.
 3. Re-run the dry run: every id must now report `already-corrected` and the
    summary `0 to write`. That is the idempotency check, and the proof no row
    will be written twice.

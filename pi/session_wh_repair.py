@@ -260,11 +260,26 @@ def same_at_journal_precision(stored, evidenced):
 
 
 def _carried_target(item):
-    """One ``ID=ORIGINAL/BASELINE`` item as a target; ValueError if malformed."""
+    """One ``ID=ORIGINAL/BASELINE`` item as a target; ValueError if malformed.
+
+    The three parts are stripped, so ``5 = 100/5`` names session ``5``: the
+    figures already tolerate that spacing, and accepting it for the id but not
+    for its figures was a trap. An id still carrying whitespace or ``/``
+    inside it is rejected rather than compared literally — ``5 `` never
+    matched an existing ``5``, and two spellings of one id slipped past the
+    duplicate check.
+    """
     session_id, sep, figures = item.partition("=")
     original, slash, baseline = figures.partition("/")
+    session_id = session_id.strip()
+    original = original.strip()
+    baseline = baseline.strip()
     if not sep or not session_id or not slash or "/" in baseline:
         raise ValueError(f"expected ID=ORIGINAL/BASELINE, got {item!r}")
+    if "/" in session_id or any(character.isspace() for character in session_id):
+        raise ValueError(
+            f"session id must not contain whitespace or '/', got {item!r}"
+        )
     try:
         original_value = float(original)
         baseline_value = float(baseline)
@@ -286,10 +301,12 @@ def parse_carried_targets(values):
 
     Each argument is ``ID=ORIGINAL/BASELINE``; one argument may list several
     comma-separated targets and the flag repeats, so a paste of the evidenced
-    table works as-is. Order is the operator's. Raises ValueError naming the
-    offending item: a malformed target, a non-number, a baseline that is not
-    positive and below the original (nothing was carried), or the same
-    session named twice (which of the two would win?).
+    table works as-is. Order is the operator's. Each of the three parts is
+    stripped of surrounding whitespace. Raises ValueError naming the
+    offending item: a malformed target, an id with whitespace or ``/`` inside
+    it, a non-number, a baseline that is not positive and below the original
+    (nothing was carried), or the same session named twice (which of the two
+    would win?).
     """
     targets = []
     seen = set()

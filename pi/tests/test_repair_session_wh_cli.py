@@ -26,7 +26,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import repair_session_wh as cli  # noqa: E402
-from fakes import FakeDB  # noqa: E402
+from fakes import FakeCollection, FakeDB  # noqa: E402
 
 UTC = timezone.utc
 # The default --before: the instant the Pi restarted onto the #195 bridge.
@@ -129,6 +129,45 @@ def carried_db():
                 "1795512899": carried_doc(11390.1, interval_total=5400.0),
             }
         }
+    )
+
+
+class RejectedDocument:
+    """A document reference whose one write the server refuses."""
+
+    def __init__(self, document):
+        self._document = document
+
+    def update(self, data):
+        raise RuntimeError("503 The service is currently unavailable.")
+
+
+class RejectedCollection(FakeCollection):
+    """The fake collection, refusing writes to the ids in ``db.rejected``."""
+
+    def document(self, doc_id):
+        if doc_id in self._db.rejected:
+            return RejectedDocument(super().document(doc_id))
+        return super().document(doc_id)
+
+
+class OneWriteRejectedDB(RepairDB):
+    """The fake plus a settable set of ids whose ``update()`` is rejected."""
+
+    def __init__(self, data, rejected=()):
+        super().__init__(data)
+        self.rejected = set(rejected)
+
+    def collection(self, name):
+        return RejectedCollection(self, name)
+
+
+def all_carried_db(rejected=()):
+    """All seven records, each still holding its evidenced original."""
+    targets = cli.parse_args(["--carried", CARRIED_TARGETS]).carried
+    return OneWriteRejectedDB(
+        {"sessions": {t.session_id: carried_doc(t.original) for t in targets}},
+        rejected,
     )
 
 
@@ -334,7 +373,7 @@ class CarriedWriteContract(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(self.db.writes, [])
         self.assertIn("already-corrected", out)
-        self.assertIn("0 to write", out)
+        self.assertIn("summary: 0 applied, 0 failed, 1 skipped", out)
 
     def test_a_changed_document_is_reported_and_not_written(self):
         self.db.data["sessions"]["1795512899"]["wh"] = 11390.0
@@ -396,7 +435,11 @@ class CarriedWriteContract(unittest.TestCase):
         )
         self.assertEqual(code, 0)
         self.assertEqual(self.db.writes, first_run)
-        self.assertIn("0 to write", out)
+        self.assertIn(
+            "summary: 0 applied, 0 failed, 7 skipped "
+            "(3 already-corrected, 0 changed, 4 missing)",
+            out,
+        )
         for doc_id in CARRIED_IN_DB:
             self.assertIn(f"{doc_id:<20} {'already-corrected':<18}", out)
 
@@ -420,6 +463,29 @@ class CarriedWriteContract(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("FAILED sessions/1795281665", out)
         self.assertIn("1 write(s) failed", out)
+
+    def test_a_mid_run_failure_reports_the_outcome_and_the_rerun_writes_it(self):
+        # Six writes land and one is rejected: the summary must report that
+        # outcome, not restate the seven-row pre-write plan, and the re-run
+        # must write only the id that failed.
+        db = all_carried_db(rejected={"1793541882"})
+        code, out = run_cli(
+            ["--apply", "--carried", CARRIED_TARGETS], db, self.key
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAILED sessions/1793541882", out)
+        self.assertIn("summary: 6 applied, 1 failed, 0 skipped", out)
+        self.assertNotIn("7 to write", out)
+        self.assertEqual(len(db.writes), 6)
+        self.assertEqual(db.data["sessions"]["1793541882"]["wh"], 7237.31)
+
+        db.rejected.clear()
+        code, out = run_cli(
+            ["--apply", "--carried", CARRIED_TARGETS], db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("summary: 1 applied, 0 failed, 6 skipped", out)
+        self.assertEqual([write[2] for write in db.writes[6:]], ["1793541882"])
 
     def test_the_missing_key_refusal_applies_to_the_carried_mode(self):
         missing = self.key.parent / "absent.json"
