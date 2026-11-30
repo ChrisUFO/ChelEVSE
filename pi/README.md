@@ -1296,7 +1296,9 @@ neither of them a step:
 plug-in's accounting` — the plug-in's own boundary, logged once per plug-in on
   the second consecutive tick that reports the vehicle gone (one absent reading
   is tolerated as a bad `vehicle: 0`, #240; the vehicle stays gone for many
-  ticks, so the line is not repeated). Until #229 the journal could not tell a
+  ticks, so the line is not repeated). A disconnect observed in only one
+  snapshot never reaches that tick, so its absence from the journal is expected
+  (the accepted limits below). Until #229 the journal could not tell a
   replug from a charger that restarted its timer while the vehicle stayed
   plugged in; this line is the discriminator, and it is what makes the carried
   test below trustworthy;
@@ -1387,8 +1389,9 @@ counter may still hold that session's energy: folding one into the other's
 document would count that energy twice (or, on `max`, lose the earlier record's
 own share). Pause/resume, back-to-back windows and a timer restart are all
 continuations of one plug-in; a replug is not. The disconnect has to come
-first: on the plug-in's own unplug tick the bridge observes it _after_ the
-plug-in began, so that close still merges with the plug-in's earlier record —
+first: the flag is monotone and is set once the second consecutive absent tick
+is observed, which can precede a later close in the same plug-in, so the merge
+reads it as sampled at the plug-in's open and is independent of that timing —
 which is why a restart with the car plugged in, closed by the unplug, leaves one
 record and not two.
 
@@ -1402,7 +1405,8 @@ whole session even when the cap has folded the oldest blocks.
 
 **Accepted limits (#229).** Two shapes stay on the pre-fix behaviour, because
 nothing the bridge persists can tell them apart from a new session, and a third
-under-counts on the new path:
+under-counts on the new path; the debounced boundary adds one blind spot of its
+own (#240):
 
 - a replug that happens while the bridge is down or the charger unreachable is
   unwitnessed, so the next plug-in opens on whatever the counter says, on the
@@ -1418,7 +1422,12 @@ under-counts on the new path:
   window divided by that figure;
 - a false carried reading — the previous figure is tiny, so the replug's first
   poll has already outgrown it before the clear is seen — under-counts by at
-  most that figure, and so by no more than one poll.
+  most that figure, and so by no more than one poll;
+- a disconnect observed in only one snapshot — a coalesced backlog while a
+  worker is blocked, or a replug inside one observation window — is not acted
+  on, so the plug-in continues and its energy stays in one record; when the
+  charger carried its counter across such a replug, that fused record's `wh` is
+  the cumulative, the #229 shape for that one instance.
 
 The archive's day verdicts are unaffected either way — they use the per-tick
 interval basis, which never saw the over-count.
