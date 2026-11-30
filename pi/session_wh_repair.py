@@ -1,20 +1,39 @@
-"""Repair decision for legacy under-recorded session ``wh`` (issue #195).
+"""Repair decisions for stored session ``wh`` (issues #195 and #229).
 
 Pure logic, no I/O: given a session document as a plain dict (the shape
-``.to_dict()`` returns), decide whether its ``wh`` aggregate undercounts an
-energy-complete interval list — the class of documents written before the
-bridge accumulated every counter epoch's per-tick deltas into ``wh``
-(status_tracker, #195). The web's reconciliation guard
-(``web/js/cost.js`` ``sessionIntervalsValid``) prices the interval list only
-when it adds up to ``wh`` within ``max(250 Wh, 2%)``, so repairing ``wh`` to
-the interval sum is what lets those documents price exactly instead of
-pro-rating a bounded undercount.
+``.to_dict()`` returns), decide what to write, if anything.
+
+``classify_session`` — the legacy undercount (issue #195). It decides whether
+a document's ``wh`` aggregate undercounts an energy-complete interval list —
+the class of documents written before the bridge accumulated every counter
+epoch's per-tick deltas into ``wh`` (status_tracker, #195). The web's
+reconciliation guard (``web/js/cost.js`` ``sessionIntervalsValid``) prices the
+interval list only when it adds up to ``wh`` within ``max(250 Wh, 2%)``, so
+repairing ``wh`` to the interval sum is what lets those documents price
+exactly instead of pro-rating a bounded undercount.
 
 The decision mirrors that guard's own tolerance, so a repaired document
 reconciles by construction. Everything else is left alone: a session whose
 intervals are short (a mid-charge restart left energy in the aggregate and in
 no interval) keeps its ``wh``, because the aggregate is the better figure, and
 a document that already reconciles needs nothing.
+
+``classify_carried`` — the over-counted records (issue #229, DoD 2). A record
+written by a bridge before #229 can carry the previous session's energy: the
+charger did not clear its counter across the plug-in boundary, so the
+cumulative ``session_energy`` it closed with includes the whole previous
+charge. The repair subtracts the previous record's closing ``wh`` (the
+*baseline*) from the figure the journal recorded for this session (the
+*original*). Nothing in the document itself proves that reading, so the repair
+is **evidence-tied**: it proposes a write only while the stored ``wh`` still
+equals the original, compared the way the journal rendered it — ``%g``, six
+significant digits, the format of ``session recorded: <id> (<wh:g> Wh)``. A
+corrected document therefore never subtracts again, however large its
+corrected figure still is against the baseline (1795281665 is corrected to
+~12261 against a baseline of ~2630, so a ``wh <= baseline`` idempotency test
+would double-subtract it). A document whose ``wh`` is neither the original nor
+the corrected figure has changed under the operator's feet and is only
+reported.
 """
 
 import math
@@ -39,6 +58,15 @@ BAD_WH = "bad-wh"
 # The era bound's skip: ended_at is not strictly before the bound — absent,
 # unparseable, or at/after it. Never a repair, whatever the list says.
 AFTER_BOUND = "after-bound"
+
+# The carried-counter mode's verdicts (#229). A different charter from the
+# classifications above: the evidence is the journal's recorded figure, not
+# the interval list, so these name the state of the stored document against
+# that evidence.
+CARRIED_WRITE = "write"
+CARRIED_CORRECTED = "already-corrected"
+CARRIED_CHANGED = "changed"
+CARRIED_MISSING = "missing"
 
 
 def energy_tolerance(wh):
@@ -182,3 +210,149 @@ def repair_wh(document, before=None):
     left alone — the one-call contract the CLI's write step uses. Pass the
     same era bound (``before``, epoch ms) the CLI runs with."""
     return classify_session(document, before).repaired_wh
+
+
+# The carried-counter repair (#229).
+
+
+class CarriedTarget(NamedTuple):
+    """One named carried-counter repair.
+
+    ``session_id`` is the record's id, ``original`` the ``wh`` the journal
+    recorded for it (``session recorded: <id> (<wh:g> Wh)``) and ``baseline``
+    the previous record's closing ``wh`` — the energy this session did not
+    itself deliver.
+    """
+
+    session_id: str
+    original: float
+    baseline: float
+
+
+class CarriedDecision(NamedTuple):
+    """One named record's verdict and the figures the report prints."""
+
+    classification: str
+    stored_wh: object
+    interval_sum: Optional[float]
+    baseline: float
+    original: float
+    proposed_wh: Optional[float]
+
+
+def _journal_figure(value):
+    """A figure as the bridge's journal renders it: ``%g``, six significant
+    digits (``session recorded: <id> (<wh:g> Wh)``)."""
+    return "%g" % value
+
+
+def same_at_journal_precision(stored, evidenced):
+    """True when two energy figures are indistinguishable in the journal.
+
+    The journal rounds to six significant digits, so that is the only
+    precision at which a stored ``wh`` can be matched to a recorded one: a
+    float carrying binary noise (``14890.800000000001``) matches the logged
+    ``14890.8``. Non-numbers and non-finite values never match.
+    """
+    if not _is_number(stored) or not _is_number(evidenced):
+        return False
+    return _journal_figure(stored) == _journal_figure(evidenced)
+
+
+def _carried_target(item):
+    """One ``ID=ORIGINAL/BASELINE`` item as a target; ValueError if malformed."""
+    session_id, sep, figures = item.partition("=")
+    original, slash, baseline = figures.partition("/")
+    if not sep or not session_id or not slash or "/" in baseline:
+        raise ValueError(f"expected ID=ORIGINAL/BASELINE, got {item!r}")
+    try:
+        original_value = float(original)
+        baseline_value = float(baseline)
+    except ValueError:
+        raise ValueError(
+            f"original and baseline must be numbers, got {item!r}"
+        ) from None
+    if not (math.isfinite(original_value) and math.isfinite(baseline_value)):
+        raise ValueError(f"original and baseline must be finite, got {item!r}")
+    if not 0 < baseline_value < original_value:
+        raise ValueError(
+            f"baseline must be positive and below the original, got {item!r}"
+        )
+    return CarriedTarget(session_id, original_value, baseline_value)
+
+
+def parse_carried_targets(values):
+    """Expand the ``--carried`` arguments into targets.
+
+    Each argument is ``ID=ORIGINAL/BASELINE``; one argument may list several
+    comma-separated targets and the flag repeats, so a paste of the evidenced
+    table works as-is. Order is the operator's. Raises ValueError naming the
+    offending item: a malformed target, a non-number, a baseline that is not
+    positive and below the original (nothing was carried), or the same
+    session named twice (which of the two would win?).
+    """
+    targets = []
+    seen = set()
+    for value in values:
+        for item in value.split(","):
+            item = item.strip()
+            if not item:
+                raise ValueError("empty target in --carried")
+            target = _carried_target(item)
+            if target.session_id in seen:
+                raise ValueError(
+                    f"duplicate target for session {target.session_id}"
+                )
+            seen.add(target.session_id)
+            targets.append(target)
+    return targets
+
+
+def _interval_sum(intervals):
+    """The usable interval list's energy, or None when absent or unusable."""
+    if not isinstance(intervals, (list, tuple)) or not intervals:
+        return None
+    if not all(usable_interval(entry) for entry in intervals):
+        return None
+    return float(sum(float(entry["wh"]) for entry in intervals))
+
+
+def classify_carried(document, original, baseline):
+    """Verdict for one named record: write, already-corrected or changed.
+
+    A write is proposed exactly when the document's stored ``wh`` still
+    equals ``original`` at the journal's precision; ``proposed_wh`` is then
+    ``original - baseline``. A document already carrying that figure — at the
+    same precision — is CARRIED_CORRECTED, and any other value, unusable ones
+    included, is CARRIED_CHANGED: neither is ever written, so every rerun is a
+    no-op. A missing document is CARRIED_MISSING.
+
+    ``interval_sum`` is reported for a cross-check only: an outage can leave
+    energy unticked (1795281665's list sums ~5.3 kWh against an own energy of
+    ~12.26 kWh), so the aggregate — ``original - baseline`` — is the figure to
+    write, never the sum.
+    """
+    original = float(original)
+    baseline = float(baseline)
+    proposed = original - baseline
+    if document is None:
+        return CarriedDecision(
+            CARRIED_MISSING, None, None, baseline, original, None
+        )
+    if not isinstance(document, dict):
+        return CarriedDecision(
+            CARRIED_CHANGED, None, None, baseline, original, None
+        )
+    stored = document.get("wh")
+    interval_sum = _interval_sum(document.get("intervals"))
+    if same_at_journal_precision(stored, original):
+        return CarriedDecision(
+            CARRIED_WRITE, stored, interval_sum, baseline, original, proposed
+        )
+    if same_at_journal_precision(stored, proposed):
+        return CarriedDecision(
+            CARRIED_CORRECTED, stored, interval_sum, baseline, original, None
+        )
+    return CarriedDecision(
+        CARRIED_CHANGED, stored, interval_sum, baseline, original, None
+    )
