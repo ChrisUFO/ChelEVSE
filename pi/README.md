@@ -1365,16 +1365,16 @@ to: it is a constant bound, not a reading of the live poll, because the
 tracker's gap is the charger's own MQTT publish stream — or the status interval
 without MQTT. A reconcile cadence wider than the default therefore raises only
 the MQTT stream's upper bound, and can leave a restarted-timer block split when
-its creep outgrows the window; a narrower one admits a step up to twice the
-default window. The real cases' 0.05–2.1 Wh creep sits far inside at the
-default. A boot is never vouched, and that is structural rather than a
-wall-clock comparison: only a block of a plug-in the tracker watched continue
-can earn it, so a restart mid-charge — whose plug-in began before the tracker
-could observe it — keeps its pre-fix path in the block the restart opens: it is
-not vouched, and its merge with its own earlier record is the pre-fix tests'
-alone; its later blocks, after a pause the tracker saw, are vouched like any
-other. This is what makes pause/resume and back-to-back scheduled windows one
-record instead of two documents that double-count the same cumulative energy.
+its creep outgrows the window; a narrower one leaves the bound unchanged. The
+real cases' 0.05–2.1 Wh creep sits far inside at the default. A boot is never
+vouched, and that is structural rather than a wall-clock comparison: only a
+block of a plug-in the tracker watched continue can earn it, so a restart
+mid-charge — whose plug-in began before the tracker could observe it — keeps its
+pre-fix path in the block the restart opens: it is not vouched, and its merge
+with its own earlier record is the pre-fix tests' alone; its later blocks, after
+a pause the tracker saw, are vouched like any other. This is what makes
+pause/resume and back-to-back scheduled windows one record instead of two
+documents that double-count the same cumulative energy.
 
 It never merges across a disconnect observed _before_ the plug-in opened
 (#229). There the previous record is a different plug-in's, and the charger's
