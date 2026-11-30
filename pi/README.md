@@ -1583,9 +1583,14 @@ The evidenced table (issue #229 — own energy = recorded `wh` − baseline):
 3. Re-run the dry run: every id must now report `already-corrected` and the
    summary `0 to write`. That is the idempotency check, and the proof no row
    will be written twice.
-4. Check History: 24 Nov reads about 2.25 kWh instead of about 12.9. Day
-   verdicts do not move — they use the per-tick basis (`gap_wh`), which never
-   saw the over-count — so only the session-attributed figures change.
+4. Check History: 24 Nov falls by about 11.1 kWh — 1795512899 reads 246.6 Wh
+   where it read 11390.1. What is left there and in the day follows the
+   sessions archive's own basis: under a rate schedule a day prints the energy
+   its sessions attribute to it, pro-rated overnight intervals included. That
+   is not the charger's own day counter, which read about 2.25 kWh and which
+   the archive never matched. Day verdicts do not move — they use the
+   per-tick basis (`gap_wh`), which never saw the over-count — so only the
+   session-attributed figures change.
 
 The credential rules are the same for both modes. The tool refuses `--apply`
 without a service-account key, printing the expected
