@@ -1204,7 +1204,9 @@ equality is _not_ universal:
   the previous session's share is already in that session's own document, and
   nothing is written for it here. A carried plug-in that was never seen to grow
   writes no record (no phantom), and a record written from one never merges into
-  the previous session's (below);
+  the previous session's (below). Records written before #229 hold the whole
+  carried cumulative; the seven known ones are corrected by the repair tool's
+  `--carried` mode (Maintenance);
 - a **counter reset while the plug-in persisted** is accumulated into `wh`
   (#195 in-block, #212 between blocks): once the bridge sees the counter
   reset — inside a block, or between blocks with no disconnect observed since
@@ -1518,16 +1520,22 @@ single paste; a malformed target, a non-number, a baseline that is not
 positive and below the original, or the same session named twice is a usage
 error (exit 2, before anything is read).
 
-- **ORIGINAL** is the `wh` the journal recorded for that record — the
-  `session recorded: <id> (<wh:g> Wh)` line the bridge logs when it closes a
-  plug-in. That line is the only evidence the repair has, and it is what the
-  comparison is made at: the journal prints `%g` (six significant digits), so
-  both sides are formatted that way, and a stored float carrying binary noise
-  (`14890.800000000001`) is the same evidence as the logged `14890.8`.
-- **BASELINE** is the previous record's closing `wh` — the energy this session
-  did not itself deliver, taken from that record's own `session recorded`
-  line (or its stored `wh` in the console): the archive's figure, not the
-  journal's rounded reading of the cumulative.
+- **ORIGINAL** is the `wh` on the **last** `session recorded: <id> (<wh:g> Wh)`
+  line the journal holds for that record. The bridge logs that line on every
+  successful session write, not only when it closes a plug-in — 1795281665
+  has two, the second written after a bridge restart rewrote the record — so
+  the last one is the record's closing figure. It is the only evidence the
+  repair has, and it is what the comparison is made at: the journal prints
+  `%g` (six significant digits), so both sides are formatted that way, and a
+  stored float carrying binary noise (`14890.800000000001`) is the same
+  evidence as the logged `14890.8`.
+- **BASELINE** is the previous record's closing `wh` as **its own last
+  `session recorded` line shows it before any repair** — the energy this
+  session did not itself deliver. Read it from the journal, never from the
+  console: after `--apply` the console holds the corrected figure (1795281665
+  reads 12261.16), and re-deriving 1795341292's baseline from it would propose
+  2632.34 Wh instead of 2.7. Both figures are the journal's
+  six-significant-digit renderings, the precision the dry run matches at.
 - The written `wh` is `ORIGINAL - BASELINE`.
 
 **Evidence-tied and idempotent.** A row is written only while the document's
