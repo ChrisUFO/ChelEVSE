@@ -1273,11 +1273,13 @@ class MqttWorkerTests(MqttWorkerBase):
         self.assertEqual(self.tracker.state, 1)
 
     def test_every_session_edge_survives_a_blocked_worker(self):
-        # Three complete sessions -- six state changes, more than the telemetry
-        # capacity -- arrive while the worker is blocked in its first write.
-        # Coalescing may drop only repeated telemetry: each start-stop pair is
-        # one session record, so truncating the backlog to the telemetry bound
-        # would lose whole sessions even though the final state is right.
+        # Three complete sessions -- nine state changes (charging stops, then
+        # the unplug a tick later: the plug-in boundary needs two consecutive
+        # absent ticks, #240), more than the telemetry capacity -- arrive while
+        # the worker is blocked in its first write. Coalescing may drop only
+        # repeated telemetry: each start-stop pair is one session record, so
+        # truncating the backlog to the telemetry bound would lose whole
+        # sessions even though the final state is right.
         #
         # The fixture is physically consistent: the interval clock advances one
         # poll's seconds (600 s) per reading, so each plug-in's 1000 Wh is a
@@ -1328,8 +1330,13 @@ class MqttWorkerTests(MqttWorkerBase):
                     self.client.deliver("chelevse/session_energy", session * 1000)
                     self.client.deliver("chelevse/session_elapsed", session * 100)
                     self.source.flush()  # start edge, queued behind the worker
-                    self.client.deliver("chelevse/state", 1)
+                    self.client.deliver("chelevse/state", 2)
                     self.source.flush()  # stop edge, queued behind the start
+                    # A real unplug stays absent for more than one tick, and the
+                    # plug-in boundary is taken on the second consecutive absent
+                    # tick (#240): state 1 here is that second reading.
+                    self.client.deliver("chelevse/state", 1)
+                    self.source.flush()  # unplugged: the boundary is taken
                 release.set()
                 wait_for(lambda: len(session_writes()) >= 3)
             finally:
@@ -1337,7 +1344,7 @@ class MqttWorkerTests(MqttWorkerBase):
                 stop.set()
                 thread.join(timeout=5)
         self.assertFalse(thread.is_alive())
-        # No push on any of the six edges (a charge edge is not a notification).
+        # No push on any of the nine edges (a charge edge is not a notification).
         self.assertEqual(self.notifier.bodies, [])
         # Every stop wrote its session with the energy that session used: no
         # transition was evicted, so no session was folded into another.

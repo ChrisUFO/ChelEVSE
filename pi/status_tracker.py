@@ -69,6 +69,13 @@ SESSION_MERGE_MAX_GAP = 48 * 3600
 # The real carried cases creep 0.05-2.1 Wh across the boundary, and a replug
 # the bridge missed moves the counter far more than a window can deliver.
 BOUNDARY_STEP_WINDOW_S = 2 * MQTT_RECONCILE_SEC
+# Consecutive not-charging ticks that must report the vehicle absent before the
+# plug-in boundary is taken. One absent reading is not a disconnect: a charger
+# restarting its pilot, or one corrupt snapshot, reports the car gone while it
+# is still plugged in, and acting on that tick splits one plug-in into two
+# records (#240). A genuine unplug stays absent for many ticks, so the boundary
+# lands one poll later and is otherwise unchanged.
+VEHICLE_GONE_TICKS = 2
 # Charging intervals kept per session record. A merge appends the newly closed
 # interval and folds anything past this many into the oldest retained one, so the
 # retained list still accounts for the session's whole energy while the document
@@ -121,14 +128,21 @@ class StatusTracker:
         self.session_wh = 0.0
         self.session_wh_reset_seen = False
         # The plug-in this accumulation is summing is still connected:
-        # charging has been observed and no tick has reported the vehicle
-        # gone since. While this holds, a counter that goes backwards at a
-        # block boundary -- or lands on exactly 0 -- is a reset the plug-in
-        # survived, not a new plug-in: the accumulation rebaselines and
-        # keeps every epoch (#212). A disconnect observation clears it, and
-        # the next plug-in starts its own accumulation whichever way the
-        # charger's counter went (#195, #229).
+        # charging has been observed and the vehicle has not been reported
+        # gone across VEHICLE_GONE_TICKS consecutive ticks since. While this
+        # holds, a counter that goes backwards at a block boundary -- or lands
+        # on exactly 0 -- is a reset the plug-in survived, not a new plug-in:
+        # the accumulation rebaselines and keeps every epoch (#212). Two
+        # consecutive vehicle-absent ticks clear it, and the next plug-in
+        # starts its own accumulation whichever way the charger's counter went
+        # (#195, #229, #240).
         self.plug_in_live = False
+        # Consecutive not-charging ticks that have reported the vehicle absent.
+        # The boundary above is taken when the run reaches VEHICLE_GONE_TICKS:
+        # one bad reading cannot end a plug-in the car never left (#240). Any
+        # charging tick resets the run -- charging means the car is plugged in
+        # -- and so does a not-charging tick that still reports it present.
+        self.vehicle_absent_ticks = 0
         # The accumulation has crossed such a between-blocks reset: the
         # record it closes must span back to the plug-in's observed start
         # (``plug_in_started_at``) so it merges with the pre-reset block's
@@ -142,12 +156,14 @@ class StatusTracker:
         self.plug_in_live_before = False
         # A disconnect has been observed since boot (#229): a plug-in opened
         # after it is the one a carried (un-cleared) counter can belong to.
-        # Monotone -- the fact that *a* disconnect was seen is what licenses
-        # the carried test, not how recently. The merge must not read it
-        # directly: it is already true on a plug-in's *own* unplug tick, which
-        # ``_track_interval`` marks before ``_finalize_session`` runs, so it is
-        # sampled into ``plug_in_opened_after_disconnect`` at each plug-in
-        # boundary instead.
+        # Disconnect means the vehicle was reported absent across
+        # VEHICLE_GONE_TICKS consecutive ticks (`_track_interval`), not one bad
+        # reading (#240). Monotone -- the fact that *a* disconnect was seen is
+        # what licenses the carried test, not how recently. The merge must not
+        # read it directly: it is already true on a plug-in's *own* unplug
+        # ticks, which ``_track_interval`` marks before ``_finalize_session``
+        # runs, so it is sampled into ``plug_in_opened_after_disconnect`` at
+        # each plug-in boundary instead.
         self.vehicle_gone_seen = False
         # Whether that disconnect had already been observed when this plug-in
         # opened (#229): only then is the record before this plug-in a
@@ -357,8 +373,10 @@ class StatusTracker:
         plug-in persisted — no disconnect observed since its first charging
         tick — is the same incident split across the block boundary, so it is
         absorbed the same way: the total keeps the pre-reset epochs and the
-        record spans back to the plug-in's observed start (#212). The total
-        restarts at *every* plug-in boundary — a boot, or a disconnect
+        record spans back to the plug-in's observed start (#212). A disconnect
+        is observed only once VEHICLE_GONE_TICKS consecutive ticks report the
+        vehicle absent, so one bad reading keeps the plug-in alive (#240). The
+        total restarts at *every* plug-in boundary — a boot, or a disconnect
         observed since boot — whether or not the counter went backwards, so it
         never spans two plug-ins (#195, #229). A plug-in that opens on a
         counter the charger carried across the disconnect is then carried
@@ -380,10 +398,18 @@ class StatusTracker:
         restarts it.
         """
         if not charging:
-            # A disconnect observation ends the plug-in the accumulation is
-            # summing: whatever charges next is a new plug-in, whose counter --
-            # cleared or carried -- starts the accumulation fresh (#229).
-            if not connected:
+            # The plug-in boundary is a debounced disconnect (#240): the
+            # accumulation ends only once VEHICLE_GONE_TICKS consecutive ticks
+            # report the vehicle absent, so one bad reading -- a pilot restart,
+            # a corrupt snapshot -- cannot split a plug-in the car never left.
+            # A genuine unplug stays absent for many ticks, so the boundary
+            # lands one poll later. Whatever charges next is a new plug-in,
+            # whose counter -- cleared or carried -- starts the accumulation
+            # fresh (#229).
+            self.vehicle_absent_ticks = (
+                0 if connected else self.vehicle_absent_ticks + 1
+            )
+            if self.vehicle_absent_ticks >= VEHICLE_GONE_TICKS:
                 if self.plug_in_live:
                     # The single edge the session machinery acts on, logged
                     # once per plug-in (the vehicle stays gone for many ticks).
@@ -398,6 +424,9 @@ class StatusTracker:
                 self.plug_in_live = False
                 self.vehicle_gone_seen = True
             return 0.0
+        # Charging means the car is plugged in: a charging tick breaks any run
+        # of absent readings, so the debounce never carries one across a block.
+        self.vehicle_absent_ticks = 0
         # This tick continues the plug-in the accumulation is summing when no
         # disconnect has been observed since its first charging tick; a boot
         # or a replug starts one here.
@@ -938,9 +967,11 @@ def _merge_session(
     readable from the documents, so both default to the conservative answer for
     a caller with no tracker (the direct-merge tests, a manual reconstruction):
     ``opened_after_disconnect`` -- a disconnect was observed *before* the
-    plug-in this record was measured in opened -- and the plug-in the record was
-    measured in (``plug_in_live`` as the tick found it, ``block_carried`` for
-    the block being written, ``plug_in_started_at``).
+    plug-in this record was measured in opened (a disconnect is
+    ``VEHICLE_GONE_TICKS`` consecutive vehicle-absent ticks, so one bad reading
+    is not one, #240) -- and the plug-in the record was measured in
+    (``plug_in_live`` as the tick found it, ``block_carried`` for the block
+    being written, ``plug_in_started_at``).
 
     Across a disconnect observed *before* this plug-in opened the previous
     record is a *different* plug-in's, so there is no merge at all: the

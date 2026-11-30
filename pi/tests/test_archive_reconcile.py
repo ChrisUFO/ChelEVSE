@@ -231,6 +231,15 @@ class SessionBasisMirrorTests(ArchiveBase):
         self.apply(start, 3, 0, total_kwh=1000.0)
         self.apply(start + timedelta(hours=1), 3, 4000, total_kwh=1004.0)
         self.apply(start + timedelta(hours=2), 1, 4000, vehicle=0, total_kwh=1004.0)
+        # A real unplug stays absent: the plug-in boundary is taken on the
+        # second consecutive absent tick (#240).
+        self.apply(
+            start + timedelta(hours=2, minutes=1),
+            1,
+            4000,
+            vehicle=0,
+            total_kwh=1004.0,
+        )
         # The replug opens on the previous session's 4000 Wh plus 150 it drew
         # before the first poll, then carries on to 5000. Its charger timer
         # starts at the replug, as the firmware's does.

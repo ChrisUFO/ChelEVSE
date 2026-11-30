@@ -1154,9 +1154,11 @@ vehicle disconnects — but not reliably (#229). A replug can open on the previo
 session's figure, and a charger restart mid-plug-in restarts its own `elapsed`
 timer while the counter keeps its value, so neither counter is a trustworthy
 plug-in boundary on its own. The bridge keys on the one edge it observes itself,
-the vehicle-gone tick, and treats a pause, a scheduled-window end or a manual
-stop as the charging _state_ ending, not the session. A session is therefore one
-plug-in event, written as one document:
+the vehicle-absent tick — taken only after two consecutive ticks report the
+vehicle absent, so one bad `vehicle: 0` reading while the car is plugged in
+cannot split a plug-in (#240) — and treats a pause, a scheduled-window end or a
+manual stop as the charging _state_ ending, not the session. A session is
+therefore one plug-in event, written as one document:
 
 ```
 sessions/1792345678   { started_at, ended_at, wh, elapsed, intervals? }
@@ -1292,11 +1294,12 @@ neither of them a step:
 
 - `vehicle gone: the plug-in ended; the next charging block opens a new
 plug-in's accounting` — the plug-in's own boundary, logged once per plug-in on
-  the first tick that reports the vehicle gone (the vehicle stays gone for many
-  ticks, so it is not repeated). Until #229 the journal could not tell a replug
-  from a charger that restarted its timer while the vehicle stayed plugged in;
-  this line is the discriminator, and it is what makes the carried test below
-  trustworthy;
+  the second consecutive tick that reports the vehicle gone (one absent reading
+  is tolerated as a bad `vehicle: 0`, #240; the vehicle stays gone for many
+  ticks, so the line is not repeated). Until #229 the journal could not tell a
+  replug from a charger that restarted its timer while the vehicle stayed
+  plugged in; this line is the discriminator, and it is what makes the carried
+  test below trustworthy;
 - `session opened on a carried counter: <n> Wh at or above the previous
 session's <m> Wh after an observed disconnect; this plug-in records only its own
 growth` — a plug-in opened on a counter the charger did not clear (#229). The

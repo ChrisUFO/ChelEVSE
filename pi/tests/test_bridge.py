@@ -1164,6 +1164,9 @@ class IntervalTests(unittest.TestCase):
         self.tick(3, 0, 0)
         self.tick(3, 4000, 2400)
         self.tick(1, 4000, 2400, vehicle=0)  # unplug: the vehicle was seen gone
+        # A real unplug stays gone: the accounting boundary is taken on the
+        # second consecutive absent tick (#240).
+        self.tick(1, 4000, 2400, vehicle=0, step=timedelta(seconds=60))
         # Two idle hours before the counter shows up lower: the drop is
         # silent (no interval is open), and the shrunken counters do not
         # merge -- a shrink is a new session to the merge predicate.
@@ -1192,6 +1195,7 @@ class IntervalTests(unittest.TestCase):
         self.tick(3, 5000, 3000)
         self.tick(3, 0, 3600)  # reset lands on 0; charging never resumes
         self.tick(1, 0, 3600, vehicle=0)  # unplug ends the plug-in on the zeroed counter
+        self.tick(1, 0, 3600, vehicle=0, step=timedelta(seconds=60))  # still gone
         self.tick(3, 0, 0)  # the next plug-in opens at its cleared counter
         self.tick(3, 3000, 1800)
         self.tick(1, 3000, 1800, vehicle=0)
@@ -1249,6 +1253,7 @@ class IntervalTests(unittest.TestCase):
         self.tick(3, 0, 0)
         self.tick(3, 11143.5, 3600, step=timedelta(hours=1))
         self.tick(1, 11143.5, 3600, vehicle=0)  # unplug: the vehicle was seen gone
+        self.tick(1, 11143.5, 3600, vehicle=0, step=timedelta(seconds=60))  # still gone
         self.tick(3, 11145, 0, step=timedelta(minutes=10))  # replug, counter carried
         self.tick(3, 11390.1, 3000)
         self.tick(1, 11390.1, 3000, vehicle=0)
@@ -1265,6 +1270,41 @@ class IntervalTests(unittest.TestCase):
         self.assertAlmostEqual(
             sum(entry["wh"] for entry in second["intervals"]), second["wh"]
         )
+
+    def test_one_spurious_vehicle_gone_tick_does_not_split_a_plug_in(self):
+        # The issue's own measurement (#240): one non-charging tick that
+        # reports the vehicle absent while the car is still plugged in -- a
+        # charger restarting its pilot, or one bad reading -- is not a plug-in
+        # boundary. The pause closes the block (6000 Wh), the resume's carried
+        # timer reaches back before that close, and the real unplug closes one
+        # record: the pre-#239 shape, max(wh) 9000, both intervals, the
+        # plug-in's own start.
+        started = self.tick(3, 0, 0)
+        self.tick(3, 3000, 1200)
+        self.tick(3, 6000, 2400)
+        self.tick(1, 6000, 2400, step=timedelta(seconds=60))  # pause, plugged in
+        (block,) = self.sessions().values()
+        plug_in_start = block["started_at"]
+        # ONE absent tick, then charging again: the boundary must not be taken.
+        self.tick(1, 6000, 2400, vehicle=0, step=timedelta(seconds=60))
+        # The resume: the charger's timer carried from the plug-in's own start
+        # (61 min), so the block's implied start reaches back before the pause
+        # closed the previous record.
+        self.tick(3, 6500, 3660, step=timedelta(minutes=20))
+        self.tick(3, 9000, 4860)
+        ended = self.tick(1, 9000, 4860)  # the real unplug
+        self.assertEqual(len(self.sessions()), 1)
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 9000.0)
+        first, second = record["intervals"]
+        self.assertAlmostEqual(first["wh"], 6000.0)
+        self.assertAlmostEqual(second["wh"], 3000.0)
+        self.assertAlmostEqual(
+            sum(entry["wh"] for entry in record["intervals"]), record["wh"]
+        )
+        # The plug-in's own start, never the resume's timer origin.
+        self.assertEqual(record["started_at"], plug_in_start)
+        self.assertEqual(record["ended_at"], ended)
 
     def test_a_restarted_charger_timer_does_not_split_a_plug_in_the_bridge_saw_continue(
         self,
@@ -1455,6 +1495,7 @@ class IntervalTests(unittest.TestCase):
         self.tick(3, 0, 0)
         self.tick(3, 8000, 2400)
         self.tick(1, 0, 2400, vehicle=0)  # the counter was cleared while gone
+        self.tick(1, 0, 2400, vehicle=0, step=timedelta(seconds=60))  # still gone
         self.tick(3, 9500, 0)  # replug on the cleared counter
         self.tick(3, 11000, 900)  # 1500 more
         self.tick(1, 11000, 900, vehicle=0)
@@ -1477,6 +1518,8 @@ class IntervalTests(unittest.TestCase):
         for _ in range(3):
             self.tick(3, 1000, 600)
             self.tick(1, 0, 600, vehicle=0)
+            # The absent run reaches the boundary on its second tick (#240).
+            self.tick(1, 0, 600, vehicle=0, step=timedelta(seconds=60))
         self.assertEqual(len(self.sessions()), 3)
         self.assertEqual(
             [record["wh"] for record in self.sessions().values()],
@@ -1496,6 +1539,7 @@ class IntervalTests(unittest.TestCase):
         self.tick(3, 0, 0)
         self.tick(3, 2000, 1800)
         self.tick(1, 2000, 1800, vehicle=0)
+        self.tick(1, 2000, 1800, vehicle=0, step=timedelta(seconds=60))  # still gone
         self.tick(3, 15000, 0, step=timedelta(seconds=60))  # carried figure, jump
         self.tick(1, 15000, 60, vehicle=0)
         self.assertFalse(self.tracker.session_wh_carried)
@@ -1514,6 +1558,7 @@ class IntervalTests(unittest.TestCase):
         self.tick(3, 0, 0)
         self.tick(3, 8000, 2400)
         self.tick(1, 8000, 2400, vehicle=0)
+        self.tick(1, 8000, 2400, vehicle=0, step=timedelta(seconds=60))  # still gone
         self.tick(3, 8000, 0, step=timedelta(minutes=30))
         self.tick(1, 8000, 0, vehicle=0)
         self.assertEqual(len(self.sessions()), 1)
@@ -1528,6 +1573,7 @@ class IntervalTests(unittest.TestCase):
         self.tick(3, 0, 0)
         self.tick(3, 6000, 3600)
         self.tick(1, 6000, 3600, vehicle=0)  # plug-in 1 recorded at 6000
+        self.tick(1, 6000, 3600, vehicle=0, step=timedelta(seconds=60))  # still gone
         self.tick(3, 6100, 0, step=timedelta(minutes=30))  # carried replug, +100
         self.tick(3, 9000, 1200)  # 2900 more
         self.tick(1, 9000, 1800)  # pause while plugged in: own energy 3000
@@ -1555,6 +1601,7 @@ class IntervalTests(unittest.TestCase):
         self.tick(3, 0, 0)
         self.tick(3, 2000, 1800)
         self.tick(1, 2000, 1800, vehicle=0)
+        self.tick(1, 2000, 1800, vehicle=0, step=timedelta(seconds=60))  # still gone
         self.tick(3, 2000, 0, step=timedelta(minutes=30))
         self.tick(3, 15000, 5000, step=timedelta(hours=1))
         self.tick(1, 15000, 6000)  # pause, vehicle still plugged in
@@ -1773,6 +1820,9 @@ class IntervalTests(unittest.TestCase):
             self.tick(3, 0, 0)
             self.tick(3, 4000, 1200)
             self.tick(1, 0, 0, vehicle=0)  # unplug clears the counters
+            # One absent tick is not a disconnect: the boundary is debounced
+            # (#240), so the unplug is two consecutive absent ticks.
+            self.tick(1, 0, 0, vehicle=0, step=timedelta(seconds=60))
             self.tick(3, 0, 0)  # new plug-in: counter starts at zero
             self.tick(3, 3000, 1200)
             self.tick(1, 3000, 2400, vehicle=0)
