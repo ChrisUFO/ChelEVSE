@@ -1154,9 +1154,11 @@ vehicle disconnects — but not reliably (#229). A replug can open on the previo
 session's figure, and a charger restart mid-plug-in restarts its own `elapsed`
 timer while the counter keeps its value, so neither counter is a trustworthy
 plug-in boundary on its own. The bridge keys on the one edge it observes itself,
-the vehicle-gone tick, and treats a pause, a scheduled-window end or a manual
-stop as the charging _state_ ending, not the session. A session is therefore one
-plug-in event, written as one document:
+the vehicle-absent tick — taken only after two consecutive ticks report the
+vehicle absent, so one bad `vehicle: 0` reading while the car is plugged in
+cannot split a plug-in (#240) — and treats a pause, a scheduled-window end or a
+manual stop as the charging _state_ ending, not the session. A session is
+therefore one plug-in event, written as one document:
 
 ```
 sessions/1792345678   { started_at, ended_at, wh, elapsed, intervals? }
@@ -1292,11 +1294,14 @@ neither of them a step:
 
 - `vehicle gone: the plug-in ended; the next charging block opens a new
 plug-in's accounting` — the plug-in's own boundary, logged once per plug-in on
-  the first tick that reports the vehicle gone (the vehicle stays gone for many
-  ticks, so it is not repeated). Until #229 the journal could not tell a replug
-  from a charger that restarted its timer while the vehicle stayed plugged in;
-  this line is the discriminator, and it is what makes the carried test below
-  trustworthy;
+  the second consecutive tick that reports the vehicle gone (one absent reading
+  is tolerated as a bad `vehicle: 0`, #240; the vehicle stays gone for many
+  ticks, so the line is not repeated). A disconnect observed in only one
+  snapshot never reaches that tick, so its absence from the journal is expected
+  (the accepted limits below). Until #229 the journal could not tell a
+  replug from a charger that restarted its timer while the vehicle stayed
+  plugged in; this line is the discriminator, and it is what makes the carried
+  test below trustworthy;
 - `session opened on a carried counter: <n> Wh at or above the previous
 session's <m> Wh after an observed disconnect; this plug-in records only its own
 growth` — a plug-in opened on a counter the charger did not clear (#229). The
@@ -1384,8 +1389,9 @@ counter may still hold that session's energy: folding one into the other's
 document would count that energy twice (or, on `max`, lose the earlier record's
 own share). Pause/resume, back-to-back windows and a timer restart are all
 continuations of one plug-in; a replug is not. The disconnect has to come
-first: on the plug-in's own unplug tick the bridge observes it _after_ the
-plug-in began, so that close still merges with the plug-in's earlier record —
+first: the flag is monotone and is set once the second consecutive absent tick
+is observed, which can precede a later close in the same plug-in, so the merge
+reads it as sampled at the plug-in's open and is independent of that timing —
 which is why a restart with the car plugged in, closed by the unplug, leaves one
 record and not two.
 
@@ -1399,7 +1405,8 @@ whole session even when the cap has folded the oldest blocks.
 
 **Accepted limits (#229).** Two shapes stay on the pre-fix behaviour, because
 nothing the bridge persists can tell them apart from a new session, and a third
-under-counts on the new path:
+under-counts on the new path; the debounced boundary adds one blind spot of its
+own (#240):
 
 - a replug that happens while the bridge is down or the charger unreachable is
   unwitnessed, so the next plug-in opens on whatever the counter says, on the
@@ -1415,7 +1422,12 @@ under-counts on the new path:
   window divided by that figure;
 - a false carried reading — the previous figure is tiny, so the replug's first
   poll has already outgrown it before the clear is seen — under-counts by at
-  most that figure, and so by no more than one poll.
+  most that figure, and so by no more than one poll;
+- a disconnect observed in only one snapshot — a coalesced backlog while a
+  worker is blocked, or a replug inside one observation window — is not acted
+  on, so the plug-in continues and its energy stays in one record; when the
+  charger carried its counter across such a replug, that fused record's `wh` is
+  the cumulative, the #229 shape for that one instance.
 
 The archive's day verdicts are unaffected either way — they use the per-tick
 interval basis, which never saw the over-count.
