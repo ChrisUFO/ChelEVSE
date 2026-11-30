@@ -1273,21 +1273,30 @@ class MqttWorkerTests(MqttWorkerBase):
         self.assertEqual(self.tracker.state, 1)
 
     def test_every_session_edge_survives_a_blocked_worker(self):
-        # Three complete sessions -- nine state changes (charging stops, then
-        # the unplug a tick later: the plug-in boundary needs two consecutive
-        # absent ticks, #240), more than the telemetry capacity -- arrive while
-        # the worker is blocked in its first write. Coalescing may drop only
-        # repeated telemetry: each start-stop pair is one session record, so
-        # truncating the backlog to the telemetry bound would lose whole
-        # sessions even though the final state is right.
+        # Three plug-ins of 1000 Wh each -- nine state changes (charging stops,
+        # then the unplug a tick later), more than the telemetry capacity --
+        # arrive while the worker is blocked in its first write. Coalescing may
+        # drop only repeated telemetry: truncating the backlog to the telemetry
+        # bound would lose whole sessions even though the final state is right.
         #
-        # The fixture is physically consistent: the interval clock advances one
-        # poll's seconds (600 s) per reading, so each plug-in's 1000 Wh is a
-        # step the charger could really have delivered between two polls
-        # (~6 kW), not an instantaneous jump the step allowance must drop as
-        # impossible. The carried-counter rule then meets the shape it is for:
-        # 1000 Wh on the counter at a plug-in boundary that an un-cleared
-        # counter carried over from the plug-in before.
+        # The fixture is faithful: the interval clock advances one poll's
+        # seconds (600 s) per reading, so each plug-in's 1000 Wh is a step the
+        # charger could really have delivered between two polls (~6 kW), not an
+        # instantaneous jump the step allowance must drop as impossible; and
+        # `chelevse/vehicle` reports 1 while the car is plugged in -- charging
+        # and the stop edge -- and 0 on the unplug, so each plug-in ends on one
+        # genuine vehicle-absent snapshot rather than a "connected" reading
+        # that also claimed the car absent.
+        #
+        # One absent snapshot is not a disconnect the debounce acts on (#240):
+        # a plug-in ends on the second consecutive absent tick, and a queue
+        # that keeps one record per state delivers the unplug's repeats as that
+        # single observation -- so the next plug-in continues the live one. The
+        # three plug-ins therefore fold into one record whose `wh` is the
+        # cumulative 3000 Wh -- the document shape pi/README.md's accepted
+        # limits describe for a disconnect seen only once. What this test
+        # guards is unchanged: coalescing loses no energy and drops no plug-in,
+        # and every close still writes its session.
         self.source.seed(status_payload(state=1, session_energy=0, elapsed=0))
         busy = threading.Event()
         release = threading.Event()
@@ -1326,17 +1335,19 @@ class MqttWorkerTests(MqttWorkerBase):
             try:
                 self.assertTrue(busy.wait(2))
                 for session in (1, 2, 3):
+                    self.client.deliver("chelevse/vehicle", 1)  # the car is here
                     self.client.deliver("chelevse/state", 3)
                     self.client.deliver("chelevse/session_energy", session * 1000)
                     self.client.deliver("chelevse/session_elapsed", session * 100)
                     self.source.flush()  # start edge, queued behind the worker
                     self.client.deliver("chelevse/state", 2)
-                    self.source.flush()  # stop edge, queued behind the start
-                    # A real unplug stays absent for more than one tick, and the
-                    # plug-in boundary is taken on the second consecutive absent
-                    # tick (#240): state 1 here is that second reading.
+                    self.source.flush()  # stop edge: still plugged in
+                    # The unplug: one genuinely absent snapshot. The boundary
+                    # needs two consecutive absent ticks (#240), so this one
+                    # does not end the plug-in -- the next start continues it.
+                    self.client.deliver("chelevse/vehicle", 0)
                     self.client.deliver("chelevse/state", 1)
-                    self.source.flush()  # unplugged: the boundary is taken
+                    self.source.flush()  # unplugged, observed once
                 release.set()
                 wait_for(lambda: len(session_writes()) >= 3)
             finally:
@@ -1346,23 +1357,27 @@ class MqttWorkerTests(MqttWorkerBase):
         self.assertFalse(thread.is_alive())
         # No push on any of the nine edges (a charge edge is not a notification).
         self.assertEqual(self.notifier.bodies, [])
-        # Every stop wrote its session with the energy that session used: no
-        # transition was evicted, so no session was folded into another.
+        # Every close still wrote: the fold is three writes into the one
+        # document id the continued plug-in's accumulation belongs to, not a
+        # write skipped. Each write carries the plug-in's energy so far, so the
+        # last one holds all of it.
+        self.assertEqual(len(session_writes()), 3)
         self.assertEqual(
             [write[3]["wh"] for write in session_writes()],
-            [1000.0, 1000.0, 1000.0],
+            [1000.0, 2000.0, 3000.0],
         )
-        # Each start-stop pair is its own plug-in here (every payload reports
-        # the vehicle gone) on a counter the charger never cleared, so each
-        # record owns exactly the 1000 Wh its own plug-in drew -- never the
-        # cumulative's 2000 or 3000 (#229). The charger's uncleared `elapsed`
-        # is not pinned: it is the charger's view, not a per-plug-in duration.
-        self.assertEqual(len(self.db.data["sessions"]), 3)
+        # The single absent snapshot never ended the plug-in (#240), so the
+        # three 1000 Wh plug-ins are one record: no energy was lost, no session
+        # folded away, and `wh` is the cumulative 3000 Wh -- the #229 carried
+        # shape the accepted limit notes for a disconnect observed only once.
+        # The charger's uncleared `elapsed` is not pinned: it is the charger's
+        # view, not a per-plug-in duration.
+        self.assertEqual(len(self.db.data["sessions"]), 1)
         self.assertEqual(
             [doc["wh"] for doc in self.db.data["sessions"].values()],
-            [1000.0, 1000.0, 1000.0],
+            [3000.0],
         )
-        self.assertAlmostEqual(
+        self.assertEqual(
             sum(doc["wh"] for doc in self.db.data["sessions"].values()), 3000.0
         )
         self.assertEqual(self.tracker.state, 1)
