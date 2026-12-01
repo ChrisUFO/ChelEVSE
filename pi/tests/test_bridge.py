@@ -2372,6 +2372,34 @@ class IntervalTests(unittest.TestCase):
         self.assertAlmostEqual(record["wh"], 7000.0)
         self.assertEqual(len(self.continued_lines(log)), 1)
 
+    def test_a_counter_reset_inside_the_block_takes_the_legacy_path(self):
+        # A reset inside the block, after it opened: ``block_carried`` was
+        # sampled at the open (False), while the record's wh became the
+        # per-tick accumulation (2200). The block's raw close (1500) is above
+        # the previous close (1000), so the direction test alone would accept
+        # the continuation and write 1000 + 500 = 1500 -- dropping 700 Wh the
+        # block measured. The reset fact keeps today's max instead.
+        self.db.data["sessions"] = {
+            "prior": {
+                "started_at": self.now - timedelta(hours=1),
+                "ended_at": self.now,
+                "wh": 1000.0,
+                "elapsed": 3600,
+                "counter_close_wh": 1000.0,
+            }
+        }
+        self.restart(1, 1000, 3600)
+        self.tick(3, 1200, 3600)
+        self.tick(3, 2000, 4800)
+        self.tick(3, 100, 5400)  # counter reset inside the open interval
+        self.tick(3, 1500, 6000)
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 1500, 6000)
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 2200.0)
+        self.assertEqual(record["counter_close_wh"], 1500.0)
+        self.assertEqual(self.continued_lines(log), [])
+
     def test_a_malformed_prior_close_takes_the_legacy_path(self):
         # A non-number, NaN, a negative and a bool are all unknown, never a
         # baseline (#245): each keeps today's decision (max) and raises nothing.

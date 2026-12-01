@@ -887,6 +887,7 @@ class StatusTracker:
                 block_open_wh=block_open_wh,
                 block_seed_wh=block_seed_wh,
                 block_first_step_wh=block_first_step_wh,
+                reset_seen=self.session_wh_reset_seen,
             )
         except (TypeError, ValueError) as exc:
             # A corrupt previous record must not cost us the current session.
@@ -1052,6 +1053,7 @@ def _merge_session(
     block_open_wh=None,
     block_seed_wh=None,
     block_first_step_wh=None,
+    reset_seen=False,
 ):
     """Merge one session record into the previous one when it is a continuation.
 
@@ -1125,7 +1127,12 @@ def _merge_session(
     (their record already covers the plug-in -- ``max`` is correct there), a
     usable stored close, and a non-negative delta; a first reading *below* the
     close is a cleared counter, whose boundary is PR-3's, so it too falls
-    through to the legacy tests.
+    through to the legacy tests. ``reset_seen`` is the tracker's own
+    counter-reset fact, passed explicitly because ``block_carried`` is sampled
+    when the block opens: a reset *inside* the block leaves it False while the
+    record's ``wh`` has become the per-tick accumulation, and the raw delta
+    would then be smaller than that accumulation -- a lowered figure, which no
+    merge may write.
     """
     if not candidate:
         return dict(record)
@@ -1179,10 +1186,13 @@ def _merge_session(
     block_open = _usable_reading(block_open_wh)
     block_close = _usable_counter_close(record.get("counter_close_wh"))
     delta = None
-    if not (block_carried or vouched):
-        # A vouched or carried block's own wh already covers the plug-in, so
+    if not (block_carried or vouched or reset_seen):
+        # A carried or vouched block's own wh already covers the plug-in, so
         # max is correct and the reset-seen/carried shapes stay on the legacy
-        # path.
+        # path. ``reset_seen`` also covers a reset *inside* this block, which
+        # made its wh the per-tick accumulation after ``block_carried`` was
+        # sampled at the open: the raw delta can sit below that accumulation,
+        # and no merge may lower a figure.
         delta = _continuation_delta(previous_close, block_open, block_close)
     if delta is None and not (overlaps or close_start or cumulative):
         return dict(record)
