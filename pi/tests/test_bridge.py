@@ -1980,6 +1980,27 @@ class IntervalTests(unittest.TestCase):
         self.assertEqual(record["wh"], 6000.0)
         self.assertEqual(record["counter_close_wh"], 6000.0)
 
+    def test_an_ambiguous_zero_close_does_not_carry_an_older_blocks_close(self):
+        # The car stays plugged in through a pause, the resume grows the
+        # charger's cumulative, then a transient zeroed reading -- which the
+        # contract says is indistinguishable from a cleared counter -- ends
+        # the block with no usable close. The merge must not substitute the
+        # candidate's pre-resume close (3000): the merged wh (5000) already
+        # covers the resumed growth, so a continuation using 3000 as R would
+        # count those 2000 Wh twice. Unknown stays absent, while the merge
+        # decision and wh are unchanged.
+        self.tick(3, 0, 0)
+        self.tick(3, 3000, 1200)
+        self.tick(1, 3000, 1200)  # doc 1: wh 3000, close 3000
+        self.tick(3, 3200, 2400)  # pause/resume, same plug-in
+        self.tick(3, 5000, 3600)
+        self.tick(3, 0, 4800, step=timedelta(seconds=30))  # ambiguous zero
+        self.tick(1, 0, 4800, step=timedelta(seconds=30))
+        self.assertEqual(len(self.sessions()), 1)
+        (record,) = self.sessions().values()
+        self.assertEqual(record["wh"], 5000.0)
+        self.assertNotIn("counter_close_wh", record)
+
     def test_a_carried_plug_in_records_the_raw_close_beside_its_own_growth(self):
         # A plug-in that opened on the previous session's counter writes its
         # own growth as wh (#229) and the charger's raw figure as provenance:

@@ -1400,25 +1400,31 @@ Unix timestamp of `started_at`.
 
 Every session write also records `counter_close_wh` when the charger gave a
 usable raw figure: the charger's own `session_energy` at the document's last
-**known** charging observation, taken from the same fallback `wh` uses (a close
-tick that
-reports `0` still yields the last charging reading), and carried by a merge from
-the new record's close — falling back to the previous document's close when the
-new record has none, so a merged document's figure is its last **known** raw
-close and can predate its last observation. It is **the counter, not the
-document's energy**: a carried plug-in's `wh` is its own growth and a
-reset-seen document's `wh` is the per-tick accumulation, while
-`counter_close_wh` stays the raw figure, so the two differ exactly where the
-difference matters. The field is optional — records written before it existed
-have none, which is **unknown, never zero** — and a document the current code
-writes can lack it for the same reason: a close whose last charging observation
-is a zeroed counter is unknown, not zero (that reading cannot be told from a
-transient zeroed snapshot, and a stored `0` would claim a cleared counter), so
-the field is omitted while `wh` survives from the accumulation and the document
-takes the legacy path on a later merge. It is never backfilled, so it
-accumulates from the first post-upgrade write. No decision reads it yet; a later
-change (#245) uses it to tell a counter that continued across a restart from one
-the charger cleared, instead of inferring that from `wh` and a magnitude band.
+**charging** observation, taken from the same fallback `wh` uses (a close
+tick that reports `0` still yields the last charging reading). A merged write
+keeps the new record's close and **never substitutes the previous document's**:
+the stored figure always belongs to that document's own last observation, so
+it cannot be a value from an earlier block whose energy the merged `wh`
+already covers. It is **the counter, not the document's energy**: a carried
+plug-in's `wh` is its own growth and a reset-seen document's `wh` is the
+per-tick accumulation, while `counter_close_wh` stays the raw figure, so the
+two differ exactly where the difference matters. The field is optional —
+records written before it existed have none, which is **unknown, never
+zero** — and a document the current code writes can lack it for the same
+reason: a close whose last charging observation is a zeroed counter and whose
+close tick offers no usable positive figure is unknown, not zero (that reading
+cannot be told from a transient zeroed snapshot, and a stored `0` would claim
+a cleared counter), so the field is omitted while `wh` survives from the
+accumulation. A merged document whose new record lacks it stores no close
+either — the earlier close is not carried over — and takes the legacy path on
+a later merge. **Precondition for the continuation rule (#245, PR-2):** a
+stored close is this document's own last observation, so it is a valid delta
+baseline only for a block that continues the same counter epoch; when the
+field is absent the rule must take the legacy path rather than invent a
+baseline from `wh` or the intervals. It is never backfilled, so it accumulates
+from the first post-upgrade write. No decision reads it yet; a later change
+(#245) uses it to tell a counter that continued across a restart from one the
+charger cleared, instead of inferring that from `wh` and a magnitude band.
 
 `wh` is never negative and never lowered by a merge. A merged record's
 intervals are concatenated in start order (one corrupt entry is dropped without

@@ -749,18 +749,20 @@ class StatusTracker:
 
         Beside the aggregates the record carries ``counter_close_wh`` (#245):
         the charger's raw ``session_energy`` at this document's last charging
-        observation — or, for a merged document whose new record had none, the
-        previous document's close, so the stored figure is the last *known* raw
-        close (see ``_merge_session``) — the same figure ``wh`` falls back to,
-        ``energy`` here. It is written on every session write (a new document,
-        a merged one, a pending retry) and omitted only when no usable raw
-        figure exists, which includes a close whose last charging reading is a
-        zeroed counter: that reading is unknown, not zero. It describes the
-        **counter**, not the document's energy, so it is written
-        even when ``wh`` becomes the accumulated per-tick total (a reset seen,
-        or a carried plug-in) and the two then differ. The field is durable
-        provenance for a later merge's continuation decision; no decision
-        reads it in this unit.
+        observation — the same figure ``wh`` falls back to, ``energy`` here.
+        It is written on every session write (a new document, a merged one,
+        a pending retry) and omitted only when no usable raw figure exists,
+        which includes a close whose last charging reading is a zeroed
+        counter: that reading is unknown, not zero. A merge never substitutes
+        an older document's close for one it lacks (see ``_merge_session``),
+        so a stored figure always belongs to *this* document's own last
+        observation and is a usable delta baseline for a continuation
+        decision — never a value from an earlier block that the merged ``wh``
+        already covers. It describes the **counter**, not the document's
+        energy, so it is written even when ``wh`` becomes the accumulated
+        per-tick total (a reset seen, or a carried plug-in) and the two then
+        differ. The field is durable provenance for a later merge's
+        continuation decision; no decision reads it in this unit.
         """
         intervals = self._close_interval()
         energy = self.last_charging_energy
@@ -972,7 +974,7 @@ def _usable_counter_close(value):
     ``counter_close_wh`` is optional and additive: a document written before
     the field existed has none, and a corrupt value (a non-number, a bool,
     NaN/inf, or a negative figure) is unknown rather than an error. Only the
-    writer and the carry-forward use this predicate; no merge decision reads
+    writer and the merge carry use this predicate; no merge decision reads
     the field in this unit.
     """
     if not _is_number(value):
@@ -1028,10 +1030,15 @@ def _merge_session(
     The merged document also carries ``counter_close_wh`` forward (#245):
     ``_write_session`` replaces the whole document, so every field the merged
     record keeps must be copied by hand. Its value is the new record's raw
-    close -- the document's last observation -- falling back to the candidate's
-    only when the new record has none. A document written before the field
-    existed therefore keeps today's decision unchanged and simply gains the
-    field from this write. Nothing here reads it as a decision yet.
+    close -- the document's last observation -- and nothing at all when the
+    new record has none. The candidate's older close is deliberately not
+    substituted: it can sit below energy the merged ``wh`` already covers
+    (the ambiguous zeroed close after a resumed block), so presenting it as
+    this document's close would hand a continuation decision a delta baseline
+    from an earlier block and count that energy twice. Absence is unknown and
+    sends that document down the legacy path. A document written before the
+    field existed therefore keeps today's decision unchanged and simply gains
+    the field from this write. Nothing here reads it as a decision yet.
     """
     if not candidate:
         return dict(record)
@@ -1082,11 +1089,12 @@ def _merge_session(
     merged = dict(record)
     # ``_write_session`` replaces the whole document (``set(payload)``), so a
     # merged write must copy every field it keeps by hand. Provenance belongs
-    # to the document's last observation -- the new record's close -- and falls
-    # back to the candidate's only when the new record has none (#245).
+    # to the document's last observation -- the new record's close, or nothing
+    # at all (#245). An older candidate close is never substituted: it can sit
+    # below energy the merged ``wh`` already covers, so presenting it as this
+    # document's close would make a continuation's ``D.wh + (N.close - R)``
+    # count that energy twice. Absence is unknown and takes the legacy path.
     provenance = _usable_counter_close(record.get("counter_close_wh"))
-    if provenance is None:
-        provenance = _usable_counter_close(candidate.get("counter_close_wh"))
     if provenance is not None:
         merged["counter_close_wh"] = provenance
     else:
