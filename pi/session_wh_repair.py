@@ -36,10 +36,11 @@ the corrected figure has changed under the operator's feet and is only
 reported.
 
 ``classify_epoch_only`` — the under-counted records (issue #242). The inverse
-defect: the charger was cleared between two observed charging blocks while the
-plug-in persisted (a boot in the idle gap, the #242 shape), so the stored
-``wh`` is only the *later* epoch's cumulative while the interval list still
-holds every epoch's energy. The record's own energy is the exact interval sum.
+defect: the stored ``wh`` is only the *later* epoch's cumulative while the
+interval list still holds every epoch's energy. A counter cleared between two
+observed charging blocks while the plug-in persisted leaves exactly this
+shape; a bridge boot in the idle gap is a known reproducer, not a journalled
+event for the live record. The record's own energy is the exact interval sum.
 The document cannot prove that reading either, so the repair names the
 journal's evidence: the stored figure (ORIGINAL) must still equal the last
 interval's energy, and the earlier intervals must sum to the earlier epoch's

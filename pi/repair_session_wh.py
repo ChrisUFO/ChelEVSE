@@ -51,17 +51,19 @@ as such, and is never written. `--before` does not apply to these records —
 they closed long after that bound.
 
 **The epoch-only mode — `--epoch-only ID=ORIGINAL/PRIOR` (#242).** The
-inverse defect: the charger was cleared between two observed charging blocks
-while the plug-in persisted (a bridge boot in the idle gap), so the stored
-`wh` is only the *later* epoch's cumulative while the interval list still
-holds every epoch — `sessions/1795538823` reads 15285.94 against a list
-summing 16173.6263. Each target names the record, the `wh` the journal
-recorded for it (ORIGINAL, the later epoch) and the earlier epoch's figure
-(PRIOR); a write is proposed only while the document is still that exact
-shape — its stored `wh` equals ORIGINAL, the last interval equals it, the
-earlier intervals sum to PRIOR, and the interval sum exceeds the stored `wh`
-by more than the web band computed from that stored figure — and then
-writes the exact interval sum. A corrected document reads
+inverse defect: the stored `wh` is only the *later* epoch's cumulative while
+the interval list still holds every epoch — `sessions/1795538823` reads
+15285.94 against a list summing 16173.6263. A counter cleared in the gap
+between two observed charging blocks while the record continued leaves
+exactly this shape; a bridge boot in the idle gap is a known reproducer, not
+a journalled event for this record (corroborate the later block's cleared
+opening, `baseline 0 Wh`, in the journal). Each target names the record, the
+`wh` the journal recorded for it (ORIGINAL, the later epoch) and the earlier
+epoch's figure (PRIOR); a write is proposed only while the document is still
+that exact shape — its stored `wh` equals ORIGINAL, the last interval equals
+it, the earlier intervals sum to PRIOR, and the interval sum exceeds the
+stored `wh` by more than the web band computed from that stored figure — and
+then writes the exact interval sum. A corrected document reads
 `already-corrected`, anything else `changed` or `not-epoch-only`, and a named
 id with no document `missing`; none of those is ever written, so a rerun is a
 no-op. Because classification reads one snapshot and the write follows, the

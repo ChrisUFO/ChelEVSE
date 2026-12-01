@@ -641,9 +641,11 @@ class EpochOnlyWriteContract(unittest.TestCase):
         # classified snapshot's update_time, so it must fail rather than
         # install the old interval sum over the newer aggregate.
         real_collect = cli.collect_epoch
+        retained = []
 
         def collect_then_replace(target_db, targets):
             rows, preconditions = real_collect(target_db, targets)
+            retained.append(preconditions)
             target_db.collection("sessions").document("1795538823").set(
                 {"wh": 17000.0, "counter_close_wh": 17000.0}, merge=True
             )
@@ -653,8 +655,17 @@ class EpochOnlyWriteContract(unittest.TestCase):
             code, out = run_cli(
                 ["--apply", "--epoch-only", EPOCH_TARGET], self.db, self.key
             )
+        # The classified snapshot's version is retained for the write...
+        self.assertEqual(set(retained[0]), {"1795538823"})
+        # ...and that precondition refuses it. Without it the write would hit
+        # the "no snapshot version" fallback, whose failure line satisfies the
+        # counts below just as well, so name the arm that has to have run.
+        self.assertIn(
+            "FAILED sessions/1795538823: Failed precondition: "
+            "the document changed since it was read",
+            out,
+        )
         self.assertEqual(code, 1)
-        self.assertIn("FAILED sessions/1795538823", out)
         self.assertIn("0 applied, 1 failed", out)
         self.assertEqual(
             [write for write in self.db.writes if write[0] == "update"], []

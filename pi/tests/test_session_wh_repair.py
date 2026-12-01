@@ -681,10 +681,11 @@ class CarriedTargetParsing(unittest.TestCase):
 
 
 # The live #242 record: sessions/1795538823, closed 2026-11-26T09:07:07.542194Z
-# after a boot in the idle gap between its two blocks (the first closed
-# 24 Nov 17:16:03Z, the second opened 26 Nov 00:50:14Z). Its stored ``wh`` is
-# only the later block's cumulative; the earlier 887.6863 Wh epoch sits in the
-# interval list alone, so the record's own energy is the list's exact sum.
+# with a counter cleared in the idle gap between its two blocks (the first
+# closed 24 Nov 17:16:03Z, the second opened 26 Nov 00:50:14Z). Its stored
+# ``wh`` is only the later block's cumulative; the earlier 887.6863 Wh epoch
+# sits in the interval list alone, so the record's own energy is the list's
+# exact sum.
 EPOCH_START = datetime(2026, 11, 24, 16, 47, 3, 236642, tzinfo=timezone.utc)
 EPOCH_FIRST_START = datetime(2026, 11, 24, 16, 47, 2, 100000, tzinfo=timezone.utc)
 EPOCH_FIRST_END = datetime(2026, 11, 24, 17, 16, 3, 236000, tzinfo=timezone.utc)
@@ -721,13 +722,14 @@ def epoch_only_session(wh=15285.94, intervals=None):
 class EpochOnlyRepair(unittest.TestCase):
     """The epoch-only under-count (#242): sessions/1795538823.
 
-    The charger was cleared between two observed blocks while the vehicle
-    stayed plugged in (a boot in the idle gap), so the stored ``wh`` is only
-    the later block's cumulative — the later interval's figure — while the
-    interval list still holds the earlier epoch. The record's own energy is
-    the list's exact sum, and the journal ties the repair to it: the recorded
-    ``wh`` is the later epoch's figure (ORIGINAL) and the earlier intervals
-    sum to the earlier epoch's (PRIOR).
+    The counter was cleared between two observed blocks while the vehicle
+    stayed plugged in, so the stored ``wh`` is only the later block's
+    cumulative — the later interval's figure — while the interval list still
+    holds the earlier epoch. (A bridge boot in the idle gap is a known
+    reproducer of that shape, not a journalled event for this record.) The
+    record's own energy is the list's exact sum, and the journal ties the
+    repair to it: the recorded ``wh`` is the later epoch's figure (ORIGINAL)
+    and the earlier intervals sum to the earlier epoch's (PRIOR).
     """
 
     def test_the_live_242_document_proposes_its_interval_sum(self):
@@ -903,9 +905,10 @@ class EpochOnlyShapeRefusals(unittest.TestCase):
 
     def test_the_stored_figure_sets_the_band(self):
         # One constant list, two stored figures either side of the cutoff:
-        # 305.72 Wh of excess is inside the stored 15285.94's band but outside
-        # the journal-rounded ORIGINAL 15285.9's smaller one. Only the stored
-        # basis refuses the first and permits the second.
+        # stored 15285.94 leaves an excess of 305.70, inside its 305.7188 band
+        # (refused); stored 15285.92 makes the same list's excess 305.72,
+        # outside its 305.7184 band (write). The superseded ORIGINAL basis
+        # measured 305.74 against 305.718 and admitted both.
         intervals = [
             epoch_interval(305.7, EPOCH_FIRST_START, EPOCH_FIRST_END),
             epoch_interval(15285.94, EPOCH_SECOND_START, EPOCH_END),
