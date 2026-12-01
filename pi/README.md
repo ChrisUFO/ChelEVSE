@@ -1470,10 +1470,10 @@ intervals are concatenated in start order (one corrupt entry is dropped without
 discarding the rest, and the drop is logged), and the aggregates still cover the
 whole session even when the cap has folded the oldest blocks.
 
-**Accepted limits (#229).** Two shapes stay on the pre-fix behaviour, because
-nothing the bridge persists can tell them apart from a new session, and a third
-under-counts on the new path; the debounced boundary adds one blind spot of its
-own (#240):
+**Accepted limits (#229).** The pre-fix behaviour still covers what nothing the
+bridge persists can tell apart from a new session, the continuation path adds
+one under-count of its own, and the debounced boundary adds one blind spot
+(#240):
 
 - a replug that happens while the bridge is down or the charger unreachable is
   unwitnessed, so the next plug-in opens on whatever the counter says, on the
@@ -1484,13 +1484,20 @@ own (#240):
   provenance: once that document carries its close, the continuation rule
   writes one record holding the counter epoch's exact energy (the previous
   figure plus the raw difference), so the carried baseline is counted once
-  instead of twice;
-- after an outage, a counter the charger cleared and then regrew to within one
-  observation window of the previous record's figure merges into that record,
-  and that record's own energy is then lost. Reaching it needs an outage at
-  least as long as the previous figure divided by the charger's power (so the
-  cleared counter can climb back), and then a coincidence of width equal to the
-  window divided by that figure;
+  instead of twice — but the two plug-ins are fused into that earlier document,
+  which keeps its id, its earlier `started_at` and the larger `elapsed`, so
+  #229's identity limit remains, without the over-count;
+- after an outage, a counter the charger cleared and that the bridge then first
+  observes **at or above** the previous record's stored close under-counts by
+  at most that close: the continuation keeps the previous figure and adds only
+  the raw difference since the close, so the new epoch's energy below the close
+  is lost — no more, and never more than the legacy `max` loses. A previous
+  document **without** provenance keeps the older limit: a cleared counter that
+  regrew to within one observation window of that document's figure merges into
+  it, and the previous record's energy is then lost. Reaching it needs an
+  outage at least as long as the previous figure divided by the charger's power
+  (so the cleared counter can climb back), and then a coincidence of width
+  equal to the window divided by that figure;
 - a false carried reading — the previous figure is tiny, so the replug's first
   poll has already outgrown it before the clear is seen — under-counts by at
   most that figure, and so by no more than one poll;

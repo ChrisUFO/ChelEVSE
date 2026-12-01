@@ -2269,6 +2269,50 @@ class IntervalTests(unittest.TestCase):
         )
         self.assertEqual(len(self.continued_lines(log)), 1)
 
+    def test_a_carried_prior_continuation_writes_below_the_blocks_cumulative(self):
+        # A carried prior (#229) holds only its own growth (3500) while its
+        # close is the raw counter (9500), so the continuation deliberately
+        # writes *below* the new block's raw cumulative: 3500 + (12000 - 9500)
+        # = 6000, not the 12000 a max floor would keep — that floor is exactly
+        # the W1 over-count of the carried baseline. The interval list
+        # reconciles with the figure: the prior's 3500 plus the block's 2500.
+        self.db.data["sessions"] = {
+            "prior": {
+                "started_at": self.now - timedelta(hours=1),
+                "ended_at": self.now,
+                "wh": 3500.0,
+                "elapsed": 3600,
+                "counter_close_wh": 9500.0,
+                "intervals": [
+                    {
+                        "started_at": self.now - timedelta(hours=1),
+                        "ended_at": self.now,
+                        "wh": 3500.0,
+                    }
+                ],
+            }
+        }
+        self.restart(1, 9500, 3600)
+        self.tick(3, 9500, 3600)
+        self.tick(3, 12000, 7200, step=timedelta(hours=2))
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 12000, 7200)
+        self.assertEqual(set(self.sessions()), {"prior"})
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 6000.0)
+        self.assertGreater(record["wh"], 3500.0)
+        self.assertLess(record["wh"], 12000.0)
+        self.assertEqual(record["counter_close_wh"], 12000.0)
+        self.assertEqual(
+            [entry["wh"] for entry in record["intervals"]], [3500.0, 2500.0]
+        )
+        self.assertAlmostEqual(
+            sum(entry["wh"] for entry in record["intervals"]), record["wh"]
+        )
+        (line,) = self.continued_lines(log)
+        self.assertIn("from 9500 Wh", line)
+        self.assertIn("wh 3500 -> 6000", line)
+
     def test_a_stale_seed_step_is_trimmed_from_the_new_interval(self):
         # Row 10: the seed's baseline (0) predates the previous close
         # (887.6863), so the block's first measured step contains energy the
