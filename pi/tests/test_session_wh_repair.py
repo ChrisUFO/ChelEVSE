@@ -808,16 +808,15 @@ class EpochOnlyShapeRefusals(unittest.TestCase):
         self.assertIsNone(decision.proposed_wh)
 
     def test_one_interval_is_refused(self):
-        self.assert_not_epoch_only(
-            epoch_only_session(
-                intervals=[epoch_interval(15285.94, EPOCH_START, EPOCH_END)]
-            )
-        )
+        document = epoch_only_session()
+        document["intervals"] = [epoch_interval(16000.0, EPOCH_START, EPOCH_END)]
+        self.assert_not_epoch_only(document)
 
     def test_no_intervals_is_refused(self):
         for intervals in (None, [], "many"):
             with self.subTest(intervals=intervals):
-                document = epoch_only_session(intervals=intervals)
+                document = epoch_only_session()
+                document["intervals"] = intervals
                 self.assert_not_epoch_only(document)
 
     def test_a_last_interval_that_is_not_the_original_is_refused(self):
