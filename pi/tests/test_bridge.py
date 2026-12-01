@@ -1119,7 +1119,9 @@ class IntervalTests(unittest.TestCase):
             sum(entry["wh"] for entry in record["intervals"]), record["wh"]
         )
 
-    def test_a_reset_between_blocks_while_plugged_in_converges_wh_with_the_intervals(self):
+    def test_a_reset_between_blocks_while_plugged_in_converges_wh_with_the_intervals(
+        self,
+    ):
         # The 21 Nov 2026 live shape (#212): session 1795224371 charged
         # 828.36 Wh, the charger's session counter reset to zero while the
         # vehicle stayed plugged in, and the second block drew 16368.62 Wh
@@ -1155,7 +1157,9 @@ class IntervalTests(unittest.TestCase):
         # double-counting that energy beside it.
         self.assertEqual(record["started_at"], started)
 
-    def test_a_boundary_counter_drop_after_a_disconnect_restarts_the_cumulative_path(self):
+    def test_a_boundary_counter_drop_after_a_disconnect_restarts_the_cumulative_path(
+        self,
+    ):
         # A drop between blocks is a new plug-in only once a disconnect was
         # observed in between (#195's replug rule; #212 narrows it to that
         # case): the accumulation restarts there and wh stays exactly the
@@ -1194,7 +1198,9 @@ class IntervalTests(unittest.TestCase):
         self.tick(3, 0, 0)
         self.tick(3, 5000, 3000)
         self.tick(3, 0, 3600)  # reset lands on 0; charging never resumes
-        self.tick(1, 0, 3600, vehicle=0)  # unplug ends the plug-in on the zeroed counter
+        self.tick(
+            1, 0, 3600, vehicle=0
+        )  # unplug ends the plug-in on the zeroed counter
         self.tick(1, 0, 3600, vehicle=0, step=timedelta(seconds=60))  # still gone
         self.tick(3, 0, 0)  # the next plug-in opens at its cleared counter
         self.tick(3, 3000, 1800)
@@ -1616,6 +1622,191 @@ class IntervalTests(unittest.TestCase):
         self.assertGreater(second["wh"], first["wh"])
         (interval,) = second["intervals"]
         self.assertAlmostEqual(interval["wh"], second["wh"])
+
+    def test_a_later_block_on_a_cleared_counter_keeps_every_interval_in_wh(self):
+        # The 24-26 Nov 2026 shape (#242): block 1 drew 887.6863 Wh, the
+        # bridge rebooted during the pause with the charger's counter cleared
+        # (status/current session_energy 0), and the second block opened on
+        # baseline 0 Wh, grew to 15285.94 and closed on a pause while the
+        # vehicle was still connected. Both blocks are one plug-in
+        # continuation, so the merge keeps one record -- and its wh must cover
+        # the whole interval list (16173.6263), not the later epoch alone
+        # (15285.94): the later cumulative is that block's own energy.
+        self.tick(3, 0, 0)
+        self.tick(3, 887.6863, 1740, step=timedelta(minutes=29, seconds=1))
+        self.tick(1, 887.6863, 1740, step=timedelta(minutes=3, seconds=57))
+        (block1,) = self.sessions().values()
+        block1_id = next(iter(self.sessions()))
+        block1_start = block1["started_at"]
+
+        self.db.data["status"] = {
+            "current": {
+                "state": 1,
+                "session_energy": 0,
+                "elapsed": 0,
+                "total_energy": 20.0,
+            }
+        }
+        tracker = bridge.StatusTracker(self.db)
+        self.assertTrue(tracker.seed())
+        self.tick(
+            3,
+            0,
+            0,
+            step=timedelta(hours=7, minutes=30, seconds=14),
+            tracker=tracker,
+        )
+        self.tick(
+            3,
+            15285.94,
+            29805,
+            step=timedelta(hours=8, minutes=16, seconds=49),
+            tracker=tracker,
+        )
+        self.tick(1, 15285.94, 29809, step=timedelta(seconds=4), tracker=tracker)
+
+        self.assertEqual(list(self.sessions()), [block1_id])
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 887.6863 + 15285.94)
+        first, second = record["intervals"]
+        self.assertEqual(first["started_at"], block1["intervals"][0]["started_at"])
+        self.assertLess(first["started_at"], second["started_at"])
+        self.assertAlmostEqual(first["wh"], 887.6863)
+        self.assertAlmostEqual(second["wh"], 15285.94)
+        total = sum(entry["wh"] for entry in record["intervals"])
+        self.assertAlmostEqual(total, record["wh"])
+        # The web's reconciliation band is met exactly (0 Wh of slack), so the
+        # record prices per interval instead of pro-rating the aggregate.
+        self.assertEqual(abs(total - record["wh"]), 0.0)
+        self.assertLessEqual(abs(total - record["wh"]), max(250.0, 0.02 * record["wh"]))
+        # The documented aggregate semantics are unchanged: the earliest start
+        # and the later block's own timer.
+        self.assertEqual(record["started_at"], block1_start)
+        self.assertEqual(record["elapsed"], 29805)
+
+    def test_a_third_block_on_the_same_booted_plug_in_keeps_the_sum(self):
+        # The recursion half of #242: once the cleared-counter pair is one
+        # record, a third block on the same booted plug-in closes and the merge
+        # must not drop the first epoch again. The later cumulative (16285.94)
+        # exceeds the corrected figure, and the coverage floor raises wh to the
+        # three-interval sum.
+        self.tick(3, 0, 0)
+        self.tick(3, 887.6863, 1740, step=timedelta(minutes=29, seconds=1))
+        self.tick(1, 887.6863, 1740, step=timedelta(minutes=3, seconds=57))
+        self.db.data["status"] = {
+            "current": {
+                "state": 1,
+                "session_energy": 0,
+                "elapsed": 0,
+                "total_energy": 20.0,
+            }
+        }
+        tracker = bridge.StatusTracker(self.db)
+        self.assertTrue(tracker.seed())
+        self.tick(
+            3,
+            0,
+            0,
+            step=timedelta(hours=7, minutes=30, seconds=14),
+            tracker=tracker,
+        )
+        self.tick(
+            3,
+            15285.94,
+            29805,
+            step=timedelta(hours=8, minutes=16, seconds=49),
+            tracker=tracker,
+        )
+        self.tick(1, 15285.94, 29809, step=timedelta(seconds=4), tracker=tracker)
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 887.6863 + 15285.94)
+
+        self.tick(3, 15285.94, 29809, step=timedelta(minutes=20), tracker=tracker)
+        self.tick(3, 16285.94, 31009, step=timedelta(minutes=20), tracker=tracker)
+        self.tick(1, 16285.94, 31009, step=timedelta(seconds=4), tracker=tracker)
+
+        self.assertEqual(len(self.sessions()), 1)
+        (record,) = self.sessions().values()
+        self.assertEqual(len(record["intervals"]), 3)
+        self.assertAlmostEqual(record["intervals"][0]["wh"], 887.6863)
+        total = sum(entry["wh"] for entry in record["intervals"])
+        self.assertAlmostEqual(record["wh"], total)
+        self.assertAlmostEqual(record["wh"], 887.6863 + 15285.94 + 1000.0)
+
+    def test_a_witnessed_replug_on_a_cleared_counter_stays_two_records(self):
+        # The #229 guard must survive the #242 floor: a replug the bridge saw
+        # (two absent ticks) is a different plug-in, so nothing merges and the
+        # second block keeps its own record whatever its interval list sums to.
+        self.tick(3, 0, 0)
+        self.tick(3, 887.6863, 1740, step=timedelta(minutes=29, seconds=1))
+        self.tick(1, 887.6863, 1740, vehicle=0, step=timedelta(minutes=3, seconds=57))
+        self.tick(
+            1,
+            887.6863,
+            1740,
+            vehicle=0,
+            step=timedelta(seconds=60),
+        )
+        self.tick(3, 0, 0, step=timedelta(hours=7, minutes=30, seconds=14))
+        self.tick(3, 15285.94, 29805, step=timedelta(hours=8, minutes=16, seconds=49))
+        self.tick(1, 15285.94, 29809, vehicle=0, step=timedelta(seconds=4))
+        self.assertEqual(len(self.sessions()), 2)
+        first, second = sorted(
+            self.sessions().values(), key=lambda record: record["ended_at"]
+        )
+        self.assertAlmostEqual(first["wh"], 887.6863)
+        self.assertAlmostEqual(second["wh"], 15285.94)
+        self.assertAlmostEqual(
+            sum(entry["wh"] for entry in second["intervals"]), second["wh"]
+        )
+
+    def test_a_boot_on_a_carried_counter_keeps_max_not_the_interval_sum(self):
+        # Scenario E of the #242 reproduction matrix: the bridge booted during
+        # the pause and the counter was *carried* (still 900 Wh), so the later
+        # cumulative 16000 already contains the earlier 887.6863 and the list
+        # is energy-short by the pre-seed stretch. max must win: the 16000
+        # figure, never a naive 16887.686 sum.
+        self.tick(3, 0, 0)
+        self.tick(3, 887.6863, 1740, step=timedelta(minutes=29, seconds=1))
+        self.tick(1, 887.6863, 1740, step=timedelta(minutes=3, seconds=57))
+        self.db.data["status"] = {
+            "current": {
+                "state": 1,
+                "session_energy": 900,
+                "elapsed": 1200,
+                "total_energy": 20.0,
+            }
+        }
+        tracker = bridge.StatusTracker(self.db)
+        self.assertTrue(tracker.seed())
+        self.tick(
+            3,
+            900,
+            0,
+            step=timedelta(hours=7, minutes=30, seconds=14),
+            tracker=tracker,
+        )
+        self.tick(
+            3,
+            16000,
+            29805,
+            step=timedelta(hours=8, minutes=16, seconds=49),
+            tracker=tracker,
+        )
+        self.tick(
+            1, 16000, 29809, vehicle=1, step=timedelta(seconds=4), tracker=tracker
+        )
+
+        self.assertEqual(len(self.sessions()), 1)
+        (record,) = self.sessions().values()
+        self.assertEqual(record["wh"], 16000.0)
+        self.assertNotAlmostEqual(record["wh"], 16887.6863)
+        first, second = record["intervals"]
+        self.assertAlmostEqual(first["wh"], 887.6863)
+        self.assertAlmostEqual(second["wh"], 15100.0)
+        self.assertAlmostEqual(
+            sum(entry["wh"] for entry in record["intervals"]), 15987.6863
+        )
 
     def test_a_seeded_session_attributes_its_first_step_without_a_gap(self):
         # The seeded baseline predates the tracker (the bridge was down), so the
@@ -2041,6 +2232,147 @@ class MergeIntervalTests(unittest.TestCase):
             for index in range(bridge.MAX_SESSION_INTERVALS)
         ]
         self.assertEqual(bridge._merge_intervals(stored), stored)
+
+    def test_a_cleared_counter_pair_raises_the_merged_wh_to_the_sum(self):
+        # The #242 pair: the earlier document reconciles with its own wh, the
+        # later block opened on a cleared counter (its interval is its own
+        # epoch alone), and the merged intervals are disjoint. The coverage
+        # floor raises the merged wh to the interval sum and logs once.
+        start = datetime(2026, 11, 24, 16, 47, tzinfo=UTC)
+        candidate = self.record(start, [self.interval(start, 29, 887.6863)], 887.6863)
+        candidate["_id"] = "1795538823"
+        second = self.interval(start + timedelta(hours=8), 495, 15285.94)
+        record = self.record(start + timedelta(hours=7), [second], 15285.94)
+        with mock.patch.object(bridge, "log") as log:
+            merged = bridge._merge_session(candidate, record, vehicle_connected=True)
+        self.assertAlmostEqual(merged["wh"], 887.6863 + 15285.94)
+        self.assertAlmostEqual(
+            sum(entry["wh"] for entry in merged["intervals"]), merged["wh"]
+        )
+        messages = [call.args[0] for call in log.call_args_list]
+        self.assertEqual(len(messages), 1, messages)
+        self.assertIn("session 1795538823", messages[0])
+        self.assertIn("wh raised from 15285.9", messages[0])
+        self.assertIn("interval sum 16173.6 Wh", messages[0])
+        self.assertIn("(2 intervals)", messages[0])
+
+    def test_a_candidate_list_that_overshoots_its_wh_keeps_max(self):
+        # The legacy reset-to-exactly-0 shape: wh 15956 beside a list summing
+        # 48038. The candidate list does not reconcile, so the floor fails
+        # closed and the pre-fix max stands.
+        start = datetime(2026, 1, 5, 10, 0, tzinfo=UTC)
+        candidate = self.record(start, [self.interval(start, 29, 48038.0)], 15956.0)
+        record = self.record(
+            start + timedelta(hours=7),
+            [self.interval(start + timedelta(hours=8), 30, 100.0)],
+            16000.0,
+        )
+        with mock.patch.object(bridge, "log") as log:
+            merged = bridge._merge_session(candidate, record, vehicle_connected=True)
+        self.assertEqual(merged["wh"], 16000.0)
+        self.assertLess(merged["wh"], 48038.0)
+        messages = [call.args[0] for call in log.call_args_list]
+        self.assertEqual(messages, [])
+
+    def test_a_candidate_list_short_of_its_wh_keeps_max(self):
+        # A carried record's own list is energy-short (its wh still holds the
+        # previous session's figure), so it is not evidence of the plug-in's
+        # energy: no floor, even when the merged sum would be larger.
+        start = datetime(2026, 1, 5, 10, 0, tzinfo=UTC)
+        candidate = self.record(start, [self.interval(start, 29, 4000.0)], 10000.0)
+        record = self.record(
+            start + timedelta(hours=1),
+            [self.interval(start + timedelta(hours=2), 60, 9000.0)],
+            10000.0,
+        )
+        merged = bridge._merge_session(candidate, record, vehicle_connected=True)
+        self.assertEqual(merged["wh"], 10000.0)
+        self.assertLess(merged["wh"], 13000.0)
+
+    def test_a_candidate_with_no_intervals_keeps_max(self):
+        start = datetime(2026, 1, 5, 10, 0, tzinfo=UTC)
+        candidate = self.record(start, [], 3000.0)
+        del candidate["intervals"]
+        record = self.record(
+            start + timedelta(hours=6),
+            [self.interval(start + timedelta(hours=7), 30, 4500.0)],
+            4000.0,
+        )
+        merged = bridge._merge_session(candidate, record, vehicle_connected=True)
+        self.assertEqual(merged["wh"], 4000.0)
+
+    def test_a_record_with_no_intervals_keeps_max(self):
+        start = datetime(2026, 1, 5, 10, 0, tzinfo=UTC)
+        candidate = self.record(start, [self.interval(start, 60, 4100.0)], 4000.0)
+        record = self.record(start + timedelta(hours=6), [], 5000.0)
+        del record["intervals"]
+        merged = bridge._merge_session(candidate, record, vehicle_connected=True)
+        self.assertEqual(merged["wh"], 5000.0)
+
+    def test_overlapping_merged_intervals_keep_max(self):
+        # A merged list whose blocks overlap is not a continuous measurement,
+        # so the floor fails closed even though both lists reconcile alone.
+        start = datetime(2026, 1, 5, 10, 0, tzinfo=UTC)
+        candidate = self.record(start, [self.interval(start, 60, 2000.0)], 2000.0)
+        record_start = start + timedelta(minutes=30)
+        record = self.record(
+            record_start, [self.interval(record_start, 60, 2000.0)], 2100.0
+        )
+        merged = bridge._merge_session(candidate, record, vehicle_connected=True)
+        self.assertEqual(merged["wh"], 2100.0)
+        self.assertLess(merged["wh"], 4000.0)
+
+    def test_an_unusable_candidate_entry_fails_the_floor_closed(self):
+        start = datetime(2026, 1, 5, 10, 0, tzinfo=UTC)
+        candidate = self.record(
+            start, [self.interval(start, 60, 2000.0), "junk"], 2000.0
+        )
+        record = self.record(
+            start + timedelta(hours=2),
+            [self.interval(start + timedelta(hours=3), 60, 2000.0)],
+            2100.0,
+        )
+        with mock.patch.object(bridge, "log") as log:
+            merged = bridge._merge_session(candidate, record, vehicle_connected=True)
+        self.assertEqual(merged["wh"], 2100.0)
+        messages = [call.args[0] for call in log.call_args_list]
+        self.assertEqual(len(messages), 1, messages)
+        self.assertIn("unusable interval", messages[0])
+        self.assertEqual([line for line in messages if "wh raised" in line], [])
+
+    def test_the_cap_fold_reconciles_and_the_floor_uses_the_folded_sum(self):
+        start = datetime(2026, 1, 5, 0, 0, tzinfo=UTC)
+        stored = [
+            self.interval(start + timedelta(minutes=10 * index), 5, 10.0)
+            for index in range(bridge.MAX_SESSION_INTERVALS + 20)
+        ]
+        candidate = self.record(start, stored, 1200.0)
+        candidate["_id"] = "1792345678"
+        newest = self.interval(start + timedelta(hours=30), 5, 7.0)
+        record = self.record(start + timedelta(hours=29), [newest], 1205.0)
+        with mock.patch.object(bridge, "log") as log:
+            merged = bridge._merge_session(candidate, record, vehicle_connected=True)
+        kept = merged["intervals"]
+        self.assertEqual(len(kept), bridge.MAX_SESSION_INTERVALS)
+        self.assertAlmostEqual(sum(entry["wh"] for entry in kept), 1207.0)
+        self.assertAlmostEqual(merged["wh"], 1207.0)
+        messages = [call.args[0] for call in log.call_args_list]
+        self.assertEqual(
+            len([line for line in messages if "wh raised" in line]), 1, messages
+        )
+
+    def test_a_normal_merge_logs_nothing_new(self):
+        start = datetime(2026, 1, 5, 10, 0, tzinfo=UTC)
+        candidate = self.record(start, [self.interval(start, 60, 2000.0)], 2000.0)
+        record = self.record(
+            start + timedelta(hours=2),
+            [self.interval(start + timedelta(hours=3), 60, 100.0)],
+            2100.0,
+        )
+        with mock.patch.object(bridge, "log") as log:
+            merged = bridge._merge_session(candidate, record, vehicle_connected=True)
+        self.assertEqual(merged["wh"], 2100.0)
+        self.assertEqual([call.args[0] for call in log.call_args_list], [])
 
 
 class FcmTests(unittest.TestCase):
