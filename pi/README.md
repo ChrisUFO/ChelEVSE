@@ -1180,6 +1180,15 @@ rather than a plug-in-cumulative duration.
 `ended_at` is the stop time and `started_at` comes from the charger's own timer
 (`ended_at - elapsed`), never from when the bridge booted.
 
+A merge normally keeps the larger of the two figures (`max`), because the later
+cumulative already contains the earlier block's energy. A later block that
+opened on a **cleared** counter is the exception: its cumulative is that
+block's own epoch, so when the earlier document's own interval list is
+energy-complete and the merged intervals are usable and disjoint, the merged
+`wh` is the interval sum (`16173.63` for 24–26 Nov, not `15285.94`). The figure
+is never lowered by that rule, so a carried cumulative, a legacy overshoot or
+an unmeasured record keeps `max` (see the merge section below).
+
 `intervals` records **when** that energy was actually drawn: one entry per
 contiguous charging block, `{started_at, ended_at, wh}`, in start order. The
 bridge opens an interval when it first sees `state: 3`, adds each charging
@@ -1325,6 +1334,11 @@ how many it kept: `session <label>: <n> oldest intervals folded into
 sum of the folded intervals. Only unusable entries are dropped, and they have
 their own line: `session <label>: <n> unusable interval(s) dropped`.
 
+A merge that raises a record's `wh` to the interval sum (below) logs it once,
+naming the session, the old figure, the sum and the interval count:
+`session <label>: wh raised from <old> to the interval sum <sum> Wh
+(<n> intervals)`. A normal merge logs nothing new.
+
 Because of those cases the web app does not trust the list blindly: it
 prices per interval only when the intervals add up to the session's `wh` within
 `max(250 Wh, 2%)` and otherwise falls back to pro-rating the aggregate. So a
@@ -1401,7 +1415,17 @@ Unix timestamp of `started_at`.
 `wh` is never negative and never lowered by a merge. A merged record's
 intervals are concatenated in start order (one corrupt entry is dropped without
 discarding the rest, and the drop is logged), and the aggregates still cover the
-whole session even when the cap has folded the oldest blocks.
+whole session even when the cap has folded the oldest blocks. The `max` above
+assumes the later figure already contains the earlier block's energy; a later
+block that opened on a **cleared** counter breaks that assumption, its
+cumulative being that block's own epoch alone. So when the merged list exists,
+the **earlier document's** own list is energy-complete for its own `wh` (every
+entry usable and the sum within the web's `max(250 Wh, 2%)` band) and the
+merged intervals are usable and pairwise non-overlapping beyond the 120 s merge
+tolerance, the merge raises `wh` to the merged interval sum when that is larger
+— the floor never lowers a figure, and a raise logs the line above. Anything
+else fails closed on `max`: a carried cumulative's short list, a legacy
+overshoot, an unmeasured record or an overlapping/corrupt list.
 
 **Accepted limits (#229).** Two shapes stay on the pre-fix behaviour, because
 nothing the bridge persists can tell them apart from a new session, and a third
