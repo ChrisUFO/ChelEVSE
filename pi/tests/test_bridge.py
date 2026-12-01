@@ -3885,12 +3885,16 @@ class SessionProvenanceTests(unittest.TestCase):
             },
         )
 
-    def test_a_clear_regrown_past_the_stored_close_loses_at_most_that_close(self):
+    def test_a_clear_regrown_past_the_stored_close_loses_the_new_epoch_below_it(self):
         # The accepted residual: when a cleared counter has already regrown
         # past the stored close before the first observation, the direction
         # test cannot see the clear and counts the new epoch as a continuation.
-        # It loses at most R (the stored close), never duplicates, and never
-        # lowers the document below the previous figure.
+        # This fixture models the clear at the stored close, so the loss is
+        # exactly that close: the new epoch's energy below it. The general loss
+        # is that close plus the energy drawn between the previous close and the
+        # clear (the counter's value at the clear), which no document can hold,
+        # so it is at least R and can exceed it. Either way the figure never
+        # duplicates energy and never falls below the previous one.
         prior_wh = 5000.0
         prior_close = 5000.0
         epoch_close = 8000.0

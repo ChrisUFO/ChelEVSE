@@ -1507,12 +1507,13 @@ A **cleared epoch** (#245, PR-3) is the other direction test: a block whose
 first **live** reading is **below** the previous document's stored close.
 Within one epoch the counter never falls, so the charger cleared it between the
 two observations; the new epoch's energy is its whole raw close, because the
-counter restarted at zero. The _energy_ is exact either way — fusing writes the
-previous figure plus the block's close — but the _identity_ of a boundary no
-observation covered is not provable: a firmware clear mid-plug-in and an
-unplug/replug while the bridge was down leave exactly the same stored evidence
-(a prior document and a from-zero block), and no tick, journal line or field
-distinguishes them. The owner's recorded decision
+counter restarted at zero. No energy is duplicated either way — the close holds
+the whole new epoch, the previous document ends at its own close, and fusing
+writes the previous figure plus the block's close — but the _identity_ of a
+boundary no observation covered is not provable: a firmware clear mid-plug-in
+and an unplug/replug while the bridge was down leave exactly the same stored
+evidence (a prior document and a from-zero block), and no tick, journal line or
+field distinguishes them. The owner's recorded decision
 (`cleared_epoch_policy()`) is **split**: the block becomes its own document,
 with its own id, `started_at`, `elapsed` and close, so a genuine new plug-in
 never takes the old document's identity and every document is honest about the
@@ -1569,12 +1570,18 @@ two under-counts of its own, and the debounced boundary adds one blind spot
   #229's identity limit remains, without the over-count;
 - after an outage, a counter the charger cleared and that the bridge then first
   observes **at or above** the previous record's stored close under-counts by
-  at most that close: the continuation keeps the previous figure and adds only
+  at least that close, and by whatever the counter drew between that close and
+  the clear as well: the continuation keeps the previous figure and adds only
   the raw difference since the close, so the new epoch's energy below the close
-  is lost — no more. That is the intended trade, and it is **not** bounded by
-  what the pre-fix decision would have lost: where that decision would have
-  split the two epochs into two records — the charging stopped with the vehicle
-  absent, or the records do not touch — it loses nothing, and the continuation
+  is lost, and the energy drawn before the clear is in no document — neither
+  the previous document (it ends at its close) nor the new epoch (it restarts
+  at zero) can hold it. The figure is never duplicated and never below the
+  previous one, but the loss is that close plus that unobserved draw, so it can
+  exceed the close and nothing the bridge persists can recover it. That is the
+  intended trade, and it is **not** bounded by what the pre-fix decision would
+  have lost: where that decision would have split the two epochs into two
+  records — the charging stopped with the vehicle absent, or the records do not
+  touch — it loses nothing, and the continuation
   fuses them into one document of the earlier figure plus the raw difference,
   with the new epoch's energy below the close gone from `wh` and, when the seed
   that opened it already sat below the close, trimmed from the interval list
@@ -1589,14 +1596,18 @@ two under-counts of its own, and the debounced boundary adds one blind spot
   close, so the policy decides it) or this residual (it regrew past the close
   before the first charging reading, so only the two-reading witness sees it and
   the continuation is vetoed to the legacy decision). A clear seen on a
-  **single** tick is not acted on at all (the debounce above), so it takes the
-  unobserved direction test;
+  **single** tick does not trip that two-reading witness (the debounce above), so
+  it takes the unobserved direction test — split when its first live reading is
+  below the close, the legacy decision when that epoch regrew past it;
 - a cleared epoch whose boundary no observation covered is **split** (the
   recorded policy, above): a genuine mid-plug-in firmware clear therefore writes
-  two documents rather than one — #245's row-1 amendment — while the two
-  documents' total is exactly the energy drawn. That is the cost of the policy:
-  the plug-in's identity is split where it could not be proved, in exchange for
-  never fusing a genuine new plug-in into the old id and span. Where the block
+  two documents rather than one — #245's row-1 amendment — with each document
+  holding its own epoch's energy and neither duplicating nor lowering the other.
+  The two documents' total is then short only by the energy drawn between the
+  previous close and the clear, which no document can hold (the residual
+  above). That is the cost of the policy: the plug-in's identity is split where
+  it could not be proved, in exchange for never fusing a genuine new plug-in
+  into the old id and span. Where the block
   is contiguous the two epochs fuse instead, so a replug inside one observation
   window cannot price the window twice. A **boot mid-block** puts the energy
   drawn between the previous close and the boot's first live reading into `wh`
