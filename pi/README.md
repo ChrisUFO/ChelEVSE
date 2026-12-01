@@ -1187,7 +1187,11 @@ block's own epoch, so when the earlier document's own interval list is
 energy-complete and the merged intervals are usable and disjoint, the merged
 `wh` is the interval sum (`16173.63` for 24–26 Nov, not `15285.94`). The figure
 is never lowered by that rule, so a carried cumulative, a legacy overshoot or
-an unmeasured record keeps `max` (see the merge section below).
+an unmeasured record keeps `max` (see the merge section below). Disjointness is
+checked before the cap folds the oldest intervals, and a later block whose
+first step was measured against a persisted charging baseline with no gap — a
+restart while `status/current` still reported charging — also keeps `max`,
+because that step may be energy the earlier document already holds.
 
 `intervals` records **when** that energy was actually drawn: one entry per
 contiguous charging block, `{started_at, ended_at, wh}`, in start order. The
@@ -1424,9 +1428,25 @@ entry usable and the sum within the web's `max(250 Wh, 2%)` band), the **later
 record contributes at least one usable interval**, and the merged intervals are
 usable and pairwise non-overlapping beyond the 120 s merge tolerance, the merge
 raises `wh` to the merged interval sum when that is larger
-— the floor never lowers a figure, and a raise logs the line above. Anything
-else fails closed on `max`: a carried cumulative's short list, a legacy
-overshoot, an unmeasured record or an overlapping/corrupt list.
+— the floor never lowers a figure, and a raise logs the line above. That
+disjointness test runs on the normalized list **before** the cap folds its
+oldest entries: a fold spans the overlap it would otherwise hide, so the same
+overlapping pair must fail closed whether or not the list is capped.
+
+The floor keeps `max` when the later block's first step was measured against a
+persisted charging baseline with no gap — a restart while `status/current` still
+reported charging, so the earlier pause's write may have failed. That step can
+be energy the earlier document already holds, and nothing live proves a new
+epoch.
+
+The continuation test around a raised figure is like-for-like too. A raised
+aggregate can sit above the raw counter the charger last reported, so a
+vouched continuation (a block of a plug-in the tracker watched, `max`-safe by
+#229) accepts a later raw counter that reaches the energy the earlier
+document's last block measured — the figure its own counter had reached there —
+and `max` stays the merge's lower bound for the floor to re-add the measured
+increments. Anything else fails closed on `max`: a carried cumulative's short
+list, a legacy overshoot, an unmeasured record or an overlapping/corrupt list.
 
 **Accepted limits (#229).** Two shapes stay on the pre-fix behaviour, because
 nothing the bridge persists can tell them apart from a new session, and a third

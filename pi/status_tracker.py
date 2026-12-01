@@ -116,6 +116,15 @@ class StatusTracker:
         self.last_charging_elapsed = None
         self.seeded = False
         self.seed_retry_at = 0.0
+        # The seed that established the state machine read a *charging* state,
+        # so the baseline ``interval_energy`` predates the tracker. The first
+        # step after the boot is measured against it with no gap (see
+        # ``_track_interval``); ``block_seeded_first_step`` records when such a
+        # step opened the block being written, because it may carry energy the
+        # record written before this boot already holds -- a pause's write can
+        # have failed, leaving a stale charging snapshot (#242 follow-up).
+        self.seeded_charging = False
+        self.block_seeded_first_step = False
         self.pending_session = None
         self._history_paused_logged = False
         # Charging intervals: the open one while state 3 and the session_energy
@@ -261,6 +270,7 @@ class StatusTracker:
             self.session_energy = data.get("session_energy")
             self.elapsed = data.get("elapsed")
             if state == 3:
+                self.seeded_charging = True
                 if _is_number(self.session_energy) and self.session_energy > 0:
                     self.last_charging_energy = self.session_energy
                 if _is_number(self.elapsed) and self.elapsed >= 0:
@@ -602,6 +612,17 @@ class StatusTracker:
                     and step <= _interval_step_allowance(BOUNDARY_STEP_WINDOW_S)
                 )
             )
+            # A block that opens on the first charging tick since boot measured
+            # this tick against the persisted baseline with no gap (the delta
+            # rule above). When that baseline was a persisted *charging*
+            # reading, the step is real counter growth but may also be energy
+            # the record written before this boot already holds: the bridge
+            # cannot tell a fresh snapshot from one whose pause write failed.
+            # The merge's coverage floor must not count it as newly measured
+            # energy (#242 follow-up).
+            self.block_seeded_first_step = bool(
+                self.seeded_charging and not _is_number(gap) and delta > 0
+            )
             # The wall clock anchors the stored bounds; the boottime stamp is the
             # same instant on the clock a wall-clock step cannot move, so an
             # interval whose endpoints a step inverts still has a measured span.
@@ -756,6 +777,9 @@ class StatusTracker:
         own record instead of pricing the same energy twice.
         """
         intervals = self._close_interval()
+        # Read-and-clear: the flag belongs to the block this finalize writes.
+        seeded_first_step = self.block_seeded_first_step
+        self.block_seeded_first_step = False
         energy = self.last_charging_energy
         if not (_is_number(energy) and energy > 0):
             # Firmware may zero session_energy on the end tick; use it if the
@@ -828,6 +852,7 @@ class StatusTracker:
                 block_carried=self.block_carried,
                 plug_in_started_at=self.plug_in_started_at,
                 opened_after_disconnect=self.plug_in_opened_after_disconnect,
+                block_seeded_first_step=seeded_first_step,
             )
         except (TypeError, ValueError) as exc:
             # A corrupt previous record must not cost us the current session.
@@ -965,6 +990,7 @@ def _merge_session(
     block_carried=False,
     plug_in_started_at=None,
     opened_after_disconnect=False,
+    block_seeded_first_step=False,
 ):
     """Merge one session record into the previous one when it is a continuation.
 
@@ -999,6 +1025,21 @@ def _merge_session(
     structurally: the tracker only sets ``block_carried`` on a block of a
     plug-in it watched continue, and a boot's plug-in began before it could
     observe it.
+
+    The counters the continuation test compares are not always like for like:
+    the coverage floor may have raised the previous document's ``wh`` to its
+    merged interval sum across a cleared-counter epoch (#242), so that
+    aggregate can sit above the raw reading its charger last reported. On a
+    vouched continuation whose earlier list is energy-complete, whose later
+    block measured something, and whose merged intervals are disjoint before
+    any cap fold, the raw counter only has to reach the energy the earlier
+    document's last block measured -- the figure its own counter had reached
+    at that block's close -- and ``max`` stays the merge's lower bound; the
+    floor re-adds the measured increments. ``block_seeded_first_step`` says
+    this record's first step was measured against a persisted charging
+    baseline with no gap, so it may carry energy the earlier document already
+    holds; the floor stays on ``max`` then, because nothing the merge can see
+    proves a new epoch.
     """
     if not candidate:
         return dict(record)
@@ -1038,10 +1079,38 @@ def _merge_session(
         and isinstance(plug_in_started_at, datetime)
         and existing_end >= plug_in_started_at
     )
+    # Merge the interval evidence once, normalized but *not* capped: the
+    # coverage floor's disjointness test has to see the whole list, because a
+    # cap fold can hide an overlap inside its head (#242 follow-up).
+    entries, unusable = _normalized_intervals(
+        candidate.get("intervals"), record.get("intervals")
+    )
     gap = (record["started_at"] - existing_end).total_seconds()
+    counter_continues = record["wh"] >= existing_wh
+    if not counter_continues and vouched:
+        last_block_wh = _last_interval_wh(candidate.get("intervals"))
+        # ``existing_wh`` is not always the charger's raw reading: the coverage
+        # floor may have raised it to the merged interval sum across a
+        # cleared-counter epoch (#242), so a later raw counter can sit below it
+        # while still continuing the same charger epoch. Compare like for like
+        # instead: on a vouched block, the raw counter must at least reach the
+        # energy the earlier document's last block measured -- a necessary
+        # condition for it to have continued from that block's close. The rest
+        # of the evidence decides that it is a continuation and not a fold: the
+        # earlier list is energy-complete for its own ``wh``, the later block
+        # measured something, and the two are disjoint before any cap fold.
+        # ``max`` stays the merge's lower bound and the floor re-adds the
+        # measured increments, so the corrected total is never lowered.
+        counter_continues = bool(
+            last_block_wh is not None
+            and record["wh"] >= last_block_wh
+            and _intervals_reconcile(candidate.get("intervals"), existing_wh)
+            and _has_usable_interval(record.get("intervals"))
+            and _intervals_disjoint(entries)
+        )
     cumulative = (
         gap <= SESSION_MERGE_MAX_GAP
-        and record["wh"] >= existing_wh
+        and counter_continues
         and (vouched or (vehicle_connected and record["elapsed"] >= existing_elapsed))
     )
     if not (overlaps or close_start or cumulative):
@@ -1061,11 +1130,12 @@ def _merge_session(
     # own list reconciling with its ``wh``.
     merged["wh"] = max(existing_wh, record["wh"])
     merged["elapsed"] = int(max(existing_elapsed, record["elapsed"]))
-    intervals = _merge_intervals(
-        candidate.get("intervals"),
-        record.get("intervals"),
-        session_id=candidate.get("_id"),
-    )
+    if unusable:
+        log(
+            f"session {candidate.get('_id') or 'pending'}: "
+            f"{unusable} unusable interval(s) dropped"
+        )
+    intervals = _fold_intervals(entries, session_id=candidate.get("_id"))
     if intervals:
         merged["intervals"] = intervals
         _raise_wh_to_interval_coverage(
@@ -1074,6 +1144,8 @@ def _merge_session(
             record.get("intervals"),
             existing_wh,
             candidate.get("_id"),
+            unfurled=entries,
+            record_first_step_seeded=block_seeded_first_step,
         )
     else:
         # Never carry an empty list: a session with no measured interval stays
@@ -1106,20 +1178,42 @@ def _usable_interval(entry):
     return {"started_at": started_at, "ended_at": ended_at, "wh": float(wh)}
 
 
-def _merge_intervals(*groups, session_id=None):
-    """Concatenate interval lists oldest-first, capped at MAX_SESSION_INTERVALS.
+def _has_usable_interval(intervals):
+    """True when a list contributes at least one usable interval."""
+    return isinstance(intervals, (list, tuple)) and any(
+        _usable_interval(entry) is not None for entry in intervals
+    )
 
-    A merged record's aggregates cover the whole plug-in, so the interval list
-    has to as well without growing without bound. Past the cap the oldest
-    entries are folded into the oldest retained interval (its start becomes the
-    earliest dropped start and its energy their sum): the list keeps the most
-    recent MAX_SESSION_INTERVALS intervals in start order, no energy is lost,
-    and only that folded head is pro-rated over the idle stretch it spans — the
-    same approximation a legacy record gets. Entries that are not usable
-    intervals (a hand-edited document, a half-written one) are dropped
-    individually, so one corrupt entry cannot discard a session's good blocks;
-    a fold and any dropped entries are logged, because both change what the
-    session can be priced from.
+
+def _last_interval_wh(intervals):
+    """The energy the latest usable stored interval measured, or None.
+
+    A block's close leaves one interval whose ``wh`` is the charger counter's
+    growth across that block. For a block that opened on a cleared counter the
+    counter's own value at that close is exactly this figure, so it is the
+    like-for-like raw reading a later block's cumulative must reach to have
+    continued the same epoch (#242).
+    """
+    latest = None
+    if not isinstance(intervals, (list, tuple)):
+        return None
+    for entry in intervals:
+        interval = _usable_interval(entry)
+        if interval is not None and (
+            latest is None or interval["started_at"] > latest["started_at"]
+        ):
+            latest = interval
+    return None if latest is None else latest["wh"]
+
+
+def _normalized_intervals(*groups):
+    """Usable intervals from the given lists, oldest first, and the drop count.
+
+    Entries that are not usable intervals (a hand-edited document, a
+    half-written one) are dropped individually, so one corrupt entry cannot
+    discard a session's good blocks. This normalizes without capping: the merge
+    needs the whole list for its floor-evidence checks, and it logs the drop
+    itself once it decides to merge.
     """
     entries = []
     unusable = 0
@@ -1132,14 +1226,22 @@ def _merge_intervals(*groups, session_id=None):
                 unusable += 1
             else:
                 entries.append(interval)
-    label = session_id or "pending"
-    if unusable:
-        log(f"session {label}: {unusable} unusable interval(s) dropped")
-    if not entries:
-        return []
     entries.sort(key=lambda item: item["started_at"])
+    return entries, unusable
+
+
+def _fold_intervals(entries, session_id=None):
+    """Cap an oldest-first list at MAX_SESSION_INTERVALS by folding its head.
+
+    Past the cap the oldest entries are folded into the oldest retained
+    interval (its start becomes the earliest dropped start and its energy their
+    sum): the list keeps the most recent MAX_SESSION_INTERVALS intervals in
+    start order, no energy is lost, and only that folded head is pro-rated over
+    the idle stretch it spans — the same approximation a legacy record gets. A
+    fold is logged, because it changes what the session can be priced from.
+    """
     if len(entries) <= MAX_SESSION_INTERVALS:
-        return entries
+        return list(entries)
     head = entries[: len(entries) - MAX_SESSION_INTERVALS + 1]
     tail = entries[len(entries) - MAX_SESSION_INTERVALS + 1 :]
     folded = {
@@ -1148,11 +1250,31 @@ def _merge_intervals(*groups, session_id=None):
         "wh": sum(interval["wh"] for interval in head),
     }
     log(
-        f"session {label}: {len(head)} oldest intervals folded into "
-        f"{folded['started_at'].isoformat()}–{folded['ended_at'].isoformat()} "
-        f"({folded['wh']:.0f} Wh); {len(tail)} kept"
+        f"session {session_id or 'pending'}: {len(head)} oldest intervals "
+        f"folded into {folded['started_at'].isoformat()}–"
+        f"{folded['ended_at'].isoformat()} ({folded['wh']:.0f} Wh); "
+        f"{len(tail)} kept"
     )
     return [folded] + tail
+
+
+def _merge_intervals(*groups, session_id=None):
+    """Concatenate interval lists oldest-first, capped at MAX_SESSION_INTERVALS.
+
+    A merged record's aggregates cover the whole plug-in, so the interval list
+    has to as well without growing without bound. ``_normalized_intervals``
+    drops unusable entries and orders what is left; ``_fold_intervals`` keeps
+    the most recent MAX_SESSION_INTERVALS of them without losing the folded
+    energy. A fold and any dropped entries are logged, because both change what
+    the session can be priced from.
+    """
+    entries, unusable = _normalized_intervals(*groups)
+    if unusable:
+        log(
+            f"session {session_id or 'pending'}: "
+            f"{unusable} unusable interval(s) dropped"
+        )
+    return _fold_intervals(entries, session_id=session_id)
 
 
 def _intervals_reconcile(intervals, wh):
@@ -1206,7 +1328,14 @@ def _intervals_disjoint(intervals):
 
 
 def _raise_wh_to_interval_coverage(
-    merged, candidate_intervals, record_intervals, existing_wh, session_id=None
+    merged,
+    candidate_intervals,
+    record_intervals,
+    existing_wh,
+    session_id=None,
+    *,
+    unfurled=None,
+    record_first_step_seeded=False,
 ):
     """Lift a merged ``wh`` to the merged interval sum when the evidence holds.
 
@@ -1219,20 +1348,28 @@ def _raise_wh_to_interval_coverage(
     energy-complete for its own ``wh`` (the shape ``max`` is unsafe on), the
     **later record contributes at least one usable interval** (otherwise the
     merged list is the earlier document's alone and the sum is not this
-    record's energy), and the merged list is usable and pairwise
-    non-overlapping. Anything else — a carried cumulative (short list), a
-    legacy overshoot, an unmeasured record, a corrupt entry — keeps today's
-    ``max``. It never lowers a figure, and one journal line records a raise so
-    a changed figure is diagnosable.
+    record's energy), and the merged intervals are usable and pairwise
+    non-overlapping. ``unfurled`` is that merged list before the cap folded its
+    oldest entries: folding sums energy into one head span, so an overlap
+    inside the folded head is invisible afterwards and must be checked here
+    instead. ``record_first_step_seeded`` marks a later block whose first step
+    was measured against a persisted charging baseline with no gap; that step
+    may be energy the earlier document already holds, and nothing in the merge
+    proves a new epoch, so the floor keeps ``max``. Anything else — a carried
+    cumulative (short list), a legacy overshoot, an unmeasured record, a
+    corrupt entry — keeps today's ``max``. It never lowers a figure, and one
+    journal line records a raise so a changed figure is diagnosable.
     """
+    if record_first_step_seeded:
+        return
     if not _intervals_reconcile(candidate_intervals, existing_wh):
         return
-    if not isinstance(record_intervals, (list, tuple)) or not any(
-        _usable_interval(entry) is not None for entry in record_intervals
-    ):
+    if not _has_usable_interval(record_intervals):
         return
     intervals = merged.get("intervals")
-    if not _intervals_disjoint(intervals):
+    if not isinstance(intervals, (list, tuple)) or not intervals:
+        return
+    if not _intervals_disjoint(intervals if unfurled is None else unfurled):
         return
     interval_sum = sum(entry["wh"] for entry in intervals)
     if interval_sum <= merged["wh"]:
