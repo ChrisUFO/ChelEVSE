@@ -2302,12 +2302,34 @@ class MergeIntervalTests(unittest.TestCase):
         self.assertEqual(merged["wh"], 4000.0)
 
     def test_a_record_with_no_intervals_keeps_max(self):
+        # The earlier document reconciles within the band *above* its own wh
+        # (4000 beside a 4100 list — the pre-#195 overshoot shape), and the
+        # later record measured nothing. Without a record-side gate the floor
+        # would raise 4050 to that list's 4100 sum, i.e. to energy this record
+        # did not report; the merged figure must stay its own 4050.
         start = datetime(2026, 1, 5, 10, 0, tzinfo=UTC)
         candidate = self.record(start, [self.interval(start, 60, 4100.0)], 4000.0)
-        record = self.record(start + timedelta(hours=6), [], 5000.0)
+        record = self.record(start + timedelta(hours=6), [], 4050.0)
         del record["intervals"]
-        merged = bridge._merge_session(candidate, record, vehicle_connected=True)
-        self.assertEqual(merged["wh"], 5000.0)
+        with mock.patch.object(bridge, "log") as log:
+            merged = bridge._merge_session(candidate, record, vehicle_connected=True)
+        self.assertEqual(merged["wh"], 4050.0)
+        self.assertLess(merged["wh"], 4100.0)
+        self.assertEqual([call.args[0] for call in log.call_args_list], [])
+
+    def test_a_record_with_only_unusable_intervals_keeps_max(self):
+        # Same corner, but the record's list is present and has no usable
+        # entry: it still contributes no measurement, so the floor stays off.
+        start = datetime(2026, 1, 5, 10, 0, tzinfo=UTC)
+        candidate = self.record(start, [self.interval(start, 60, 4100.0)], 4000.0)
+        record = self.record(start + timedelta(hours=6), ["junk"], 4050.0)
+        with mock.patch.object(bridge, "log") as log:
+            merged = bridge._merge_session(candidate, record, vehicle_connected=True)
+        self.assertEqual(merged["wh"], 4050.0)
+        messages = [call.args[0] for call in log.call_args_list]
+        self.assertEqual(len(messages), 1, messages)
+        self.assertIn("unusable interval", messages[0])
+        self.assertEqual([line for line in messages if "wh raised" in line], [])
 
     def test_overlapping_merged_intervals_keep_max(self):
         # A merged list whose blocks overlap is not a continuous measurement,

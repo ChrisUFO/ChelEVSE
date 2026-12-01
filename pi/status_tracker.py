@@ -1069,7 +1069,11 @@ def _merge_session(
     if intervals:
         merged["intervals"] = intervals
         _raise_wh_to_interval_coverage(
-            merged, candidate.get("intervals"), existing_wh, candidate.get("_id")
+            merged,
+            candidate.get("intervals"),
+            record.get("intervals"),
+            existing_wh,
+            candidate.get("_id"),
         )
     else:
         # Never carry an empty list: a session with no measured interval stays
@@ -1202,7 +1206,7 @@ def _intervals_disjoint(intervals):
 
 
 def _raise_wh_to_interval_coverage(
-    merged, candidate_intervals, existing_wh, session_id=None
+    merged, candidate_intervals, record_intervals, existing_wh, session_id=None
 ):
     """Lift a merged ``wh`` to the merged interval sum when the evidence holds.
 
@@ -1212,13 +1216,20 @@ def _raise_wh_to_interval_coverage(
     and drops the earlier one (#242). The interval list is the tracker's
     per-tick measurement of both epochs, so the floor raises the figure to the
     merged list's sum — but only while the **earlier document's** own list is
-    energy-complete for its own ``wh`` (the shape ``max`` is unsafe on) and the
-    merged list is usable and pairwise non-overlapping. Anything else — a
-    carried cumulative (short list), a legacy overshoot, an unmeasured record,
-    a corrupt entry — keeps today's ``max``. It never lowers a figure, and one
-    journal line records a raise so a changed figure is diagnosable.
+    energy-complete for its own ``wh`` (the shape ``max`` is unsafe on), the
+    **later record contributes at least one usable interval** (otherwise the
+    merged list is the earlier document's alone and the sum is not this
+    record's energy), and the merged list is usable and pairwise
+    non-overlapping. Anything else — a carried cumulative (short list), a
+    legacy overshoot, an unmeasured record, a corrupt entry — keeps today's
+    ``max``. It never lowers a figure, and one journal line records a raise so
+    a changed figure is diagnosable.
     """
     if not _intervals_reconcile(candidate_intervals, existing_wh):
+        return
+    if not isinstance(record_intervals, (list, tuple)) or not any(
+        _usable_interval(entry) is not None for entry in record_intervals
+    ):
         return
     intervals = merged.get("intervals")
     if not _intervals_disjoint(intervals):

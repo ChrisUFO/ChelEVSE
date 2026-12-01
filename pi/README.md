@@ -1420,9 +1420,10 @@ assumes the later figure already contains the earlier block's energy; a later
 block that opened on a **cleared** counter breaks that assumption, its
 cumulative being that block's own epoch alone. So when the merged list exists,
 the **earlier document's** own list is energy-complete for its own `wh` (every
-entry usable and the sum within the web's `max(250 Wh, 2%)` band) and the
-merged intervals are usable and pairwise non-overlapping beyond the 120 s merge
-tolerance, the merge raises `wh` to the merged interval sum when that is larger
+entry usable and the sum within the web's `max(250 Wh, 2%)` band), the **later
+record contributes at least one usable interval**, and the merged intervals are
+usable and pairwise non-overlapping beyond the 120 s merge tolerance, the merge
+raises `wh` to the merged interval sum when that is larger
 — the floor never lowers a figure, and a raise logs the line above. Anything
 else fails closed on `max`: a carried cumulative's short list, a legacy
 overshoot, an unmeasured record or an overlapping/corrupt list.
