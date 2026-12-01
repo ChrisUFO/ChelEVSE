@@ -201,6 +201,16 @@ class StatusTracker:
         self.block_open_wh = None
         self.block_seed_wh = None
         self.block_first_step_wh = None
+        # The lowest live ``session_energy`` reading this process has observed
+        # since it last wrote a session document (#245 PR-2): the tracker's own
+        # evidence of a counter epoch boundary. Within one epoch the charger's
+        # counter only rises, so a live reading below a stored close means the
+        # counter was cleared, and the continuation rule must not fuse across
+        # it. A boot starts it empty -- ``seed`` reads a *persisted* figure,
+        # never a live one -- and every session write restarts it, so the fact
+        # covers exactly the readings taken after the document it is compared
+        # with was written.
+        self.live_counter_min = None
         # The ``charging_stopped_at`` view for status/current (issue #122):
         # the instant charging last ended while still plugged in, or None.
         # The web adopts it as the reconstructed cost anchor on a cold open,
@@ -352,6 +362,16 @@ class StatusTracker:
         self.state = state
         self.session_energy = data.get("session_energy")
         self.elapsed = data.get("elapsed")
+        # This tick's live reading for the continuation rule's boundary
+        # evidence (#245 PR-2). Sampled after the finalize above so a close
+        # tick's own reading lands in the fact: that reading is the first
+        # observation *after* the document just written, and a cleared counter
+        # reports 0 on the unplug ticks while a carried one keeps its figure.
+        reading = _usable_reading(self.session_energy)
+        if reading is not None and (
+            self.live_counter_min is None or reading < self.live_counter_min
+        ):
+            self.live_counter_min = reading
 
     def _track_interval(self, charging, previous_energy, gap, connected):
         """Open a charging interval on the edge and attribute this tick to it.
@@ -888,6 +908,7 @@ class StatusTracker:
                 block_seed_wh=block_seed_wh,
                 block_first_step_wh=block_first_step_wh,
                 reset_seen=self.session_wh_reset_seen,
+                live_min_wh=self.live_counter_min,
             )
         except (TypeError, ValueError) as exc:
             # A corrupt previous record must not cost us the current session.
@@ -903,6 +924,11 @@ class StatusTracker:
     def _write_session(self, session_id, record):
         """Upsert one session; on failure keep it for the next tick."""
         payload = {key: value for key, value in record.items() if key != "_id"}
+        # This document becomes (or, on a failure, the pending payload that
+        # wins the next lookup) the one a later continuation is compared with,
+        # so the boundary evidence starts again here (#245 PR-2): only
+        # readings observed after it are evidence about the epoch it closes.
+        self.live_counter_min = None
         try:
             self.db.collection("sessions").document(session_id).set(payload)
         except Exception as exc:
@@ -1054,6 +1080,7 @@ def _merge_session(
     block_seed_wh=None,
     block_first_step_wh=None,
     reset_seen=False,
+    live_min_wh=None,
 ):
     """Merge one session record into the previous one when it is a continuation.
 
@@ -1098,7 +1125,13 @@ def _merge_session(
     (the ambiguous zeroed close after a resumed block), so presenting it as
     this document's close would hand a continuation decision a delta baseline
     from an earlier block and count that energy twice. Absence is unknown and
-    sends that document down the legacy path.
+    sends that document down the legacy path. The one exception is a close no
+    live charging reading confirmed -- a replay of a session the previous
+    process already wrote, whose close came from the boot seed
+    (``_seeded_close_unconfirmed``): the seed can predate the stored close, so
+    it may never move that close backwards (the roll keeps the later reading,
+    safe because within one epoch the higher one is the later) and it is
+    omitted when the candidate has no readable close.
 
     The continuation decision (#245 PR-2) reads that stored close: within one
     counter epoch the charger's counter is monotone, so a block whose first
@@ -1110,7 +1143,13 @@ def _merge_session(
     delta instead of the two documents' ``max``: a raised or accumulated figure
     (whose ``wh`` exceeds its own close) then still gains the continuation's
     energy, and the document's close moves to the block's. ``started_at`` and
-    ``elapsed`` keep today's ``min``/``max``.
+    ``elapsed`` keep today's ``min``/``max``. The same monotonicity vetoes the
+    decision when this run has itself read the counter below that close
+    (``live_min_wh``): a live reading under it proves a clear, so the block is a
+    new epoch's however far it regrew before its first charging reading, and a
+    fusion across that boundary would lose the new epoch's energy below the
+    close. ``_live_clear_witnessed`` holds that fact; absent evidence leaves the
+    direction test as it was.
 
     The trim keeps the interval list truthful on that path. A boot seed's first
     step is measured from the *persisted* baseline, which can predate the
@@ -1118,7 +1157,9 @@ def _merge_session(
     previous document, so it is removed from the new block's first interval
     (``block_seed_wh``/``block_first_step_wh`` are the evidence; there is no
     flag). Only the new record's list is trimmed -- the candidate's intervals
-    belong to earlier blocks.
+    belong to earlier blocks. The arithmetic cannot tell that stale seed from a
+    fresh one of a cleared epoch, so on a misclassified fusion it also removes
+    genuinely measured new-epoch energy.
 
     ``block_open_wh``, ``block_seed_wh`` and ``block_first_step_wh`` default to
     None, the conservative legacy answer, so a caller with no tracker (the
@@ -1127,12 +1168,13 @@ def _merge_session(
     (their record already covers the plug-in -- ``max`` is correct there), a
     usable stored close, and a non-negative delta; a first reading *below* the
     close is a cleared counter, whose boundary is PR-3's, so it too falls
-    through to the legacy tests. ``reset_seen`` is the tracker's own
-    counter-reset fact, passed explicitly because ``block_carried`` is sampled
-    when the block opens: a reset *inside* the block leaves it False while the
-    record's ``wh`` has become the per-tick accumulation, and the raw delta
-    would then be smaller than that accumulation -- a lowered figure, which no
-    merge may write.
+    through to the legacy tests, and a run that has itself read the counter
+    below that close takes the same path (``live_min_wh``). ``reset_seen`` is
+    the tracker's own counter-reset fact, passed explicitly because
+    ``block_carried`` is sampled when the block opens: a reset *inside* the
+    block leaves it False while the record's ``wh`` has become the per-tick
+    accumulation, and the raw delta would then be smaller than that
+    accumulation -- a lowered figure, which no merge may write.
     """
     if not candidate:
         return dict(record)
@@ -1193,7 +1235,13 @@ def _merge_session(
         # made its wh the per-tick accumulation after ``block_carried`` was
         # sampled at the open: the raw delta can sit below that accumulation,
         # and no merge may lower a figure.
-        delta = _continuation_delta(previous_close, block_open, block_close)
+        #
+        # A boundary this process watched is the other veto (#245 PR-2): a
+        # live reading below the stored close proves the counter was cleared
+        # between the two documents, so the block is a new epoch's and the
+        # direction test cannot see it when that epoch regrew past the close.
+        if not _live_clear_witnessed(live_min_wh, previous_close):
+            delta = _continuation_delta(previous_close, block_open, block_close)
     if delta is None and not (overlaps or close_start or cumulative):
         return dict(record)
     merged = dict(record)
@@ -1205,6 +1253,23 @@ def _merge_session(
     # document's close would make a continuation's ``D.wh + (N.close - R)``
     # count that energy twice. Absence is unknown and takes the legacy path.
     provenance = _usable_counter_close(record.get("counter_close_wh"))
+    if provenance is not None and _seeded_close_unconfirmed(
+        block_seed_wh, block_open_wh
+    ):
+        # The one close no live charging reading ever confirmed: a replay of a
+        # session the previous process already wrote, whose close came from the
+        # boot seed (:268-270, then :812-819). The seed is the *persisted*
+        # baseline, so it can predate the stored document's own close (the
+        # bridge restarted before status/current held the stop) -- moving that
+        # confirmed close back would hand the next continuation a baseline
+        # below energy the document already holds, and F2 would count the
+        # difference again. Forwards is safe: within one epoch the higher
+        # reading is the later one, and the merged ``wh`` (``max``) already
+        # holds the outage's growth. A candidate with no readable close leaves
+        # the figure unknown, so it is omitted and the next merge takes the
+        # legacy path rather than inventing a baseline.
+        stored_close = _usable_counter_close(candidate.get("counter_close_wh"))
+        provenance = None if stored_close is None else max(stored_close, provenance)
     if provenance is not None:
         merged["counter_close_wh"] = provenance
     else:
@@ -1276,6 +1341,40 @@ def _continuation_delta(previous_close, block_open, block_close):
     return difference if difference >= 0 else None
 
 
+def _seeded_close_unconfirmed(block_seed_wh, block_open_wh):
+    """True when the record's close came only from a boot seed (#245 PR-2).
+
+    ``block_seed_wh`` is set when the seed reported state 3 with a usable
+    reading, and ``block_open_wh`` when a live charging tick opened a block.
+    Both together mean the close is a live observation; a seed with no live
+    charging reading at all means the figure is the *persisted* baseline the
+    process booted with, which no observation of this process confirmed. It
+    can be older than the stored document's close, so the merge may not let it
+    replace that close backwards.
+    """
+    return block_seed_wh is not None and block_open_wh is None
+
+
+def _live_clear_witnessed(live_min_wh, previous_close):
+    """True when this process read a live counter below the stored close.
+
+    Within one counter epoch the charger's counter only rises, so a live
+    ``session_energy`` reading under the previous document's ``counter_close_wh``
+    is this tracker's own evidence that a new epoch began -- a boundary it
+    watched, whether in a charging block or across an idle stretch. F2 must not
+    fuse across it (#245 PR-2): when that epoch regrew past the close before the
+    first charging reading, the direction test alone would count the new
+    epoch's energy as the old one's continuation. No usable evidence (no live
+    reading since the document was written, or no usable close) is not evidence
+    of a boundary, so the direction test stands.
+    """
+    live_min = _usable_reading(live_min_wh)
+    close = _usable_counter_close(previous_close)
+    if live_min is None or close is None:
+        return False
+    return live_min < close - 1e-6
+
+
 def _stale_seed_trim(seed_wh, first_step_wh, previous_close):
     """Energy a stale boot seed's first step already counted, or None.
 
@@ -1287,7 +1386,10 @@ def _stale_seed_trim(seed_wh, first_step_wh, previous_close):
     attributed (None otherwise), and ``seed_wh`` is the seeded reading -- None
     unless the seed reported state 3 with a usable reading, which also keeps a
     live-edge block from ever trimming. The caller subtracts at most the first
-    interval's own energy.
+    interval's own energy. The arithmetic infers staleness from ``seed_wh <
+    previous_close`` alone, so a *fresh* seed of a cleared epoch looks the same;
+    when the continuation rule has misclassified that epoch (its own accepted
+    limit) this removes genuinely measured energy as well.
     """
     if first_step_wh is None:
         return None

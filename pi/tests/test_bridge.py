@@ -2444,6 +2444,103 @@ class IntervalTests(unittest.TestCase):
         self.assertEqual(record["counter_close_wh"], 1500.0)
         self.assertEqual(self.continued_lines(log), [])
 
+    def test_a_stale_boot_close_replay_never_moves_a_stored_close_back(self):
+        # The replay of a session the previous process already recorded: the
+        # write landed, then the bridge restarted before status/current held
+        # the stop, so the boot seeded state 3 with an *older* figure (800)
+        # and the first live tick was already idle at the true close (1000).
+        # That seed is the record's close (:268-270, :812-819), and it is
+        # unconfirmed -- no live charging reading was ever taken in this
+        # process. Replacing the stored close (1000) with it would hand the
+        # next continuation a baseline 200 Wh below energy the document
+        # already holds, and F2 would count those 200 Wh a second time
+        # (1000 + (1200 - 800) = 1400 for a true 1200).
+        self.db.data["sessions"] = {
+            "prior": {
+                "started_at": self.now - timedelta(hours=1),
+                "ended_at": self.now,
+                "wh": 1000.0,
+                "elapsed": 3600,
+                "counter_close_wh": 1000.0,
+                "intervals": [
+                    {
+                        "started_at": self.now - timedelta(hours=1),
+                        "ended_at": self.now,
+                        "wh": 1000.0,
+                    }
+                ],
+            }
+        }
+        self.restart(3, 800, 3600)
+        self.tick(1, 1000, 3600, step=timedelta(seconds=10))
+        # The redundant replay keeps the existing document and its confirmed
+        # close; never the stale seed's 800.
+        self.assertEqual(set(self.sessions()), {"prior"})
+        (replayed,) = self.sessions().values()
+        self.assertAlmostEqual(replayed["wh"], 1000.0)
+        self.assertEqual(replayed["counter_close_wh"], 1000.0)
+
+        self.restart(1, 1000, 3600)
+        self.tick(3, 1000, 3600, step=timedelta(seconds=30))
+        self.tick(3, 1200, 3900, step=timedelta(minutes=5))
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 1200, 3900)
+        self.assertEqual(set(self.sessions()), {"prior"})
+        (record,) = self.sessions().values()
+        # 1000 already recorded + the 200 drawn since that close.
+        self.assertAlmostEqual(record["wh"], 1200.0)
+        self.assertEqual(record["counter_close_wh"], 1200.0)
+        self.assertEqual(
+            [entry["wh"] for entry in record["intervals"]], [1000.0, 200.0]
+        )
+        (line,) = self.continued_lines(log)
+        self.assertIn("from 1000 Wh", line)
+        self.assertIn("wh 1000 -> 1200", line)
+
+    def test_an_observed_idle_clear_is_not_fused_across_the_regrown_epoch(self):
+        # The document records 600 Wh. The bridge reboots idle and the charger
+        # reports its counter *cleared* (0 Wh) on live connected polls -- this
+        # tracker's own evidence of a new epoch. The next block's first reading
+        # (800 Wh) is already above the old close because the counter regrew
+        # while the bridge was down, so the direction test alone would call it
+        # a continuation and fuse the whole new epoch into the old document:
+        # 600 + (1000 - 600) = 1000, dropping 600 Wh of genuinely new energy.
+        # A live reading below the previous close is a boundary the tracker
+        # watched, so F2 must not cross it.
+        self.db.data["sessions"] = {
+            "prior": {
+                "started_at": self.now - timedelta(seconds=3000),
+                "ended_at": self.now,
+                "wh": 600.0,
+                "elapsed": 3000,
+                "counter_close_wh": 600.0,
+                "intervals": [
+                    {
+                        "started_at": self.now - timedelta(seconds=3000),
+                        "ended_at": self.now,
+                        "wh": 600.0,
+                    }
+                ],
+            }
+        }
+        self.restart(1, 0, 0)
+        self.tick(1, 0, 0, step=timedelta(minutes=1))
+        self.tick(1, 0, 0, step=timedelta(minutes=1))
+        self.tick(3, 800, 0, step=timedelta(minutes=25))
+        self.tick(3, 1000, 300, step=timedelta(minutes=5))
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 1000, 300, vehicle=0)
+        self.assertEqual(self.continued_lines(log), [])
+        self.assertEqual(len(self.sessions()), 2)
+        self.assertEqual(
+            sorted(record["wh"] for record in self.sessions().values()),
+            [600.0, 1000.0],
+        )
+        self.assertAlmostEqual(
+            sum(record["wh"] for record in self.sessions().values()), 1600.0
+        )
+        self.assertEqual(self.sessions()["prior"]["wh"], 600.0)
+
     def test_a_malformed_prior_close_takes_the_legacy_path(self):
         # A non-number, NaN, a negative and a bool are all unknown, never a
         # baseline (#245): each keeps today's decision (max) and raises nothing.
