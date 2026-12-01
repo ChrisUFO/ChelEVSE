@@ -2770,6 +2770,50 @@ class IntervalTests(unittest.TestCase):
         )
         self.assertEqual(self.continued_lines(log), [])
 
+    def test_a_rejected_opening_tick_on_a_carried_resume_keeps_the_accepted_basis(
+        self,
+    ):
+        # The same carried-replug shape as above, but the impossible jump lands
+        # on the block's *opening* tick: a one-minute pause, then 7000 -> 8000
+        # (+10 s) is 1000 Wh in 70 s against a 536 Wh allowance and is dropped
+        # while the block opens. The per-block fact must survive that tick, or
+        # the raw continuation delta (8010 - 7000 = 1010) re-admits the jump
+        # the accumulation excluded and writes 2010 for the accepted 1010.
+        self.tick(3, 0, 0)
+        self.tick(3, 6000, 3600, step=timedelta(hours=1))
+        self.tick(1, 6000, 3600, vehicle=0)
+        self.tick(1, 6000, 3600, vehicle=0, step=timedelta(seconds=60))
+        (prior,) = self.sessions().values()
+        self.assertAlmostEqual(prior["wh"], 6000.0)
+        self.assertEqual(prior["counter_close_wh"], 6000.0)
+        # Carried replug across the witnessed disconnect: 6000 -> 7000 is the
+        # boundary step, accepted because the outage covers it.
+        self.tick(3, 7000, 3600, step=timedelta(minutes=20))
+        # A short pause closes that block, so the resume below opens a new one.
+        self.tick(1, 7000, 3600, step=timedelta(minutes=1))
+        ordered = sorted(self.sessions().items(), key=lambda item: item[1]["ended_at"])
+        (_, first), (replug_id, replug) = ordered
+        self.assertAlmostEqual(first["wh"], 6000.0)
+        self.assertEqual(first["counter_close_wh"], 6000.0)
+        self.assertAlmostEqual(replug["wh"], 1000.0)
+        self.assertEqual(replug["counter_close_wh"], 7000.0)
+        # The opening tick itself carries the rejected step.
+        self.tick(3, 8000, 3610, step=timedelta(seconds=10))
+        self.assertIs(self.tracker.block_step_rejected, True)
+        self.tick(3, 8010, 3620, step=timedelta(seconds=10))
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 8010, 3620, step=timedelta(seconds=10))
+        self.assertIs(self.tracker.block_step_rejected, False)
+        self.assertEqual(len(self.sessions()), 2)
+        merged = self.sessions()[replug_id]
+        self.assertAlmostEqual(merged["wh"], 1010.0)
+        self.assertEqual(merged["counter_close_wh"], 8010.0)
+        self.assertEqual([entry["wh"] for entry in merged["intervals"]], [1000.0, 10.0])
+        self.assertAlmostEqual(
+            sum(entry["wh"] for entry in merged["intervals"]), merged["wh"]
+        )
+        self.assertEqual(self.continued_lines(log), [])
+
     def test_a_witnessed_carried_replug_after_a_scoped_continuation_still_splits(self):
         # The replug is observed (two absent ticks) and the charger did not
         # clear its counter, so the new plug-in is a different session: its own
