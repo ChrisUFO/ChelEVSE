@@ -126,11 +126,15 @@ class StatusTracker:
         # baseline the next tick's grown-by delta is measured from.
         self.open_interval = None
         self.interval_energy = None
-        # Whether ``interval_energy`` came from a usable live tick rather than
-        # the persisted boot seed. The continuation rule reads it as the
-        # block's opening provenance: an opening equal to the seed is a replay
-        # only when no live tick supplied it (#245 PR-2).
-        self.interval_energy_live = False
+        # Whether *this* observation delivered ``interval_energy`` itself, as a
+        # usable charging reading (``counter_fresh``), rather than inheriting it
+        # from the MQTT snapshot cache or the persisted boot seed. Per-tick:
+        # reset on every observation, set only by a fresh delivery. The
+        # continuation rule reads it as the block's opening provenance: only a
+        # counter actually delivered while charging may open a cleared epoch
+        # (#245 PR-2/PR-3), and an opening equal to the seed is a replay
+        # because no tick supplied it.
+        self.interval_energy_fresh = False
         self.interval_seen_at = None
         # The plug-in's energy accumulated per tick (the same allowed deltas
         # ``_track_interval`` attributes), summed across the counter's epochs.
@@ -327,8 +331,8 @@ class StatusTracker:
                     self.interval_energy = self.session_energy
                     # A persisted baseline, not this process's observation: a
                     # block opening on it is a replay whose close the seed
-                    # alone supplies (#245 PR-2).
-                    self.interval_energy_live = False
+                    # alone supplies (#245 PR-2). ``interval_energy_fresh`` is
+                    # per-tick, so a seed never marks it.
                     # Kept as the stale-seed evidence the merge trims with
                     # (#245 PR-2): a baseline below the previous document's
                     # close means this step already counts energy that document
@@ -355,8 +359,9 @@ class StatusTracker:
         ``counter_fresh`` says this observation's ``session_energy`` was newly
         delivered (a fresh HTTP poll, or an MQTT burst that carried the counter
         field), rather than inherited from the MQTT snapshot cache by a
-        liveness-only burst. Only a new delivery is a new live sample for the
-        clear-evidence pair below (#245 PR-2).
+        liveness-only burst. Only a new delivery is a new live sample: for the
+        clear-evidence pair below, and for the counter a block may latch as its
+        opening (#245 PR-2/PR-3).
         """
         # Half B of #229: the plug-in a close tick ends was the tracker's own
         # if it was live when the tick arrived -- ``_track_interval`` clears
@@ -373,15 +378,20 @@ class StatusTracker:
         # lands in the recovering tick.
         now = _interval_clock()
         gap = None if self.interval_seen_at is None else now - self.interval_seen_at
+        # Reset here and set only by this tick's own delivery: a cached or
+        # seeded figure is timing evidence, never a counter opening (#245
+        # PR-3).
+        self.interval_energy_fresh = False
         if state == 3:
             energy = data.get("session_energy")
             if _is_number(energy) and energy >= 0:
                 self.last_charging_energy = energy
                 self.interval_energy = energy
                 # This tick itself supplied the reading a block opening here
-                # would use, so that opening is a live observation, not the
-                # seed (#245 PR-2).
-                self.interval_energy_live = True
+                # would use, so that opening is a live observation -- but only
+                # when the counter was newly delivered, not replayed from the
+                # MQTT snapshot cache (#245 PR-2/PR-3).
+                self.interval_energy_fresh = bool(counter_fresh)
             elapsed = data.get("elapsed")
             if _is_number(elapsed) and elapsed >= 0:
                 self.last_charging_elapsed = elapsed
@@ -703,18 +713,16 @@ class StatusTracker:
             # the previous document's ``counter_close_wh`` (#245 PR-2). It is
             # whatever the tracker holds -- this tick's counter when it carried
             # one, otherwise the last reading it holds, which may be the boot
-            # seed -- so a block that never receives a live counter still has an
-            # opening to test. The latch below replaces a seed-derived opening
-            # with the block's first usable live reading. ``block_open_live`` is
-            # False only while no live charging reading backs the figure (the
-            # seed, or an absent opening): ``interval_energy_live`` is sticky,
-            # so a reading-less tick in steady state inherits the previous
-            # block's live reading rather than marking the opening seeded. The
-            # close-replay guard reads the flag only in the seeded case it
-            # guards (``_seeded_close_unconfirmed``).
+            # seed or an MQTT-cached replay -- so a block that never receives a
+            # live counter still has a value to test. The latch below replaces a
+            # seed- or cache-derived opening with the block's first usable
+            # freshly delivered reading. ``block_open_live`` is False until that
+            # delivery: only a counter actually observed on a charging
+            # observation can prove a cleared epoch (#245 PR-3), and a cached
+            # replay may post-date a restart while idle with a stale zero.
             self.block_open_wh = _usable_reading(current)
             self.block_open_live = bool(
-                self.interval_energy_live and self.block_open_wh is not None
+                self.interval_energy_fresh and self.block_open_wh is not None
             )
             # The rejected-step fact is per block, and ``_finalize_session``
             # owns its lifetime: the step classification above set it earlier in
@@ -740,16 +748,17 @@ class StatusTracker:
             # restart-mid-charge case (no state change, but no open interval
             # either) clears too.
             self.charging_stopped_at = None
-        if not self.block_open_live and self.interval_energy_live:
-            # The block opened without a live counter -- on the seed, or on
-            # nothing -- and a live tick has now supplied a usable counter: that
-            # reading is the block's live opening, and it replaces the seed the
-            # direction test was standing on. Gated on the flag, not on
-            # ``block_open_wh is None``, so the seed keeps carrying the
-            # direction test when no live reading ever arrives -- a block whose
-            # only evidence is the boot seed still continues the epoch instead
-            # of falling to the legacy ``max``. Once latched, later readings
-            # leave it alone (only the first live one is the opening).
+        if not self.block_open_live and self.interval_energy_fresh:
+            # The block opened without a freshly delivered counter -- on the
+            # seed, a cached replay, or nothing -- and this tick has now
+            # supplied one: that reading is the block's live opening, and it
+            # replaces the seed or cached value the direction test was standing
+            # on. Gated on the per-tick proof, not on ``block_open_wh is None``,
+            # so the seed keeps carrying the direction test when no fresh
+            # reading ever arrives -- a block whose only evidence is the boot
+            # seed still continues the epoch instead of falling to the legacy
+            # ``max``. Once latched, later readings leave it alone (only the
+            # first freshly delivered one is the opening).
             reading = _usable_reading(current)
             if reading is not None:
                 self.block_open_wh = reading
@@ -1282,9 +1291,9 @@ def _merge_session(
 
     A block whose first live reading is *below* the stored close is a cleared
     counter (#245 PR-3): within one epoch the counter never falls, so the
-    charger cleared it between the two observations. Its *energy* is exact
-    either way -- the new epoch starts at zero, so its whole raw close is new
-    energy and fusing writes ``previous.wh + block_close`` -- but the
+    charger cleared it between the two observations. The block's *own* energy is
+    exact either way -- the new epoch starts at zero, so its whole raw close is
+    new energy and fusing writes ``previous.wh + block_close`` -- but the
     *identity* of a cleared epoch at a boundary no observation covered is not
     provable: a firmware clear mid-plug-in and an unplug/replug while the
     bridge was down leave the same stored evidence (a prior document and a
@@ -1294,7 +1303,8 @@ def _merge_session(
     close. The exception is a block contiguous with the previous document
     (``overlaps``/``close_start``): there the #240 replug-inside-one-window
     blind spot would otherwise price one window twice, so the two epochs are
-    fused energy-exactly. One journal line states every cleared decision.
+    fused as ``previous.wh + block_close``. One journal line states every
+    cleared decision.
 
     The trim keeps the interval list truthful on that path. A boot seed's first
     step is measured from the *persisted* baseline, which can predate the
@@ -1547,8 +1557,12 @@ def cleared_epoch_policy():
     mid-plug-in and an unplug/replug during the bridge's downtime are the same
     stored evidence. The arbiter ranked a false merge the worse direction (a
     fused document takes the old id, start and span for what may be a genuine
-    new plug-in), so the owner chose the split: two documents whose total is
-    the drawn energy. This one function is the decision; flip
+    new plug-in), so the owner chose the split: two documents whose total is the
+    already recorded previous figure plus the new epoch's whole close. That is
+    exact for the two epochs it joins -- neither duplicates nor lowers the
+    other -- but it does not include the energy drawn between the previous
+    document's close and the clear, which no document can hold (the residual
+    the merge documents). This one function is the decision; flip
     ``CLEARED_EPOCH_POLICY`` to "fuse" to change it, and
     ``SessionProvenanceTests`` pins the value so the change is deliberate.
     """

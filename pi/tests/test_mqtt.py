@@ -19,6 +19,7 @@ import requests  # noqa: E402
 
 import bridge  # noqa: E402
 import claims  # noqa: E402
+import status_tracker  # noqa: E402
 from fakes import FakeDB, FakeMqttFactory, FakeResponse, FakeSession  # noqa: E402
 from mqtt_source import MqttSource, Snapshot, TOPIC_FIELDS  # noqa: E402
 
@@ -869,6 +870,105 @@ class StatusSinkTests(unittest.TestCase):
         self.assertEqual(document["counter_close_wh"], 12000.0)
         self.assertEqual(
             [entry["wh"] for entry in document["intervals"]], [3500.0, 2500.0]
+        )
+
+    def test_a_cached_zero_does_not_open_a_cleared_epoch(self):
+        # The ordinary MQTT ingest path after a bridge restart while idle: a
+        # state-only burst flushes with the cached session_energy (0) and
+        # counter_fresh=False. That is not a live sample, so it may open the
+        # block's timing interval but not its counter opening. The first
+        # counter actually delivered while charging (5000) is that opening, so
+        # the block continues the stored epoch and the merge adds only the
+        # 200 Wh drawn after the previous document's close -- base's figure.
+        # Reading the cached zero as a live opening would call the genuine
+        # 5000 regrowth, see the counter carried, and fuse the prior's whole
+        # 5000 Wh a second time (wh 10200).
+        now = datetime.now(UTC)
+        self.db.data["sessions"] = {
+            "prior": {
+                "started_at": now - timedelta(hours=1),
+                "ended_at": now,
+                "wh": 5000.0,
+                "elapsed": 3600,
+                "counter_close_wh": 5000.0,
+                "intervals": [
+                    {
+                        "started_at": now - timedelta(hours=1),
+                        "ended_at": now,
+                        "wh": 5000.0,
+                    }
+                ],
+            }
+        }
+        records = []
+        factory = FakeMqttFactory()
+        source = MqttSource(
+            "192.168.0.224",
+            topic="chelevse",
+            on_status=records.append,
+            debounce=60,
+            client_factory=factory,
+            log=lambda _message: None,
+        )
+        source.start()
+        client = factory.client
+        client.connect()
+        client.ack_subscribe([0])
+        source.seed(status_payload(state=1, session_energy=0, vehicle=0))
+        self.addCleanup(source.stop)
+        clock = {"now": 1000.0}
+
+        def apply_records():
+            for record in records:
+                fields = bridge.parse_snapshot(record.fields)
+                complete = bool(record.complete) and bridge._is_number(
+                    fields.get("state")
+                )
+                self.assertTrue(
+                    self.sink.apply_status(
+                        fields,
+                        "mqtt",
+                        complete=complete,
+                        arrival=record.arrival,
+                        counter_fresh=record.counter_fresh,
+                    )
+                )
+            records.clear()
+
+        with (
+            mock.patch.object(status_tracker, "_interval_clock", lambda: clock["now"]),
+            mock.patch.object(bridge, "log") as log,
+        ):
+            client.deliver("chelevse/state", 3)  # state only: cached zero
+            source.flush()
+            apply_records()
+            clock["now"] += 60.0
+            client.deliver("chelevse/session_energy", 5000)  # first genuine
+            source.flush()
+            apply_records()
+            clock["now"] += 60.0
+            client.deliver("chelevse/session_energy", 5200)
+            source.flush()
+            apply_records()
+            clock["now"] += 60.0
+            client.deliver("chelevse/state", 1)
+            source.flush()
+            apply_records()
+        (document,) = self.db.data["sessions"].values()
+        self.assertAlmostEqual(document["wh"], 5200.0)
+        self.assertEqual(
+            [entry["wh"] for entry in document["intervals"]], [5000.0, 200.0]
+        )
+        self.assertAlmostEqual(
+            sum(entry["wh"] for entry in document["intervals"]), document["wh"]
+        )
+        self.assertEqual(
+            [
+                call.args[0]
+                for call in log.call_args_list
+                if "counter cleared" in call.args[0]
+            ],
+            [],
         )
 
     def test_a_stale_http_response_cannot_reopen_a_closed_session(

@@ -2177,7 +2177,7 @@ class IntervalTests(unittest.TestCase):
         (document,) = self.sessions().values()
         return document
 
-    def pair(self, fresh_seed):
+    def static_legacy_prior(self):
         """The one block-2 document the pre-#245 bridge wrote (15,285.94 Wh).
 
         This was built by a live two-block run, but that run is position 2 of
@@ -2185,8 +2185,8 @@ class IntervalTests(unittest.TestCase):
         cleared boundary, which is the point of the policy. The prior these
         rows continue is therefore stated explicitly -- the cumulative
         document the old bridge stored -- while the end-to-end row keeps its
-        own test in ``SessionProvenanceTests``. ``fresh_seed`` stays in the
-        signature so the call sites keep naming which seed they came from.
+        own test in ``SessionProvenanceTests``. The same static document
+        serves every caller; the seed-history variants are exercised there.
         """
         second_start = self.now - timedelta(seconds=28069)
         self.db.data["sessions"] = {
@@ -2226,7 +2226,7 @@ class IntervalTests(unittest.TestCase):
         # merged figure is the previous figure plus the raw 500 Wh, and the
         # pre-boot 300 Wh lives only in the aggregate (the documented
         # boot-mid-block interval shortfall).
-        prior = self.pair(fresh_seed=True)
+        prior = self.static_legacy_prior()
         prior["wh"] = 16173.6263
         self.tick(3, 15285.94, 30000)
         self.tick(3, 15585.94, 33600, step=timedelta(hours=1))
@@ -2252,7 +2252,7 @@ class IntervalTests(unittest.TestCase):
         # merge it. The provenance decision can: the counter's first live
         # reading (15285.94) equals the previous close, so the 500 Wh the block
         # drew is added to the prior's 16173.6263 -- one document, not two.
-        prior = self.pair(fresh_seed=False)
+        prior = self.static_legacy_prior()
         prior["wh"] = 16173.6263
         self.tick(1, 15285.94, 29809, step=timedelta(hours=20))
         self.restart(1, 15285.94, 29809)
@@ -2406,7 +2406,7 @@ class IntervalTests(unittest.TestCase):
         # Position 3 with the field removed: a document written before #245
         # PR-1 is unknown, not zero, so today's decision stands unchanged. (The
         # live prior's wh equals its close here, so the figures are main's.)
-        prior = self.pair(fresh_seed=True)
+        prior = self.static_legacy_prior()
         prior.pop("counter_close_wh")
         self.tick(3, 15285.94, 30000)
         self.tick(3, 15585.94, 33600, step=timedelta(hours=1))
@@ -2421,7 +2421,7 @@ class IntervalTests(unittest.TestCase):
     def test_a_prior_without_provenance_keeps_the_legacy_decision_after_a_raise(self):
         # Position 5 with the field removed: main's max keeps 15785.94 and then
         # 15885.94; no continuation line is logged.
-        prior = self.pair(fresh_seed=False)
+        prior = self.static_legacy_prior()
         prior.pop("counter_close_wh")
         self.tick(1, 15285.94, 29809, step=timedelta(hours=20))
         self.restart(1, 15285.94, 29809)

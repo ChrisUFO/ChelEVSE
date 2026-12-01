@@ -1158,11 +1158,14 @@ the vehicle-absent tick — taken only after two consecutive ticks report the
 vehicle absent, so one bad `vehicle: 0` reading while the car is plugged in
 cannot split a plug-in (#240) — and treats a pause, a scheduled-window end or a
 manual stop as the charging _state_ ending, not the session. A session is
-therefore one plug-in event, written as one document — with one recorded
-exception: a charger counter cleared at a boundary the bridge did not observe
-is its own document, because whether the car stayed plugged in across that
-boundary cannot be told from the stored evidence (the cleared-epoch policy,
-below):
+therefore normally one plug-in event, written as one document — a counter reset
+the bridge itself saw while the car stayed plugged in keeps that one document,
+its `wh` spanning the epochs — with one recorded exception: a charger counter
+cleared at a boundary no observation covered, and whose charging block does not
+touch the previous document, is its own document, because whether the car stayed
+plugged in across that boundary cannot be told from the stored evidence (the
+cleared-epoch policy, below). A contiguous cleared block fuses into the
+previous document instead:
 
 ```
 sessions/1792345678   { started_at, ended_at, wh, elapsed, counter_close_wh?, intervals? }
@@ -1519,9 +1522,13 @@ with its own id, `started_at`, `elapsed` and close, so a genuine new plug-in
 never takes the old document's identity and every document is honest about the
 span it covers. The exception is a block **contiguous** with the previous
 document (`overlaps`/`close_start`, the #240 replug-inside-one-window shape):
-there the two epochs are fused energy-exactly (`previous.wh + block_close`),
-because splitting them would price the same observation window twice. A block
-whose first live reading is at or above the close is the continuation above. A
+there the two epochs are fused — `previous.wh + block_close`, the whole new
+epoch added to the energy already recorded — because splitting them would price
+the same observation window twice. That sum is exact for the two epochs it
+joins, not for the whole charge: energy drawn between the previous document's
+close and the clear is in neither epoch, so neither the split nor the fused
+document recovers it (the residual below). A block whose first live reading is
+at or above the close is the continuation above. A
 **seed-derived** opening — a boot's persisted baseline that no live charging
 reading confirmed — never decides a cleared epoch: it can predate the stored
 close, so it cannot prove a boundary, and the replay guard above stands.
@@ -1596,9 +1603,11 @@ two under-counts of its own, and the debounced boundary adds one blind spot
   close, so the policy decides it) or this residual (it regrew past the close
   before the first charging reading, so only the two-reading witness sees it and
   the continuation is vetoed to the legacy decision). A clear seen on a
-  **single** tick does not trip that two-reading witness (the debounce above), so
+  **single** tick does not arm that two-reading witness (the debounce above), so
   it takes the unobserved direction test — split when its first live reading is
-  below the close, the legacy decision when that epoch regrew past it;
+  below the close, and the continuation above when that epoch regrew past it
+  (the raw difference is added, and the new epoch's energy below the close is
+  lost);
 - a cleared epoch whose boundary no observation covered is **split** (the
   recorded policy, above): a genuine mid-plug-in firmware clear therefore writes
   two documents rather than one — #245's row-1 amendment — with each document
