@@ -1789,6 +1789,140 @@ class IntervalTests(unittest.TestCase):
         )
         self.assertEqual(record["started_at"], block1_start)
 
+    def test_a_booted_block_below_the_corrected_total_stays_one_record(self):
+        # The same pair, then a *second* bridge restart during the 20 hour idle
+        # gap: the seed is the ordinary stop snapshot, so block 3 is a boot
+        # block -- its plug-in began before the tracker could watch it and it is
+        # structurally never vouched. Its counter grew only 500 Wh, so it still
+        # sits below the raised 16173.6263 and the raw counter test alone
+        # rejects it. The raw counter did continue the same epoch (15285.94 ->
+        # 15785.94), which this record's own 500 Wh interval corroborates, so
+        # the merge keeps one record and the floor re-adds the 500:
+        # 16673.6263. Pre-fix this wrote a second record whose 15785.94 repeated
+        # block 2's energy (31959.5663 Wh for 16673.63 Wh drawn).
+        self.tick(3, 0, 0)
+        self.tick(3, 887.6863, 1740, step=timedelta(minutes=29, seconds=1))
+        self.tick(1, 887.6863, 1740, step=timedelta(minutes=3, seconds=57))
+        block1_start = next(iter(self.sessions().values()))["started_at"]
+        block1_id = next(iter(self.sessions()))
+        self.db.data["status"] = {
+            "current": {
+                "state": 1,
+                "session_energy": 0,
+                "elapsed": 0,
+                "total_energy": 20.0,
+            }
+        }
+        tracker = bridge.StatusTracker(self.db)
+        self.assertTrue(tracker.seed())
+        self.tick(
+            3,
+            0,
+            0,
+            step=timedelta(hours=7, minutes=30, seconds=14),
+            tracker=tracker,
+        )
+        self.tick(
+            3,
+            15285.94,
+            29805,
+            step=timedelta(hours=8, minutes=16, seconds=49),
+            tracker=tracker,
+        )
+        self.tick(1, 15285.94, 29809, step=timedelta(seconds=4), tracker=tracker)
+        self.assertAlmostEqual(
+            next(iter(self.sessions().values()))["wh"], 887.6863 + 15285.94
+        )
+
+        self.db.data["status"] = {
+            "current": {
+                "state": 1,
+                "session_energy": 15285.94,
+                "elapsed": 29809,
+                "total_energy": 20.0,
+            }
+        }
+        tracker = bridge.StatusTracker(self.db)
+        self.assertTrue(tracker.seed())
+        self.tick(3, 15285.94, 29809, step=timedelta(hours=20), tracker=tracker)
+        self.tick(3, 15785.94, 31009, step=timedelta(minutes=20), tracker=tracker)
+        self.tick(1, 15785.94, 31009, step=timedelta(seconds=4), tracker=tracker)
+
+        self.assertEqual(list(self.sessions()), [block1_id])
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 887.6863 + 15285.94 + 500.0)
+        self.assertEqual(len(record["intervals"]), 3)
+        self.assertAlmostEqual(record["intervals"][2]["wh"], 500.0)
+        self.assertAlmostEqual(
+            sum(entry["wh"] for entry in record["intervals"]), record["wh"]
+        )
+        self.assertEqual(record["started_at"], block1_start)
+
+    def test_a_cleared_counter_regrown_after_a_boot_stays_two_records(self):
+        # Not every boot is a continuation: the vehicle here was replugged while
+        # the bridge was down and the firmware cleared the counter, so block 3
+        # measures from 0 and reaches 16000. That sits below the raised
+        # 16173.6263 but *above* block 2's own last reading (15285.94), and its
+        # interval list sums to its whole cumulative (16000) rather than to the
+        # 714.06 the counter would have grown past that reading -- a new
+        # plug-in's measurement, not a continuation of the raised epoch. It
+        # keeps its own record.
+        self.tick(3, 0, 0)
+        self.tick(3, 887.6863, 1740, step=timedelta(minutes=29, seconds=1))
+        self.tick(1, 887.6863, 1740, step=timedelta(minutes=3, seconds=57))
+        self.db.data["status"] = {
+            "current": {
+                "state": 1,
+                "session_energy": 0,
+                "elapsed": 0,
+                "total_energy": 20.0,
+            }
+        }
+        tracker = bridge.StatusTracker(self.db)
+        self.assertTrue(tracker.seed())
+        self.tick(
+            3,
+            0,
+            0,
+            step=timedelta(hours=7, minutes=30, seconds=14),
+            tracker=tracker,
+        )
+        self.tick(
+            3,
+            15285.94,
+            29805,
+            step=timedelta(hours=8, minutes=16, seconds=49),
+            tracker=tracker,
+        )
+        self.tick(1, 15285.94, 29809, step=timedelta(seconds=4), tracker=tracker)
+        self.assertAlmostEqual(
+            next(iter(self.sessions().values()))["wh"], 887.6863 + 15285.94
+        )
+
+        self.db.data["status"] = {
+            "current": {
+                "state": 1,
+                "session_energy": 0,
+                "elapsed": 0,
+                "total_energy": 20.0,
+            }
+        }
+        tracker = bridge.StatusTracker(self.db)
+        self.assertTrue(tracker.seed())
+        self.tick(3, 0, 0, step=timedelta(hours=20), tracker=tracker)
+        self.tick(3, 16000, 30000, step=timedelta(hours=8), tracker=tracker)
+        self.tick(1, 16000, 30004, step=timedelta(seconds=4), tracker=tracker)
+
+        self.assertEqual(len(self.sessions()), 2)
+        first, second = sorted(
+            self.sessions().values(), key=lambda record: record["ended_at"]
+        )
+        self.assertAlmostEqual(first["wh"], 887.6863 + 15285.94)
+        self.assertAlmostEqual(second["wh"], 16000.0)
+        self.assertAlmostEqual(
+            sum(entry["wh"] for entry in second["intervals"]), second["wh"]
+        )
+
     def test_a_witnessed_replug_on_a_cleared_counter_stays_two_records(self):
         # The #229 guard must survive the #242 floor: a replug the bridge saw
         # (two absent ticks) is a different plug-in, so nothing merges and the

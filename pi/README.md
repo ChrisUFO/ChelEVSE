@@ -1395,9 +1395,10 @@ real cases' 0.05–2.1 Wh creep sits far inside at the default. A boot is never
 vouched, and that is structural rather than a wall-clock comparison: only a
 block of a plug-in the tracker watched continue can earn it, so a restart
 mid-charge — whose plug-in began before the tracker could observe it — keeps its
-pre-fix path in the block the restart opens: it is not vouched, and its merge
-with its own earlier record is the pre-fix tests' alone; its later blocks, after
-a pause the tracker saw, are vouched like any other. This is what makes
+pre-fix path in the block the restart opens: it is not vouched, so its merge with
+its own earlier record needs the pre-fix counter tests or the like-for-like
+measurement below; its later blocks, after a pause the tracker saw, are vouched
+like any other. This is what makes
 pause/resume and back-to-back scheduled windows one record instead of two
 documents that double-count the same cumulative energy.
 
@@ -1440,13 +1441,21 @@ be energy the earlier document already holds, and nothing live proves a new
 epoch.
 
 The continuation test around a raised figure is like-for-like too. A raised
-aggregate can sit above the raw counter the charger last reported, so a
-vouched continuation (a block of a plug-in the tracker watched, `max`-safe by
-#229) accepts a later raw counter that reaches the energy the earlier
-document's last block measured — the figure its own counter had reached there —
-and `max` stays the merge's lower bound for the floor to re-add the measured
-increments. Anything else fails closed on `max`: a carried cumulative's short
-list, a legacy overshoot, an unmeasured record or an overlapping/corrupt list.
+aggregate can sit above the raw counter the charger last reported, so a later
+raw counter that reaches the energy the earlier document's last block measured —
+the figure its own counter had reached there — is a continuation rather than a
+fold, and `max` stays the merge's lower bound for the floor to re-add the
+measured increments. A **vouched** block (one of a plug-in the tracker watched,
+`max`-safe by #229) carries that like-for-like reading by construction. A block
+the bridge **booted into** does not, because its plug-in began while the bridge
+was down, so it has to corroborate it from its own measurement: the energy its
+intervals sum to must be the counter's growth past that last block's close
+(`record.wh - last_block_wh`, within the same `max(250 Wh, 2%)` band), not the
+whole cumulative of a counter that regrew from below. That splits a cleared
+counter with a real gap — a replug the bridge missed — while a boot into an idle
+gap on an uncut counter stays one record. Anything else fails closed on `max`: a
+carried cumulative's short list, a legacy overshoot, an unmeasured record or an
+overlapping/corrupt list.
 
 **Accepted limits (#229).** Two shapes stay on the pre-fix behaviour, because
 nothing the bridge persists can tell them apart from a new session, and a third

@@ -1030,12 +1030,18 @@ def _merge_session(
     the coverage floor may have raised the previous document's ``wh`` to its
     merged interval sum across a cleared-counter epoch (#242), so that
     aggregate can sit above the raw reading its charger last reported. On a
-    vouched continuation whose earlier list is energy-complete, whose later
-    block measured something, and whose merged intervals are disjoint before
-    any cap fold, the raw counter only has to reach the energy the earlier
-    document's last block measured -- the figure its own counter had reached
-    at that block's close -- and ``max`` stays the merge's lower bound; the
-    floor re-adds the measured increments. ``block_seeded_first_step`` says
+    later block whose earlier list is energy-complete, whose own block measured
+    something, and whose merged intervals are disjoint before any cap fold, the
+    raw counter only has to reach the energy the earlier document's last block
+    measured -- the figure its own counter had reached at that block's close --
+    and ``max`` stays the merge's lower bound; the floor re-adds the measured
+    increments. A block of a plug-in the tracker watched continue is vouched
+    for that comparison; a block the bridge booted into is not, because its
+    plug-in began while the bridge was down, so it also has to corroborate the
+    reading: the energy its own intervals measured must be the counter's growth
+    past that last block's close, not the whole cumulative of a counter that
+    regrew from below (``_record_measures_the_increment``). A cleared counter
+    with a real gap therefore still splits. ``block_seeded_first_step`` says
     this record's first step was measured against a persisted charging
     baseline with no gap, so it may carry energy the earlier document already
     holds; the floor stays on ``max`` then, because nothing the merge can see
@@ -1087,23 +1093,30 @@ def _merge_session(
     )
     gap = (record["started_at"] - existing_end).total_seconds()
     counter_continues = record["wh"] >= existing_wh
-    if not counter_continues and vouched:
+    if not counter_continues:
         last_block_wh = _last_interval_wh(candidate.get("intervals"))
         # ``existing_wh`` is not always the charger's raw reading: the coverage
         # floor may have raised it to the merged interval sum across a
         # cleared-counter epoch (#242), so a later raw counter can sit below it
         # while still continuing the same charger epoch. Compare like for like
-        # instead: on a vouched block, the raw counter must at least reach the
-        # energy the earlier document's last block measured -- a necessary
-        # condition for it to have continued from that block's close. The rest
-        # of the evidence decides that it is a continuation and not a fold: the
-        # earlier list is energy-complete for its own ``wh``, the later block
-        # measured something, and the two are disjoint before any cap fold.
-        # ``max`` stays the merge's lower bound and the floor re-adds the
-        # measured increments, so the corrected total is never lowered.
+        # instead, from the *pre-raise* base: the raw counter must at least
+        # reach the energy the earlier document's last block measured -- a
+        # necessary condition for it to have continued from that block's close.
+        # A vouched block has that structurally (the tracker watched its
+        # plug-in, so the counters are the same epoch by construction); a block
+        # the bridge booted into does not, because its plug-in began while the
+        # bridge was down, so it needs the measurement: its own intervals must
+        # account for the counter's growth past that reading
+        # (``_record_measures_the_increment``). The rest of the evidence
+        # decides that it is a continuation and not a fold: the earlier list is
+        # energy-complete for its own ``wh``, the later block measured
+        # something, and the two are disjoint before any cap fold. ``max``
+        # stays the merge's lower bound and the floor re-adds the measured
+        # increments, so the corrected total is never lowered.
         counter_continues = bool(
             last_block_wh is not None
             and record["wh"] >= last_block_wh
+            and (vouched or _record_measures_the_increment(record, last_block_wh))
             and _intervals_reconcile(candidate.get("intervals"), existing_wh)
             and _has_usable_interval(record.get("intervals"))
             and _intervals_disjoint(entries)
@@ -1204,6 +1217,44 @@ def _last_interval_wh(intervals):
         ):
             latest = interval
     return None if latest is None else latest["wh"]
+
+
+def _interval_wh_sum(intervals):
+    """The energy a list's usable intervals measured, or None when it has none."""
+    if not _has_usable_interval(intervals):
+        return None
+    return sum(
+        interval["wh"]
+        for interval in (_usable_interval(entry) for entry in intervals)
+        if interval is not None
+    )
+
+
+def _record_measures_the_increment(record, last_block_wh):
+    """True when ``record``'s own intervals measured its counter's increment.
+
+    A later block whose cumulative sits between the earlier document's last
+    measured block (``last_block_wh``) and that document's total has two
+    possible shapes, and the counters alone cannot tell them apart (#242): it
+    continued the charger epoch that block closed on, or it opened a fresh
+    counter that regrew from below to here. A continuation's own intervals
+    measure exactly the growth past ``last_block_wh`` -- ``record["wh"]`` minus
+    ``last_block_wh``, less any idle creep the interval list cannot see --
+    while a regrown counter measures its whole cumulative from its own zero, so
+    its list sums to ``record["wh"]`` instead. The band is the web layer's
+    reconciliation tolerance, wide enough for a real pause's creep and far
+    narrower than the earlier epoch a regrown counter would re-count, so the
+    ambiguous shape fails closed to a split.
+    """
+    if record["wh"] < last_block_wh:
+        return False
+    growth = _interval_wh_sum(record.get("intervals"))
+    if growth is None:
+        return False
+    increment = record["wh"] - last_block_wh
+    return abs(growth - increment) <= max(
+        INTERVAL_ENERGY_FLOOR_WH, INTERVAL_ENERGY_SHARE * increment
+    )
 
 
 def _normalized_intervals(*groups):
@@ -1334,7 +1385,7 @@ def _raise_wh_to_interval_coverage(
     existing_wh,
     session_id=None,
     *,
-    unfurled=None,
+    unfurled,
     record_first_step_seeded=False,
 ):
     """Lift a merged ``wh`` to the merged interval sum when the evidence holds.
@@ -1350,9 +1401,10 @@ def _raise_wh_to_interval_coverage(
     merged list is the earlier document's alone and the sum is not this
     record's energy), and the merged intervals are usable and pairwise
     non-overlapping. ``unfurled`` is that merged list before the cap folded its
-    oldest entries: folding sums energy into one head span, so an overlap
-    inside the folded head is invisible afterwards and must be checked here
-    instead. ``record_first_step_seeded`` marks a later block whose first step
+    oldest entries, and is required: folding sums energy into one head span, so
+    an overlap inside the folded head is invisible afterwards and the folded
+    list is not sound evidence on its own. ``record_first_step_seeded`` marks a
+    later block whose first step
     was measured against a persisted charging baseline with no gap; that step
     may be energy the earlier document already holds, and nothing in the merge
     proves a new epoch, so the floor keeps ``max``. Anything else — a carried
@@ -1369,7 +1421,7 @@ def _raise_wh_to_interval_coverage(
     intervals = merged.get("intervals")
     if not isinstance(intervals, (list, tuple)) or not intervals:
         return
-    if not _intervals_disjoint(intervals if unfurled is None else unfurled):
+    if not _intervals_disjoint(unfurled):
         return
     interval_sum = sum(entry["wh"] for entry in intervals)
     if interval_sum <= merged["wh"]:
