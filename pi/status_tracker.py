@@ -54,6 +54,18 @@ SESSION_MERGE_TOLERANCE = 120
 # scheduled charging); beyond this the previous record is too old to assume the
 # same plug-in event and is left as its own session.
 SESSION_MERGE_MAX_GAP = 48 * 3600
+# The owner's decision for a counter cleared at a boundary no observation
+# covered (#245 PR-3). The merge's direction test sees that the counter was
+# cleared (the block's first live reading is below the previous document's
+# stored close) but cannot see *whether the car stayed plugged in* across it: a
+# firmware clear mid-plug-in and an unplug/replug during the bridge's downtime
+# produce the same stored evidence -- a prior document and a from-zero block.
+# "split" makes the cleared epoch its own document (exact energy, honest id and
+# spans); "fuse" folds it into the previous one (exact energy, but a genuine
+# replug after a short prior block would take the old id and start). The
+# arbiter ranked a false merge the worse direction, so the recorded decision is
+# split. Flip the constant to "fuse" to change it: the code has no second copy.
+CLEARED_EPOCH_POLICY = "split"
 # The counter step across a block boundary that still reads as one continuous
 # counter: the energy the charger could deliver in one observation window, two
 # reconcile cadences wide (~883 Wh at 25 kW and a 60 s cadence), so a boundary
@@ -1268,6 +1280,22 @@ def _merge_session(
     corrected. ``_live_clear_witnessed`` holds that fact; absent evidence
     leaves the direction test as it was.
 
+    A block whose first live reading is *below* the stored close is a cleared
+    counter (#245 PR-3): within one epoch the counter never falls, so the
+    charger cleared it between the two observations. Its *energy* is exact
+    either way -- the new epoch starts at zero, so its whole raw close is new
+    energy and fusing writes ``previous.wh + block_close`` -- but the
+    *identity* of a cleared epoch at a boundary no observation covered is not
+    provable: a firmware clear mid-plug-in and an unplug/replug while the
+    bridge was down leave the same stored evidence (a prior document and a
+    from-zero block), and no tick, journal line or field distinguishes them.
+    ``cleared_epoch_policy()`` holds the owner's recorded decision: split, so
+    the record becomes its own document with its own id, start, elapsed and
+    close. The exception is a block contiguous with the previous document
+    (``overlaps``/``close_start``): there the #240 replug-inside-one-window
+    blind spot would otherwise price one window twice, so the two epochs are
+    fused energy-exactly. One journal line states every cleared decision.
+
     The trim keeps the interval list truthful on that path. A boot seed's first
     step is measured from the *persisted* baseline, which can predate the
     previous document's close; the energy between the two is already in the
@@ -1282,15 +1310,14 @@ def _merge_session(
     None, the conservative legacy answer, so a caller with no tracker (the
     direct-merge tests, a manual reconstruction) keeps today's decision. The
     continuation path also requires a usable stored close and a non-negative
-    delta; a first reading *below* the close is a cleared counter, whose
-    boundary is PR-3's, so it too falls through to the legacy tests, and a run
-    that has itself read the counter below that close twice takes the same path
-    (``live_pair_wh``). A carried or vouched block is *not* excluded: the raw
-    difference applies there too, because a ``wh`` that covers the plug-in still
-    covers energy only up to the document's own close, so counting from that
-    close counts each Wh once -- ``max`` is correct only where the block's close
-    equals the stored one (no growth). ``reset_seen`` remains the primary
-    exclusion, the tracker's own counter-reset fact, passed explicitly because
+    delta; a run that has itself read the counter below that close twice takes
+    the same path (``live_pair_wh``). A carried or vouched block is *not*
+    excluded: the raw difference applies there too, because a ``wh`` that
+    covers the plug-in still covers energy only up to the document's own close,
+    so counting from that close counts each Wh once -- ``max`` is correct only
+    where the block's close equals the stored one (no growth). ``reset_seen``
+    remains the primary exclusion, the tracker's own counter-reset fact,
+    passed explicitly because
     ``block_carried`` is sampled when the block opens: a reset inside the block
     leaves it False while the record's ``wh`` has become the per-tick
     accumulation, and the raw delta would then be smaller than that
@@ -1352,7 +1379,8 @@ def _merge_session(
     block_open = _usable_reading(block_open_wh)
     block_close = _usable_counter_close(record.get("counter_close_wh"))
     delta = None
-    if not reset_seen:
+    cleared_boundary = False
+    if not reset_seen and not (block_step_rejected and carried_accumulation):
         # ``reset_seen`` is the first exclusion: a reset inside this block made
         # its wh the per-tick accumulation, and the raw delta can sit below
         # that accumulation, which no merge may write. A carried or vouched
@@ -1372,16 +1400,46 @@ def _merge_session(
         # block whose ``wh`` is still the charger's cumulative never subtracted
         # the jump, so the raw delta adds nothing it did not already hold.
         #
+        # A first *live* reading below the stored close is the cleared-epoch
+        # direction test (#245 PR-3): the counter fell, so the charger cleared
+        # it and this block belongs to a new epoch. ``block_open_live`` is
+        # required because a boot seed is a persisted baseline no observation
+        # of this process confirmed -- it can predate the stored close (the
+        # replay PR-2's roll-forward guards), so it cannot prove a boundary.
+        # The decision is ``cleared_epoch_policy()`` -- split by default -- and
+        # it does not depend on the two-reading witness below: a witnessed
+        # clear is positive evidence *for* the boundary, and the witness exists
+        # to veto a *continuation* when the new epoch regrew past the close
+        # first.
+        if block_open_live and _cleared_boundary(
+            previous_close, block_open, block_close
+        ):
+            cleared_boundary = True
         # A boundary this process watched is the other veto (#245 PR-2): two
         # consecutive live readings below the stored close prove the counter
         # was cleared between the two documents, so the block is a new epoch's
         # and the direction test cannot see it when that epoch regrew past the
         # close.
-        if not _live_clear_witnessed(live_pair_wh, previous_close) and not (
-            block_step_rejected and carried_accumulation
-        ):
+        elif not _live_clear_witnessed(live_pair_wh, previous_close):
             delta = _continuation_delta(previous_close, block_open, block_close)
-    if delta is None and not (overlaps or close_start or cumulative):
+    if cleared_boundary and not (overlaps or close_start):
+        # The unobserved boundary is the owner's policy, not evidence: a
+        # mid-plug-in firmware clear and a replug during downtime are the same
+        # stored shape. The recorded decision splits them so the new epoch owns
+        # its id, start and elapsed.
+        if cleared_epoch_policy() == "split":
+            log(
+                f"session {candidate.get('_id') or 'pending'}: counter cleared "
+                f"from {previous_close:g} Wh; block opened {block_open:g} Wh and "
+                f"closed {block_close:g} Wh; split into a new document "
+                f"(wh {record['wh']:g} Wh)"
+            )
+            return dict(record)
+    if (
+        delta is None
+        and not cleared_boundary
+        and not (overlaps or close_start or cumulative)
+    ):
         return dict(record)
     merged = dict(record)
     # ``_write_session`` replaces the whole document (``set(payload)``), so a
@@ -1392,8 +1450,15 @@ def _merge_session(
     # document's close would make a continuation's ``D.wh + (N.close - R)``
     # count that energy twice. Absence is unknown and takes the legacy path.
     provenance = _usable_counter_close(record.get("counter_close_wh"))
-    if provenance is not None and _seeded_close_unconfirmed(
-        block_seed_wh, block_open_live
+    # A fused cleared epoch's close is the block's own raw close: the new epoch
+    # restarted at zero, so that figure is this document's last observation and
+    # a later merge's baseline. The seed-roll guard below does not apply to it:
+    # it protects a close no live reading confirmed from moving *backwards*,
+    # and a cleared epoch's close is a different epoch's figure.
+    if (
+        not cleared_boundary
+        and provenance is not None
+        and _seeded_close_unconfirmed(block_seed_wh, block_open_live)
     ):
         # The one close no live charging reading ever confirmed: a replay of a
         # session the previous process already wrote, whose close came from the
@@ -1416,15 +1481,26 @@ def _merge_session(
     merged["started_at"] = min(existing_start, record["started_at"])
     merged["ended_at"] = max(existing_end, record["ended_at"])
     new_intervals = record.get("intervals")
-    if delta is None:
+    if cleared_boundary:
+        # A contiguous cleared counter (#240's replug inside one observation
+        # window): the two epochs stay one record, and the new epoch's energy is
+        # its raw close -- counted once, on top of the previous figure.
+        merged["wh"] = existing_wh + block_close
+        log(
+            f"session {candidate.get('_id') or 'pending'}: counter cleared "
+            f"from {previous_close:g} Wh; block opened {block_open:g} Wh and "
+            f"closed {block_close:g} Wh; fused into the previous document "
+            f"(wh {existing_wh:g} -> {merged['wh']:g} Wh)"
+        )
+    elif delta is None:
         # max, not sum: wh on either side already covers the whole plug-in --
         # the charger's cumulative when no reset was seen, or the per-tick
         # accumulation across the counter's epochs once one was (#195) or the
         # plug-in opened on a carried counter (#229) -- so the later record
         # contains the earlier's energy and summing would double-count. This is
-        # the legacy decision, reached only where the continuation rule cannot
-        # decide: no usable stored close, a first reading below it, a watched
-        # clear, or a reset seen inside this block.
+        # the legacy decision, reached only where the provenance rule cannot
+        # decide: no usable stored close, a watched clear that regrew past the
+        # close first, a reset seen inside this block, or a rejected step.
         merged["wh"] = max(existing_wh, record["wh"])
     else:
         # The counter continued: the raw difference is the energy drawn since
@@ -1462,6 +1538,39 @@ def _merge_session(
     return merged
 
 
+def cleared_epoch_policy():
+    """The owner's recorded decision for a cleared epoch (#245 PR-3): split.
+
+    The merge can prove the counter was cleared (the block's first live reading
+    is below the stored close) and that its energy is its whole raw close, but
+    not whether the car stayed plugged in across the boundary: a firmware clear
+    mid-plug-in and an unplug/replug during the bridge's downtime are the same
+    stored evidence. The arbiter ranked a false merge the worse direction (a
+    fused document takes the old id, start and span for what may be a genuine
+    new plug-in), so the owner chose the split: two documents whose total is
+    the drawn energy. This one function is the decision; flip
+    ``CLEARED_EPOCH_POLICY`` to "fuse" to change it, and
+    ``SessionProvenanceTests`` pins the value so the change is deliberate.
+    """
+    return CLEARED_EPOCH_POLICY
+
+
+def _cleared_boundary(previous_close, block_open, block_close):
+    """True when the block's first live reading is below the stored close.
+
+    The cleared-epoch direction test (#245 PR-3): within one counter epoch the
+    charger's counter only rises, so a first reading under the previous
+    document's close means the charger cleared the counter between the two
+    observations. Only usable figures can decide; an absent or corrupt close or
+    reading is unknown, not a boundary. ``block_close`` is required because the
+    epoch's energy is its raw close -- without it neither policy could write an
+    exact figure, so the legacy path stays.
+    """
+    if previous_close is None or block_open is None or block_close is None:
+        return False
+    return block_open < previous_close - 1e-6
+
+
 def _continuation_delta(previous_close, block_open, block_close):
     """Energy drawn since the previous document's close, or None (#245 PR-2).
 
@@ -1472,8 +1581,9 @@ def _continuation_delta(previous_close, block_open, block_close):
     answer, for every case this unit must not decide: an absent or malformed
     close (a document written before the field, a corrupt value), a block
     without usable readings, a first reading *below* the close (the counter was
-    cleared -- the boundary is PR-3's), and a negative difference (a corrupt
-    field). Callers pass only usable figures, from ``_usable_reading``.
+    cleared -- ``_cleared_boundary`` owns that decision and is checked first),
+    and a negative difference (a corrupt field). Callers pass only usable
+    figures, from ``_usable_reading``.
     """
     if previous_close is None or block_open is None or block_close is None:
         return None
