@@ -120,13 +120,23 @@ class StatusSink:
             return self._mqtt_applies
 
     def apply_status(
-        self, fields, source, complete=True, mqtt_mark=None, seed=None, arrival=None
+        self,
+        fields,
+        source,
+        complete=True,
+        mqtt_mark=None,
+        seed=None,
+        arrival=None,
+        counter_fresh=True,
     ):
         """Merge one parsed status snapshot and run the derived edge logic.
 
         ``complete`` says the snapshot is a full observation (a parsed
         ``/status`` reply); a partial MQTT snapshot only merges its fields.
-        ``mqtt_mark`` is the ``mqtt_generation()`` taken before an HTTP fetch:
+        ``counter_fresh`` says ``fields["session_energy"]`` was newly delivered
+        rather than replayed from the MQTT snapshot cache (see ``Snapshot``);
+        it reaches the tracker's clear-evidence pair only. ``mqtt_mark`` is the
+        ``mqtt_generation()`` taken before an HTTP fetch:
         if an MQTT snapshot applied since, the HTTP result is discarded and
         False is returned. ``arrival`` is the MQTT arrival sequence the data
         stands for -- the ``arrival_generation()`` taken before an HTTP GET, or
@@ -164,7 +174,7 @@ class StatusSink:
                 return False
             if seed is not None and seed() is False:
                 return False
-            self._apply(fields, source, complete)
+            self._apply(fields, source, complete, counter_fresh)
             if source == "mqtt":
                 self._mqtt_applies += 1
             elif arrival is not None:
@@ -409,7 +419,7 @@ class StatusSink:
             self.policy.note_trigger("schedule window")
             return self._consider_publish()
 
-    def _apply(self, fields, source, complete):
+    def _apply(self, fields, source, complete, counter_fresh=True):
         tracker = self.tracker
         # The health-only temps and the reconciliation-only period counters
         # drop out at this boundary: everything below -- the accumulated
@@ -434,7 +444,7 @@ class StatusSink:
             tracker.record_history(fields.get("total_energy"))
         else:
             tracker.record_history(fields.get("total_energy"))
-            tracker.observe(fields)
+            tracker.observe(fields, counter_fresh=counter_fresh)
             # The stop stamp rides the accumulated view (issue #122): the
             # tracker's charging_stopped_at is what the document should
             # carry. It merges only once one exists -- seeded from the

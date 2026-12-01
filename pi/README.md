@@ -1355,7 +1355,8 @@ Nothing is written for the part of the session the bridge never observed.
 
 On every `state 3 → non-3` edge the bridge looks up the most recent session. It
 **merges** the new record into it (keeping the earlier `started_at`, the later
-`ended_at`, and `max(wh)` / `max(elapsed)`) when the previous interval still
+`ended_at`, and `max(elapsed)`, with `wh` decided by the rules below: `max`, or
+a continuation's raw difference) when the previous interval still
 touches the new one, the start is within 120 s, or the counters kept growing
 while the plug-in continued (with the previous record less than 48 hours old).
 That third test has two readings. Normally it needs the vehicle still plugged in
@@ -1407,7 +1408,19 @@ reading). A merged write keeps the new record's close and **never substitutes
 the previous document's**:
 the stored figure always belongs to that document's own last observation, so
 it cannot be a value from an earlier block whose energy the merged `wh`
-already covers. It is **the counter, not the document's energy**: a carried
+already covers. The one close no live charging reading confirmed is the
+**replay** of a session the previous process already wrote — the bridge
+restarted before `status/current` held the stop, so the block's close came from
+the seed and its first tick was already idle. _Confirmed_ is provenance, not
+equality: a usable live charging tick supplied the block's opening reading, and
+that holds even when the live reading equals the seed. That figure may not move a stored
+close **backwards**: the seed can predate the document's own close, and the
+continuation rule would then count the energy between the two a second time, so
+the merge keeps the later of the two (forwards is safe — within one epoch the
+higher reading is the later one, and the merged `wh` already holds the outage's
+growth). An earlier document with no readable close leaves the figure unknown,
+so the field is omitted and the next merge takes the legacy path rather than
+inventing a baseline. It is **the counter, not the document's energy**: a carried
 plug-in's `wh` is its own growth and a reset-seen document's `wh` is the
 per-tick accumulation, while `counter_close_wh` stays the raw figure, so the
 two differ exactly where the difference matters. The field is optional —
@@ -1424,32 +1437,139 @@ stored close is this document's own last observation, so it is a valid delta
 baseline only for a block that continues the same counter epoch; when the
 field is absent the rule must take the legacy path rather than invent a
 baseline from `wh` or the intervals. It is never backfilled, so it accumulates
-from the first post-upgrade write. No decision reads it yet; a later change
-(#245) uses it to tell a counter that continued across a restart from one the
-charger cleared, instead of inferring that from `wh` and a magnitude band.
+from the first post-upgrade write. Its only reader is the continuation rule
+below: whether a counter continued across a restart, or the charger cleared it,
+is told from that stored figure and never from a magnitude band.
+
+The stored close also decides a **continuation** (#245). A block whose first
+live charging reading is **at or above** the previous document's
+`counter_close_wh` is the next observation of the same counter epoch — a
+direction test, not a magnitude band — and the energy drawn since that close is
+exactly `block_close − counter_close_wh`. The merge then writes the previous
+figure **plus that raw difference** and moves the document's close to the
+block's. `max()` is not used on that path: the two figures have different bases
+— a raised or reset-accumulated `wh` exceeds its own close, a carried record's
+`wh` is only its own growth — so comparing them would keep the raised figure
+and lose the continuation, or, where `wh` sits below the close, keep the
+smaller. That applies to a carried or vouched block as much as to a plain one:
+the record's `wh` stops at its own close, so counting from that close counts
+each Wh once, and `max` is right only where the block's close equals the stored
+one (a pause that added nothing). One carried case is the exception: a block
+whose accumulation dropped a step the allowance called undeliverable keeps the
+legacy accepted basis (`max`), because its `wh` deliberately excludes that jump
+and the raw delta would re-admit exactly the energy the tracker rejected. A zero-growth pause therefore still logs
+`counter continued … (0 Wh since that close)` — the line says the counter
+continued, not that energy was added. The document id, `started_at` and
+`elapsed` follow the merge rules above. The direction test alone cannot see a
+boundary this run already watched: **two consecutive** live `session_energy`
+readings **below** the stored close since that document was written — in a
+charging block or across idle polls — prove the counter was cleared, because
+within one epoch it only rises, so the block is a new epoch's however far it
+regrew before its first charging reading. Two readings, not one, on the same
+convention as the disconnect debounce (#240): the firmware can zero
+`session_energy` on a single end-of-charge payload, and treating that lone tick
+as a clear would veto a genuine pause/resume and let `max` put back the baseline
+the previous block had just corrected. A clear the tracker watched does not take
+the continuation path, so the journal logs no `counter continued` line; the
+legacy decision then runs and may merge or split under the full legacy tests. A
+fusion across it would lose the new epoch's energy below the close, but a
+connected close can still merge the two epochs into **one** document holding the
+new epoch's cumulative and dropping the earlier record's figure. A clear nobody
+observed offers no such reading, so it still takes the direction test and the
+limits below.
+
+That same evidence trims the **stale seed** step. A boot measures its first
+step from the persisted `status/current` baseline (a restart mid-charge must
+not fold the pre-restart energy into the new interval, above), and that baseline
+can predate the previous document's close; the step then contains energy that
+document already holds. On a continuation the merge subtracts
+`min(first interval, counter_close_wh − seed_wh)` from the **new block's** first
+interval — never from the earlier document's — so the merged list stays
+truthful without a flag and without trusting the per-tick accumulation. A step
+that is entirely pre-close energy is dropped rather than written as zero; the
+part of an outage the bridge never observed still stays in `wh` and in no
+interval, exactly like a mid-charge restart.
+
+The inference is arithmetic, so it has one wrong case. A **fresh** seed — a
+restart inside a cleared plug-in whose `status/current` already reports the new
+epoch (e.g. `state 3 / 0`) — sits below the close for the opposite reason: its
+step is genuinely measured new-epoch energy. When the continuation rule has
+misclassified that epoch (the limit below), the trim takes that real energy off
+the new block's interval too, and both the record's figure and its list then sit
+short of the energy drawn while still summing to each other, so a pricing guard
+that compares the two cannot see the loss.
+
+Everything else is unchanged: a first reading **below** the close is a counter
+the charger cleared, and that boundary keeps today's legacy decision (deciding
+it is the next change), as does a block whose run has itself read the counter
+below the previous close twice in a row since that document was written (the
+watched clear above), a block in which a counter reset was seen (its `wh` is
+the per-tick accumulation, so the raw delta can sit below it and no merge may
+lower a figure), and a previous document whose
+close is absent — written before the field existed, or unknown, never zero — or
+malformed (a non-number, NaN/inf, a negative or a bool, all unknown). Those keep
+the tests above, unchanged. One journal line names a continuation:
+`session <label>: counter continued from <n> Wh; block opened <m> Wh and closed
+<k> Wh (<Δ> Wh since that close), wh <old> -> <new>`, with a
+`; stale seed step trimmed by <x> Wh` suffix when the interval list was
+corrected. The legacy path stays silent.
 
 `wh` is never negative and never lowered by a merge. A merged record's
 intervals are concatenated in start order (one corrupt entry is dropped without
 discarding the rest, and the drop is logged), and the aggregates still cover the
 whole session even when the cap has folded the oldest blocks.
 
-**Accepted limits (#229).** Two shapes stay on the pre-fix behaviour, because
-nothing the bridge persists can tell them apart from a new session, and a third
-under-counts on the new path; the debounced boundary adds one blind spot of its
-own (#240):
+**Accepted limits (#229).** The pre-fix behaviour still covers what nothing the
+bridge persists can tell apart from a new session, the continuation path adds
+two under-counts of its own, and the debounced boundary adds one blind spot
+(#240):
 
 - a replug that happens while the bridge is down or the charger unreachable is
   unwitnessed, so the next plug-in opens on whatever the counter says, on the
   pre-fix test: if the counter was carried and its step across the outage is
   larger than one observation window, the plug-in can still be split off as its
   own record and the cumulative's previous-session share can still over-count
-  it;
-- after an outage, a counter the charger cleared and then regrew to within one
-  observation window of the previous record's figure merges into that record,
-  and that record's own energy is then lost. Reaching it needs an outage at
-  least as long as the previous figure divided by the charger's power (so the
-  cleared counter can climb back), and then a coincidence of width equal to the
-  window divided by that figure;
+  it. This limit now applies only to a previous document **without**
+  provenance: once that document carries its close, the continuation rule
+  writes one record holding the counter epoch's exact energy (the previous
+  figure plus the raw difference), so the carried baseline is counted once
+  instead of twice — but the two plug-ins are fused into that earlier document,
+  which keeps its id, its earlier `started_at` and the larger `elapsed`, so
+  #229's identity limit remains, without the over-count;
+- after an outage, a counter the charger cleared and that the bridge then first
+  observes **at or above** the previous record's stored close under-counts by
+  at most that close: the continuation keeps the previous figure and adds only
+  the raw difference since the close, so the new epoch's energy below the close
+  is lost — no more. That is the intended trade, and it is **not** bounded by
+  what the pre-fix decision would have lost: where that decision would have
+  split the two epochs into two records — the charging stopped with the vehicle
+  absent, or the records do not touch — it loses nothing, and the continuation
+  fuses them into one document of the earlier figure plus the raw difference,
+  with the new epoch's energy below the close gone from `wh` and, when the seed
+  that opened it already sat below the close, trimmed from the interval list
+  too (above), leaving the record short of the drawn energy. A previous
+  document **without** provenance keeps the older limit: a cleared counter that
+  regrew to within one observation window of that document's figure merges into
+  it, and the previous record's energy is then lost. Reaching it needs an
+  outage at least as long as the previous figure divided by the charger's power
+  (so the cleared counter can climb back), and then a coincidence of width
+  equal to the window divided by that figure. A clear this run itself watched —
+  two consecutive live readings below the stored close — is not this limit: it
+  does not take the continuation path, so the legacy decision runs and may merge
+  or split under the full legacy tests. A connected close can still merge the
+  two epochs into one document holding the new epoch's cumulative and dropping
+  the earlier record's figure. A clear seen on a **single** tick is not acted on at
+  all (the debounce above), so it takes the unobserved path;
+- a scoped continuation (a carried record's `wh` below its close) followed by a
+  block in which a counter reset is seen keeps the legacy `max`, which can
+  under-count twice over: its figure is the earlier document's — already short
+  of that document's own close by the carried excess — and the block's own
+  measured growth can be dropped as well, because its per-tick accumulation is
+  measured from the current plug-in and need not exceed the earlier figure. The
+  same legacy `max` also applies whenever the run saw the boundary itself (the
+  watched clear above), so a misclassified fusion keeps whatever error it had:
+  the merge adds only the raw difference since the close, so a preserved
+  under-count is never amplified into an over-count;
 - a false carried reading — the previous figure is tiny, so the replug's first
   poll has already outgrown it before the clear is seen — under-counts by at
   most that figure, and so by no more than one poll;
@@ -1649,11 +1769,13 @@ is a known reproducer (PR #246's W3), not a journalled event for this record.
 Issue #242 records the later block's cleared opening (`baseline 0 Wh`) but no
 boot line between the blocks and leaves same plug-in versus an unobserved
 replug open — corroborate the cleared-counter opening in the journal before
-relying on that history. The runtime merge stores `max(wh)`, so the newer
-block's cumulative is the document's figure and the earlier epoch's energy
-survives in the interval list alone. The list then fails the web guard — it
-exceeds `wh` by 887.69 Wh, past `max(250 Wh, 2%·wh)` = 305.7 — so the session
-prices its aggregate pro-rata and under-counts the earlier block. Seven
+relying on that history. The merge that wrote this record was the legacy
+`max(wh)` rule (pre-#245; the record carries no stored close for the
+continuation rule to use), so the newer block's cumulative is the document's
+figure and the earlier epoch's energy survives in the interval list alone. The
+list then fails the web guard — it exceeds `wh` by 887.69 Wh, past
+`max(250 Wh, 2%·wh)` = 305.7 — so the session prices its aggregate pro-rata
+and under-counts the earlier block. Seven
 carried records needed the opposite repair; this one needs the interval sum
 written to `wh`.
 

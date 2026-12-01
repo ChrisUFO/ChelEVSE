@@ -445,7 +445,11 @@ def mqtt_status_loop(sink, snapshots, claims=None):
             fields = parse_snapshot(record.fields)
             complete = bool(record.complete) and _is_number(fields.get("state"))
             applied = sink.apply_status(
-                fields, "mqtt", complete=complete, arrival=record.arrival
+                fields,
+                "mqtt",
+                complete=complete,
+                arrival=record.arrival,
+                counter_fresh=record.counter_fresh,
             )
             if not applied:
                 log("mqtt snapshot dropped (a reconcile applied a newer view)")
