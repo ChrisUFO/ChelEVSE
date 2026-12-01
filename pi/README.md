@@ -474,7 +474,7 @@ timestamped line and the loop carries on at its next interval.
 | ------------- | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Status        | `status/current`                            | Curated `/status` fields on the write policy's cadence (see below)                                                                                                                                                                                                                           |
 | Status        | `history/<date>`                            | `{kwh, hours: {"00"…"23"}, updated_at}`, both counters accumulated from `total_energy` deltas, flushed on the [history flush](#history-flush-issue-94) cadence                                                                                                                               |
-| Status        | `sessions/{id}`                             | `{started_at, ended_at, wh, elapsed, intervals?}` per completed plug-in session                                                                                                                                                                                                              |
+| Status        | `sessions/{id}`                             | `{started_at, ended_at, wh, elapsed, counter_close_wh?, intervals?}` per completed plug-in session                                                                                                                                                                                           |
 | Reconcile     | `history/<date>`, `history/_reconciliation` | The sessions-archive reconciler's additive disclosure fields only: `gap_wh` on a divergent day (once, on a `["gap_wh"]` field-path merge that touches nothing else) and the one-time `recon_from` marker (see [Sessions-archive reconciliation](#sessions-archive-reconciliation-issue-212)) |
 | Schedule      | `status/current`                            | `schedule: {in_window, active_rule_id}` from the firmware's plan, published on change as a write-policy trigger (#95)                                                                                                                                                                        |
 | Status        | `status/health`                             | Watchdog state, decision reason, probe results, the last restart attempt, and the rolling write counts (`writes_24h`, `writes_by_kind`)                                                                                                                                                      |
@@ -1161,7 +1161,7 @@ manual stop as the charging _state_ ending, not the session. A session is
 therefore one plug-in event, written as one document:
 
 ```
-sessions/1792345678   { started_at, ended_at, wh, elapsed, intervals? }
+sessions/1792345678   { started_at, ended_at, wh, elapsed, counter_close_wh?, intervals? }
 ```
 
 `wh` is the charger's `session_energy` — unless that cumulative covers more
@@ -1397,6 +1397,36 @@ record and not two.
 
 The merged write keeps the previous document id; a brand-new session uses the
 Unix timestamp of `started_at`.
+
+Every session write also records `counter_close_wh` when the charger gave a
+usable raw figure: the charger's own `session_energy` at the document's last
+**usable** reading, taken from the same fallback `wh` uses — the last charging
+observation when it reported a positive figure, otherwise the close tick's own
+positive figure (a close tick that reports `0` instead keeps the last charging
+reading). A merged write keeps the new record's close and **never substitutes
+the previous document's**:
+the stored figure always belongs to that document's own last observation, so
+it cannot be a value from an earlier block whose energy the merged `wh`
+already covers. It is **the counter, not the document's energy**: a carried
+plug-in's `wh` is its own growth and a reset-seen document's `wh` is the
+per-tick accumulation, while `counter_close_wh` stays the raw figure, so the
+two differ exactly where the difference matters. The field is optional —
+records written before it existed have none, which is **unknown, never
+zero** — and a document the current code writes can lack it for the same
+reason: a close whose last charging observation is a zeroed counter and whose
+close tick offers no usable positive figure is unknown, not zero (that reading
+cannot be told from a transient zeroed snapshot, and a stored `0` would claim
+a cleared counter), so the field is omitted while `wh` survives from the
+accumulation. A merged document whose new record lacks it stores no close
+either — the earlier close is not carried over — and takes the legacy path on
+a later merge. **Precondition for the continuation rule (#245, PR-2):** a
+stored close is this document's own last observation, so it is a valid delta
+baseline only for a block that continues the same counter epoch; when the
+field is absent the rule must take the legacy path rather than invent a
+baseline from `wh` or the intervals. It is never backfilled, so it accumulates
+from the first post-upgrade write. No decision reads it yet; a later change
+(#245) uses it to tell a counter that continued across a restart from one the
+charger cleared, instead of inferring that from `wh` and a magnitude band.
 
 `wh` is never negative and never lowered by a merge. A merged record's
 intervals are concatenated in start order (one corrupt entry is dropped without
