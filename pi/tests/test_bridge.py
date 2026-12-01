@@ -2751,6 +2751,46 @@ class IntervalTests(unittest.TestCase):
         self.assertIn("block opened 12500 Wh and closed 12500 Wh", line)
         self.assertIn("stale seed step trimmed by 500 Wh", line)
 
+    def seed_only_block(self, seed):
+        """Boot on ``seed``, open a counter-less block, close it unresolved.
+
+        The seed is at or above the previous document's 12000 Wh close and no
+        usable live counter ever arrives: the seed is the only opening evidence
+        the block has. Returns the merged document and the close tick's log.
+        """
+        self.scoped_continuation()
+        self.restart(3, seed, 7200)
+        self.tick(3, None, 7200)  # opens the block on the seed, no live counter
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, seed, 7300)
+        (record,) = self.sessions().values()
+        return record, log
+
+    def test_a_seed_only_block_above_the_close_keeps_the_continuation(self):
+        # The seed alone sits above the previous document's close (13000 >
+        # 12000) and no live reading arrives before the close. The seed is
+        # still the block's opening for the direction test, so the record
+        # continues at 6000 + (13000 - 12000): the legacy max would write the
+        # charger's raw 13000 and re-instate the carried baseline F2 removed.
+        record, log = self.seed_only_block(13000)
+        self.assertAlmostEqual(record["wh"], 7000.0)
+        self.assertEqual(record["counter_close_wh"], 13000.0)
+        (line,) = self.continued_lines(log)
+        self.assertIn("block opened 13000 Wh and closed 13000 Wh", line)
+        self.assertIn("(1000 Wh since that close)", line)
+
+    def test_a_seed_only_block_at_the_close_keeps_the_continuation(self):
+        # The seed equals the previous close (12000) and no live reading
+        # arrives: the direction test still licenses the continuation, and a
+        # zero-growth block leaves the document at its 6000 Wh rather than
+        # jumping to the charger's raw 12000.
+        record, log = self.seed_only_block(12000)
+        self.assertAlmostEqual(record["wh"], 6000.0)
+        self.assertEqual(record["counter_close_wh"], 12000.0)
+        (line,) = self.continued_lines(log)
+        self.assertIn("block opened 12000 Wh and closed 12000 Wh", line)
+        self.assertIn("(0 Wh since that close)", line)
+
     def test_a_zero_growth_resume_after_a_raise_keeps_the_raised_continuation(self):
         # Row 5's mirror: the raised prior (wh 16673.6263, close 15785.94) is
         # continued by 100 Wh, then a pause/resume adds another 100. The second

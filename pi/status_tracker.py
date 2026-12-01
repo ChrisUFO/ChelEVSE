@@ -194,10 +194,11 @@ class StatusTracker:
         # instant a spanned record may claim.
         self.plug_in_started_at = None
         # The provenance facts of the charging block being written (#245 PR-2),
-        # kept per block and read once at finalize: the raw counter reading at
-        # the block's first live tick (``block_open_wh``), the seeded baseline
-        # that tick's step was measured from when the process booted into
-        # state 3 (``block_seed_wh``, else None), and the first delta that step
+        # kept per block and read once at finalize: the block's opening counter
+        # reading (``block_open_wh`` -- its first live tick's reading, or the
+        # seed while no live reading has replaced it), the seeded baseline that
+        # tick's step was measured from when the process booted into state 3
+        # (``block_seed_wh``, else None), and the first delta that step
         # attributed (``block_first_step_wh``). A merge compares the block's
         # opening with the previous document's ``counter_close_wh`` to decide
         # that the counter continued, and the seeded pair tells it when that
@@ -686,17 +687,23 @@ class StatusTracker:
                     and step <= _interval_step_allowance(BOUNDARY_STEP_WINDOW_S)
                 )
             )
-            # This block's first live reading: the continuation decision
-            # compares it with the previous document's ``counter_close_wh``
-            # (#245 PR-2). Only a usable reading a live tick supplied is a live
-            # opening; the seeded baseline the step is measured from is not,
-            # and neither is a reading-less tick, so the block's first usable
-            # live charging counter can still supply it below (the seed stays
-            # in ``block_seed_wh`` for the step and the close-replay guard).
-            self.block_open_wh = (
-                _usable_reading(current) if self.interval_energy_live else None
+            # This block's reading for the continuation decision, compared with
+            # the previous document's ``counter_close_wh`` (#245 PR-2). It is
+            # whatever the tracker holds -- this tick's counter when it carried
+            # one, otherwise the last reading it holds, which may be the boot
+            # seed -- so a block that never receives a live counter still has an
+            # opening to test. The latch below replaces a seed-derived opening
+            # with the block's first usable live reading. ``block_open_live`` is
+            # False only while no live charging reading backs the figure (the
+            # seed, or an absent opening): ``interval_energy_live`` is sticky,
+            # so a reading-less tick in steady state inherits the previous
+            # block's live reading rather than marking the opening seeded. The
+            # close-replay guard reads the flag only in the seeded case it
+            # guards (``_seeded_close_unconfirmed``).
+            self.block_open_wh = _usable_reading(current)
+            self.block_open_live = bool(
+                self.interval_energy_live and self.block_open_wh is not None
             )
-            self.block_open_live = self.block_open_wh is not None
             # The rejected-step fact is per block, and ``_finalize_session``
             # owns its lifetime: the step classification above set it earlier in
             # *this* call when the allowance dropped the block's opening step,
@@ -721,16 +728,20 @@ class StatusTracker:
             # restart-mid-charge case (no state change, but no open interval
             # either) clears too.
             self.charging_stopped_at = None
-        if self.block_open_wh is None and self.interval_energy_live:
-            # The block opened before any usable live counter -- a charging
-            # tick that reported no ``session_energy``, or a seed the first
-            # live tick did not replace. Latch the first usable live charging
-            # reading here, whenever it arrives: the direction test needs the
-            # block's own live opening, not the inherited seed and not
-            # nothing. Once latched, later readings leave it alone (only the
-            # first live one is the opening).
-            self.block_open_wh = _usable_reading(current)
-            self.block_open_live = self.block_open_wh is not None
+        if not self.block_open_live and self.interval_energy_live:
+            # The block opened without a live counter -- on the seed, or on
+            # nothing -- and a live tick has now supplied a usable counter: that
+            # reading is the block's live opening, and it replaces the seed the
+            # direction test was standing on. Gated on the flag, not on
+            # ``block_open_wh is None``, so the seed keeps carrying the
+            # direction test when no live reading ever arrives -- a block whose
+            # only evidence is the boot seed still continues the epoch instead
+            # of falling to the legacy ``max``. Once latched, later readings
+            # leave it alone (only the first live one is the opening).
+            reading = _usable_reading(current)
+            if reading is not None:
+                self.block_open_wh = reading
+                self.block_open_live = True
         self.open_interval["wh"] += delta
         # The plug-in total takes the same allowed step the interval does, so
         # a finalized `wh` and the interval list share one observation basis
