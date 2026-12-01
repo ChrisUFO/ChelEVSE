@@ -114,6 +114,11 @@ class StatusTracker:
         # baseline the next tick's grown-by delta is measured from.
         self.open_interval = None
         self.interval_energy = None
+        # Whether ``interval_energy`` came from a usable live tick rather than
+        # the persisted boot seed. The continuation rule reads it as the
+        # block's opening provenance: an opening equal to the seed is a replay
+        # only when no live tick supplied it (#245 PR-2).
+        self.interval_energy_live = False
         self.interval_seen_at = None
         # The plug-in's energy accumulated per tick (the same allowed deltas
         # ``_track_interval`` attributes), summed across the counter's epochs.
@@ -201,6 +206,16 @@ class StatusTracker:
         self.block_open_wh = None
         self.block_seed_wh = None
         self.block_first_step_wh = None
+        # Whether the block's opening reading came from a usable live charging
+        # tick rather than the persisted seed: the guard that rolls a
+        # seed-derived close forward reads it so an opening that merely equals
+        # the seed is not mistaken for a replay (#245 PR-2).
+        self.block_open_live = False
+        # A positive step this block dropped as undeliverable (#245 PR-2). Its
+        # accumulation ``wh`` deliberately excludes that jump, so the raw
+        # continuation delta would re-admit exactly the energy the allowance
+        # rejected; the merge keeps the legacy accepted basis instead.
+        self.block_step_rejected = False
         # The higher figure of the lowest *pair of consecutive* live
         # ``session_energy`` readings this process has observed since it last
         # wrote a session document (#245 PR-2): the tracker's own evidence of a
@@ -294,6 +309,10 @@ class StatusTracker:
                 # session_energy is the baseline that tick's delta grows from.
                 if _is_number(self.session_energy) and self.session_energy >= 0:
                     self.interval_energy = self.session_energy
+                    # A persisted baseline, not this process's observation: a
+                    # block opening on it is a replay whose close the seed
+                    # alone supplies (#245 PR-2).
+                    self.interval_energy_live = False
                     # Kept as the stale-seed evidence the merge trims with
                     # (#245 PR-2): a baseline below the previous document's
                     # close means this step already counts energy that document
@@ -336,6 +355,10 @@ class StatusTracker:
             if _is_number(energy) and energy >= 0:
                 self.last_charging_energy = energy
                 self.interval_energy = energy
+                # This tick itself supplied the reading a block opening here
+                # would use, so that opening is a live observation, not the
+                # seed (#245 PR-2).
+                self.interval_energy_live = True
             elapsed = data.get("elapsed")
             if _is_number(elapsed) and elapsed >= 0:
                 self.last_charging_elapsed = elapsed
@@ -585,6 +608,12 @@ class StatusTracker:
                 if allowed is None or step <= allowed:
                     delta = step
                 else:
+                    # The allowance rejected a positive step. Record it for the
+                    # block being written: its accumulation ``wh`` will drop the
+                    # jump, so the continuation delta must not re-admit it even
+                    # though the counter stays at the elevated figure through
+                    # the close (#245 PR-2).
+                    self.block_step_rejected = True
                     if not same_plug_in:
                         # This tick opened the plug-in, so the dropped jump is
                         # the boundary step: too large to be one window's
@@ -648,6 +677,15 @@ class StatusTracker:
             # (#245 PR-2). It is this tick's own reading, never the seeded
             # baseline the step is measured from.
             self.block_open_wh = _usable_reading(current)
+            # Only a reading a live tick supplied confirms a close; an opening
+            # inherited from the seed through a reading-less live tick does not
+            # (#245 PR-2). Tracked here, where the block's opening is taken, so
+            # an opening that happens to equal the seed stays a live one.
+            self.block_open_live = bool(
+                self.interval_energy_live and self.block_open_wh is not None
+            )
+            # A new block starts with no dropped step of its own.
+            self.block_step_rejected = False
             # The wall clock anchors the stored bounds; the boottime stamp is the
             # same instant on the clock a wall-clock step cannot move, so an
             # interval whose endpoints a step inverts still has a measured span.
@@ -836,9 +874,13 @@ class StatusTracker:
         block_open_wh = self.block_open_wh
         block_seed_wh = self.block_seed_wh
         block_first_step_wh = self.block_first_step_wh
+        block_open_live = self.block_open_live
+        block_step_rejected = self.block_step_rejected
         self.block_open_wh = None
         self.block_seed_wh = None
         self.block_first_step_wh = None
+        self.block_open_live = False
+        self.block_step_rejected = False
         intervals = self._close_interval()
         energy = self.last_charging_energy
         if not (_is_number(energy) and energy > 0):
@@ -918,6 +960,9 @@ class StatusTracker:
                 block_open_wh=block_open_wh,
                 block_seed_wh=block_seed_wh,
                 block_first_step_wh=block_first_step_wh,
+                block_open_live=block_open_live,
+                block_step_rejected=block_step_rejected,
+                carried_accumulation=self.session_wh_carried,
                 reset_seen=self.session_wh_reset_seen,
                 live_pair_wh=self.live_consecutive_wh,
             )
@@ -1092,6 +1137,9 @@ def _merge_session(
     block_open_wh=None,
     block_seed_wh=None,
     block_first_step_wh=None,
+    block_open_live=False,
+    block_step_rejected=False,
+    carried_accumulation=False,
     reset_seen=False,
     live_pair_wh=None,
 ):
@@ -1193,12 +1241,16 @@ def _merge_session(
     difference applies there too, because a ``wh`` that covers the plug-in still
     covers energy only up to the document's own close, so counting from that
     close counts each Wh once -- ``max`` is correct only where the block's close
-    equals the stored one (no growth). ``reset_seen`` remains the one exclusion,
-    the tracker's own counter-reset fact, passed explicitly because
+    equals the stored one (no growth). ``reset_seen`` remains the primary
+    exclusion, the tracker's own counter-reset fact, passed explicitly because
     ``block_carried`` is sampled when the block opens: a reset inside the block
     leaves it False while the record's ``wh`` has become the per-tick
     accumulation, and the raw delta would then be smaller than that
-    accumulation -- a lowered figure, which no merge may write.
+    accumulation -- a lowered figure, which no merge may write. A
+    ``block_step_rejected`` accumulation (``carried_accumulation``) is the
+    second: its ``wh`` deliberately excludes a jump the allowance called
+    physically impossible, so the raw delta would re-admit exactly that energy.
+    Both fall back to the legacy accepted basis.
     """
     if not candidate:
         return dict(record)
@@ -1253,21 +1305,33 @@ def _merge_session(
     block_close = _usable_counter_close(record.get("counter_close_wh"))
     delta = None
     if not reset_seen:
-        # ``reset_seen`` is the only exclusion: a reset inside this block made
+        # ``reset_seen`` is the first exclusion: a reset inside this block made
         # its wh the per-tick accumulation, and the raw delta can sit below
         # that accumulation, which no merge may write. A carried or vouched
-        # block is *not* excluded -- that record's wh covers energy only up to
-        # its own close, so the raw difference since that close counts each Wh
-        # once, and letting ``max`` run instead would re-instate the carried
-        # baseline this rule already corrected (a zero-growth pause/resume
-        # would jump back to the block's raw cumulative).
+        # block on a clean accumulation is *not* excluded -- that record's wh
+        # covers energy only up to its own close, so the raw difference since
+        # that close counts each Wh once, and letting ``max`` run instead would
+        # re-instate the carried baseline this rule already corrected (a
+        # zero-growth pause/resume would jump back to the block's raw
+        # cumulative).
+        #
+        # A step this block dropped as undeliverable is the second exception
+        # (#245 PR-2): its accumulation ``wh`` excludes the rejected jump, so
+        # the raw delta since the stored close would re-admit exactly that
+        # energy -- an over-count the tracker already ruled physically
+        # impossible. Only an accumulation record is affected (``reset_seen``
+        # is handled above and ``carried_accumulation`` is the carried one); a
+        # block whose ``wh`` is still the charger's cumulative never subtracted
+        # the jump, so the raw delta adds nothing it did not already hold.
         #
         # A boundary this process watched is the other veto (#245 PR-2): two
         # consecutive live readings below the stored close prove the counter
         # was cleared between the two documents, so the block is a new epoch's
         # and the direction test cannot see it when that epoch regrew past the
         # close.
-        if not _live_clear_witnessed(live_pair_wh, previous_close):
+        if not _live_clear_witnessed(live_pair_wh, previous_close) and not (
+            block_step_rejected and carried_accumulation
+        ):
             delta = _continuation_delta(previous_close, block_open, block_close)
     if delta is None and not (overlaps or close_start or cumulative):
         return dict(record)
@@ -1281,7 +1345,7 @@ def _merge_session(
     # count that energy twice. Absence is unknown and takes the legacy path.
     provenance = _usable_counter_close(record.get("counter_close_wh"))
     if provenance is not None and _seeded_close_unconfirmed(
-        block_seed_wh, block_open_wh
+        block_seed_wh, block_open_live
     ):
         # The one close no live charging reading ever confirmed: a replay of a
         # session the previous process already wrote, whose close came from the
@@ -1371,23 +1435,25 @@ def _continuation_delta(previous_close, block_open, block_close):
     return difference if difference >= 0 else None
 
 
-def _seeded_close_unconfirmed(block_seed_wh, block_open_wh):
+def _seeded_close_unconfirmed(block_seed_wh, block_open_live):
     """True when the record's close came only from a boot seed (#245 PR-2).
 
     ``block_seed_wh`` is set when the seed reported state 3 with a usable
-    reading, and ``block_open_wh`` when a live charging tick opened a block.
-    Only an opening the live tick itself reported confirms the close: a block
-    whose first live readings carried no usable ``session_energy`` keeps the
-    seeded baseline as its opening (``interval_energy`` is still the seed), and
-    that equality is exactly the replay case -- the figure is the *persisted*
-    baseline the process booted with, which no observation of this process
-    confirmed. It can be older than the stored document's close, so the merge
-    may not let it replace that close backwards.
+    reading, and ``block_open_live`` says whether the block's opening reading
+    came from a usable live charging tick. Only a live opening confirms the
+    close: a block whose first live readings carried no usable
+    ``session_energy`` keeps the seeded baseline as its opening (the tracker's
+    ``interval_energy`` is still the seed and no live tick supplied it), and
+    that provenance -- not the values matching -- is the replay case: the
+    figure is the *persisted* baseline the process booted with, which no
+    observation of this process confirmed. It can be older than the stored
+    document's close, so the merge may not let it replace that close backwards.
+    An opening a live tick reported is a live close even when it equals the
+    seed.
     """
     if block_seed_wh is None:
         return False
-    opening = _usable_reading(block_open_wh)
-    return opening is None or opening == _usable_reading(block_seed_wh)
+    return not block_open_live
 
 
 def _live_clear_witnessed(live_pair_wh, previous_close):

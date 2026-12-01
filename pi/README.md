@@ -1411,7 +1411,9 @@ it cannot be a value from an earlier block whose energy the merged `wh`
 already covers. The one close no live charging reading confirmed is the
 **replay** of a session the previous process already wrote — the bridge
 restarted before `status/current` held the stop, so the block's close came from
-the seed and its first tick was already idle. That figure may not move a stored
+the seed and its first tick was already idle. _Confirmed_ is provenance, not
+equality: a usable live charging tick supplied the block's opening reading, and
+that holds even when the live reading equals the seed. That figure may not move a stored
 close **backwards**: the seed can predate the document's own close, and the
 continuation rule would then count the energy between the two a second time, so
 the merge keeps the later of the two (forwards is safe — within one epoch the
@@ -1452,7 +1454,10 @@ and lose the continuation, or, where `wh` sits below the close, keep the
 smaller. That applies to a carried or vouched block as much as to a plain one:
 the record's `wh` stops at its own close, so counting from that close counts
 each Wh once, and `max` is right only where the block's close equals the stored
-one (a pause that added nothing). A zero-growth pause therefore still logs
+one (a pause that added nothing). One carried case is the exception: a block
+whose accumulation dropped a step the allowance called undeliverable keeps the
+legacy accepted basis (`max`), because its `wh` deliberately excludes that jump
+and the raw delta would re-admit exactly the energy the tracker rejected. A zero-growth pause therefore still logs
 `counter continued … (0 Wh since that close)` — the line says the counter
 continued, not that energy was added. The document id, `started_at` and
 `elapsed` follow the merge rules above. The direction test alone cannot see a
@@ -1464,14 +1469,14 @@ regrew before its first charging reading. Two readings, not one, on the same
 convention as the disconnect debounce (#240): the firmware can zero
 `session_energy` on a single end-of-charge payload, and treating that lone tick
 as a clear would veto a genuine pause/resume and let `max` put back the baseline
-the previous block had just corrected. A clear the tracker watched keeps the
-pre-fix decision, whose outcome depends on the shape: a fusion across it would
-lose the new epoch's energy below the close, but where the pre-fix decision
-would merge anyway (the vehicle stayed connected, so the cumulative test holds)
-the two epochs still become **one** document holding the new epoch's cumulative
-and dropping the earlier record's figure — the epochs stay two documents only
-where the pre-fix decision splits them. A clear nobody observed offers no such
-reading, so it still takes the direction test and the limits below.
+the previous block had just corrected. A clear the tracker watched does not take
+the continuation path, so the journal logs no `counter continued` line; the
+legacy decision then runs and may merge or split under the full legacy tests. A
+fusion across it would lose the new epoch's energy below the close, but a
+connected close can still merge the two epochs into **one** document holding the
+new epoch's cumulative and dropping the earlier record's figure. A clear nobody
+observed offers no such reading, so it still takes the direction test and the
+limits below.
 
 That same evidence trims the **stale seed** step. A boot measures its first
 step from the persisted `status/current` baseline (a restart mid-charge must
@@ -1550,11 +1555,10 @@ two under-counts of its own, and the debounced boundary adds one blind spot
   (so the cleared counter can climb back), and then a coincidence of width
   equal to the window divided by that figure. A clear this run itself watched —
   two consecutive live readings below the stored close — is not this limit: it
-  keeps the pre-fix decision. Where that decision merges anyway (the vehicle
-  stayed connected, so the cumulative test holds) the two epochs still become
-  one document holding the new epoch's cumulative and dropping the earlier
-  record's figure; the two stay separate documents only where the pre-fix
-  decision splits them. A clear seen on a **single** tick is not acted on at
+  does not take the continuation path, so the legacy decision runs and may merge
+  or split under the full legacy tests. A connected close can still merge the
+  two epochs into one document holding the new epoch's cumulative and dropping
+  the earlier record's figure. A clear seen on a **single** tick is not acted on at
   all (the debounce above), so it takes the unobserved path;
 - a scoped continuation (a carried record's `wh` below its close) followed by a
   block in which a counter reset is seen keeps the legacy `max`, which can

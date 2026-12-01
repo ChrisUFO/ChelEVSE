@@ -2726,6 +2726,50 @@ class IntervalTests(unittest.TestCase):
         (line,) = self.continued_lines(log)
         self.assertIn("wh 16773.6 -> 16873.6", line)
 
+    def test_a_rejected_step_inside_a_carried_resume_keeps_the_accepted_basis(self):
+        # A carried replug writes its own first block (1000 Wh, close 7000);
+        # a pause, then a resume whose 7000 -> 8000 jump the allowance rejects
+        # (1000 Wh in 10 s, 119 Wh deliverable) while the counter stays elevated
+        # through the close, then 8000 -> 8010 which the tracker accepts. The
+        # raw continuation delta (8010 - 7000 = 1010) would re-admit exactly the
+        # jump the accumulation dropped, so the block keeps the legacy accepted
+        # basis: max(1000, 1010) = 1010, intervals [1000, 10] summing to it,
+        # and no counter-continued line.
+        self.tick(3, 0, 0)
+        self.tick(3, 6000, 3600, step=timedelta(hours=1))
+        self.tick(1, 6000, 3600, vehicle=0)
+        self.tick(1, 6000, 3600, vehicle=0, step=timedelta(seconds=60))
+        (prior,) = self.sessions().values()
+        self.assertAlmostEqual(prior["wh"], 6000.0)
+        self.assertEqual(prior["counter_close_wh"], 6000.0)
+        # Carried replug across the witnessed disconnect: 6000 -> 7000 is the
+        # boundary step, accepted because the outage covers it.
+        self.tick(3, 7000, 3600, step=timedelta(minutes=20))
+        self.tick(1, 7000, 3600, step=timedelta(minutes=1))
+        first, replug = sorted(
+            self.sessions().values(), key=lambda record: record["ended_at"]
+        )
+        self.assertAlmostEqual(first["wh"], 6000.0)
+        self.assertAlmostEqual(replug["wh"], 1000.0)
+        self.assertEqual(replug["counter_close_wh"], 7000.0)
+        # Pause, resume, and drop the impossible 1000 Wh jump, then accept 10.
+        self.tick(3, 7000, 3600, step=timedelta(minutes=10))
+        self.tick(3, 8000, 3610, step=timedelta(seconds=10))
+        self.tick(3, 8010, 3620, step=timedelta(seconds=10))
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 8010, 3620, step=timedelta(seconds=10))
+        self.assertEqual(len(self.sessions()), 2)
+        (record,) = [
+            value for value in self.sessions().values() if value["wh"] != 6000.0
+        ]
+        self.assertAlmostEqual(record["wh"], 1010.0)
+        self.assertEqual(record["counter_close_wh"], 8010.0)
+        self.assertEqual([entry["wh"] for entry in record["intervals"]], [1000.0, 10.0])
+        self.assertAlmostEqual(
+            sum(entry["wh"] for entry in record["intervals"]), record["wh"]
+        )
+        self.assertEqual(self.continued_lines(log), [])
+
     def test_a_witnessed_carried_replug_after_a_scoped_continuation_still_splits(self):
         # The replug is observed (two absent ticks) and the charger did not
         # clear its counter, so the new plug-in is a different session: its own
@@ -2889,11 +2933,49 @@ class IntervalTests(unittest.TestCase):
         (line,) = self.continued_lines(log)
         self.assertIn("from 1000 Wh", line)
 
+    def test_an_equal_opening_live_reading_confirms_the_close(self):
+        # Prior 1000/1000; restart with a charging seed 800, but the first live
+        # charging tick reports the same 800, then 900, and the block closes at
+        # 900. The opening equals the seed, yet a live tick supplied it, so the
+        # close is confirmed: the document keeps this document's own close 900,
+        # not the earlier 1000. The next 900 -> 980 continuation then adds the
+        # 80 Wh measured after that close.
+        self.db.data["sessions"] = {
+            "prior": {
+                "started_at": self.now - timedelta(hours=1),
+                "ended_at": self.now,
+                "wh": 1000.0,
+                "elapsed": 3600,
+                "counter_close_wh": 1000.0,
+            }
+        }
+        self.restart(3, 800, 3600)
+        self.tick(3, 800, 3600, step=timedelta(seconds=30))
+        self.tick(3, 900, 3900, step=timedelta(minutes=5))
+        self.tick(1, 900, 3900)
+        (replayed,) = self.sessions().values()
+        self.assertAlmostEqual(replayed["wh"], 1000.0)
+        self.assertEqual(replayed["counter_close_wh"], 900.0)
+        self.restart(1, 900, 3900)
+        self.tick(3, 900, 3900, step=timedelta(seconds=30))
+        self.tick(3, 980, 3900, step=timedelta(minutes=5))
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 980, 3900)
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 1080.0)
+        self.assertEqual(record["counter_close_wh"], 980.0)
+        (line,) = self.continued_lines(log)
+        self.assertIn("from 900 Wh", line)
+        self.assertIn("wh 1000 -> 1080", line)
+
     def test_the_unconfirmed_close_guard_reads_the_openings_provenance(self):
-        self.assertIs(status_tracker._seeded_close_unconfirmed(None, None), False)
-        self.assertIs(status_tracker._seeded_close_unconfirmed(800, None), True)
-        self.assertIs(status_tracker._seeded_close_unconfirmed(800, 800), True)
-        self.assertIs(status_tracker._seeded_close_unconfirmed(800, 900), False)
+        # A block that booted in state 3 has a seed; the close is unconfirmed
+        # only when no live tick supplied the opening. Equality of the value is
+        # not the test -- a live opening can equal the seed.
+        self.assertIs(status_tracker._seeded_close_unconfirmed(None, False), False)
+        self.assertIs(status_tracker._seeded_close_unconfirmed(None, True), False)
+        self.assertIs(status_tracker._seeded_close_unconfirmed(800, False), True)
+        self.assertIs(status_tracker._seeded_close_unconfirmed(800, True), False)
 
 
 class MergeIntervalTests(unittest.TestCase):
@@ -2956,6 +3038,51 @@ class MergeIntervalTests(unittest.TestCase):
         )
         self.assertAlmostEqual(merged["wh"], 6000.0)
         self.assertEqual(merged["counter_close_wh"], 12000.0)
+        self.assertAlmostEqual(
+            sum(entry["wh"] for entry in merged["intervals"]), merged["wh"]
+        )
+
+    def test_a_rejected_step_on_a_scoped_prior_keeps_the_accepted_basis(self):
+        # A scoped prior (the 6000 document, wh 6000 below its close 12000) is
+        # resumed; the block's accumulation (6010) excludes a 1000 Wh jump the
+        # allowance rejected and holds only the 10 Wh it accepted. The raw
+        # continuation delta would re-admit that jump as
+        # 6000 + (13010 - 12000) = 7010, an over-count of the very energy the
+        # tracker dropped, so the merge keeps the legacy accepted basis:
+        # max(6000, 6010) = 6010, with the intervals summing to it.
+        start = datetime(2026, 1, 5, 10, 0, tzinfo=UTC)
+        candidate = self.record(
+            start,
+            [
+                self.interval(start, 60, 3500.0),
+                self.interval(start + timedelta(hours=1), 5, 2500.0),
+            ],
+            6000.0,
+            elapsed=3900,
+        )
+        candidate["counter_close_wh"] = 12000.0
+        candidate["_id"] = "prior"
+        resume = start + timedelta(hours=2)
+        record = self.record(
+            resume, [self.interval(resume, 1, 10.0)], 6010.0, elapsed=7200
+        )
+        record["counter_close_wh"] = 13010.0
+        merged = bridge._merge_session(
+            candidate,
+            record,
+            True,
+            plug_in_live=True,
+            block_carried=True,
+            block_open_wh=12000.0,
+            block_step_rejected=True,
+            carried_accumulation=True,
+        )
+        self.assertAlmostEqual(merged["wh"], 6010.0)
+        self.assertNotAlmostEqual(merged["wh"], 7010.0)
+        self.assertEqual(merged["counter_close_wh"], 13010.0)
+        self.assertEqual(
+            [entry["wh"] for entry in merged["intervals"]], [3500.0, 2500.0, 10.0]
+        )
         self.assertAlmostEqual(
             sum(entry["wh"] for entry in merged["intervals"]), merged["wh"]
         )
