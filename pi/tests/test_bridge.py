@@ -2012,6 +2012,29 @@ class IntervalTests(unittest.TestCase):
         self.assertEqual(record["wh"], 2800.0)
         self.assertEqual(record["counter_close_wh"], 900.0)
 
+    def test_a_merged_document_carries_the_new_records_close_not_its_wh(self):
+        # #212 continuation: a pause/resume inside one plug-in, then a counter
+        # reset inside the next interval. The merged wh keeps the accumulated
+        # per-tick total (4000), while the carry is the last epoch's raw close
+        # (900) -- pinning the carry's *value*, which the other merge test
+        # cannot: ``counter_close_wh = merged["wh"]`` passes every test that
+        # only compares a merged document whose close equals its wh, and would
+        # silently hand PR-2 the aggregate as ``R``.
+        self.tick(3, 0, 0)
+        self.tick(3, 3000, 1200)
+        self.tick(1, 3000, 1800)  # doc 1: wh 3000, close 3000
+        self.tick(3, 3200, 2400)  # pause/resume, same plug-in
+        self.tick(3, 100, 3000)  # counter reset inside the open interval
+        self.tick(3, 900, 4200)
+        self.tick(1, 900, 4800)  # close
+        self.assertEqual(len(self.sessions()), 1)
+        (record,) = self.sessions().values()
+        self.assertEqual(record["wh"], 4000.0)
+        self.assertEqual(record["counter_close_wh"], 900.0)
+        self.assertEqual(
+            [entry["wh"] for entry in record["intervals"]], [3000.0, 1000.0]
+        )
+
     def test_a_failed_session_write_retries_with_the_counter_close(self):
         # The pending payload is the whole document, so the provenance rides
         # the retry and the landed write keeps it.

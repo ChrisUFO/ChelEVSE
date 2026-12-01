@@ -749,10 +749,14 @@ class StatusTracker:
 
         Beside the aggregates the record carries ``counter_close_wh`` (#245):
         the charger's raw ``session_energy`` at this document's last charging
-        observation — the same figure ``wh`` falls back to, ``energy`` here.
-        It is written on every session write (a new document, a merged one, a
-        pending retry) and omitted only when no usable raw figure exists. It
-        describes the **counter**, not the document's energy, so it is written
+        observation — or, for a merged document whose new record had none, the
+        previous document's close, so the stored figure is the last *known* raw
+        close (see ``_merge_session``) — the same figure ``wh`` falls back to,
+        ``energy`` here. It is written on every session write (a new document,
+        a merged one, a pending retry) and omitted only when no usable raw
+        figure exists, which includes a close whose last charging reading is a
+        zeroed counter: that reading is unknown, not zero. It describes the
+        **counter**, not the document's energy, so it is written
         even when ``wh`` becomes the accumulated per-tick total (a reset seen,
         or a carried plug-in) and the two then differ. The field is durable
         provenance for a later merge's continuation decision; no decision

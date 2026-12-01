@@ -1400,17 +1400,25 @@ Unix timestamp of `started_at`.
 
 Every session write also records `counter_close_wh` when the charger gave a
 usable raw figure: the charger's own `session_energy` at the document's last
-charging observation, taken from the same fallback `wh` uses (a close tick that
+**known** charging observation, taken from the same fallback `wh` uses (a close
+tick that
 reports `0` still yields the last charging reading), and carried by a merge from
-the new record's close. It is **the counter, not the document's energy**: a
-carried plug-in's `wh` is its own growth and a reset-seen document's `wh` is the
-per-tick accumulation, while `counter_close_wh` stays the raw figure, so the two
-differ exactly where the difference matters. The field is optional — records
-written before it existed have none, which is **unknown, never zero**, and it is
-never backfilled, so it accumulates from the first post-upgrade write. No
-decision reads it yet; a later change (#245) uses it to tell a counter that
-continued across a restart from one the charger cleared, instead of inferring
-that from `wh` and a magnitude band.
+the new record's close — falling back to the previous document's close when the
+new record has none, so a merged document's figure is its last **known** raw
+close and can predate its last observation. It is **the counter, not the
+document's energy**: a carried plug-in's `wh` is its own growth and a
+reset-seen document's `wh` is the per-tick accumulation, while
+`counter_close_wh` stays the raw figure, so the two differ exactly where the
+difference matters. The field is optional — records written before it existed
+have none, which is **unknown, never zero** — and a document the current code
+writes can lack it for the same reason: a close whose last charging observation
+is a zeroed counter is unknown, not zero (that reading cannot be told from a
+transient zeroed snapshot, and a stored `0` would claim a cleared counter), so
+the field is omitted while `wh` survives from the accumulation and the document
+takes the legacy path on a later merge. It is never backfilled, so it
+accumulates from the first post-upgrade write. No decision reads it yet; a later
+change (#245) uses it to tell a counter that continued across a restart from one
+the charger cleared, instead of inferring that from `wh` and a magnitude band.
 
 `wh` is never negative and never lowered by a merge. A merged record's
 intervals are concatenated in start order (one corrupt entry is dropped without
