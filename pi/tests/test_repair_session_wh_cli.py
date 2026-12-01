@@ -1,4 +1,4 @@
-"""CLI write-contract tests for ``repair_session_wh.py`` (#195, #229).
+"""CLI write-contract tests for ``repair_session_wh.py`` (#195, #229, #242).
 
 The out-of-repo fake-Firestore smoke, ported in-repo against
 ``pi/tests/fakes.py``: this is a production-write tool, so its write
@@ -9,7 +9,10 @@ without building a client. The era bound (``--before``) and the
 GAC-vs-bridge-key project refusal are pinned end to end for the legacy mode,
 and the carried mode (``--carried``, #229) is pinned to the same contract
 plus its own: it bypasses ``--before``, reports the evidencing figures, and
-writes nothing on a second run.
+writes nothing on a second run. The epoch-only mode (``--epoch-only``, #242)
+carries that same contract to the inverse defect: the named id's ``wh`` alone
+is updated to the interval sum, a changed or non-shape document is reported
+and never written, and the rerun is ``already-corrected`` with ``0 to write``.
 """
 
 import io
@@ -133,9 +136,13 @@ def carried_db():
 
 
 # The live #242 record: sessions/1795538823 closed on 26 Nov 2026 after a boot
-# in the idle gap. Its stored ``wh`` is the later block's cumulative; the
-# earlier 887.6863 Wh epoch is in the interval list only.
+# in the idle gap between its two blocks (the first closed 24 Nov 17:16:03Z,
+# the second opened 26 Nov 00:50:14Z). Its stored ``wh`` is the later block's
+# cumulative; the earlier 887.6863 Wh epoch is in the interval list only.
 EPOCH_START = datetime(2026, 11, 24, 16, 47, 3, 236642, tzinfo=UTC)
+EPOCH_FIRST_START = datetime(2026, 11, 24, 16, 47, 2, 100000, tzinfo=UTC)
+EPOCH_FIRST_END = datetime(2026, 11, 24, 17, 16, 3, 236000, tzinfo=UTC)
+EPOCH_SECOND_START = datetime(2026, 11, 26, 0, 50, 14, 7000, tzinfo=UTC)
 EPOCH_END = datetime(2026, 11, 26, 9, 7, 7, 542194, tzinfo=UTC)
 EPOCH_TARGET = "1795538823=15285.9/887.686"
 EPOCH_SUM = 887.6863 + 15285.94
@@ -143,7 +150,6 @@ EPOCH_SUM = 887.6863 + 15285.94
 
 def epoch_doc(wh=15285.94):
     """The live #242 document: ``wh`` is the later epoch's cumulative."""
-    split_at = EPOCH_START + timedelta(hours=12)
     return {
         "started_at": EPOCH_START,
         "ended_at": EPOCH_END,
@@ -151,8 +157,16 @@ def epoch_doc(wh=15285.94):
         "elapsed": 29809,
         "counter_close_wh": 15285.94,
         "intervals": [
-            {"started_at": EPOCH_START, "ended_at": split_at, "wh": 887.6863},
-            {"started_at": split_at, "ended_at": EPOCH_END, "wh": 15285.94},
+            {
+                "started_at": EPOCH_FIRST_START,
+                "ended_at": EPOCH_FIRST_END,
+                "wh": 887.6863,
+            },
+            {
+                "started_at": EPOCH_SECOND_START,
+                "ended_at": EPOCH_END,
+                "wh": 15285.94,
+            },
         ],
     }
 

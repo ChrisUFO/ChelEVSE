@@ -1640,17 +1640,18 @@ The evidenced table (issue #229 — own energy = recorded `wh` − baseline):
 the stored `wh` holds only the **later** counter epoch's cumulative while the
 interval list still holds every epoch. The live record is
 `sessions/1795538823`, closed 26 Nov 2026 09:07:07Z after a bridge boot in the
-idle gap on 24 Nov 16:47:03Z: `wh` 15285.94 against intervals summing
-**16173.6263** (887.6863 Wh for the earlier block, then the later block's
-15285.94). The charger was cleared between two observed charging blocks while
-the vehicle stayed plugged in, so no disconnect was seen and the continuation
-kept merging the blocks into one record; the runtime merge stores `max(wh)`,
-so the newer block's cumulative is the document's figure and the earlier
-epoch's energy survives in the interval list alone. The list then fails the
-web guard — it exceeds `wh` by 887.69 Wh, past `max(250 Wh, 2%·wh)` = 305.7 —
-so the session prices its aggregate pro-rata and under-counts the earlier
-block. Seven carried records needed the opposite repair; this one needs the
-interval sum written to `wh`.
+idle gap between its two blocks — the first opened 24 Nov 16:47:03Z and closed
+17:16:03Z, the second opened 26 Nov 00:50:14Z (25 Nov 17:50 MST): `wh`
+15285.94 against intervals summing **16173.6263** (887.6863 Wh for the earlier
+block, then the later block's 15285.94). The charger was cleared between two
+observed charging blocks while the vehicle stayed plugged in, so no disconnect
+was seen and the continuation kept merging the blocks into one record; the
+runtime merge stores `max(wh)`, so the newer block's cumulative is the
+document's figure and the earlier epoch's energy survives in the interval list
+alone. The list then fails the web guard — it exceeds `wh` by 887.69 Wh, past
+`max(250 Wh, 2%·wh)` = 305.7 — so the session prices its aggregate pro-rata
+and under-counts the earlier block. Seven carried records needed the opposite
+repair; this one needs the interval sum written to `wh`.
 
 ```bash
 # Always dry-run first (the default) and compare the row with the table below.
@@ -1700,9 +1701,9 @@ session              verdict               stored wh     int. sum      prior   o
 1795538823           write                  15285.94     16173.63     887.69   15285.90     16173.63
 ```
 
-| record id  | stored `wh` | prior (earlier epoch) | interval sum = written `wh` |
-| ---------- | ----------- | --------------------- | --------------------------- |
-| 1795538823 | 15285.9     | 887.686               | 16173.63                    |
+| record id  | recorded `wh` (ORIGINAL) | prior (earlier epoch) | interval sum = written `wh` |
+| ---------- | ------------------------ | --------------------- | --------------------------- |
+| 1795538823 | 15285.9                  | 887.686               | 16173.63                    |
 
 `--before` does not apply to these records: this one closed long after that
 bound (the legacy mode files it `after-bound`).
@@ -1719,9 +1720,49 @@ bound (the legacy mode files it `after-bound`).
 3. Re-run the dry run: the row must read `already-corrected` and the summary
    `0 to write`. That is the idempotency check.
 4. Check History: the record now prices per interval instead of pro-rating
-   its aggregate, so 887.6863 Wh of earlier-block energy is priced again —
-   split across 24–25 Nov where its first interval crosses midnight, as any
-   interval is.
+   its aggregate, so the 887.6863 Wh earlier block is priced again on 24 Nov
+   (its 16:47–17:16Z interval is 09:47–10:16 MST, inside that local day), and
+   it is the later 15285.94 Wh block that splits at the 25→26 Nov local
+   midnight (00:50–09:07Z on 26 Nov is 17:50 on 25 Nov to 02:07 on 26 Nov
+   MST) — `history/<date>` follows the Pi's local calendar, as every interval
+   does.
+
+**Is it the only one?** The read-only scan PR #246 wrote for this unit answers
+issue #242's open question, and it stays owner-run: the local attempt found no
+service-account key and exited 1 having read nothing. It streams `sessions`
+once, writes nothing, and selects exactly this repair's evidence — the stored
+`wh` equals the last interval while an earlier interval exists, and the sum
+exceeds `wh` by more than `max(250 Wh, 2%·wh)`. Run it on the Pi before the
+apply:
+
+```bash
+cd ~/ChelEVSE && pi/.venv/bin/python - <<'PY'
+import os, sys
+sys.path.insert(0, "pi")
+import repair_session_wh as repair
+key = repair.resolve_service_account_key(dict(os.environ))
+if not key.is_file():
+    raise SystemExit(f"no service-account key at {key}")
+db = repair.make_client(key)
+band = lambda wh: max(250.0, 0.02 * wh)
+found = 0
+for snap in db.collection("sessions").stream():
+    doc = snap.to_dict() or {}
+    ints, wh = doc.get("intervals"), doc.get("wh")
+    if not isinstance(ints, list) or len(ints) < 2: continue
+    if not isinstance(wh, (int, float)) or isinstance(wh, bool): continue
+    vals = [e.get("wh") for e in ints if isinstance(e, dict)]
+    if len(vals) != len(ints): continue
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 for v in vals): continue
+    if abs(vals[-1] - wh) <= 1e-6 and sum(vals) > wh + band(wh):
+        found += 1
+        print(f"{snap.id}: wh={wh:g} last_interval={vals[-1]:g} sum={sum(vals):g} ended_at={doc.get('ended_at')}")
+print(f"{found} candidate(s); nothing written")
+PY
+```
+
+Every candidate it prints still needs its own journal evidence and target;
+none is written from `wh` and the intervals alone.
 
 The credential rules are the same for all three modes. The tool refuses `--apply`
 without a service-account key, printing the expected

@@ -1,12 +1,13 @@
-"""Repair-decision tests for stored session ``wh`` (#195, #229).
+"""Repair-decision tests for stored session ``wh`` (#195, #229, #242).
 
 No Firestore, bridge or web import: the decisions are pure, so every
 criterion, boundary and classification is tested on plain dicts — the shapes
 ``.to_dict()`` returns, datetimes and numbers included. The live documents
 that motivated the repairs (November 2026) appear here as fixtures so the
 exact production cases stay pinned: the eight undercounts the legacy mode
-repairs (#195), and the seven over-counted records the carried mode corrects
-(#229) with their evidencing figures.
+repairs (#195), the seven over-counted records the carried mode corrects
+(#229) with their evidencing figures, and the one epoch-only under-count the
+named mode corrects to its interval sum (#242).
 """
 
 import math
@@ -679,10 +680,14 @@ class CarriedTargetParsing(unittest.TestCase):
 
 
 # The live #242 record: sessions/1795538823, closed 2026-11-26T09:07:07.542194Z
-# after a boot in the idle gap (24 Nov 16:47:03.236642Z). Its stored ``wh`` is
+# after a boot in the idle gap between its two blocks (the first closed
+# 24 Nov 17:16:03Z, the second opened 26 Nov 00:50:14Z). Its stored ``wh`` is
 # only the later block's cumulative; the earlier 887.6863 Wh epoch sits in the
 # interval list alone, so the record's own energy is the list's exact sum.
 EPOCH_START = datetime(2026, 11, 24, 16, 47, 3, 236642, tzinfo=timezone.utc)
+EPOCH_FIRST_START = datetime(2026, 11, 24, 16, 47, 2, 100000, tzinfo=timezone.utc)
+EPOCH_FIRST_END = datetime(2026, 11, 24, 17, 16, 3, 236000, tzinfo=timezone.utc)
+EPOCH_SECOND_START = datetime(2026, 11, 26, 0, 50, 14, 7000, tzinfo=timezone.utc)
 EPOCH_END = datetime(2026, 11, 26, 9, 7, 7, 542194, tzinfo=timezone.utc)
 EPOCH_ORIGINAL = 15285.9
 EPOCH_PRIOR = 887.686
@@ -695,10 +700,9 @@ def epoch_interval(wh, started_at, ended_at):
 
 def epoch_only_intervals():
     """The live list: the earlier epoch, then the later epoch's cumulative."""
-    split_at = EPOCH_START + timedelta(hours=12)
     return [
-        epoch_interval(887.6863, EPOCH_START, split_at),
-        epoch_interval(15285.94, split_at, EPOCH_END),
+        epoch_interval(887.6863, EPOCH_FIRST_START, EPOCH_FIRST_END),
+        epoch_interval(15285.94, EPOCH_SECOND_START, EPOCH_END),
     ]
 
 
