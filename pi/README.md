@@ -1424,9 +1424,46 @@ stored close is this document's own last observation, so it is a valid delta
 baseline only for a block that continues the same counter epoch; when the
 field is absent the rule must take the legacy path rather than invent a
 baseline from `wh` or the intervals. It is never backfilled, so it accumulates
-from the first post-upgrade write. No decision reads it yet; a later change
-(#245) uses it to tell a counter that continued across a restart from one the
-charger cleared, instead of inferring that from `wh` and a magnitude band.
+from the first post-upgrade write. Its only reader is the continuation rule
+below: whether a counter continued across a restart, or the charger cleared it,
+is told from that stored figure and never from a magnitude band.
+
+The stored close also decides a **continuation** (#245). A block whose first
+live charging reading is **at or above** the previous document's
+`counter_close_wh` is the next observation of the same counter epoch — a
+direction test, not a magnitude band — and the energy drawn since that close is
+exactly `block_close − counter_close_wh`. The merge then writes the previous
+figure **plus that raw difference** and moves the document's close to the
+block's. `max()` is not used on that path: the two figures have different bases
+— a raised or reset-accumulated `wh` exceeds its own close, a carried record's
+`wh` is only its own growth — so comparing them would keep the raised figure
+and lose the continuation, or, where `wh` sits below the close, keep the
+smaller. The document id, `started_at` and `elapsed` follow the merge rules
+above.
+
+That same evidence trims the **stale seed** step. A boot measures its first
+step from the persisted `status/current` baseline (a restart mid-charge must
+not fold the pre-restart energy into the new interval, above), and that baseline
+can predate the previous document's close; the step then contains energy that
+document already holds. On a continuation the merge subtracts
+`min(first interval, counter_close_wh − seed_wh)` from the **new block's** first
+interval — never from the earlier document's — so the merged list stays
+truthful without a flag and without trusting the per-tick accumulation. A step
+that is entirely pre-close energy is dropped rather than written as zero; the
+part of an outage the bridge never observed still stays in `wh` and in no
+interval, exactly like a mid-charge restart.
+
+Everything else is unchanged: a first reading **below** the close is a counter
+the charger cleared, and that boundary keeps today's legacy decision (deciding
+it is the next change), as does a reset-seen or carried block (its `wh` already
+covers the plug-in, so `max` is correct there) and a previous document whose
+close is absent — written before the field existed, or unknown, never zero — or
+malformed (a non-number, NaN/inf, a negative or a bool, all unknown). Those keep
+the tests above, unchanged. One journal line names a continuation:
+`session <label>: counter continued from <n> Wh; block opened <m> Wh and closed
+<k> Wh (<Δ> Wh since that close), wh <old> -> <new>`, with a
+`; stale seed step trimmed by <x> Wh` suffix when the interval list was
+corrected. The legacy path stays silent.
 
 `wh` is never negative and never lowered by a merge. A merged record's
 intervals are concatenated in start order (one corrupt entry is dropped without
@@ -1443,7 +1480,11 @@ own (#240):
   pre-fix test: if the counter was carried and its step across the outage is
   larger than one observation window, the plug-in can still be split off as its
   own record and the cumulative's previous-session share can still over-count
-  it;
+  it. This limit now applies only to a previous document **without**
+  provenance: once that document carries its close, the continuation rule
+  writes one record holding the counter epoch's exact energy (the previous
+  figure plus the raw difference), so the carried baseline is counted once
+  instead of twice;
 - after an outage, a counter the charger cleared and then regrew to within one
   observation window of the previous record's figure merges into that record,
   and that record's own energy is then lost. Reaching it needs an outage at
