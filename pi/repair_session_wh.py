@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Owner-run repair for stored session ``wh`` (#195, #229).
+"""Owner-run repair for stored session ``wh`` (#195, #229, #242).
 
-Two modes, both dry-run by default with ``--apply`` as the only write mode;
+Three modes, all dry-run by default with ``--apply`` as the only write mode;
 each writes only the ``wh`` field of the documents it selects and nothing
 else.
 
@@ -50,6 +50,28 @@ carrying anything else has already been corrected or has changed, is reported
 as such, and is never written. `--before` does not apply to these records —
 they closed long after that bound.
 
+**The epoch-only mode — `--epoch-only ID=ORIGINAL/PRIOR` (#242).** The
+inverse defect: the stored `wh` is only the *later* epoch's cumulative while
+the interval list still holds every epoch — `sessions/1795538823` reads
+15285.94 against a list summing 16173.6263. A counter cleared in the gap
+between two observed charging blocks while the record continued leaves
+exactly this shape; a bridge boot in the idle gap is a known reproducer, not
+a journalled event for this record (corroborate the later block's cleared
+opening, `baseline 0 Wh`, in the journal). Each target names the record, the
+`wh` the journal recorded for it (ORIGINAL, the later epoch) and the earlier
+epoch's figure (PRIOR); a write is proposed only while the document is still
+that exact shape — its stored `wh` equals ORIGINAL, the last interval equals
+it, the earlier intervals sum to PRIOR, and the interval sum exceeds the
+stored `wh` by more than the web band computed from that stored figure — and
+then writes the exact interval sum. A corrected document reads
+`already-corrected`, anything else `changed` or `not-epoch-only`, and a named
+id with no document `missing`; none of those is ever written, so a rerun is a
+no-op. Because classification reads one snapshot and the write follows, the
+update is conditioned on that snapshot's `update_time`: a document replaced by
+a bridge close or merge in between fails as a write failure and must be
+re-classified by a fresh run, never overwritten with the old interval sum.
+`--before` does not apply here either.
+
 Credentials resolve the way the bridge's tooling does —
 `GOOGLE_APPLICATION_CREDENTIALS` (the deploy guard's variable), else
 `FIREBASE_SERVICE_ACCOUNT` from the environment or `private/bridge.env`
@@ -67,6 +89,8 @@ Run on the Pi with the venv that has google-cloud-firestore:
     pi/.venv/bin/python pi/repair_session_wh.py --apply
     pi/.venv/bin/python pi/repair_session_wh.py \\
         --carried 1795512899=11390.1/11143.5             # one named record
+    pi/.venv/bin/python pi/repair_session_wh.py \\
+        --epoch-only 1795538823=15285.9/887.686          # the #242 record
 """
 
 import argparse
@@ -85,6 +109,11 @@ from session_wh_repair import (  # noqa: E402
     CARRIED_CORRECTED,
     CARRIED_MISSING,
     CARRIED_WRITE,
+    EPOCH_CHANGED,
+    EPOCH_CORRECTED,
+    EPOCH_MISSING,
+    EPOCH_NOT_EPOCH_ONLY,
+    EPOCH_WRITE,
     INTERVALS_SHORT,
     NO_INTERVALS,
     RECONCILE,
@@ -92,9 +121,11 @@ from session_wh_repair import (  # noqa: E402
     UNUSABLE_INTERVALS,
     _endpoint_ms,
     classify_carried,
+    classify_epoch_only,
     classify_session,
     parse_before,
     parse_carried_targets,
+    parse_epoch_targets,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -133,16 +164,20 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(
         prog="repair_session_wh.py",
         description=(
-            "Owner-run repair of stored session wh. Legacy mode (#195): sets "
-            "wh to the interval sum when the sum exceeds wh by more than "
-            "max(250 Wh, 2%), era-bounded by --before. Carried mode (#229): "
-            "for each --carried target, sets wh to original - baseline while "
-            "the stored wh still equals original. Dry-run by default; "
-            "--apply writes only the wh field of the selected documents."
+            "Owner-run repair of stored session wh, in three modes. Legacy "
+            "mode (#195): sets wh to the interval sum when the sum exceeds "
+            "wh by more than max(250 Wh, 2%), era-bounded by --before. "
+            "Carried mode (#229): for each --carried target, sets wh to "
+            "original - baseline while the stored wh still equals original. "
+            "Epoch-only mode (#242): for each --epoch-only target, sets wh "
+            "to the exact interval sum while the document is still that "
+            "evidenced shape. Dry-run by default; --apply writes only the "
+            "wh field of the selected documents."
         ),
         epilog=(
-            "Idempotent in both modes: repaired documents reconcile (legacy) "
-            "or carry the corrected figure (carried) and are skipped on rerun."
+            "Idempotent in every mode: repaired documents reconcile (legacy), "
+            "carry the corrected figure (carried) or the interval sum "
+            "(epoch-only), and are skipped on rerun."
         ),
         allow_abbrev=False,
     )
@@ -173,10 +208,11 @@ def parse_args(argv):
             "written: post-#195 the same-plug-in reset-to-exactly-0 resume "
             "(ARCHITECTURE §4) legitimately exceeds wh, and there wh is the "
             "better figure. Same-day pre-fix closes before the bound stay "
-            "eligible. Does not apply to --carried targets."
+            "eligible. Does not apply to --carried or --epoch-only targets."
         ),
     )
-    parser.add_argument(
+    named = parser.add_mutually_exclusive_group()
+    named.add_argument(
         "--carried",
         metavar="ID=ORIGINAL/BASELINE",
         action="append",
@@ -191,9 +227,25 @@ def parse_args(argv):
             "and repeated flags both work; --before does not apply."
         ),
     )
+    named.add_argument(
+        "--epoch-only",
+        metavar="ID=ORIGINAL/PRIOR",
+        action="append",
+        default=[],
+        help=(
+            "repair a named record whose wh is only the later counter "
+            "epoch's cumulative while its interval list holds every epoch "
+            "(#242). ID is the session id, ORIGINAL the wh the journal "
+            "recorded for it and PRIOR the earlier epoch's figure; a write "
+            "is proposed only while the document is still that shape and "
+            "sets wh to the exact interval sum. Comma lists and repeated "
+            "flags both work; --before does not apply."
+        ),
+    )
     args = parser.parse_args(argv)
     try:
         args.carried = parse_carried_targets(args.carried)
+        args.epoch_only = parse_epoch_targets(args.epoch_only)
     except ValueError as error:
         # A usage error, exit 2, before any credential or collection is read.
         parser.error(str(error))
@@ -458,16 +510,39 @@ def apply_repairs(db, rows):
     return failures
 
 
-def collect_carried(db, targets):
-    """The verdict for every named target, in the operator's order.
+def _named_documents(db):
+    """One read of the collection as ``{id: document}`` for a named verdict.
 
-    One read of the collection — it holds one document per completed plug-in,
-    so a whole-collection snapshot is cheap and gives every verdict the same
-    evidence snapshot. A named id that is absent is reported, not guessed.
+    The collection holds one document per completed plug-in, so a
+    whole-collection snapshot is cheap and gives every named verdict the same
+    evidence snapshot.
     """
     documents = {}
     for snapshot in db.collection(SESSIONS).stream():
         documents[snapshot.id] = snapshot.to_dict() or {}
+    return documents
+
+
+def _named_snapshots(db):
+    """One read of the collection as ``{id: snapshot}``, version included.
+
+    The epoch mode needs each snapshot's ``update_time`` as the compare-and-set
+    precondition for its write: classification and write are separate steps,
+    and a bridge close or merge between them replaces the document. Keeping the
+    snapshot (not just ``to_dict()``) retains that version.
+    """
+    snapshots = {}
+    for snapshot in db.collection(SESSIONS).stream():
+        snapshots[snapshot.id] = snapshot
+    return snapshots
+
+
+def collect_carried(db, targets):
+    """The verdict for every named target, in the operator's order.
+
+    A named id that is absent is reported, not guessed.
+    """
+    documents = _named_documents(db)
     return [
         (
             target.session_id,
@@ -520,9 +595,7 @@ def print_carried_report(rows):
 def print_carried_summary(rows):
     counts = {}
     for _, decision in rows:
-        counts[decision.classification] = (
-            counts.get(decision.classification, 0) + 1
-        )
+        counts[decision.classification] = counts.get(decision.classification, 0) + 1
     skipped = ", ".join(
         f"{counts.get(name, 0)} {name}"
         for name in (CARRIED_CORRECTED, CARRIED_CHANGED, CARRIED_MISSING)
@@ -533,22 +606,41 @@ def print_carried_summary(rows):
     )
 
 
-def apply_carried(db, rows):
-    """Write only the wh field of each 'write' row; log every write.
+def _write_wh_rows(db, rows, verdict, preconditions=None):
+    """Write only the wh field of each row carrying ``verdict``; log every write.
 
     Returns ``(applied, failed)`` — what actually happened, not what the plan
-    proposed, so the apply-mode summary can report the outcome.
+    proposed, so the apply-mode summary can report the outcome. A single-field
+    update: every other field — intervals included — is untouched, and no
+    document is ever replaced.
+
+    With ``preconditions`` (``{id: update_time}``, the epoch mode) each update
+    is a compare-and-set: the write succeeds only while the document is still
+    the version that was classified, so a bridge close or merge that replaced
+    it between classification and write fails as a write failure instead of
+    installing the old interval sum over a newer aggregate. A row without a
+    retained version is never written. Without ``preconditions`` (the carried
+    mode) the update is unconditional, exactly as before.
     """
     applied = 0
     failures = 0
     for doc_id, decision in rows:
-        if decision.classification != CARRIED_WRITE:
+        if decision.classification != verdict:
             continue
+        options = {}
+        if preconditions is not None:
+            precondition = preconditions.get(doc_id)
+            if precondition is None:
+                failures += 1
+                print(
+                    f"FAILED sessions/{doc_id}: no snapshot version to condition "
+                    "the write on; re-run"
+                )
+                continue
+            options["option"] = db.write_option(last_update_time=precondition)
         try:
-            # A single-field update: every other field — intervals included —
-            # is untouched, and no document is ever replaced.
             db.collection(SESSIONS).document(doc_id).update(
-                {"wh": decision.proposed_wh}
+                {"wh": decision.proposed_wh}, **options
             )
         except Exception as error:  # noqa: BLE001 — report and keep going
             failures += 1
@@ -562,6 +654,15 @@ def apply_carried(db, rows):
     return applied, failures
 
 
+def apply_carried(db, rows):
+    """Write only the wh field of each 'write' row; log every write.
+
+    Returns ``(applied, failed)`` — what actually happened, not what the plan
+    proposed, so the apply-mode summary can report the outcome.
+    """
+    return _write_wh_rows(db, rows, CARRIED_WRITE)
+
+
 def print_carried_outcome(rows, applied, failed):
     """The apply mode's summary: what the writes did, not what the plan said.
 
@@ -572,9 +673,7 @@ def print_carried_outcome(rows, applied, failed):
     """
     counts = {}
     for _, decision in rows:
-        counts[decision.classification] = (
-            counts.get(decision.classification, 0) + 1
-        )
+        counts[decision.classification] = counts.get(decision.classification, 0) + 1
     skipped = ", ".join(
         f"{counts.get(name, 0)} {name}"
         for name in (CARRIED_CORRECTED, CARRIED_CHANGED, CARRIED_MISSING)
@@ -595,8 +694,7 @@ def run_carried(db, key_file, args):
     print(mode)
     print(f"project {db.project} / collection {SESSIONS} / key {key_file}")
     print(
-        f"carried mode: {len(args.carried)} named session(s); "
-        "--before does not apply"
+        f"carried mode: {len(args.carried)} named session(s); --before does not apply"
     )
     print()
 
@@ -616,6 +714,137 @@ def run_carried(db, key_file, args):
     return 0
 
 
+def collect_epoch(db, targets):
+    """The verdict for every named target, in the operator's order.
+
+    The same one-snapshot read as the carried mode: every verdict sees one
+    evidence snapshot, and a named id that is absent is reported, not guessed.
+    Returns ``(rows, preconditions)``, where ``preconditions`` maps each named
+    id to the snapshot's ``update_time`` — the compare-and-set token its write
+    must still match when ``--apply`` runs.
+    """
+    snapshots = _named_snapshots(db)
+    rows = []
+    preconditions = {}
+    for target in targets:
+        snapshot = snapshots.get(target.session_id)
+        document = snapshot.to_dict() if snapshot is not None else None
+        rows.append(
+            (
+                target.session_id,
+                classify_epoch_only(document, target.original, target.prior),
+            )
+        )
+        if snapshot is not None:
+            preconditions[target.session_id] = snapshot.update_time
+    return rows, preconditions
+
+
+def print_epoch_report(rows):
+    """The epoch-only table: per named record, the stored ``wh``, the interval
+    sum (the proposed figure), the prior, the evidenced original, the proposed
+    ``wh`` and the verdict."""
+    header = (
+        f"{'session':<20} {'verdict':<18} {'stored wh':>12} {'int. sum':>12} "
+        f"{'prior':>10} {'original':>10} {'proposed wh':>12}"
+    )
+    print(header)
+    print("-" * len(header))
+    for doc_id, decision in rows:
+        total = (
+            _energy(decision.interval_sum)
+            if decision.interval_sum is not None
+            else "n/a"
+        )
+        proposed = (
+            _energy(decision.proposed_wh) if decision.proposed_wh is not None else "-"
+        )
+        print(
+            f"{doc_id:<20} {decision.classification:<18} "
+            f"{_raw_figure(decision.stored_wh):>12} {total:>12} "
+            f"{_energy(decision.prior):>10} {_energy(decision.original):>10} "
+            f"{proposed:>12}"
+        )
+
+
+def _epoch_skipped(counts):
+    """The epoch mode's skip breakdown, in the report's verdict order."""
+    return ", ".join(
+        f"{counts.get(name, 0)} {name}"
+        for name in (
+            EPOCH_CORRECTED,
+            EPOCH_CHANGED,
+            EPOCH_MISSING,
+            EPOCH_NOT_EPOCH_ONLY,
+        )
+    )
+
+
+def print_epoch_summary(rows):
+    counts = {}
+    for _, decision in rows:
+        counts[decision.classification] = counts.get(decision.classification, 0) + 1
+    print(
+        f"summary: {counts.get(EPOCH_WRITE, 0)} to write, "
+        f"{len(rows) - counts.get(EPOCH_WRITE, 0)} skipped "
+        f"({_epoch_skipped(counts)})"
+    )
+
+
+def print_epoch_outcome(rows, applied, failed):
+    """The apply mode's summary: what the writes did, not what the plan said."""
+    counts = {}
+    for _, decision in rows:
+        counts[decision.classification] = counts.get(decision.classification, 0) + 1
+    print(
+        f"summary: {applied} applied, {failed} failed, "
+        f"{len(rows) - counts.get(EPOCH_WRITE, 0)} skipped "
+        f"({_epoch_skipped(counts)})"
+    )
+
+
+def apply_epoch(db, rows, preconditions):
+    """Write only the wh field of each 'write' row, conditioned on its version.
+
+    Returns ``(applied, failed)``. Every write is a compare-and-set against the
+    ``update_time`` retained by ``collect_epoch``: a document replaced between
+    classification and write fails the precondition and is reported as a write
+    failure, so the run must be redone against the new evidence.
+    """
+    return _write_wh_rows(db, rows, EPOCH_WRITE, preconditions)
+
+
+def run_epoch(db, key_file, args):
+    """The epoch-only mode's run: its own report and summary, --before unused."""
+    mode = (
+        "APPLY - writing only the wh field of 'write' rows"
+        if args.apply
+        else "DRY RUN - no writes"
+    )
+    print(mode)
+    print(f"project {db.project} / collection {SESSIONS} / key {key_file}")
+    print(
+        f"epoch-only mode: {len(args.epoch_only)} named session(s); "
+        "--before does not apply"
+    )
+    print()
+
+    rows, preconditions = collect_epoch(db, args.epoch_only)
+    print_epoch_report(rows)
+    print()
+    if args.apply:
+        applied, failures = apply_epoch(db, rows, preconditions)
+        if failures:
+            print(f"\n{failures} write(s) failed")
+        print()
+        print_epoch_outcome(rows, applied, failures)
+        return 1 if failures else 0
+    print("dry run: no writes. Re-run with --apply to write the proposed wh.")
+    print()
+    print_epoch_summary(rows)
+    return 0
+
+
 def main(argv=None):
     args = parse_args(argv)
     mismatch = project_mismatch(dict(os.environ))
@@ -629,6 +858,9 @@ def main(argv=None):
     except RuntimeError as error:
         print(f"repair_session_wh: {error}", file=sys.stderr)
         return 1
+
+    if args.epoch_only:
+        return run_epoch(db, key_file, args)
 
     if args.carried:
         return run_carried(db, key_file, args)
