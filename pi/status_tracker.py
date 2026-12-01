@@ -226,7 +226,12 @@ class StatusTracker:
         # Whether the block's opening reading came from a usable live charging
         # tick rather than the persisted seed: the guard that rolls a
         # seed-derived close forward reads it so an opening that merely equals
-        # the seed is not mistaken for a replay (#245 PR-2).
+        # the seed is not mistaken for a replay (#245 PR-2). It is also the
+        # cleared-epoch gate (#245 PR-3): only an opening this flag marks can
+        # prove a boundary, and it is set only from ``counter_fresh`` -- the
+        # same per-delivery fact that gates the two-reading clear witness below
+        # -- so a seed, an MQTT-cached replay or a non-positive reading never
+        # opens F1.
         self.block_open_live = False
         # A positive step this block dropped as undeliverable (#245 PR-2). Its
         # accumulation ``wh`` deliberately excludes that jump, so the raw
@@ -359,9 +364,10 @@ class StatusTracker:
         ``counter_fresh`` says this observation's ``session_energy`` was newly
         delivered (a fresh HTTP poll, or an MQTT burst that carried the counter
         field), rather than inherited from the MQTT snapshot cache by a
-        liveness-only burst. Only a new delivery is a new live sample: for the
-        clear-evidence pair below, and for the counter a block may latch as its
-        opening (#245 PR-2/PR-3).
+        liveness-only burst. Only a new delivery is a new live sample, and it
+        gates both facts this flag reaches: the clear-evidence pair below, and
+        the counter a block may latch as its opening -- and therefore whether
+        the block can open the cleared-epoch branch (#245 PR-2/PR-3).
         """
         # Half B of #229: the plug-in a close tick ends was the tracker's own
         # if it was live when the tick arrived -- ``_track_interval`` clears
@@ -715,14 +721,17 @@ class StatusTracker:
             # one, otherwise the last reading it holds, which may be the boot
             # seed or an MQTT-cached replay -- so a block that never receives a
             # live counter still has a value to test. The latch below replaces a
-            # seed- or cache-derived opening with the block's first usable
-            # freshly delivered reading. ``block_open_live`` is False until that
-            # delivery: only a counter actually observed on a charging
-            # observation can prove a cleared epoch (#245 PR-3), and a cached
-            # replay may post-date a restart while idle with a stale zero.
+            # seed-, cache- or zero-derived opening with the block's first
+            # *positive* freshly delivered reading. ``block_open_live`` is False
+            # until that delivery: only a counter actually observed on a
+            # charging observation can prove a cleared epoch (#245 PR-3), a
+            # cached replay may post-date a restart while idle with a stale
+            # zero, and a fresh zero on its own is ambiguous -- the firmware
+            # zeroes the counter on a single payload -- so it cannot open the
+            # cleared-epoch branch (``_usable_opening``).
             self.block_open_wh = _usable_reading(current)
             self.block_open_live = bool(
-                self.interval_energy_fresh and self.block_open_wh is not None
+                self.interval_energy_fresh and _usable_opening(current) is not None
             )
             # The rejected-step fact is per block, and ``_finalize_session``
             # owns its lifetime: the step classification above set it earlier in
@@ -749,17 +758,21 @@ class StatusTracker:
             # either) clears too.
             self.charging_stopped_at = None
         if not self.block_open_live and self.interval_energy_fresh:
-            # The block opened without a freshly delivered counter -- on the
-            # seed, a cached replay, or nothing -- and this tick has now
-            # supplied one: that reading is the block's live opening, and it
-            # replaces the seed or cached value the direction test was standing
-            # on. Gated on the per-tick proof, not on ``block_open_wh is None``,
-            # so the seed keeps carrying the direction test when no fresh
-            # reading ever arrives -- a block whose only evidence is the boot
-            # seed still continues the epoch instead of falling to the legacy
-            # ``max``. Once latched, later readings leave it alone (only the
-            # first freshly delivered one is the opening).
-            reading = _usable_reading(current)
+            # The block opened without a positive freshly delivered counter --
+            # on the seed, a cached replay, a zero, or nothing -- and this tick
+            # has now supplied one: that reading is the block's live opening,
+            # and it replaces the seed, cached or zero value the direction test
+            # was standing on. Gated on the per-tick proof, not on
+            # ``block_open_wh is None``, so the seed keeps carrying the
+            # direction test when no fresh positive reading ever arrives -- a
+            # block whose only evidence is the boot seed still continues the
+            # epoch instead of falling to the legacy ``max``. A non-positive
+            # reading never latches: an isolated zero cannot prove a cleared
+            # epoch, and the first positive sample after it is the opening this
+            # rule compares with the stored close (``_usable_opening``). Once
+            # latched, later readings leave it alone (only the first positive
+            # freshly delivered one is the opening).
+            reading = _usable_opening(current)
             if reading is not None:
                 self.block_open_wh = reading
                 self.block_open_live = True
@@ -1183,6 +1196,27 @@ def _usable_reading(value):
     return value if math.isfinite(value) and value >= 0 else None
 
 
+def _usable_opening(value):
+    """A fresh counter reading a block may latch as its live opening (#245).
+
+    The cleared-epoch direction test reads the block's opening counter, and it
+    may do so only from a *positive* fresh reading. A zero is ambiguous, not
+    evidence: the firmware zeroes ``session_energy`` on a single end-of-charge
+    payload (``pi/README.md``), so a lone zero can sit in front of a counter
+    that never left its epoch. An opening decided by it would call the
+    recovered counter a new epoch and split the block against the previous
+    document's close, counting that document's whole figure again. The gate
+    therefore keeps looking past non-positive readings: the block's opening is
+    its first *positive* fresh one, and a block that never receives one has no
+    live opening at all (a zero, a seed or a cached replay is no proof) and is
+    decided by the continuation rule, which never duplicates. Values a real
+    clear produces are small but positive -- any poll after the clear -- so
+    this needs no magnitude band.
+    """
+    reading = _usable_reading(value)
+    return reading if reading is not None and reading > 0 else None
+
+
 def _usable_counter_close(value):
     """The stored raw-counter close, or None when it is unknown (#245).
 
@@ -1410,12 +1444,14 @@ def _merge_session(
         # block whose ``wh`` is still the charger's cumulative never subtracted
         # the jump, so the raw delta adds nothing it did not already hold.
         #
-        # A first *live* reading below the stored close is the cleared-epoch
-        # direction test (#245 PR-3): the counter fell, so the charger cleared
-        # it and this block belongs to a new epoch. ``block_open_live`` is
-        # required because a boot seed is a persisted baseline no observation
-        # of this process confirmed -- it can predate the stored close (the
-        # replay PR-2's roll-forward guards), so it cannot prove a boundary.
+        # A first *positive live* reading below the stored close is the
+        # cleared-epoch direction test (#245 PR-3): the counter fell, so the
+        # charger cleared it and this block belongs to a new epoch.
+        # ``block_open_live`` is required because a boot seed is a persisted
+        # baseline no observation of this process confirmed -- it can predate
+        # the stored close (the replay PR-2's roll-forward guards) -- and a
+        # fresh zero is ambiguous (the firmware zeroes one payload), so neither
+        # can prove a boundary.
         # The decision is ``cleared_epoch_policy()`` -- split by default -- and
         # it does not depend on the two-reading witness below: a witnessed
         # clear is positive evidence *for* the boundary, and the witness exists
@@ -1570,17 +1606,27 @@ def cleared_epoch_policy():
 
 
 def _cleared_boundary(previous_close, block_open, block_close):
-    """True when the block's first live reading is below the stored close.
+    """True when the block's first positive live reading is below the close.
 
     The cleared-epoch direction test (#245 PR-3): within one counter epoch the
     charger's counter only rises, so a first reading under the previous
     document's close means the charger cleared the counter between the two
-    observations. Only usable figures can decide; an absent or corrupt close or
-    reading is unknown, not a boundary. ``block_close`` is required because the
-    epoch's energy is its raw close -- without it neither policy could write an
-    exact figure, so the legacy path stays.
+    observations. The reading must be the block's first *positive* fresh one
+    (``_usable_opening``): a zero is ambiguous, because the firmware zeroes the
+    counter on a single payload, so it may sit in front of a counter that never
+    left its epoch. Deciding on it would split that recovered epoch against the
+    stored close and duplicate the previous document's whole figure; a block
+    that never shows a positive reading keeps the continuation/legacy path,
+    which only ever adds the raw difference since that close. Only usable
+    figures can decide; an absent or corrupt close or reading is unknown, not a
+    boundary. ``block_close`` is required because the epoch's energy is its raw
+    close -- without it neither policy could write an exact figure, so the
+    legacy path stays.
     """
     if previous_close is None or block_open is None or block_close is None:
+        return False
+    if block_open <= 0:
+        # No positive opening was observed, so there is no direction to read.
         return False
     return block_open < previous_close - 1e-6
 

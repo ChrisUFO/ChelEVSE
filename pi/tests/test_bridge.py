@@ -3307,14 +3307,17 @@ class SessionProvenanceTests(unittest.TestCase):
     # -- the arbiter's restart-position matrix -----------------------------
 
     def test_row_1_a_boot_in_the_idle_gap_splits_the_cleared_epoch(self):
-        # Position 1: the boot sees 0 in the idle gap before block 2, whose
-        # drawn 15,285.94 Wh is a *new* epoch (0 < the previous close). Split:
-        # the two documents' total is the energy actually drawn.
+        # Position 1: the boot sees 0 in the idle gap, then block 2's first
+        # positive sample (20) sits below the previous close and grows to the
+        # drawn 15,285.94 Wh: a *new* epoch. The zero alone is no proof (the
+        # firmware can zero one payload), the positive sample below the close
+        # is. Split: the two documents' total is the energy actually drawn.
         self.block_one()
         prior_id, prior = next(iter(self.sessions().items()))
         self.tick(1, 887.6863, 1740, step=timedelta(hours=20))
         self.restart(1, 0, 0)
         self.tick(3, 0, 0)
+        self.tick(3, 20, 15, step=timedelta(seconds=15))
         self.tick(3, 15285.94, 29809, step=timedelta(hours=2))
         with mock.patch.object(bridge, "log") as log:
             ended = self.tick(1, 15285.94, 29809)
@@ -3341,7 +3344,7 @@ class SessionProvenanceTests(unittest.TestCase):
         (line,) = self.cleared_lines(log)
         self.assertIn(f"session {prior_id}", line)
         self.assertIn("counter cleared from 887.686 Wh", line)
-        self.assertIn("block opened 0 Wh and closed 15285.9 Wh", line)
+        self.assertIn("block opened 20 Wh and closed 15285.9 Wh", line)
         self.assertIn("split into a new document", line)
 
     def test_row_2_a_fresh_seed_at_the_opening_starts_its_own_document(self):
@@ -3449,7 +3452,10 @@ class SessionProvenanceTests(unittest.TestCase):
         self.tick(1, 200, 3600, step=timedelta(minutes=1))
         self.restart(1, 0, 0)
         self.tick(3, 0, 0)
-        self.tick(3, 600, 600, step=timedelta(minutes=10))
+        # The zero is ambiguous; the first positive sample below the close
+        # (100 < 200) is the block's live opening, and the epoch grows to 600.
+        self.tick(3, 100, 100, step=timedelta(seconds=100))
+        self.tick(3, 600, 600, step=timedelta(minutes=8, seconds=20))
         with mock.patch.object(bridge, "log") as log:
             ended = self.tick(1, 600, 600)
         new_id = str(int((ended - timedelta(seconds=600)).timestamp()))
@@ -3464,7 +3470,7 @@ class SessionProvenanceTests(unittest.TestCase):
         (line,) = self.cleared_lines(log)
         self.assertIn("session prior", line)
         self.assertIn("counter cleared from 200 Wh", line)
-        self.assertIn("block opened 0 Wh and closed 600 Wh", line)
+        self.assertIn("block opened 100 Wh and closed 600 Wh", line)
         self.assertIn("split into a new document", line)
 
     def test_row_7_a_witnessed_replug_stays_a_new_document(self):
@@ -3595,6 +3601,9 @@ class SessionProvenanceTests(unittest.TestCase):
         )
         self.restart(3, 0, 0)
         self.tick(3, 0, 0, step=timedelta(seconds=20))
+        # The zero is ambiguous; the first positive sample below the close
+        # (20 < 5000) is the block's live opening, and the epoch grows to 5000.
+        self.tick(3, 20, 20, step=timedelta(seconds=20))
         self.tick(3, 5000, 7200, step=timedelta(hours=2))
         with mock.patch.object(bridge, "log") as log:
             self.tick(1, 5000, 7200, step=timedelta(seconds=20))
@@ -3611,6 +3620,88 @@ class SessionProvenanceTests(unittest.TestCase):
         self.assertAlmostEqual(self.total_wh(), 10000.0)
         (line,) = self.cleared_lines(log)
         self.assertIn("fused into the previous document", line)
+
+    def test_f1_a_transient_zero_does_not_open_a_cleared_epoch(self):
+        # The firmware zeroes session_energy on a single end-of-charge payload,
+        # so one genuinely fresh zero in front of a counter that stayed in its
+        # epoch is ambiguous, not a boundary. The block's first positive sample
+        # (900) is at or above the stored close, so the counter continued: one
+        # document holding the exact 16000 Wh. Deciding on the zero would split
+        # 887.6863 + 16000 = 16887.6863 and duplicate the prior's figure.
+        self.block_one()
+        prior_id, prior = next(iter(self.sessions().items()))
+        self.tick(1, 887.6863, 1740, step=timedelta(hours=20))
+        self.restart(3, 887.6863, 1740)  # boot mid-charge on the carried counter
+        self.tick(3, 0, 0)  # one fresh payload reporting 0
+        self.tick(3, 900, 60)  # the counter recovers into its own epoch
+        self.tick(3, 16000, 30000, step=timedelta(hours=2))
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 16000, 30000)
+        self.assertEqual(set(self.sessions()), {prior_id})
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 16000.0)
+        self.assertEqual(record["counter_close_wh"], 16000.0)
+        self.assertEqual(record["started_at"], prior["started_at"])
+        self.assertEqual(record["elapsed"], 30000)
+        self.assertEqual(self.cleared_lines(log), [])
+        self.assertEqual(len(self.continued_lines(log)), 1)
+        self.assertAlmostEqual(self.total_wh(), 16000.0)
+
+    def test_f1_a_zero_opened_cleared_epoch_still_splits(self):
+        # The #242 shape: the block opens on the cleared counter's zero and its
+        # first *positive* sample (20) sits below the stored close, so the new
+        # epoch is visible and is its own document. The zero alone decides
+        # nothing; the positive reading below the close does.
+        self.insert_prior(wh=5000.0, close=5000.0, elapsed=3600, intervals=[5000.0])
+        self.restart(1, 0, 0)
+        self.tick(1, 0, 0, step=timedelta(minutes=20))
+        self.tick(3, 0, 0, step=timedelta(seconds=20))
+        self.tick(3, 20, 15, step=timedelta(seconds=15))
+        self.tick(3, 8000, 5400, step=timedelta(hours=2))
+        with mock.patch.object(bridge, "log") as log:
+            ended = self.tick(1, 8000, 5400)
+        new_id = str(int((ended - timedelta(seconds=5400)).timestamp()))
+        self.assertEqual(set(self.sessions()), {"prior", new_id})
+        self.assertAlmostEqual(self.sessions()["prior"]["wh"], 5000.0)
+        new = self.sessions()[new_id]
+        self.assertAlmostEqual(new["wh"], 8000.0)
+        self.assertEqual(new["counter_close_wh"], 8000.0)
+        self.assertEqual(new["started_at"], ended - timedelta(seconds=5400))
+        self.assertEqual(new["elapsed"], 5400)
+        self.assert_intervals_sum_to_wh(new)
+        self.assert_not_epoch_only(new)
+        self.assertAlmostEqual(self.total_wh(), 13000.0)
+        (line,) = self.cleared_lines(log)
+        self.assertIn("counter cleared from 5000 Wh", line)
+        self.assertIn("block opened 20 Wh and closed 8000 Wh", line)
+        self.assertIn("split into a new document", line)
+
+    def test_242_ac1_a_non_zero_opening_keeps_the_pre_observation_energy(self):
+        # The same #242 AC1 split when the block's first live reading is a
+        # non-zero baseline (2000): the clear happened before that observation,
+        # so the 2000 Wh already drawn sits in `wh` only and no interval holds
+        # it. `sum(intervals) == wh` is therefore not a general acceptance
+        # check (H.24); `wh` is still the epoch's exact close.
+        self.insert_prior(wh=5000.0, close=5000.0, elapsed=3600, intervals=[5000.0])
+        self.restart(1, 0, 0)
+        self.tick(3, 2000, 600)
+        self.tick(3, 4000, 1200, step=timedelta(minutes=10))
+        with mock.patch.object(bridge, "log") as log:
+            ended = self.tick(1, 4000, 1200)
+        new_id = str(int((ended - timedelta(seconds=1200)).timestamp()))
+        self.assertEqual(set(self.sessions()), {"prior", new_id})
+        new = self.sessions()[new_id]
+        self.assertAlmostEqual(new["wh"], 4000.0)
+        self.assertEqual(new["counter_close_wh"], 4000.0)
+        self.assertEqual(new["started_at"], ended - timedelta(seconds=1200))
+        self.assertEqual([entry["wh"] for entry in new["intervals"]], [2000.0])
+        self.assertAlmostEqual(sum(entry["wh"] for entry in new["intervals"]), 2000.0)
+        # The pre-observation 2000 Wh is in `wh` only -- never lost, never in
+        # an interval.
+        self.assertAlmostEqual(new["wh"] - 2000.0, 2000.0)
+        self.assertAlmostEqual(self.total_wh(), 9000.0)
+        (line,) = self.cleared_lines(log)
+        self.assertIn("block opened 2000 Wh and closed 4000 Wh", line)
 
     def test_f1_rows_without_provenance_keep_the_legacy_decision(self):
         # A cleared-looking block against a document written before PR-1 is
@@ -3791,14 +3882,21 @@ class SessionProvenanceTests(unittest.TestCase):
         self.tick(1, 0, self._elapsed, step=timedelta(hours=20))
         self._new_document()
         # Below the stored close: the direction test can see the cleared epoch.
-        # An epoch observed from its zero keeps the plug-in accumulation equal
-        # to the document, so the legacy-max path stays safe for later phases.
+        # The gate takes the block's first *positive* reading, so a block that
+        # opens on the counter's zero still needs the next sample under the
+        # close. An epoch observed from its zero keeps the plug-in accumulation
+        # equal to the document, so the legacy-max path stays safe for later
+        # phases.
         if rng.random() < 0.5:
             start = 0.0
+            self._draw(0.0)
+            self.tick(3, self._counter, self._elapsed)
+            self._draw(rng.uniform(0.1, max(previous_close * 0.5, 0.1)))
+            self.tick(3, self._counter, self._elapsed)
         else:
             start = rng.uniform(0.1, max(previous_close * 0.5, 0.1))
-        self._draw(start)
-        self.tick(3, self._counter, self._elapsed)
+            self._draw(start)
+            self.tick(3, self._counter, self._elapsed)
         self._draw(rng.uniform(100, 2000))
         self.tick(3, self._counter, self._elapsed)
         self._record_close()
@@ -3813,8 +3911,13 @@ class SessionProvenanceTests(unittest.TestCase):
         self._record_close()
         self.tick(1, 0, self._elapsed, step=timedelta(minutes=5))
         self.tick(1, 0, self._elapsed, step=timedelta(minutes=5))
+        previous_close = self._counter
         self._counter = 0.0
         self.tick(3, 0, self._elapsed, step=timedelta(minutes=5))
+        # The block opens on the cleared zero; the first positive sample under
+        # the stored close is its live opening (the zero alone is ambiguous).
+        self._draw(rng.uniform(0.1, max(previous_close * 0.5, 0.1)))
+        self.tick(3, self._counter, self._elapsed)
         self._draw(rng.uniform(100, 2000))
         self.tick(3, self._counter, self._elapsed)
         self._record_close()

@@ -1160,12 +1160,17 @@ cannot split a plug-in (#240) — and treats a pause, a scheduled-window end or 
 manual stop as the charging _state_ ending, not the session. A session is
 therefore normally one plug-in event, written as one document — a counter reset
 the bridge itself saw while the car stayed plugged in keeps that one document,
-its `wh` spanning the epochs — with one recorded exception: a charger counter
-cleared at a boundary no observation covered, and whose charging block does not
-touch the previous document, is its own document, because whether the car stayed
-plugged in across that boundary cannot be told from the stored evidence (the
-cleared-epoch policy, below). A contiguous cleared block fuses into the
-previous document instead:
+its `wh` spanning the epochs — with one recorded exception: a cleared counter
+epoch whose charging block does not touch the previous document is its own
+document, whether or not an observation covered the boundary. An unobserved
+clear is split by default (the cleared-epoch policy, below), because whether the
+car stayed plugged in across that boundary cannot be told from the stored
+evidence; a clear the run itself watched (two consecutive live readings below
+the stored close) whose new epoch had already regrown past that close before the
+first charging reading falls to the legacy decision, which for a block that does
+not touch the previous document also writes a second one — no energy moves
+either way. A contiguous cleared block fuses into the previous document
+instead:
 
 ```
 sessions/1792345678   { started_at, ended_at, wh, elapsed, counter_close_wh?, intervals? }
@@ -1206,6 +1211,11 @@ equality is _not_ universal:
 
 - a **restart mid-charge** leaves the energy drawn before it in the aggregate
   and in no interval (the seeded baseline starts the new interval at zero);
+- a **cleared epoch first observed on a non-zero baseline** (a block whose first
+  live reading is 2000 Wh after the counter was cleared) keeps the energy drawn
+  before that observation in `wh` only: the new epoch's document holds its exact
+  raw close while its interval list measures from the first observation, so their
+  sum sits below `wh` by that pre-observation energy (H.24);
 - a **carried counter** (#229) — a replug the bridge saw, on a counter the
   charger did not clear — makes `wh` this plug-in's own growth, measured from
   the first tick the bridge observed (after a boot with the vehicle unplugged,
@@ -1477,11 +1487,11 @@ convention as the disconnect debounce (#240): the firmware can zero
 `session_energy` on a single end-of-charge payload, and treating that lone tick
 as a clear would veto a genuine pause/resume and let `max` put back the baseline
 the previous block had just corrected. That witness vetoes the **continuation**
-only: a block whose first live reading is itself below the close is decided by
-the cleared-epoch rule below, where the witness is simply more evidence for a
-boundary already visible. When the clear regrew past the close before the first
-charging reading, only the witness can see it, and the veto falls to the legacy
-decision (the residual limit below).
+only: a block whose first positive live reading is itself below the close is
+decided by the cleared-epoch rule below, where the witness is simply more
+evidence for a boundary already visible. When the clear regrew past the close
+before the first charging reading, only the witness can see it, and the veto
+falls to the legacy decision (the residual limit below).
 
 That same evidence trims the **stale seed** step. A boot measures its first
 step from the persisted `status/current` baseline (a restart mid-charge must
@@ -1498,25 +1508,34 @@ interval, exactly like a mid-charge restart.
 The inference is arithmetic, so it has one wrong case. A **fresh** seed — a
 restart inside a cleared plug-in whose `status/current` already reports the new
 epoch (e.g. `state 3 / 0`) — sits below the close for the opposite reason: its
-step is genuinely measured new-epoch energy. Its first live reading is below the
-close, so the cleared-epoch rule takes it and no trim runs; when instead that
-epoch had already regrown past the close before the first charging reading, the
-continuation rule misclassifies it (the limit below) and the trim takes real
-energy off the new block's interval too, leaving the record short of the energy
-drawn while its figure and list still sum to each other, so a pricing guard that
-compares the two cannot see the loss.
+step is genuinely measured new-epoch energy. Its first positive live reading is
+below the close, so the cleared-epoch rule takes it and no trim runs; when
+instead that epoch had already regrown past the close before the first charging
+reading, the continuation rule misclassifies it (the limit below) and the trim
+takes real energy off the new block's interval too, leaving the record short of
+the energy drawn while its figure and list still sum to each other, so a pricing
+guard that compares the two cannot see the loss.
 
 A **cleared epoch** (#245, PR-3) is the other direction test: a block whose
-first **live** reading is **below** the previous document's stored close.
-Within one epoch the counter never falls, so the charger cleared it between the
-two observations; the new epoch's energy is its whole raw close, because the
-counter restarted at zero. No energy is duplicated either way — the close holds
-the whole new epoch, the previous document ends at its own close, and fusing
-writes the previous figure plus the block's close — but the _identity_ of a
-boundary no observation covered is not provable: a firmware clear mid-plug-in
-and an unplug/replug while the bridge was down leave exactly the same stored
-evidence (a prior document and a from-zero block), and no tick, journal line or
-field distinguishes them. The owner's recorded decision
+first **positive live** reading is **below** the previous document's stored
+close. Within one epoch the counter never falls, so the charger cleared it
+between the two observations; the new epoch's energy is its whole raw close,
+because the counter restarted at zero. The reading must be **positive**: the
+firmware zeroes `session_energy` on a single end-of-charge payload (above), so a
+fresh `0` is ambiguous — it may sit in front of a counter that never left its
+epoch — and never decides the boundary by itself. A block that opens on such a
+zero takes its first positive sample as that opening: below the close, the
+#242 shape splits exactly as before; at or above it, the counter is treated as
+having continued and the block takes the continuation path, whose raw
+difference adds each Wh once (the under-count below). A block that never
+supplies a positive reading has no live opening and keeps the continuation
+rule, which never duplicates. No energy is duplicated either way — the close
+holds the whole new epoch, the previous document ends at its own close, and
+fusing writes the previous figure plus the block's close — but the _identity_
+of a boundary no observation covered is not provable: a firmware clear
+mid-plug-in and an unplug/replug while the bridge was down leave exactly the
+same stored evidence (a prior document and a from-zero block), and no tick,
+journal line or field distinguishes them. The owner's recorded decision
 (`cleared_epoch_policy()`) is **split**: the block becomes its own document,
 with its own id, `started_at`, `elapsed` and close, so a genuine new plug-in
 never takes the old document's identity and every document is honest about the
@@ -1527,11 +1546,12 @@ epoch added to the energy already recorded — because splitting them would pric
 the same observation window twice. That sum is exact for the two epochs it
 joins, not for the whole charge: energy drawn between the previous document's
 close and the clear is in neither epoch, so neither the split nor the fused
-document recovers it (the residual below). A block whose first live reading is
-at or above the close is the continuation above. A
-**seed-derived** opening — a boot's persisted baseline that no live charging
-reading confirmed — never decides a cleared epoch: it can predate the stored
-close, so it cannot prove a boundary, and the replay guard above stands.
+document recovers it (the residual below). A block whose first positive live
+reading is at or above the close is the continuation above. A
+**seed-derived or cached** opening — a boot's persisted baseline, or an MQTT
+snapshot-cache replay, that no live charging reading delivered — never decides
+a cleared epoch: it can predate the stored close, so it cannot prove a
+boundary, and the replay guard above stands.
 
 Everything else is unchanged. A block whose run has itself read the counter
 below the previous close twice in a row since that document was written keeps
@@ -1599,15 +1619,20 @@ two under-counts of its own, and the debounced boundary adds one blind spot
   outage at least as long as the previous figure divided by the charger's power
   (so the cleared counter can climb back), and then a coincidence of width
   equal to the window divided by that figure. A clear this run itself watched is
-  either the visible cleared-epoch case (its first live reading is below the
-  close, so the policy decides it) or this residual (it regrew past the close
-  before the first charging reading, so only the two-reading witness sees it and
-  the continuation is vetoed to the legacy decision). A clear seen on a
-  **single** tick does not arm that two-reading witness (the debounce above), so
-  it takes the unobserved direction test — split when its first live reading is
-  below the close, and the continuation above when that epoch regrew past it
-  (the raw difference is added, and the new epoch's energy below the close is
-  lost);
+  either the visible cleared-epoch case (its first **positive** live reading is
+  below the close, so the policy decides it) or this residual (it regrew past
+  the close before the first charging reading, so only the two-reading witness
+  sees it and the continuation is vetoed to the legacy decision). A clear seen
+  on a **single** tick does not arm that two-reading witness (the debounce
+  above), so it takes the unobserved direction test — split when its first
+  **positive** live reading is below the close, and the continuation above when
+  that epoch regrew past it (the raw difference is added, and the new epoch's
+  energy below the close is lost). A block that opens on a fresh `0` and then
+  recovers into the previous epoch belongs to the same residual: the zero cannot
+  decide the boundary (the firmware zeros one payload), so the first positive
+  sample — at or above the close — takes the continuation and the new epoch's
+  energy below the close is lost; reading that zero as a boundary would instead
+  duplicate the previous document's whole figure;
 - a cleared epoch whose boundary no observation covered is **split** (the
   recorded policy, above): a genuine mid-plug-in firmware clear therefore writes
   two documents rather than one — #245's row-1 amendment — with each document

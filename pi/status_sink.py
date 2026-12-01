@@ -135,7 +135,9 @@ class StatusSink:
         ``/status`` reply); a partial MQTT snapshot only merges its fields.
         ``counter_fresh`` says ``fields["session_energy"]`` was newly delivered
         rather than replayed from the MQTT snapshot cache (see ``Snapshot``);
-        it reaches the tracker's clear-evidence pair only. ``mqtt_mark`` is the
+        the tracker uses it for both clear-provenance facts -- the two-reading
+        clear witness and the counter a block may latch as its opening, and so
+        whether the block can open the cleared-epoch branch. ``mqtt_mark`` is the
         ``mqtt_generation()`` taken before an HTTP fetch:
         if an MQTT snapshot applied since, the HTTP result is discarded and
         False is returned. ``arrival`` is the MQTT arrival sequence the data

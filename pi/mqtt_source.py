@@ -261,7 +261,9 @@ class Snapshot(NamedTuple):
     ``counter_fresh`` says this delivery itself carried a ``session_energy``
     topic. A liveness-only (temp) burst flushes the cached snapshot again
     without a new counter reading; its ``session_energy`` is inherited, so the
-    tracker must not count it as a second live sample (#245 PR-2). A delivery
+    tracker must not count it as a second live sample, and must not let it be a
+    block's opening counter -- the fact gates both the two-reading clear
+    witness and the cleared-epoch branch (#245 PR-2/PR-3). A delivery
     without the field defaults to True: the HTTP path and a hand-built record
     are new observations, and treating an unknown sample as fresh keeps the
     legacy two-reading veto rather than fusing across a boundary.
