@@ -1476,8 +1476,8 @@ temperatures no longer reach it (#159): they are parsed from the live
 
 ### Maintenance: repairing legacy session energy
 
-`pi/repair_session_wh.py` is the owner-run repair for the two ways a stored
-session `wh` can misstate a record's own energy. Both modes are dry-run by
+`pi/repair_session_wh.py` is the owner-run repair for the three ways a stored
+session `wh` can misstate a record's own energy. All three modes are dry-run by
 default, `--apply` is the only write mode, and each writes only the `wh`
 field of the documents it selects.
 
@@ -1636,7 +1636,94 @@ The evidenced table (issue #229 — own energy = recorded `wh` − baseline):
    coverage caption, because its sessions now attribute less energy than the
    day document holds.
 
-The credential rules are the same for both modes. The tool refuses `--apply`
+**The epoch-only under-count (#242) — `--epoch-only`.** The inverse defect:
+the stored `wh` holds only the **later** counter epoch's cumulative while the
+interval list still holds every epoch. The live record is
+`sessions/1795538823`, closed 26 Nov 2026 09:07:07Z after a bridge boot in the
+idle gap on 24 Nov 16:47:03Z: `wh` 15285.94 against intervals summing
+**16173.6263** (887.6863 Wh for the earlier block, then the later block's
+15285.94). The charger was cleared between two observed charging blocks while
+the vehicle stayed plugged in, so no disconnect was seen and the continuation
+kept merging the blocks into one record; the runtime merge stores `max(wh)`,
+so the newer block's cumulative is the document's figure and the earlier
+epoch's energy survives in the interval list alone. The list then fails the
+web guard — it exceeds `wh` by 887.69 Wh, past `max(250 Wh, 2%·wh)` = 305.7 —
+so the session prices its aggregate pro-rata and under-counts the earlier
+block. Seven carried records needed the opposite repair; this one needs the
+interval sum written to `wh`.
+
+```bash
+# Always dry-run first (the default) and compare the row with the table below.
+pi/.venv/bin/python pi/repair_session_wh.py --epoch-only 1795538823=15285.9/887.686
+# Then write — only the wh field of the rows whose verdict is "write".
+pi/.venv/bin/python pi/repair_session_wh.py --apply --epoch-only 1795538823=15285.9/887.686
+```
+
+Each target is `ID=ORIGINAL/PRIOR`. The grammar is the carried mode's: the
+three parts may carry surrounding whitespace, an id with whitespace or `/`
+inside it is rejected, the flag repeats and one argument may list several
+comma-separated targets, and a malformed target, a non-number or a figure
+that is not finite and positive is a usage error (exit 2, before anything is
+read). The mode is **mutually exclusive with `--carried`**: one invocation
+repairs one kind of defect.
+
+- **ORIGINAL** is the `wh` on the last `session recorded: <id> (<wh:g> Wh)`
+  line — the later epoch's cumulative, which is also the last interval's
+  energy in the document. **PRIOR** is the earlier epoch's figure: the sum of
+  every interval **before** the last one, as the journal recorded it. Both are
+  compared at the journal's own precision (`%g`, six significant digits).
+  A prior larger than the original is allowed by the grammar (the figures are
+  named evidence, not an ordering); the document's shape checks are what tie
+  them to the record.
+- The document must still be that exact shape: at least two usable,
+  non-overlapping intervals in start order, the last one equal to ORIGINAL,
+  the earlier ones summing to PRIOR, and the total exceeding ORIGINAL by more
+  than `max(250 Wh, 2%·ORIGINAL)` (so the list is genuinely unpriceable and
+  `wh` is the under-count, not a reconciling list).
+- The written `wh` is the **exact interval sum** — 16173.6263 here.
+
+**Evidence-tied and idempotent.** The verdicts, in precedence order: `missing`
+(no such document), `already-corrected` (the stored `wh` already equals the
+interval sum at journal precision — the rerun state), `not-epoch-only` (the
+interval list or the evidenced figures do not match the shape, so no write
+could repair it), `changed` (the stored `wh` no longer equals ORIGINAL), and
+only then `write`. Nothing outside `write` is ever written, so a second run
+proposes nothing.
+
+The dry run prints, per named record: the stored `wh` (raw, as Firestore
+returned it), the interval sum, the prior, the evidenced original, the
+proposed `wh` and the verdict. For the live record:
+
+```
+session              verdict               stored wh     int. sum      prior   original  proposed wh
+----------------------------------------------------------------------------------------------------
+1795538823           write                  15285.94     16173.63     887.69   15285.90     16173.63
+```
+
+| record id  | stored `wh` | prior (earlier epoch) | interval sum = written `wh` |
+| ---------- | ----------- | --------------------- | --------------------------- |
+| 1795538823 | 15285.9     | 887.686               | 16173.63                    |
+
+`--before` does not apply to these records: this one closed long after that
+bound (the legacy mode files it `after-bound`).
+
+**Procedure** (on the Pi, as the owner):
+
+1. Dry run the command above and compare every figure with the table. The row
+   must read `write`; anything else means the stored document is not the
+   evidenced one — investigate before writing.
+2. Run the same command with `--apply`. Only the `wh` field changes; the
+   interval list, `elapsed`, the span and `counter_close_wh` stay exactly as
+   they were. A rejected write prints `FAILED sessions/<id>` and exits 1,
+   leaving the row for the rerun.
+3. Re-run the dry run: the row must read `already-corrected` and the summary
+   `0 to write`. That is the idempotency check.
+4. Check History: the record now prices per interval instead of pro-rating
+   its aggregate, so 887.6863 Wh of earlier-block energy is priced again —
+   split across 24–25 Nov where its first interval crosses midnight, as any
+   interval is.
+
+The credential rules are the same for all three modes. The tool refuses `--apply`
 without a service-account key, printing the expected
 paths (`GOOGLE_APPLICATION_CREDENTIALS`, `FIREBASE_SERVICE_ACCOUNT` from
 `private/bridge.env`, or `private/service-account.json`). It also refuses
