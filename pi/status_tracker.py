@@ -188,6 +188,19 @@ class StatusTracker:
         # The wall-clock first charging tick of that plug-in: the earliest
         # instant a spanned record may claim.
         self.plug_in_started_at = None
+        # The provenance facts of the charging block being written (#245 PR-2),
+        # kept per block and read once at finalize: the raw counter reading at
+        # the block's first live tick (``block_open_wh``), the seeded baseline
+        # that tick's step was measured from when the process booted into
+        # state 3 (``block_seed_wh``, else None), and the first delta that step
+        # attributed (``block_first_step_wh``). A merge compares the block's
+        # opening with the previous document's ``counter_close_wh`` to decide
+        # that the counter continued, and the seeded pair tells it when that
+        # step contains energy the previous document already holds. A block
+        # that opened on a live edge has no seed, so it never trims.
+        self.block_open_wh = None
+        self.block_seed_wh = None
+        self.block_first_step_wh = None
         # The ``charging_stopped_at`` view for status/current (issue #122):
         # the instant charging last ended while still plugged in, or None.
         # The web adopts it as the reconstructed cost anchor on a cold open,
@@ -262,6 +275,11 @@ class StatusTracker:
                 # session_energy is the baseline that tick's delta grows from.
                 if _is_number(self.session_energy) and self.session_energy >= 0:
                     self.interval_energy = self.session_energy
+                    # Kept as the stale-seed evidence the merge trims with
+                    # (#245 PR-2): a baseline below the previous document's
+                    # close means this step already counts energy that document
+                    # holds.
+                    self.block_seed_wh = float(self.session_energy)
         self.seeded = True
         self._history_paused_logged = False
         log(f"status seeded: state={state} total_energy={self.total_energy}")
@@ -594,6 +612,11 @@ class StatusTracker:
                     and step <= _interval_step_allowance(BOUNDARY_STEP_WINDOW_S)
                 )
             )
+            # This block's first live reading: the continuation decision
+            # compares it with the previous document's ``counter_close_wh``
+            # (#245 PR-2). It is this tick's own reading, never the seeded
+            # baseline the step is measured from.
+            self.block_open_wh = _usable_reading(current)
             # The wall clock anchors the stored bounds; the boottime stamp is the
             # same instant on the clock a wall-clock step cannot move, so an
             # interval whose endpoints a step inverts still has a measured span.
@@ -615,6 +638,15 @@ class StatusTracker:
         # a finalized `wh` and the interval list share one observation basis
         # (#195).
         self.session_wh += delta
+        if (
+            self.block_seed_wh is not None
+            and self.block_first_step_wh is None
+            and delta > 0
+        ):
+            # The seeded baseline's first attributed step (#245 PR-2): the one
+            # this block measured from a persisted reading, so it can contain
+            # energy the previous document already holds.
+            self.block_first_step_wh = delta
         return delta
 
     def _note_stop_stamp(self, data):
@@ -765,9 +797,17 @@ class StatusTracker:
         the **counter**, not the document's energy, so it is written even when
         ``wh`` becomes the accumulated per-tick total (a reset seen, or a
         carried plug-in) and the two then differ. The field is durable
-        provenance for a later merge's continuation decision; no decision reads
-        it in this unit.
+        provenance for a later merge's continuation decision, which compares
+        the next block's first live reading with it (see ``_merge_session``).
         """
+        # This block's provenance facts (#245 PR-2) describe this record only:
+        # take them before any early return and clear them for the next block.
+        block_open_wh = self.block_open_wh
+        block_seed_wh = self.block_seed_wh
+        block_first_step_wh = self.block_first_step_wh
+        self.block_open_wh = None
+        self.block_seed_wh = None
+        self.block_first_step_wh = None
         intervals = self._close_interval()
         energy = self.last_charging_energy
         if not (_is_number(energy) and energy > 0):
@@ -844,6 +884,9 @@ class StatusTracker:
                 block_carried=self.block_carried,
                 plug_in_started_at=self.plug_in_started_at,
                 opened_after_disconnect=self.plug_in_opened_after_disconnect,
+                block_open_wh=block_open_wh,
+                block_seed_wh=block_seed_wh,
+                block_first_step_wh=block_first_step_wh,
             )
         except (TypeError, ValueError) as exc:
             # A corrupt previous record must not cost us the current session.
@@ -972,19 +1015,29 @@ def _vehicle_connected(data):
     return _is_number(vehicle) and vehicle != 0
 
 
-def _usable_counter_close(value):
-    """The stored raw-counter close, or None when it is unknown (#245).
+def _usable_reading(value):
+    """A usable raw counter reading (Wh), or None when it is unknown.
 
-    ``counter_close_wh`` is optional and additive: a document written before
-    the field existed has none, and a corrupt value (a non-number, a bool,
-    NaN/inf, or a negative figure) is unknown rather than an error. Only the
-    writer and the merge carry use this predicate; no merge decision reads
-    the field in this unit.
+    The charger's ``session_energy`` is a counter: only a finite, non-negative
+    number is a reading. A bool is not a number (``_is_number``), and a NaN,
+    inf, negative or non-numeric value cannot be a baseline, so every caller
+    treats it as absent rather than as zero (#245).
     """
     if not _is_number(value):
         return None
     value = float(value)
     return value if math.isfinite(value) and value >= 0 else None
+
+
+def _usable_counter_close(value):
+    """The stored raw-counter close, or None when it is unknown (#245).
+
+    ``counter_close_wh`` is optional and additive: a document written before
+    the field existed has none, and a corrupt value (a non-number, a bool,
+    NaN/inf, or a negative figure) is unknown rather than an error. The writer,
+    the merge's carry and its continuation decision all read it this way.
+    """
+    return _usable_reading(value)
 
 
 def _merge_session(
@@ -996,6 +1049,9 @@ def _merge_session(
     block_carried=False,
     plug_in_started_at=None,
     opened_after_disconnect=False,
+    block_open_wh=None,
+    block_seed_wh=None,
+    block_first_step_wh=None,
 ):
     """Merge one session record into the previous one when it is a continuation.
 
@@ -1040,9 +1096,36 @@ def _merge_session(
     (the ambiguous zeroed close after a resumed block), so presenting it as
     this document's close would hand a continuation decision a delta baseline
     from an earlier block and count that energy twice. Absence is unknown and
-    sends that document down the legacy path. A document written before the
-    field existed therefore keeps today's decision unchanged and simply gains
-    the field from this write. Nothing here reads it as a decision yet.
+    sends that document down the legacy path.
+
+    The continuation decision (#245 PR-2) reads that stored close: within one
+    counter epoch the charger's counter is monotone, so a block whose first
+    live reading (``block_open_wh``) is at or above the previous document's
+    ``counter_close_wh`` is the same epoch, and the energy drawn since that
+    close is exactly ``block_close - counter_close_wh`` -- whichever plug-in
+    drew it (a same-plug-in continuation, a mid-block boot, an unwitnessed
+    carried replug alike). The merged ``wh`` is the previous figure plus that
+    delta instead of the two documents' ``max``: a raised or accumulated figure
+    (whose ``wh`` exceeds its own close) then still gains the continuation's
+    energy, and the document's close moves to the block's. ``started_at`` and
+    ``elapsed`` keep today's ``min``/``max``.
+
+    The trim keeps the interval list truthful on that path. A boot seed's first
+    step is measured from the *persisted* baseline, which can predate the
+    previous document's close; the energy between the two is already in the
+    previous document, so it is removed from the new block's first interval
+    (``block_seed_wh``/``block_first_step_wh`` are the evidence; there is no
+    flag). Only the new record's list is trimmed -- the candidate's intervals
+    belong to earlier blocks.
+
+    ``block_open_wh``, ``block_seed_wh`` and ``block_first_step_wh`` default to
+    None, the conservative legacy answer, so a caller with no tracker (the
+    direct-merge tests, a manual reconstruction) keeps today's decision. The
+    continuation path also requires no reset-seen, carried or vouched block
+    (their record already covers the plug-in -- ``max`` is correct there), a
+    usable stored close, and a non-negative delta; a first reading *below* the
+    close is a cleared counter, whose boundary is PR-3's, so it too falls
+    through to the legacy tests.
     """
     if not candidate:
         return dict(record)
@@ -1088,7 +1171,20 @@ def _merge_session(
         and record["wh"] >= existing_wh
         and (vouched or (vehicle_connected and record["elapsed"] >= existing_elapsed))
     )
-    if not (overlaps or close_start or cumulative):
+    # The continuation decision (#245 PR-2) is its own arm: the provenance
+    # evidence can license a merge the legacy tests refuse, because a record
+    # whose figure is a per-tick accumulation (or a raised prior's) need not
+    # exceed the previous document's wh to be the same counter epoch.
+    previous_close = _usable_counter_close(candidate.get("counter_close_wh"))
+    block_open = _usable_reading(block_open_wh)
+    block_close = _usable_counter_close(record.get("counter_close_wh"))
+    delta = None
+    if not (block_carried or vouched):
+        # A vouched or carried block's own wh already covers the plug-in, so
+        # max is correct and the reset-seen/carried shapes stay on the legacy
+        # path.
+        delta = _continuation_delta(previous_close, block_open, block_close)
+    if delta is None and not (overlaps or close_start or cumulative):
         return dict(record)
     merged = dict(record)
     # ``_write_session`` replaces the whole document (``set(payload)``), so a
@@ -1105,16 +1201,37 @@ def _merge_session(
         merged.pop("counter_close_wh", None)
     merged["started_at"] = min(existing_start, record["started_at"])
     merged["ended_at"] = max(existing_end, record["ended_at"])
-    # max, not sum: wh on either side already covers the whole plug-in -- the
-    # charger's cumulative when no reset was seen, or the per-tick
-    # accumulation across the counter's epochs once one was (#195) or the
-    # plug-in opened on a carried counter (#229) -- so the later record
-    # contains the earlier's energy and summing would double-count.
-    merged["wh"] = max(existing_wh, record["wh"])
+    new_intervals = record.get("intervals")
+    if delta is None:
+        # max, not sum: wh on either side already covers the whole plug-in --
+        # the charger's cumulative when no reset was seen, or the per-tick
+        # accumulation across the counter's epochs once one was (#195) or the
+        # plug-in opened on a carried counter (#229) -- so the later record
+        # contains the earlier's energy and summing would double-count.
+        merged["wh"] = max(existing_wh, record["wh"])
+    else:
+        # The counter continued: the raw difference is the energy drawn since
+        # the previous document's own close, so it adds to the previous figure
+        # exactly once -- and ``min(..., record.wh)`` is not involved, because
+        # the two figures have different bases (the prior's wh may already hold
+        # an earlier epoch, and the block's may be the accumulation).
+        merged["wh"] = existing_wh + delta
+        merged["counter_close_wh"] = block_close
+        trim_wh = _stale_seed_trim(block_seed_wh, block_first_step_wh, previous_close)
+        trimmed_note = ""
+        if trim_wh is not None:
+            new_intervals = _trim_first_interval(new_intervals, trim_wh)
+            trimmed_note = f"; stale seed step trimmed by {trim_wh:g} Wh"
+        log(
+            f"session {candidate.get('_id') or 'pending'}: counter continued "
+            f"from {previous_close:g} Wh; block opened {block_open:g} Wh and "
+            f"closed {block_close:g} Wh ({delta:g} Wh since that close), wh "
+            f"{existing_wh:g} -> {merged['wh']:g}{trimmed_note}"
+        )
     merged["elapsed"] = int(max(existing_elapsed, record["elapsed"]))
     intervals = _merge_intervals(
         candidate.get("intervals"),
-        record.get("intervals"),
+        new_intervals,
         session_id=candidate.get("_id"),
     )
     if intervals:
@@ -1126,6 +1243,70 @@ def _merge_session(
     if candidate.get("_id") is not None:
         merged["_id"] = candidate["_id"]
     return merged
+
+
+def _continuation_delta(previous_close, block_open, block_close):
+    """Energy drawn since the previous document's close, or None (#245 PR-2).
+
+    The direction test, not a magnitude band: within one counter epoch the
+    charger's counter is monotone, so a block whose first live reading is at or
+    above the previous document's stored close continues that epoch, and the
+    energy drawn in between is exactly the raw difference. None is the legacy
+    answer, for every case this unit must not decide: an absent or malformed
+    close (a document written before the field, a corrupt value), a block
+    without usable readings, a first reading *below* the close (the counter was
+    cleared -- the boundary is PR-3's), and a negative difference (a corrupt
+    field). Callers pass only usable figures, from ``_usable_reading``.
+    """
+    if previous_close is None or block_open is None or block_close is None:
+        return None
+    if block_open < previous_close - 1e-6:
+        return None
+    difference = block_close - previous_close
+    return difference if difference >= 0 else None
+
+
+def _stale_seed_trim(seed_wh, first_step_wh, previous_close):
+    """Energy a stale boot seed's first step already counted, or None.
+
+    A boot seed measures its first step from the *persisted* baselines
+    (``status/current``), which can predate the previous session document's
+    close. The energy between the two was already written into that document,
+    so the step contains it again, and the interval list must not build it into
+    a second block. ``first_step_wh`` is the evidence that such a step was
+    attributed (None otherwise), and ``seed_wh`` is the seeded reading -- None
+    unless the seed reported state 3 with a usable reading, which also keeps a
+    live-edge block from ever trimming. The caller subtracts at most the first
+    interval's own energy.
+    """
+    if first_step_wh is None:
+        return None
+    if not (_is_number(seed_wh) and math.isfinite(float(seed_wh))):
+        return None
+    stale = float(previous_close) - float(seed_wh)
+    return stale if stale > 0 else None
+
+
+def _trim_first_interval(intervals, trim_wh):
+    """The new record's intervals with ``trim_wh`` taken off its first entry.
+
+    Only the first entry can carry the seeded step, and it is copied rather
+    than mutated (the record is the caller's). An entry that is entirely
+    pre-close energy is dropped instead of written as zero or negative, and an
+    unusable first entry is left for ``_merge_intervals`` to drop and log --
+    there is no measured step there to trim.
+    """
+    trimmed = list(intervals or [])
+    if not trimmed:
+        return trimmed
+    usable = _usable_interval(trimmed[0])
+    if usable is None:
+        return trimmed
+    usable["wh"] = usable["wh"] - float(trim_wh)
+    if usable["wh"] <= 0:
+        return trimmed[1:]
+    trimmed[0] = usable
+    return trimmed
 
 
 def _usable_interval(entry):

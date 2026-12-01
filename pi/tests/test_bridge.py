@@ -2191,10 +2191,12 @@ class IntervalTests(unittest.TestCase):
         self.assertAlmostEqual(record["wh"], 16673.6263)
         self.assertEqual(record["counter_close_wh"], 15785.94)
         (line,) = self.continued_lines(log)
-        self.assertIn("15285.94", line)
-        self.assertIn("15785.94", line)
-        self.assertIn("16173.6263", line)
-        self.assertIn("16673.6263", line)
+        self.assertIn("session 1767609600", line)
+        self.assertIn("from 15285.9 Wh", line)
+        self.assertIn("block opened 15785.9 Wh and closed 15785.9 Wh", line)
+        self.assertIn("(500 Wh since that close)", line)
+        self.assertIn("wh 16173.6 -> 16673.6", line)
+        self.assertNotIn("trimmed", line)
 
     def test_a_boot_in_the_gap_continues_the_same_counter_epoch(self):
         # Row 4: the block-3 document's own figure (15785.94) is *below* the
