@@ -3042,24 +3042,54 @@ class IntervalTests(unittest.TestCase):
         self.tick(3, 1000, 3600, step=timedelta(minutes=5))
         with mock.patch.object(bridge, "log") as log:
             self.tick(1, 1000, 3600)
-        return self.sessions(), self.continued_lines(log)
+        cleared_lines = [
+            call.args[0]
+            for call in log.call_args_list
+            if "counter cleared" in call.args[0]
+        ]
+        return self.sessions(), cleared_lines, self.continued_lines(log)
 
-    def test_a_watched_clear_with_the_vehicle_present_keeps_the_legacy_decision(self):
-        # The two idle 0 Wh polls veto the continuation in both runs; whether
-        # the vehicle is present at the close is the pre-fix decision's to make
-        # (PR-3 owns that policy), so the document set and figure must match
-        # its field-popped twin exactly -- one record here, whose figure is the
-        # legacy one, the earlier 600 Wh dropped. Pinned by parity, not a
-        # hard-coded figure.
-        cleared, cleared_lines = self.watched_clear_with_the_vehicle_present(True)
-        legacy, legacy_lines = self.watched_clear_with_the_vehicle_present(False)
-        self.assertEqual(cleared_lines, [])
-        self.assertEqual(legacy_lines, [])
-        self.assertEqual(len(cleared), len(legacy))
-        self.assertEqual(
-            sorted(record["wh"] for record in cleared.values()),
-            sorted(record["wh"] for record in legacy.values()),
+    def test_a_watched_clear_with_the_vehicle_present_fuses_the_epoch(self):
+        # Two idle 0 Wh polls are the two-reading witness, and the block's
+        # first charging reading (800) is above the prior's stored close, so
+        # the direction test alone calls it a continuation. #245 PR-3's policy
+        # owns that boundary now: the witness decides it, and because the block
+        # overlaps the prior document (its `elapsed` reaches back across the
+        # idle polls) the cleared epoch fuses -- 600 + 1000 = 1600, the earlier
+        # figure counted once, its 200 Wh interval kept. The field-popped twin
+        # has no readable close, so nothing can decide and the legacy max
+        # writes 1000: that is the pre-#245 shape, where the earlier figure is
+        # dropped.
+        cleared, cleared_lines, cleared_continued = (
+            self.watched_clear_with_the_vehicle_present(True)
         )
+        legacy, legacy_lines, legacy_continued = (
+            self.watched_clear_with_the_vehicle_present(False)
+        )
+        self.assertEqual(len(cleared), 1)
+        (record,) = cleared.values()
+        self.assertAlmostEqual(record["wh"], 1600.0)
+        self.assertEqual(record["counter_close_wh"], 1000.0)
+        # The block's first charging reading (800) is its baseline, so the
+        # interval list is short by that observation -- `wh` is the fused
+        # figure and no earlier epoch sits beside it.
+        self.assertEqual([entry["wh"] for entry in record["intervals"]], [600.0, 200.0])
+        self.assertNotAlmostEqual(
+            record["wh"],
+            record["intervals"][-1]["wh"],
+            places=6,
+            msg=f"epoch-only wh {record['wh']} beside intervals {record['intervals']}",
+        )
+        (line,) = cleared_lines
+        self.assertIn("counter cleared from 600 Wh", line)
+        self.assertIn("block opened 800 Wh and closed 1000 Wh", line)
+        self.assertIn("fused into the previous document (wh 600 -> 1600 Wh)", line)
+        self.assertEqual(cleared_continued, [])
+        self.assertEqual(len(legacy), 1)
+        (legacy_record,) = legacy.values()
+        self.assertAlmostEqual(legacy_record["wh"], 1000.0)
+        self.assertEqual(legacy_lines, [])
+        self.assertEqual(legacy_continued, [])
 
     def test_a_seed_derived_opening_does_not_confirm_the_close(self):
         # The tracked replay: state 3 seeded at 800, the first live tick
@@ -3675,6 +3705,107 @@ class SessionProvenanceTests(unittest.TestCase):
         self.assertIn("counter cleared from 5000 Wh", line)
         self.assertIn("block opened 20 Wh and closed 8000 Wh", line)
         self.assertIn("split into a new document", line)
+
+    def test_f1_a_witnessed_fresh_zero_fuses_the_new_epoch_on_a_short_prior(self):
+        # F-1: the prior document's own close (50) sits far below its figure
+        # (5000), so a cleared counter's fresh-zero opening cannot show the
+        # boundary -- the block's first positive reading (100) is above that
+        # close and the direction test reads a continuation. The run itself
+        # watched the counter at 0 twice (the two-reading witness), which is
+        # the boundary's independent evidence: the new epoch's whole close is
+        # 600 Wh, and because the block is contiguous with the previous
+        # document the ratified policy fuses it -- 5000 + 600, not the legacy
+        # max's 5000, which lost the whole epoch.
+        prior = self.insert_prior(
+            wh=5000.0, close=50.0, elapsed=3600, intervals=[5000.0]
+        )
+        self.restart(1, 0, 0)
+        self.tick(1, 0, 0, step=timedelta(seconds=20))  # live idle 0
+        self.tick(3, 0, 0, step=timedelta(seconds=20))  # live charging 0
+        self.tick(3, 100, 60, step=timedelta(seconds=60))
+        self.tick(3, 600, 540, step=timedelta(seconds=480))
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 600, 540, step=timedelta(seconds=20))
+        self.assertEqual(set(self.sessions()), {"prior"})
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 5600.0)
+        self.assertEqual(record["counter_close_wh"], 600.0)
+        self.assertEqual(record["started_at"], prior["started_at"])
+        self.assertEqual(
+            [entry["wh"] for entry in record["intervals"]], [5000.0, 600.0]
+        )
+        self.assert_intervals_sum_to_wh(record)
+        self.assert_not_epoch_only(record)
+        self.assertAlmostEqual(self.total_wh(), 5600.0)
+        (line,) = self.cleared_lines(log)
+        self.assertIn("counter cleared from 50 Wh", line)
+        self.assertIn("block opened 100 Wh and closed 600 Wh", line)
+        self.assertIn("fused into the previous document (wh 5000 -> 5600 Wh)", line)
+        self.assertEqual(self.continued_lines(log), [])
+
+    def test_f2_a_witnessed_non_touching_regrow_writes_two_documents(self):
+        # F-2: the prior closes at its own figure (50), and the witnessed
+        # clear's new epoch had regrown to 100 before the block's first
+        # charging reading, so the direction test reads a continuation and the
+        # block does not touch the previous document. The witness decides the
+        # boundary: the policy splits, the prior keeps its 50 Wh and its own
+        # intervals, and the epoch's own document holds its 600 Wh close --
+        # 650 across the run, where the legacy cumulative test wrote one
+        # document at 600 and dropped the prior figure.
+        prior = self.insert_prior(wh=50.0, close=50.0, elapsed=120, intervals=[50.0])
+        self.restart(1, 0, 0)
+        self.tick(1, 0, 0, step=timedelta(minutes=22))  # live idle 0
+        self.tick(1, 0, 0, step=timedelta(minutes=22))  # live idle 0 (witness)
+        self.tick(3, 100, 60, step=timedelta(minutes=1))
+        self.tick(3, 600, 600, step=timedelta(minutes=9))
+        with mock.patch.object(bridge, "log") as log:
+            ended = self.tick(1, 600, 600, step=timedelta(seconds=20))
+        new_id = str(int((ended - timedelta(seconds=600)).timestamp()))
+        self.assertEqual(set(self.sessions()), {"prior", new_id})
+        self.assertEqual(self.sessions()["prior"], prior)
+        new = self.sessions()[new_id]
+        self.assertAlmostEqual(new["wh"], 600.0)
+        self.assertEqual(new["counter_close_wh"], 600.0)
+        self.assertEqual(new["started_at"], ended - timedelta(seconds=600))
+        self.assertEqual(new["elapsed"], 600)
+        # The block's first charging reading (100) is its baseline, so the
+        # interval list is short by that observation -- `wh` is the epoch's
+        # whole close and no earlier epoch sits beside it.
+        self.assertEqual([entry["wh"] for entry in new["intervals"]], [500.0])
+        self.assert_not_epoch_only(new)
+        self.assertAlmostEqual(self.total_wh(), 650.0)
+        (line,) = self.cleared_lines(log)
+        self.assertIn("counter cleared from 50 Wh", line)
+        self.assertIn("block opened 100 Wh and closed 600 Wh", line)
+        self.assertIn("split into a new document", line)
+
+    def test_f2_a_witnessed_zero_baseline_contiguous_clear_fuses_exactly(self):
+        # The contiguous variant of F-2: the block opens on the cleared
+        # counter's fresh zero -- the opening gate keeps looking for a
+        # positive sample, which (100) is above the close -- so only the
+        # witness sees the boundary, and contiguity fuses under the policy:
+        # 50 + 600 = 650 with intervals [50, 600]. The figure is never the
+        # later interval's 600 beside an earlier epoch (the #242 shape).
+        prior = self.insert_prior(wh=50.0, close=50.0, elapsed=120, intervals=[50.0])
+        self.restart(3, 0, 0)
+        self.tick(3, 0, 0, step=timedelta(seconds=20))  # live charging 0
+        self.tick(3, 0, 0, step=timedelta(seconds=20))  # live charging 0 (witness)
+        self.tick(3, 100, 60, step=timedelta(seconds=60))
+        self.tick(3, 600, 600, step=timedelta(seconds=480))
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 600, 600, step=timedelta(seconds=20))
+        self.assertEqual(set(self.sessions()), {"prior"})
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 650.0)
+        self.assertEqual(record["counter_close_wh"], 600.0)
+        self.assertEqual(record["started_at"], prior["started_at"])
+        self.assertEqual([entry["wh"] for entry in record["intervals"]], [50.0, 600.0])
+        self.assert_intervals_sum_to_wh(record)
+        self.assert_not_epoch_only(record)
+        self.assertAlmostEqual(self.total_wh(), 650.0)
+        (line,) = self.cleared_lines(log)
+        self.assertIn("counter cleared from 50 Wh", line)
+        self.assertIn("fused into the previous document (wh 50 -> 650 Wh)", line)
 
     def test_242_ac1_a_non_zero_opening_keeps_the_pre_observation_energy(self):
         # The same #242 AC1 split when the block's first live reading is a

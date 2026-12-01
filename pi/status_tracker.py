@@ -1321,10 +1321,16 @@ def _merge_session(
     and treating that as a clear would veto a genuine pause/resume and let the
     legacy ``max`` re-instate the raw cumulative the previous block had just
     corrected. ``_live_clear_witnessed`` holds that fact; absent evidence
-    leaves the direction test as it was.
+    leaves the direction test as it was. That same witness *decides* the
+    boundary where the direction test cannot see it: a block that opened on a
+    fresh zero and regrew past the close before its first positive reading has
+    no opening below the close to compare, but the witness is independent
+    evidence, so ``cleared_boundary`` is set and the policy below writes the
+    document instead of the legacy ``max``.
 
     A block whose first live reading is *below* the stored close is a cleared
-    counter (#245 PR-3): within one epoch the counter never falls, so the
+    counter (#245 PR-3), and so is a block whose run watched the counter below
+    that close twice in a row: within one epoch the counter never falls, so the
     charger cleared it between the two observations. The block's *own* energy is
     exact either way -- the new epoch starts at zero, so its whole raw close is
     new energy and fusing writes ``previous.wh + block_close`` -- but the
@@ -1452,24 +1458,31 @@ def _merge_session(
         # the stored close (the replay PR-2's roll-forward guards) -- and a
         # fresh zero is ambiguous (the firmware zeroes one payload), so neither
         # can prove a boundary.
-        # The decision is ``cleared_epoch_policy()`` -- split by default -- and
-        # it does not depend on the two-reading witness below: a witnessed
-        # clear is positive evidence *for* the boundary, and the witness exists
-        # to veto a *continuation* when the new epoch regrew past the close
-        # first.
+        # The evidence can also arrive after the block opened: two consecutive
+        # live readings below the stored close (#240's convention) are a clear
+        # this process watched, and they decide the same boundary when the
+        # direction test is blind to it -- a block that opened on the counter's
+        # zero, took its first positive reading only after the new epoch had
+        # regrew past the close, and so has no opening below it to compare.
+        # Both facts prove the boundary; ``cleared_epoch_policy()`` -- split by
+        # default -- owns the document shape either way, so a witnessed clear
+        # is not left to the legacy ``max`` (whose premise, that the later
+        # figure contains the earlier one, is false across a clear). Only a
+        # usable block close can decide, since the new epoch's energy is that
+        # figure; without it neither policy could write an exact document.
         if block_open_live and _cleared_boundary(
             previous_close, block_open, block_close
         ):
             cleared_boundary = True
-        # A boundary this process watched is the other veto (#245 PR-2): two
-        # consecutive live readings below the stored close prove the counter
-        # was cleared between the two documents, so the block is a new epoch's
-        # and the direction test cannot see it when that epoch regrew past the
-        # close.
-        elif not _live_clear_witnessed(live_pair_wh, previous_close):
+        elif block_close is not None and _live_clear_witnessed(
+            live_pair_wh, previous_close
+        ):
+            cleared_boundary = True
+        else:
             delta = _continuation_delta(previous_close, block_open, block_close)
     if cleared_boundary and not (overlaps or close_start):
-        # The unobserved boundary is the owner's policy, not evidence: a
+        # What the boundary *is* stays the owner's policy, not evidence: even a
+        # witnessed clear does not say whether the car stayed plugged in, so a
         # mid-plug-in firmware clear and a replug during downtime are the same
         # stored shape. The recorded decision splits them so the new epoch owns
         # its id, start and elapsed.
@@ -1616,8 +1629,10 @@ def _cleared_boundary(previous_close, block_open, block_close):
     counter on a single payload, so it may sit in front of a counter that never
     left its epoch. Deciding on it would split that recovered epoch against the
     stored close and duplicate the previous document's whole figure; a block
-    that never shows a positive reading keeps the continuation/legacy path,
-    which only ever adds the raw difference since that close. Only usable
+    that never shows a positive reading has no direction to read here and is
+    left to the continuation rule or to the two-reading witness
+    (``_live_clear_witnessed``), which decides the same boundary when it
+    watched the counter below the close. Only usable
     figures can decide; an absent or corrupt close or reading is unknown, not a
     boundary. ``block_close`` is required because the epoch's energy is its raw
     close -- without it neither policy could write an exact figure, so the
@@ -1684,6 +1699,10 @@ def _live_clear_witnessed(live_pair_wh, previous_close):
     idle stretch. F2 must not fuse across it (#245 PR-2): when that epoch
     regrew past the close before the first charging reading, the direction test
     alone would count the new epoch's energy as the old one's continuation.
+    The same evidence decides the boundary (#245 PR-3): ``_merge_session`` sets
+    ``cleared_boundary`` on it where the direction test cannot see the clear,
+    so the block takes the ``cleared_epoch_policy()`` document shape rather
+    than the legacy ``max``.
 
     ``live_pair_wh`` is the higher figure of the lowest consecutive pair, so a
     run is broken by any reading at or above the close, and one anomalous tick
