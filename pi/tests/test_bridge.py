@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import requests  # noqa: E402
 
 import bridge  # noqa: E402
+import status_tracker  # noqa: E402
 from fakes import (  # noqa: E402
     FakeDB,
     FakeResponse,
@@ -2575,6 +2576,325 @@ class IntervalTests(unittest.TestCase):
                 self.assertAlmostEqual(record["wh"], 6000.0)
                 self.assertEqual(self.continued_lines(log), [])
 
+    # -- #245 PR-2: the carried/vouched block in the continuation rule ------
+
+    def scoped_continuation(self, stop_energy=12000):
+        """A 3500 Wh carried prior (close 9500) continued by a 2500 Wh block.
+
+        Writes one document of ``wh`` 6000 with close 12000 and intervals
+        ``[3500, 2500]`` -- the carried baseline counted once. ``stop_energy``
+        is what the closing tick reports: the firmware may zero
+        ``session_energy`` on that payload alone.
+        """
+        self.db.data["sessions"] = {
+            "prior": {
+                "started_at": self.now - timedelta(hours=1),
+                "ended_at": self.now,
+                "wh": 3500.0,
+                "elapsed": 3600,
+                "counter_close_wh": 9500.0,
+                "intervals": [
+                    {
+                        "started_at": self.now - timedelta(hours=1),
+                        "ended_at": self.now,
+                        "wh": 3500.0,
+                    }
+                ],
+            }
+        }
+        self.restart(1, 9500, 3600)
+        self.tick(3, 9500, 3600)
+        self.tick(3, 12000, 7200, step=timedelta(hours=2))
+        self.tick(1, stop_energy, 7200)
+        (document,) = self.sessions().values()
+        self.assertAlmostEqual(document["wh"], 6000.0)
+        return document
+
+    def test_a_zero_growth_resume_keeps_the_scoped_continuation(self):
+        # The carried block's own wh (6000) sits below its close (12000), and
+        # a plain pause/resume adds no counter energy. The continuation rule
+        # applies to that carried block too, so the document stays 6000 rather
+        # than the legacy max re-instating the block's raw 12000 -- the very
+        # baseline the first continuation removed.
+        self.scoped_continuation()
+        self.tick(3, 12000, 7200, step=timedelta(minutes=10))
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 12000, 7200, step=timedelta(minutes=10))
+        self.assertEqual(len(self.sessions()), 1)
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 6000.0)
+        self.assertEqual(record["counter_close_wh"], 12000.0)
+        self.assertEqual(
+            [entry["wh"] for entry in record["intervals"]], [3500.0, 2500.0]
+        )
+        self.assertAlmostEqual(
+            sum(entry["wh"] for entry in record["intervals"]), record["wh"]
+        )
+        (line,) = self.continued_lines(log)
+        self.assertIn("from 12000 Wh", line)
+        self.assertIn("(0 Wh since that close)", line)
+        self.assertIn("wh 6000 -> 6000", line)
+
+    def test_a_small_resume_growth_after_a_scoped_continuation_adds_only_it(self):
+        # 600 Wh drawn after the pause: 6000 + 600, not the block's 12600.
+        self.scoped_continuation()
+        self.tick(3, 12000, 7200, step=timedelta(minutes=10))
+        self.tick(3, 12600, 7500, step=timedelta(minutes=5))
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 12600, 7500, step=timedelta(minutes=10))
+        self.assertEqual(len(self.sessions()), 1)
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 6600.0)
+        self.assertEqual(record["counter_close_wh"], 12600.0)
+        self.assertEqual(
+            [entry["wh"] for entry in record["intervals"]], [3500.0, 2500.0, 600.0]
+        )
+        self.assertAlmostEqual(
+            sum(entry["wh"] for entry in record["intervals"]), record["wh"]
+        )
+        (line,) = self.continued_lines(log)
+        self.assertIn("(600 Wh since that close)", line)
+        self.assertIn("wh 6000 -> 6600", line)
+
+    def test_a_zeroed_stop_tick_does_not_arm_the_clear_veto(self):
+        # The firmware may zero session_energy on the end-of-charge payload
+        # alone. One low reading is not the two consecutive sub-close polls
+        # (#240's convention) a watched clear needs, so the zero-growth resume
+        # after a zeroed pause still continues at 6000 instead of falling to
+        # the legacy max's 12000.
+        self.scoped_continuation(stop_energy=0)
+        (scoped,) = self.sessions().values()
+        self.assertAlmostEqual(scoped["wh"], 6000.0)
+        self.assertEqual(scoped["counter_close_wh"], 12000.0)
+        self.tick(3, 12000, 7200, step=timedelta(minutes=10))
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 12000, 7200, step=timedelta(minutes=10))
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 6000.0)
+        self.assertEqual(record["counter_close_wh"], 12000.0)
+        self.assertEqual(
+            [entry["wh"] for entry in record["intervals"]], [3500.0, 2500.0]
+        )
+        self.assertAlmostEqual(
+            sum(entry["wh"] for entry in record["intervals"]), record["wh"]
+        )
+        (line,) = self.continued_lines(log)
+        self.assertIn("(0 Wh since that close)", line)
+
+    def test_a_zero_growth_resume_after_a_raise_keeps_the_raised_continuation(self):
+        # Row 5's mirror: the raised prior (wh 16673.6263, close 15785.94) is
+        # continued by 100 Wh, then a pause/resume adds another 100. The second
+        # continuation adds to 16773.6263 rather than max keeping it, so the
+        # document ends at 16873.6263 with its intervals summing to it.
+        self.db.data["sessions"] = {
+            "prior": {
+                "started_at": self.now - timedelta(seconds=33000),
+                "ended_at": self.now,
+                "wh": 16673.6263,
+                "elapsed": 33000,
+                "counter_close_wh": 15785.94,
+                "intervals": [
+                    {
+                        "started_at": self.now - timedelta(seconds=33000),
+                        "ended_at": self.now,
+                        "wh": 16673.6263,
+                    }
+                ],
+            }
+        }
+        self.restart(1, 15785.94, 33000)
+        self.tick(3, 15785.94, 33600)
+        self.tick(3, 15885.94, 33600, step=timedelta(minutes=4))
+        self.tick(1, 15885.94, 33600)
+        (continued,) = self.sessions().values()
+        self.assertAlmostEqual(continued["wh"], 16773.6263)
+        self.tick(3, 15885.94, 33600, step=timedelta(minutes=10))
+        self.tick(3, 15985.94, 34200, step=timedelta(minutes=10))
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 15985.94, 34200)
+        self.assertEqual(len(self.sessions()), 1)
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 16873.6263)
+        self.assertEqual(record["counter_close_wh"], 15985.94)
+        self.assertEqual(
+            [entry["wh"] for entry in record["intervals"]],
+            [16673.6263, 100.0, 100.0],
+        )
+        self.assertAlmostEqual(
+            sum(entry["wh"] for entry in record["intervals"]), record["wh"]
+        )
+        (line,) = self.continued_lines(log)
+        self.assertIn("wh 16773.6 -> 16873.6", line)
+
+    def test_a_witnessed_carried_replug_after_a_scoped_continuation_still_splits(self):
+        # The replug is observed (two absent ticks) and the charger did not
+        # clear its counter, so the new plug-in is a different session: its own
+        # document holds its own 500 Wh growth, and the scoped 6000 is
+        # untouched. The continuation rule never reaches it.
+        self.scoped_continuation()
+        self.tick(1, 12000, 7200, vehicle=0, step=timedelta(minutes=1))
+        self.tick(1, 12000, 7200, vehicle=0, step=timedelta(minutes=1))  # gone
+        self.tick(3, 12000, 0, step=timedelta(minutes=30))  # carried replug
+        self.tick(3, 12500, 300, step=timedelta(minutes=5))
+        self.tick(1, 12500, 300, vehicle=0, step=timedelta(minutes=1))
+        self.assertEqual(len(self.sessions()), 2)
+        first, second = sorted(
+            self.sessions().values(), key=lambda record: record["ended_at"]
+        )
+        self.assertAlmostEqual(first["wh"], 6000.0)
+        self.assertAlmostEqual(second["wh"], 500.0)
+        self.assertEqual(second["counter_close_wh"], 12500.0)
+        self.assertAlmostEqual(first["wh"] + second["wh"], 6500.0)
+
+    def test_a_cleared_replug_after_a_scoped_continuation_still_splits(self):
+        # The counter is cleared while the vehicle is away: the new plug-in's
+        # own 600 Wh is its own document beside the scoped 6000.
+        self.scoped_continuation()
+        self.tick(1, 0, 7200, vehicle=0, step=timedelta(minutes=1))
+        self.tick(1, 0, 7200, vehicle=0, step=timedelta(minutes=1))  # gone
+        self.tick(3, 0, 0, step=timedelta(minutes=30))
+        self.tick(3, 600, 300, step=timedelta(minutes=5))
+        self.tick(1, 600, 300, vehicle=0, step=timedelta(minutes=1))
+        self.assertEqual(len(self.sessions()), 2)
+        first, second = sorted(
+            self.sessions().values(), key=lambda record: record["ended_at"]
+        )
+        self.assertAlmostEqual(first["wh"], 6000.0)
+        self.assertAlmostEqual(second["wh"], 600.0)
+        self.assertAlmostEqual(first["wh"] + second["wh"], 6600.0)
+
+    def test_a_scoped_prior_without_provenance_keeps_the_legacy_decision(self):
+        # The discriminator: the same carried prior with the field removed is
+        # unknown, so the legacy max writes the block's raw 12000 and no
+        # continuation line is logged.
+        self.db.data["sessions"] = {
+            "prior": {
+                "started_at": self.now - timedelta(hours=1),
+                "ended_at": self.now,
+                "wh": 3500.0,
+                "elapsed": 3600,
+                "intervals": [
+                    {
+                        "started_at": self.now - timedelta(hours=1),
+                        "ended_at": self.now,
+                        "wh": 3500.0,
+                    }
+                ],
+            }
+        }
+        self.restart(1, 9500, 3600)
+        self.tick(3, 9500, 3600)
+        self.tick(3, 12000, 7200, step=timedelta(hours=2))
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 12000, 7200)
+        self.assertEqual(set(self.sessions()), {"prior"})
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 12000.0)
+        self.assertEqual(record["counter_close_wh"], 12000.0)
+        self.assertEqual(self.continued_lines(log), [])
+
+    def watched_clear_with_the_vehicle_present(self, provenance):
+        """A live clear, a regrown epoch, then a close with the car connected."""
+        self.db = FakeDB()
+        self.tracker = bridge.StatusTracker(self.db)
+        self.now = datetime(2026, 1, 5, 10, 0, tzinfo=UTC)
+        self.mono = 1000.0
+        self.boot = 5000.0
+        prior = {
+            "started_at": self.now - timedelta(seconds=3000),
+            "ended_at": self.now,
+            "wh": 600.0,
+            "elapsed": 3000,
+            "counter_close_wh": 600.0,
+            "intervals": [
+                {
+                    "started_at": self.now - timedelta(seconds=3000),
+                    "ended_at": self.now,
+                    "wh": 600.0,
+                }
+            ],
+        }
+        if not provenance:
+            prior.pop("counter_close_wh")
+        self.db.data["sessions"] = {"prior": prior}
+        self.restart(1, 0, 0)
+        self.tick(1, 0, 0, step=timedelta(minutes=1))
+        self.tick(1, 0, 0, step=timedelta(minutes=1))
+        self.tick(3, 800, 0, step=timedelta(minutes=25))
+        self.tick(3, 1000, 3600, step=timedelta(minutes=5))
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 1000, 3600)
+        return self.sessions(), self.continued_lines(log)
+
+    def test_a_watched_clear_with_the_vehicle_present_keeps_the_legacy_decision(self):
+        # The two idle 0 Wh polls veto the continuation in both runs; whether
+        # the vehicle is present at the close is the pre-fix decision's to make
+        # (PR-3 owns that policy), so the document set and figure must match
+        # its field-popped twin exactly -- one record here, whose figure is the
+        # legacy one, the earlier 600 Wh dropped. Pinned by parity, not a
+        # hard-coded figure.
+        cleared, cleared_lines = self.watched_clear_with_the_vehicle_present(True)
+        legacy, legacy_lines = self.watched_clear_with_the_vehicle_present(False)
+        self.assertEqual(cleared_lines, [])
+        self.assertEqual(legacy_lines, [])
+        self.assertEqual(len(cleared), len(legacy))
+        self.assertEqual(
+            sorted(record["wh"] for record in cleared.values()),
+            sorted(record["wh"] for record in legacy.values()),
+        )
+
+    def test_a_seed_derived_opening_does_not_confirm_the_close(self):
+        # The tracked replay: state 3 seeded at 800, the first live tick
+        # carries no usable session_energy, so interval_energy (and therefore
+        # block_open_wh) is still the seed. That opening is no live
+        # confirmation, so the stored close (1000) must not move back to 800 --
+        # which would hand the next continuation a baseline 200 Wh below energy
+        # the document already holds.
+        self.db.data["sessions"] = {
+            "prior": {
+                "started_at": self.now - timedelta(hours=1),
+                "ended_at": self.now,
+                "wh": 1000.0,
+                "elapsed": 3600,
+                "counter_close_wh": 1000.0,
+                "intervals": [
+                    {
+                        "started_at": self.now - timedelta(hours=1),
+                        "ended_at": self.now,
+                        "wh": 1000.0,
+                    }
+                ],
+            }
+        }
+        self.restart(3, 800, 3600)
+        self.tick(3, None, 3600, step=timedelta(seconds=10))
+        self.tick(1, 1000, 3600, step=timedelta(seconds=10))
+        (replayed,) = self.sessions().values()
+        self.assertAlmostEqual(replayed["wh"], 1000.0)
+        self.assertEqual(replayed["counter_close_wh"], 1000.0)
+        self.restart(1, 1000, 3600)
+        self.tick(3, 1000, 3600, step=timedelta(seconds=30))
+        self.tick(3, 1200, 3900, step=timedelta(minutes=5))
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 1200, 3900)
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 1200.0)
+        self.assertEqual(record["counter_close_wh"], 1200.0)
+        self.assertEqual(
+            [entry["wh"] for entry in record["intervals"]], [1000.0, 200.0]
+        )
+        self.assertAlmostEqual(
+            sum(entry["wh"] for entry in record["intervals"]), record["wh"]
+        )
+        (line,) = self.continued_lines(log)
+        self.assertIn("from 1000 Wh", line)
+
+    def test_the_unconfirmed_close_guard_reads_the_openings_provenance(self):
+        self.assertIs(status_tracker._seeded_close_unconfirmed(None, None), False)
+        self.assertIs(status_tracker._seeded_close_unconfirmed(800, None), True)
+        self.assertIs(status_tracker._seeded_close_unconfirmed(800, 800), True)
+        self.assertIs(status_tracker._seeded_close_unconfirmed(800, 900), False)
+
 
 class MergeIntervalTests(unittest.TestCase):
     """Interval lists on the merge path: concatenation, order, cap."""
@@ -2607,6 +2927,83 @@ class MergeIntervalTests(unittest.TestCase):
         self.assertAlmostEqual(
             sum(entry["wh"] for entry in merged["intervals"]), merged["wh"]
         )
+
+    def scoped_prior_and_block(self):
+        """A carried prior (wh 3500, close 9500) and a block to 12000."""
+        start = datetime(2026, 1, 5, 10, 0, tzinfo=UTC)
+        candidate = self.record(start, [self.interval(start, 60, 3500.0)], 3500.0)
+        candidate["counter_close_wh"] = 9500.0
+        candidate["_id"] = "prior"
+        later = self.interval(start + timedelta(minutes=90), 5, 2500.0)
+        record = self.record(
+            start + timedelta(minutes=90), [later], 12000.0, elapsed=7200
+        )
+        record["counter_close_wh"] = 12000.0
+        return candidate, record
+
+    def test_a_carried_block_on_a_scoped_prior_continues_instead_of_max(self):
+        # ``block_carried`` licenses the merge (identity); it does not exempt
+        # the block from the energy rule. 3500 + (12000 - 9500) = 6000.
+        candidate, record = self.scoped_prior_and_block()
+        merged = bridge._merge_session(
+            candidate,
+            record,
+            True,
+            plug_in_live=True,
+            block_carried=True,
+            block_open_wh=12000.0,
+            block_seed_wh=None,
+        )
+        self.assertAlmostEqual(merged["wh"], 6000.0)
+        self.assertEqual(merged["counter_close_wh"], 12000.0)
+        self.assertAlmostEqual(
+            sum(entry["wh"] for entry in merged["intervals"]), merged["wh"]
+        )
+
+    def test_a_vouched_block_on_a_raised_prior_continues_instead_of_max(self):
+        # The raised prior's wh exceeds its close by 887.6863; the block adds
+        # its own 100 Wh counter growth: 16673.6263 + 100 = 16773.6263, not
+        # max's 16673.6263.
+        start = datetime(2026, 1, 5, 10, 0, tzinfo=UTC)
+        candidate = self.record(
+            start, [self.interval(start, 60, 16673.6263)], 16673.6263
+        )
+        candidate["counter_close_wh"] = 15785.94
+        candidate["_id"] = "prior"
+        later = self.interval(start + timedelta(minutes=90), 5, 100.0)
+        record = self.record(
+            start + timedelta(minutes=90), [later], 15885.94, elapsed=7200
+        )
+        record["counter_close_wh"] = 15885.94
+        merged = bridge._merge_session(
+            candidate,
+            record,
+            True,
+            plug_in_live=True,
+            block_carried=True,
+            block_open_wh=15885.94,
+            block_seed_wh=None,
+        )
+        self.assertAlmostEqual(merged["wh"], 16773.6263)
+        self.assertEqual(merged["counter_close_wh"], 15885.94)
+        self.assertAlmostEqual(
+            sum(entry["wh"] for entry in merged["intervals"]), merged["wh"]
+        )
+
+    def test_a_reset_seen_block_on_a_scoped_prior_keeps_max(self):
+        # ``reset_seen`` stays the one exclusion: the block's wh is the
+        # per-tick accumulation, and the legacy max keeps 12000.
+        candidate, record = self.scoped_prior_and_block()
+        merged = bridge._merge_session(
+            candidate,
+            record,
+            True,
+            plug_in_live=True,
+            block_carried=True,
+            block_open_wh=12000.0,
+            reset_seen=True,
+        )
+        self.assertAlmostEqual(merged["wh"], 12000.0)
 
     def test_unusable_stored_intervals_are_dropped_on_merge(self):
         start = datetime(2026, 1, 5, 10, 0, tzinfo=UTC)
