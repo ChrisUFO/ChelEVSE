@@ -3471,7 +3471,7 @@ class SessionProvenanceTests(unittest.TestCase):
         # Position 7: the two absent ticks witness the disconnect, so the #229
         # early return writes the new plug-in's own document (unchanged).
         self.block_one()
-        prior_id, _ = next(iter(self.sessions().items()))
+        prior_id, prior = next(iter(self.sessions().items()))
         self.tick(3, 0, 0)
         self.tick(3, 500, 300)
         with mock.patch.object(bridge, "log") as log:
@@ -3479,8 +3479,13 @@ class SessionProvenanceTests(unittest.TestCase):
         self.assertEqual(len(self.sessions()), 2)
         new_id = str(int((ended - timedelta(seconds=300)).timestamp()))
         self.assertEqual(set(self.sessions()), {prior_id, new_id})
+        self.assertEqual(self.sessions()[prior_id]["started_at"], prior["started_at"])
+        self.assertEqual(self.sessions()[prior_id]["counter_close_wh"], 887.6863)
         self.assertAlmostEqual(self.sessions()[new_id]["wh"], 500.0)
         self.assertEqual(self.sessions()[new_id]["counter_close_wh"], 500.0)
+        self.assertEqual(
+            self.sessions()[new_id]["started_at"], ended - timedelta(seconds=300)
+        )
         self.assertEqual(self.cleared_lines(log), [])
         self.assertAlmostEqual(self.total_wh(), 1387.6863)
 
@@ -3526,6 +3531,8 @@ class SessionProvenanceTests(unittest.TestCase):
         (record,) = self.sessions().values()
         self.assertAlmostEqual(record["wh"], 7000.0)
         self.assertEqual(record["counter_close_wh"], 7000.0)
+        # The legacy test's min/max span: the derived start wins here.
+        self.assertEqual(record["started_at"], self.now - timedelta(seconds=7800))
         self.assertAlmostEqual(self.total_wh(), 7000.0)
         self.assertEqual(self.continued_lines(log), [])
         self.assertEqual(self.cleared_lines(log), [])
@@ -3535,7 +3542,7 @@ class SessionProvenanceTests(unittest.TestCase):
         # previous document's 887.6863 Wh. F2's raw delta keeps wh exact and
         # the trim keeps the interval list truthful too (no flag).
         self.block_one()
-        prior_id, _ = next(iter(self.sessions().items()))
+        prior_id, prior = next(iter(self.sessions().items()))
         self.tick(1, 887.6863, 1740, step=timedelta(hours=20))
         self.restart(3, 0, 0)
         self.tick(3, 887.6863, 1740, step=timedelta(seconds=15))
@@ -3546,6 +3553,9 @@ class SessionProvenanceTests(unittest.TestCase):
         (record,) = self.sessions().values()
         self.assertAlmostEqual(record["wh"], 16000.0)
         self.assertEqual(record["counter_close_wh"], 16000.0)
+        # The continuation keeps the earlier document's start and timer.
+        self.assertEqual(record["started_at"], prior["started_at"])
+        self.assertEqual(record["elapsed"], 30000)
         self.assertAlmostEqual(
             sum(entry["wh"] for entry in record["intervals"]), 16000.0
         )
