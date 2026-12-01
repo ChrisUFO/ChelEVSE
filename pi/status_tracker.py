@@ -50,6 +50,14 @@ SEED_RETRY_INTERVAL = 30
 # Two session records whose intervals touch within this window are the same
 # charger session (the firmware keeps cumulative counters while plugged in).
 SESSION_MERGE_TOLERANCE = 120
+# The reconciliation band the web layer prices an interval list by
+# (``web/js/cost.js`` ``sessionIntervalsValid``: INTERVAL_ENERGY_FLOOR_WH,
+# INTERVAL_ENERGY_SHARE) and the owner-run repair uses
+# (``session_wh_repair.energy_tolerance``). The merge's coverage floor (#242)
+# uses the same band so a raised figure reconciles by construction. Kept local:
+# the runtime module must not import the CLI repair module.
+INTERVAL_ENERGY_FLOOR_WH = 250.0
+INTERVAL_ENERGY_SHARE = 0.02
 # While plugged in, a cumulative continuation may span a long idle gap (nightly
 # scheduled charging); beyond this the previous record is too old to assume the
 # same plug-in event and is left as its own session.
@@ -1045,7 +1053,12 @@ def _merge_session(
     # charger's cumulative when no reset was seen, or the per-tick
     # accumulation across the counter's epochs once one was (#195) or the
     # plug-in opened on a carried counter (#229) -- so the later record
-    # contains the earlier's energy and summing would double-count.
+    # contains the earlier's energy and summing would double-count. That
+    # assumption fails for one shape (#242): a later block opened on a
+    # *cleared* counter, whose cumulative is that block's own epoch alone.
+    # ``_raise_wh_to_interval_coverage`` raises the figure to the merged
+    # interval sum there (never lowers it), gated on the earlier document's
+    # own list reconciling with its ``wh``.
     merged["wh"] = max(existing_wh, record["wh"])
     merged["elapsed"] = int(max(existing_elapsed, record["elapsed"]))
     intervals = _merge_intervals(
@@ -1055,6 +1068,9 @@ def _merge_session(
     )
     if intervals:
         merged["intervals"] = intervals
+        _raise_wh_to_interval_coverage(
+            merged, candidate.get("intervals"), existing_wh, candidate.get("_id")
+        )
     else:
         # Never carry an empty list: a session with no measured interval stays
         # shaped like a legacy record and is priced by the fallback.
@@ -1133,3 +1149,86 @@ def _merge_intervals(*groups, session_id=None):
         f"({folded['wh']:.0f} Wh); {len(tail)} kept"
     )
     return [folded] + tail
+
+
+def _intervals_reconcile(intervals, wh):
+    """True when a stored list is energy-complete for its own recorded ``wh``.
+
+    Every entry must be usable (one corrupt entry fails closed) and the list's
+    sum must sit inside the web layer's reconciliation band
+    (``max(250 Wh, 2%)``, ``web/js/cost.js`` ``sessionIntervalsValid`` and
+    ``session_wh_repair.energy_tolerance``). That is the evidence a merge's
+    coverage floor leans on: a list this complete is the per-tick measurement
+    of the document's own energy.
+    """
+    if not _is_number(wh) or wh <= 0:
+        return False
+    if not isinstance(intervals, (list, tuple)) or not intervals:
+        return False
+    total = 0.0
+    for entry in intervals:
+        interval = _usable_interval(entry)
+        if interval is None:
+            return False
+        total += interval["wh"]
+    return abs(total - float(wh)) <= max(
+        INTERVAL_ENERGY_FLOOR_WH, INTERVAL_ENERGY_SHARE * float(wh)
+    )
+
+
+def _intervals_disjoint(intervals):
+    """True when a list is start-ordered and no pair overlaps beyond tolerance.
+
+    A merged list whose blocks overlap is not evidence of a continuous
+    measurement — an over-counting candidate or a hand-edited document — so the
+    coverage floor fails closed on it. The merge's own tolerance decides what
+    "overlap" means, the same 120 s two touching intervals are merged by.
+    """
+    if not isinstance(intervals, (list, tuple)) or not intervals:
+        return False
+    tolerance = timedelta(seconds=SESSION_MERGE_TOLERANCE)
+    previous = None
+    for entry in intervals:
+        interval = _usable_interval(entry)
+        if interval is None:
+            return False
+        if previous is not None:
+            if interval["started_at"] < previous["started_at"]:
+                return False
+            if interval["started_at"] < previous["ended_at"] - tolerance:
+                return False
+        previous = interval
+    return True
+
+
+def _raise_wh_to_interval_coverage(
+    merged, candidate_intervals, existing_wh, session_id=None
+):
+    """Lift a merged ``wh`` to the merged interval sum when the evidence holds.
+
+    The merge's ``max`` assumes the later figure already contains the earlier
+    block's energy. A later block opened on a *cleared* counter breaks that:
+    its cumulative is that block's own epoch, so ``max`` keeps the later epoch
+    and drops the earlier one (#242). The interval list is the tracker's
+    per-tick measurement of both epochs, so the floor raises the figure to the
+    merged list's sum — but only while the **earlier document's** own list is
+    energy-complete for its own ``wh`` (the shape ``max`` is unsafe on) and the
+    merged list is usable and pairwise non-overlapping. Anything else — a
+    carried cumulative (short list), a legacy overshoot, an unmeasured record,
+    a corrupt entry — keeps today's ``max``. It never lowers a figure, and one
+    journal line records a raise so a changed figure is diagnosable.
+    """
+    if not _intervals_reconcile(candidate_intervals, existing_wh):
+        return
+    intervals = merged.get("intervals")
+    if not _intervals_disjoint(intervals):
+        return
+    interval_sum = sum(entry["wh"] for entry in intervals)
+    if interval_sum <= merged["wh"]:
+        return
+    log(
+        f"session {session_id or 'pending'}: wh raised from "
+        f"{merged['wh']:g} to the interval sum {interval_sum:g} Wh "
+        f"({len(intervals)} intervals)"
+    )
+    merged["wh"] = interval_sum
