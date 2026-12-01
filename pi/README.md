@@ -1596,8 +1596,8 @@ temperatures no longer reach it (#159): they are parsed from the live
 
 ### Maintenance: repairing legacy session energy
 
-`pi/repair_session_wh.py` is the owner-run repair for the two ways a stored
-session `wh` can misstate a record's own energy. Both modes are dry-run by
+`pi/repair_session_wh.py` is the owner-run repair for the three ways a stored
+session `wh` can misstate a record's own energy. All three modes are dry-run by
 default, `--apply` is the only write mode, and each writes only the `wh`
 field of the documents it selects.
 
@@ -1756,7 +1756,150 @@ The evidenced table (issue #229 — own energy = recorded `wh` − baseline):
    coverage caption, because its sessions now attribute less energy than the
    day document holds.
 
-The credential rules are the same for both modes. The tool refuses `--apply`
+**The epoch-only under-count (#242) — `--epoch-only`.** The inverse defect:
+the stored `wh` holds only the **later** counter epoch's cumulative while the
+interval list still holds every epoch. The live record is
+`sessions/1795538823`, closed 26 Nov 2026 09:07:07Z. Its list holds two blocks
+with an idle gap between them — the first opened 24 Nov 16:47:03Z and closed
+17:16:03Z, the second opened 26 Nov 00:50:14Z (25 Nov 17:50 MST): `wh`
+15285.94 against intervals summing **16173.6263** (887.6863 Wh for the earlier
+block, then the later block's 15285.94). A counter cleared in that gap while
+the record continued leaves exactly this shape; a bridge boot in the idle gap
+is a known reproducer (PR #246's W3), not a journalled event for this record.
+Issue #242 records the later block's cleared opening (`baseline 0 Wh`) but no
+boot line between the blocks and leaves same plug-in versus an unobserved
+replug open — corroborate the cleared-counter opening in the journal before
+relying on that history. The runtime merge stores `max(wh)`, so the newer
+block's cumulative is the document's figure and the earlier epoch's energy
+survives in the interval list alone. The list then fails the web guard — it
+exceeds `wh` by 887.69 Wh, past `max(250 Wh, 2%·wh)` = 305.7 — so the session
+prices its aggregate pro-rata and under-counts the earlier block. Seven
+carried records needed the opposite repair; this one needs the interval sum
+written to `wh`.
+
+```bash
+# Always dry-run first (the default) and compare the row with the table below.
+pi/.venv/bin/python pi/repair_session_wh.py --epoch-only 1795538823=15285.9/887.686
+# Then write — only the wh field of the rows whose verdict is "write".
+pi/.venv/bin/python pi/repair_session_wh.py --apply --epoch-only 1795538823=15285.9/887.686
+```
+
+Each target is `ID=ORIGINAL/PRIOR`. The grammar is the carried mode's: the
+three parts may carry surrounding whitespace, an id with whitespace or `/`
+inside it is rejected, the flag repeats and one argument may list several
+comma-separated targets, and a malformed target, a non-number or a figure
+that is not finite and positive is a usage error (exit 2, before anything is
+read). The mode is **mutually exclusive with `--carried`**: one invocation
+repairs one kind of defect.
+
+- **ORIGINAL** is the `wh` on the last `session recorded: <id> (<wh:g> Wh)`
+  line — the later epoch's cumulative, which is also the last interval's
+  energy in the document. **PRIOR** is the earlier epoch's figure: the sum of
+  every interval **before** the last one, as the journal recorded it. Both are
+  compared at the journal's own precision (`%g`, six significant digits).
+  A prior larger than the original is allowed by the grammar (the figures are
+  named evidence, not an ordering); the document's shape checks are what tie
+  them to the record.
+- The document must still be that exact shape: at least two usable,
+  non-overlapping intervals in start order, the last one equal to ORIGINAL,
+  the earlier ones summing to PRIOR, and the total exceeding the **stored**
+  `wh` by more than `max(250 Wh, 2%·stored wh)` — the excess and band
+  `web/js/cost.js` itself computes, from the stored figure rather than the
+  journal-rounded ORIGINAL. When that band already covers the list the web
+  prices it, so `wh` is not the under-count and the verdict is
+  `not-epoch-only`.
+- The written `wh` is the **exact interval sum** — 16173.6263 here.
+
+**Evidence-tied and idempotent.** The verdicts, in precedence order: `missing`
+(no such document); `already-corrected` (the stored `wh` already equals the
+interval sum at journal precision — the rerun state); `not-epoch-only` (the
+interval list or the evidenced figures do not match the shape, so no write
+could repair it); `changed` (the stored `wh` no longer equals ORIGINAL);
+`not-epoch-only` again when the list already sits inside the web band of the
+stored figure (the web prices it, so no write is owed); and only then `write`.
+The band test follows `changed` deliberately: a stored figure that has moved is
+reported as changed however near the list it now sits. Nothing outside `write`
+is ever written, so a second run proposes nothing.
+
+The dry run prints, per named record: the stored `wh` (raw, as Firestore
+returned it), the interval sum, the prior, the evidenced original, the
+proposed `wh` and the verdict. For the live record:
+
+```
+session              verdict               stored wh     int. sum      prior   original  proposed wh
+----------------------------------------------------------------------------------------------------
+1795538823           write                  15285.94     16173.63     887.69   15285.90     16173.63
+```
+
+| record id  | recorded `wh` (ORIGINAL) | prior (earlier epoch) | interval sum = written `wh` |
+| ---------- | ------------------------ | --------------------- | --------------------------- |
+| 1795538823 | 15285.9                  | 887.686               | 16173.63                    |
+
+`--before` does not apply to these records: this one closed long after that
+bound (the legacy mode files it `after-bound`).
+
+**Procedure** (on the Pi, as the owner):
+
+1. Dry run the command above and compare every figure with the table. The row
+   must read `write`; anything else means the stored document is not the
+   evidenced one — investigate before writing.
+2. Run the same command with `--apply`. Only the `wh` field changes; the
+   interval list, `elapsed`, the span and `counter_close_wh` stay exactly as
+   they were. The update is conditioned on the document version the run
+   classified, so a bridge close or merge in between makes it fail rather than
+   overwrite newer evidence. A rejected or precondition-failed write prints
+   `FAILED sessions/<id>` and exits 1; re-run the dry run to re-classify
+   before retrying.
+3. Re-run the dry run: the row must read `already-corrected` and the summary
+   `0 to write`. That is the idempotency check.
+4. Check History: the record now prices per interval instead of pro-rating
+   its aggregate, so the 887.6863 Wh earlier block is priced again on 24 Nov
+   (its 16:47–17:16Z interval is 09:47–10:16 MST, inside that local day), and
+   it is the later 15285.94 Wh block that splits at the 25→26 Nov local
+   midnight (00:50–09:07Z on 26 Nov is 17:50 on 25 Nov to 02:07 on 26 Nov
+   MST) — `history/<date>` follows the Pi's local calendar, as every interval
+   does.
+
+**Is it the only one?** The read-only scan PR #246 wrote for this unit answers
+issue #242's open question, and it stays owner-run: the local attempt found no
+service-account key and exited 1 having read nothing. It streams `sessions`
+once, writes nothing, and selects candidates whose stored shape matches this
+repair's evidence — the stored `wh` equals the last interval at the journal's
+own `%g` precision (the comparison the classifier uses, not an absolute
+epsilon), an earlier interval exists, and the sum exceeds `wh` by more than
+`max(250 Wh, 2%·wh)`, the band computed from the stored figure the way the
+classifier and the web do. Run it on the Pi before the apply:
+
+```bash
+cd ~/ChelEVSE && pi/.venv/bin/python - <<'PY'
+import os, sys
+sys.path.insert(0, "pi")
+import repair_session_wh as repair
+from session_wh_repair import epoch_candidate
+key = repair.resolve_service_account_key(dict(os.environ))
+if not key.is_file():
+    raise SystemExit(f"no service-account key at {key}")
+db = repair.make_client(key)
+found = 0
+for snap in db.collection("sessions").stream():
+    doc = snap.to_dict() or {}
+    if not epoch_candidate(doc):
+        continue
+    found += 1
+    vals = [e["wh"] for e in doc["intervals"]]
+    print(f"{snap.id}: wh={doc['wh']:g} last_interval={vals[-1]:g} "
+          f"sum={sum(vals):g} ended_at={doc.get('ended_at')}")
+print(f"{found} candidate(s); nothing written")
+PY
+```
+
+Every candidate it prints is candidate evidence, not proof: the scan does not
+check interval usability or non-overlap, so it can select a shape the
+classifier then refuses. Each hit still needs its own ORIGINAL/PRIOR from the
+journal and a classifier dry run (`--epoch-only`) before anything is written;
+none is written from `wh` and the intervals alone.
+
+The credential rules are the same for all three modes. The tool refuses `--apply`
 without a service-account key, printing the expected
 paths (`GOOGLE_APPLICATION_CREDENTIALS`, `FIREBASE_SERVICE_ACCOUNT` from
 `private/bridge.env`, or `private/service-account.json`). It also refuses

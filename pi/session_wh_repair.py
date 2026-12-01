@@ -1,4 +1,4 @@
-"""Repair decisions for stored session ``wh`` (issues #195 and #229).
+"""Repair decisions for stored session ``wh`` (issues #195, #229, #242).
 
 Pure logic, no I/O: given a session document as a plain dict (the shape
 ``.to_dict()`` returns), decide what to write, if anything.
@@ -34,6 +34,21 @@ corrected figure still is against the baseline (1795281665 is corrected to
 would double-subtract it). A document whose ``wh`` is neither the original nor
 the corrected figure has changed under the operator's feet and is only
 reported.
+
+``classify_epoch_only`` — the under-counted records (issue #242). The inverse
+defect: the stored ``wh`` is only the *later* epoch's cumulative while the
+interval list still holds every epoch's energy. A counter cleared between two
+observed charging blocks while the plug-in persisted leaves exactly this
+shape; a bridge boot in the idle gap is a known reproducer, not a journalled
+event for the live record. The record's own energy is the exact interval sum.
+The document cannot prove that reading either, so the repair names the
+journal's evidence: the stored figure (ORIGINAL) must still equal the last
+interval's energy, and the earlier intervals must sum to the earlier epoch's
+recorded figure (PRIOR). The list must also exceed the *stored* aggregate by
+more than the web guard's band — computed from that stored ``wh``, the way
+``web/js/cost.js`` does — or the web already prices it and no write is owed. A
+document that no longer matches is reported, never written, so a rerun is a
+no-op.
 """
 
 import math
@@ -67,6 +82,17 @@ CARRIED_WRITE = "write"
 CARRIED_CORRECTED = "already-corrected"
 CARRIED_CHANGED = "changed"
 CARRIED_MISSING = "missing"
+
+# The epoch-only mode's verdicts (#242). Same charter, opposite defect: the
+# document's wh is the later epoch alone while its interval list holds every
+# epoch, so the repair proposes the exact interval sum. ``not-epoch-only`` is
+# the shape refusal — a document (or an interval list) that is not the
+# evidenced shape at all, which no write could repair.
+EPOCH_WRITE = CARRIED_WRITE
+EPOCH_CORRECTED = CARRIED_CORRECTED
+EPOCH_CHANGED = CARRIED_CHANGED
+EPOCH_MISSING = CARRIED_MISSING
+EPOCH_NOT_EPOCH_ONLY = "not-epoch-only"
 
 
 def energy_tolerance(wh):
@@ -277,9 +303,7 @@ def _carried_target(item):
     if not sep or not session_id or not slash or "/" in baseline:
         raise ValueError(f"expected ID=ORIGINAL/BASELINE, got {item!r}")
     if "/" in session_id or any(character.isspace() for character in session_id):
-        raise ValueError(
-            f"session id must not contain whitespace or '/', got {item!r}"
-        )
+        raise ValueError(f"session id must not contain whitespace or '/', got {item!r}")
     try:
         original_value = float(original)
         baseline_value = float(baseline)
@@ -317,9 +341,7 @@ def parse_carried_targets(values):
                 raise ValueError("empty target in --carried")
             target = _carried_target(item)
             if target.session_id in seen:
-                raise ValueError(
-                    f"duplicate target for session {target.session_id}"
-                )
+                raise ValueError(f"duplicate target for session {target.session_id}")
             seen.add(target.session_id)
             targets.append(target)
     return targets
@@ -353,13 +375,9 @@ def classify_carried(document, original, baseline):
     baseline = float(baseline)
     proposed = original - baseline
     if document is None:
-        return CarriedDecision(
-            CARRIED_MISSING, None, None, baseline, original, None
-        )
+        return CarriedDecision(CARRIED_MISSING, None, None, baseline, original, None)
     if not isinstance(document, dict):
-        return CarriedDecision(
-            CARRIED_CHANGED, None, None, baseline, original, None
-        )
+        return CarriedDecision(CARRIED_CHANGED, None, None, baseline, original, None)
     stored = document.get("wh")
     interval_sum = _interval_sum(document.get("intervals"))
     if same_at_journal_precision(stored, original):
@@ -372,4 +390,216 @@ def classify_carried(document, original, baseline):
         )
     return CarriedDecision(
         CARRIED_CHANGED, stored, interval_sum, baseline, original, None
+    )
+
+
+# The epoch-only repair (#242).
+
+
+class EpochTarget(NamedTuple):
+    """One named epoch-only repair.
+
+    ``session_id`` is the record's id, ``original`` the ``wh`` the journal
+    recorded for it (``session recorded: <id> (<wh:g> Wh)``) — the later
+    epoch's cumulative the document stored — and ``prior`` the earlier epoch's
+    figure, the energy only the interval list still holds.
+    """
+
+    session_id: str
+    original: float
+    prior: float
+
+
+class EpochDecision(NamedTuple):
+    """One named record's verdict and the figures the report prints."""
+
+    classification: str
+    stored_wh: object
+    interval_sum: Optional[float]
+    prior: float
+    original: float
+    proposed_wh: Optional[float]
+
+
+def _epoch_target(item):
+    """One ``ID=ORIGINAL/PRIOR`` item as a target; ValueError if malformed.
+
+    The grammar mirrors ``_carried_target``: the three parts are stripped, an
+    id still carrying whitespace or ``/`` inside it is rejected rather than
+    compared literally, and both figures must be finite and positive. Unlike
+    the carried mode's baseline there is no ordering between the figures — the
+    prior is the earlier epoch's recorded figure and may be anything against
+    the later one — so only positivity is checked here; the document's shape
+    checks are what tie the figures to the record.
+    """
+    session_id, sep, figures = item.partition("=")
+    original, slash, prior = figures.partition("/")
+    session_id = session_id.strip()
+    original = original.strip()
+    prior = prior.strip()
+    if not sep or not session_id or not slash or "/" in prior:
+        raise ValueError(f"expected ID=ORIGINAL/PRIOR, got {item!r}")
+    if "/" in session_id or any(character.isspace() for character in session_id):
+        raise ValueError(f"session id must not contain whitespace or '/', got {item!r}")
+    try:
+        original_value = float(original)
+        prior_value = float(prior)
+    except ValueError:
+        raise ValueError(f"original and prior must be numbers, got {item!r}") from None
+    if not (math.isfinite(original_value) and math.isfinite(prior_value)):
+        raise ValueError(f"original and prior must be finite, got {item!r}")
+    if not (0 < original_value and 0 < prior_value):
+        raise ValueError(f"original and prior must be positive, got {item!r}")
+    return EpochTarget(session_id, original_value, prior_value)
+
+
+def parse_epoch_targets(values):
+    """Expand the ``--epoch-only`` arguments into targets.
+
+    Each argument is ``ID=ORIGINAL/PRIOR``; one argument may list several
+    comma-separated targets and the flag repeats, so a paste of the evidenced
+    table works as-is. Order is the operator's. Each of the three parts is
+    stripped of surrounding whitespace. Raises ValueError naming the offending
+    item: a malformed target, an id with whitespace or ``/`` inside it, a
+    non-number, a figure that is not finite and positive, or the same session
+    named twice (which of the two would win?).
+    """
+    targets = []
+    seen = set()
+    for value in values:
+        for item in value.split(","):
+            item = item.strip()
+            if not item:
+                raise ValueError("empty target in --epoch-only")
+            target = _epoch_target(item)
+            if target.session_id in seen:
+                raise ValueError(f"duplicate target for session {target.session_id}")
+            seen.add(target.session_id)
+            targets.append(target)
+    return targets
+
+
+def _is_epoch_only_shape(document, original, prior):
+    """True when every interval-list fact of the #242 shape holds.
+
+    The evidence, all at journal precision: at least two usable, non-
+    overlapping intervals in start order, the last interval's energy equal to
+    the record's stored figure (ORIGINAL — the later epoch's cumulative), and
+    the earlier intervals summing to the earlier epoch's recorded figure
+    (PRIOR). None of these checks reads the document's current ``wh``: a
+    changed figure is reported as CHANGED after the shape passes, so the
+    precedence cannot depend on the value being repaired.
+
+    The band test is deliberately *not* here. ``web/js/cost.js`` computes the
+    excess and the band from the stored ``wh``, so the write decision needs
+    the stored figure — which may already have moved away from ORIGINAL. See
+    ``_exceeds_web_band`` and ``classify_epoch_only``.
+    """
+    intervals = document.get("intervals")
+    if not isinstance(intervals, (list, tuple)) or len(intervals) < 2:
+        return False
+    if not all(usable_interval(entry) for entry in intervals):
+        return False
+    previous_end = None
+    for entry in intervals:
+        started_at = _endpoint_ms(entry["started_at"])
+        if previous_end is not None and started_at < previous_end:
+            return False
+        previous_end = _endpoint_ms(entry["ended_at"])
+    if not same_at_journal_precision(intervals[-1]["wh"], original):
+        return False
+    earlier = float(sum(float(entry["wh"]) for entry in intervals[:-1]))
+    return same_at_journal_precision(earlier, prior)
+
+
+def _exceeds_web_band(stored, total):
+    """True when ``total`` exceeds the stored aggregate by more than the band.
+
+    ``web/js/cost.js`` (``sessionIntervalsValid``) computes both the excess and
+    the band from the document's stored ``wh`` — the figure it prices — so the
+    write decision must too. Using the journal-rounded ORIGINAL here would
+    shrink the band (``%g`` rounds 15285.94 down to 15285.9) and admit a list
+    the web already accepts. The caller has established that ``stored`` is a
+    finite number matching ORIGINAL at journal precision.
+    """
+    return total - float(stored) > energy_tolerance(float(stored))
+
+
+def epoch_candidate(document):
+    """True when a document's shape *could* be the epoch-only under-count.
+
+    The owner scan's discovery predicate, not proof. It reads no journal
+    figure: the stored ``wh`` must equal the last interval's energy at the
+    journal's precision (the same ``%g`` comparison the classifier uses), an
+    earlier interval must exist, and the interval sum must exceed that stored
+    figure by more than the web band computed from it. A positive hit still
+    needs the record's own ORIGINAL/PRIOR from the journal and a
+    ``classify_epoch_only`` dry run. The scan deliberately does not check the
+    interval endpoints' usability or overlap — the classifier does — so a hit
+    is candidate evidence only, and may still be refused there.
+    """
+    if not isinstance(document, dict):
+        return False
+    intervals = document.get("intervals")
+    stored = document.get("wh")
+    if not isinstance(intervals, (list, tuple)) or len(intervals) < 2:
+        return False
+    if not _is_number(stored) or stored < 0:
+        return False
+    figures = [
+        entry.get("wh") if isinstance(entry, dict) else None for entry in intervals
+    ]
+    if not all(_is_number(figure) and figure >= 0 for figure in figures):
+        return False
+    if not same_at_journal_precision(figures[-1], stored):
+        return False
+    return _exceeds_web_band(stored, float(sum(figures)))
+
+
+def classify_epoch_only(document, original, prior):
+    """Verdict for one named record: write, already-corrected, changed, etc.
+
+    Precedence, most specific state first: a missing document is
+    EPOCH_MISSING; a document already carrying the interval sum — at the
+    journal's precision — is EPOCH_CORRECTED; a document that is not the
+    evidenced interval shape is EPOCH_NOT_EPOCH_ONLY; a stored figure that no
+    longer equals ``original`` is EPOCH_CHANGED; a document whose interval
+    list is already inside the web guard's band of its stored figure is
+    EPOCH_NOT_EPOCH_ONLY (the web prices it, so there is no under-count to
+    repair); only then is the write proposed, with ``proposed_wh`` the exact
+    interval sum.
+
+    The order puts the idempotency check first, so the corrected figure can
+    never be mistaken for a shape refusal (the corrected document's stored
+    ``wh`` is no longer the last interval's energy, so the shape checks would
+    otherwise reject it). The band gate follows the ``changed`` check: a
+    stored figure that moved is reported as changed however near the list it
+    now sits, while a figure still matching the evidence is refused as
+    not-epoch-only when the list needs no repair. Nothing outside the write
+    state is ever written.
+    """
+    original = float(original)
+    prior = float(prior)
+    if document is None:
+        return EpochDecision(EPOCH_MISSING, None, None, prior, original, None)
+    if not isinstance(document, dict):
+        return EpochDecision(EPOCH_CHANGED, None, None, prior, original, None)
+    stored = document.get("wh")
+    interval_sum = _interval_sum(document.get("intervals"))
+    if interval_sum is not None and same_at_journal_precision(stored, interval_sum):
+        return EpochDecision(
+            EPOCH_CORRECTED, stored, interval_sum, prior, original, None
+        )
+    if not _is_epoch_only_shape(document, original, prior):
+        return EpochDecision(
+            EPOCH_NOT_EPOCH_ONLY, stored, interval_sum, prior, original, None
+        )
+    if not same_at_journal_precision(stored, original):
+        return EpochDecision(EPOCH_CHANGED, stored, interval_sum, prior, original, None)
+    if not _exceeds_web_band(stored, interval_sum):
+        return EpochDecision(
+            EPOCH_NOT_EPOCH_ONLY, stored, interval_sum, prior, original, None
+        )
+    return EpochDecision(
+        EPOCH_WRITE, stored, interval_sum, prior, original, interval_sum
     )

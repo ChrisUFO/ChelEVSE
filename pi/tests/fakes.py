@@ -123,6 +123,13 @@ def _merge_field_paths(existing, data, field_paths):
     return merged
 
 
+class _LastUpdate:
+    """The fake's ``write_option(last_update_time=...)`` marker."""
+
+    def __init__(self, value):
+        self.value = value
+
+
 class FakeSnapshot:
     """A document snapshot with the reference used by mutating callers."""
 
@@ -131,6 +138,7 @@ class FakeSnapshot:
         self.exists = exists
         self._data = data
         self.reference = FakeDocument(db, collection, doc_id)
+        self.update_time = db.document_version(collection, doc_id) if exists else None
 
     def to_dict(self):
         if self._data is None:
@@ -185,17 +193,28 @@ class FakeDocument:
             raise TypeError(f"unsupported merge argument {merge!r}")
         else:
             store[self.id] = _merge_recursive({}, data)
+        self._db.bump_version(self.collection, self.id)
 
-    def update(self, data):
+    def update(self, data, option=None):
         if self._db.write_error is not None:
             raise self._db.write_error
         if self._db.fail_writes:
             raise RuntimeError("write failed")
+        if isinstance(option, _LastUpdate):
+            # Model the server's last-update-time precondition: the write lands
+            # only while the document is the version the caller read.
+            if self.id not in self._db.data.get(self.collection, {}):
+                raise RuntimeError("Failed precondition: no document to update")
+            if self._db.document_version(self.collection, self.id) != option.value:
+                raise RuntimeError(
+                    "Failed precondition: the document changed since it was read"
+                )
         self._db.writes.append(("update", self.collection, self.id, data, None))
         store = self._db.data.setdefault(self.collection, {})
         if self.id not in store:
             raise KeyError(self.id)
         store[self.id].update(data)
+        self._db.bump_version(self.collection, self.id)
 
     def delete(self):
         if self._db.write_error is not None:
@@ -204,6 +223,7 @@ class FakeDocument:
             raise RuntimeError("delete failed")
         self._db.writes.append(("delete", self.collection, self.id, None, None))
         self._db.data.get(self.collection, {}).pop(self.id, None)
+        self._db.bump_version(self.collection, self.id)
 
 
 class FakeQuery:
@@ -320,6 +340,29 @@ class FakeDB:
         # An exception to raise from every write instead of the generic
         # RuntimeError (tests simulating a specific Firestore failure).
         self.write_error = None
+        # Per-document version standing in for Firestore's update_time, so
+        # ``write_option(last_update_time=...)`` has something to condition on.
+        self._versions = {}
+
+    def document_version(self, collection, doc_id):
+        return self._versions.get((collection, doc_id), 0)
+
+    def bump_version(self, collection, doc_id):
+        self._versions[(collection, doc_id)] = (
+            self.document_version(collection, doc_id) + 1
+        )
+
+    @staticmethod
+    def write_option(**kwargs):
+        """The fake's counterpart to ``Client.write_option``."""
+        if len(kwargs) != 1:
+            raise TypeError("exactly one write option must be provided")
+        name, value = kwargs.popitem()
+        if name == "last_update_time":
+            return _LastUpdate(value)
+        if name == "exists":
+            raise TypeError("the fake supports only last_update_time")
+        raise TypeError(f"{name!r} was provided")
 
     def collection(self, name):
         return FakeCollection(self, name)

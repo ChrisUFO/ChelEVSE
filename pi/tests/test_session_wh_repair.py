@@ -1,12 +1,13 @@
-"""Repair-decision tests for stored session ``wh`` (#195, #229).
+"""Repair-decision tests for stored session ``wh`` (#195, #229, #242).
 
 No Firestore, bridge or web import: the decisions are pure, so every
 criterion, boundary and classification is tested on plain dicts — the shapes
 ``.to_dict()`` returns, datetimes and numbers included. The live documents
 that motivated the repairs (November 2026) appear here as fixtures so the
 exact production cases stay pinned: the eight undercounts the legacy mode
-repairs (#195), and the seven over-counted records the carried mode corrects
-(#229) with their evidencing figures.
+repairs (#195), the seven over-counted records the carried mode corrects
+(#229) with their evidencing figures, and the one epoch-only under-count the
+named mode corrects to its interval sum (#242).
 """
 
 import math
@@ -24,16 +25,24 @@ from session_wh_repair import (  # noqa: E402
     CARRIED_CORRECTED,
     CARRIED_MISSING,
     CARRIED_WRITE,
+    EPOCH_CHANGED,
+    EPOCH_CORRECTED,
+    EPOCH_MISSING,
+    EPOCH_NOT_EPOCH_ONLY,
+    EPOCH_WRITE,
     INTERVALS_SHORT,
     NO_INTERVALS,
     RECONCILE,
     REPAIR,
     UNUSABLE_INTERVALS,
     classify_carried,
+    classify_epoch_only,
     classify_session,
     energy_tolerance,
+    epoch_candidate,
     parse_before,
     parse_carried_targets,
+    parse_epoch_targets,
     repair_wh,
     same_at_journal_precision,
     usable_interval,
@@ -495,9 +504,7 @@ class CarriedRecords(unittest.TestCase):
     def test_a_g_equal_but_not_byte_equal_original_matches(self):
         # The journal logs %g (six significant digits), so a stored float
         # carrying binary noise is the same evidence as the logged figure.
-        decision = classify_carried(
-            {"wh": 14890.800000000001}, 14890.8, 2629.64
-        )
+        decision = classify_carried({"wh": 14890.800000000001}, 14890.8, 2629.64)
         self.assertEqual(decision.classification, CARRIED_WRITE)
         self.assertAlmostEqual(decision.proposed_wh, 12261.16, places=6)
         # An int aggregate is the same figure as its float rendering.
@@ -671,6 +678,399 @@ class CarriedTargetParsing(unittest.TestCase):
                 ]
             )
         self.assertIn("duplicate target for session 1795512899", str(raised.exception))
+
+
+# The live #242 record: sessions/1795538823, closed 2026-11-26T09:07:07.542194Z
+# with a counter cleared in the idle gap between its two blocks (the first
+# closed 24 Nov 17:16:03Z, the second opened 26 Nov 00:50:14Z). Its stored
+# ``wh`` is only the later block's cumulative; the earlier 887.6863 Wh epoch
+# sits in the interval list alone, so the record's own energy is the list's
+# exact sum.
+EPOCH_START = datetime(2026, 11, 24, 16, 47, 3, 236642, tzinfo=timezone.utc)
+EPOCH_FIRST_START = datetime(2026, 11, 24, 16, 47, 2, 100000, tzinfo=timezone.utc)
+EPOCH_FIRST_END = datetime(2026, 11, 24, 17, 16, 3, 236000, tzinfo=timezone.utc)
+EPOCH_SECOND_START = datetime(2026, 11, 26, 0, 50, 14, 7000, tzinfo=timezone.utc)
+EPOCH_END = datetime(2026, 11, 26, 9, 7, 7, 542194, tzinfo=timezone.utc)
+EPOCH_ORIGINAL = 15285.9
+EPOCH_PRIOR = 887.686
+EPOCH_SUM = 887.6863 + 15285.94
+
+
+def epoch_interval(wh, started_at, ended_at):
+    return {"started_at": started_at, "ended_at": ended_at, "wh": wh}
+
+
+def epoch_only_intervals():
+    """The live list: the earlier epoch, then the later epoch's cumulative."""
+    return [
+        epoch_interval(887.6863, EPOCH_FIRST_START, EPOCH_FIRST_END),
+        epoch_interval(15285.94, EPOCH_SECOND_START, EPOCH_END),
+    ]
+
+
+def epoch_only_session(wh=15285.94, intervals=None):
+    """The live #242 document shape: wh is the later epoch alone."""
+    return {
+        "started_at": EPOCH_START,
+        "ended_at": EPOCH_END,
+        "wh": wh,
+        "elapsed": 29809,
+        "intervals": epoch_only_intervals() if intervals is None else intervals,
+    }
+
+
+class EpochOnlyRepair(unittest.TestCase):
+    """The epoch-only under-count (#242): sessions/1795538823.
+
+    The stored ``wh`` is only the later block's cumulative — the later
+    interval's figure — while the interval list still holds the earlier epoch.
+    The journal shows the later block opening on a cleared counter
+    (``baseline 0 Wh``), which leaves exactly this shape; a bridge boot in the
+    idle gap is one known reproducer, not a journalled event for this record,
+    and the journal leaves same plug-in versus an unobserved replug open. The
+    record's own energy is the list's exact sum, and the journal ties the
+    repair to it: the recorded ``wh`` is the later epoch's figure (ORIGINAL)
+    and the earlier intervals sum to the earlier epoch's (PRIOR).
+    """
+
+    def test_the_live_242_document_proposes_its_interval_sum(self):
+        decision = classify_epoch_only(
+            epoch_only_session(), EPOCH_ORIGINAL, EPOCH_PRIOR
+        )
+        self.assertEqual(decision.classification, EPOCH_WRITE)
+        self.assertAlmostEqual(decision.proposed_wh, EPOCH_SUM, places=6)
+        self.assertEqual(decision.stored_wh, 15285.94)
+        self.assertAlmostEqual(decision.interval_sum, EPOCH_SUM, places=6)
+        self.assertEqual(decision.original, EPOCH_ORIGINAL)
+        self.assertEqual(decision.prior, EPOCH_PRIOR)
+
+    def test_a_rerun_on_the_corrected_document_proposes_nothing(self):
+        decision = classify_epoch_only(
+            epoch_only_session(wh=EPOCH_SUM), EPOCH_ORIGINAL, EPOCH_PRIOR
+        )
+        self.assertEqual(decision.classification, EPOCH_CORRECTED)
+        self.assertIsNone(decision.proposed_wh)
+        self.assertAlmostEqual(decision.interval_sum, EPOCH_SUM, places=6)
+
+    def test_the_corrected_figure_matches_at_journal_precision(self):
+        # A stored float carrying binary noise is the same evidence as the
+        # exact sum, the way the carried mode reads the journal's %g.
+        decision = classify_epoch_only(
+            epoch_only_session(wh=16173.626300000001), EPOCH_ORIGINAL, EPOCH_PRIOR
+        )
+        self.assertEqual(decision.classification, EPOCH_CORRECTED)
+
+    def test_a_changed_stored_figure_is_reported_and_not_written(self):
+        for stored in (15000.0, 15285.0, 16173.0, 0.0):
+            with self.subTest(stored=stored):
+                decision = classify_epoch_only(
+                    epoch_only_session(wh=stored), EPOCH_ORIGINAL, EPOCH_PRIOR
+                )
+                self.assertEqual(decision.classification, EPOCH_CHANGED)
+                self.assertIsNone(decision.proposed_wh)
+                self.assertEqual(decision.stored_wh, stored)
+
+    def test_an_unusable_stored_wh_is_changed(self):
+        for stored in (None, "15285.9", math.inf, math.nan, True, -1):
+            with self.subTest(stored=stored):
+                decision = classify_epoch_only(
+                    epoch_only_session(wh=stored), EPOCH_ORIGINAL, EPOCH_PRIOR
+                )
+                self.assertEqual(decision.classification, EPOCH_CHANGED)
+                self.assertIsNone(decision.proposed_wh)
+
+    def test_a_missing_document_is_missing(self):
+        decision = classify_epoch_only(None, EPOCH_ORIGINAL, EPOCH_PRIOR)
+        self.assertEqual(decision.classification, EPOCH_MISSING)
+        self.assertIsNone(decision.stored_wh)
+        self.assertIsNone(decision.proposed_wh)
+
+    def test_a_non_dict_document_is_changed(self):
+        for document in ("sessions/1795538823", [1], 7):
+            with self.subTest(document=document):
+                self.assertEqual(
+                    classify_epoch_only(
+                        document, EPOCH_ORIGINAL, EPOCH_PRIOR
+                    ).classification,
+                    EPOCH_CHANGED,
+                )
+
+    def test_an_integer_original_matches_its_float_rendering(self):
+        intervals = [
+            epoch_interval(500.0, EPOCH_START, EPOCH_START + timedelta(hours=1)),
+            epoch_interval(6000, EPOCH_START + timedelta(hours=1), EPOCH_END),
+        ]
+        decision = classify_epoch_only(epoch_only_session(6000, intervals), 6000, 500)
+        self.assertEqual(decision.classification, EPOCH_WRITE)
+        self.assertEqual(decision.proposed_wh, 6500.0)
+
+    def test_the_owner_scan_matches_at_journal_precision(self):
+        # The scan's stored/last comparison uses the classifier's %g
+        # comparison, not an absolute epsilon. The live last interval 15285.94
+        # and a stored 15285.93 render as the same journal figure and the
+        # document is a write, but |15285.94 - 15285.93| = 0.01 sits far beyond
+        # 1e-6, so the old scan omitted the row entirely.
+        self.assertTrue(same_at_journal_precision(15285.94, 15285.93))
+        self.assertGreater(abs(15285.94 - 15285.93), 1e-6)
+        self.assertTrue(epoch_candidate(epoch_only_session(wh=15285.93)))
+        decision = classify_epoch_only(
+            epoch_only_session(wh=15285.93), EPOCH_ORIGINAL, EPOCH_PRIOR
+        )
+        self.assertEqual(decision.classification, EPOCH_WRITE)
+
+
+class EpochOnlyShapeRefusals(unittest.TestCase):
+    """Everything that is not the evidenced epoch-only shape."""
+
+    def assert_not_epoch_only(
+        self, document, original=EPOCH_ORIGINAL, prior=EPOCH_PRIOR
+    ):
+        decision = classify_epoch_only(document, original, prior)
+        self.assertEqual(decision.classification, EPOCH_NOT_EPOCH_ONLY)
+        self.assertIsNone(decision.proposed_wh)
+
+    def test_one_interval_is_refused(self):
+        document = epoch_only_session()
+        document["intervals"] = [epoch_interval(16000.0, EPOCH_START, EPOCH_END)]
+        self.assert_not_epoch_only(document)
+
+    def test_no_intervals_is_refused(self):
+        for intervals in (None, [], "many"):
+            with self.subTest(intervals=intervals):
+                document = epoch_only_session()
+                document["intervals"] = intervals
+                self.assert_not_epoch_only(document)
+
+    def test_a_last_interval_that_is_not_the_original_is_refused(self):
+        intervals = epoch_only_intervals()
+        intervals[-1]["wh"] = 15285.0
+        self.assert_not_epoch_only(epoch_only_session(intervals=intervals))
+
+    def test_an_earlier_sum_that_is_not_the_prior_is_refused(self):
+        intervals = epoch_only_intervals()
+        intervals[0]["wh"] = 900.0
+        self.assert_not_epoch_only(epoch_only_session(intervals=intervals))
+
+    def test_a_split_earlier_epoch_summing_to_the_prior_is_accepted(self):
+        split_at = EPOCH_START + timedelta(hours=6)
+        intervals = [
+            epoch_interval(400.0, EPOCH_START, split_at),
+            epoch_interval(487.6863, split_at, split_at + timedelta(hours=6)),
+            epoch_interval(15285.94, split_at + timedelta(hours=6), EPOCH_END),
+        ]
+        decision = classify_epoch_only(
+            epoch_only_session(intervals=intervals), EPOCH_ORIGINAL, EPOCH_PRIOR
+        )
+        self.assertEqual(decision.classification, EPOCH_WRITE)
+
+    def test_an_unusable_entry_is_refused(self):
+        intervals = epoch_only_intervals()
+        intervals[0]["wh"] = 0
+        self.assert_not_epoch_only(epoch_only_session(intervals=intervals))
+
+    def test_overlapping_intervals_are_refused(self):
+        # The earlier epoch's last entry reaching into the later one is not
+        # two blocks: the same energy would be counted twice.
+        split_at = EPOCH_START + timedelta(hours=12)
+        intervals = [
+            epoch_interval(887.6863, EPOCH_START, split_at + timedelta(hours=1)),
+            epoch_interval(15285.94, split_at, EPOCH_END),
+        ]
+        self.assert_not_epoch_only(epoch_only_session(intervals=intervals))
+
+    def test_a_sum_inside_the_web_band_is_refused(self):
+        # Within max(250 Wh, 2%) the web already prices the list, so the
+        # document is not the epoch-only under-count (the legacy mode files
+        # it reconcile); nothing is written.
+        intervals = epoch_only_intervals()
+        intervals[0]["wh"] = 120.0
+        self.assert_not_epoch_only(
+            epoch_only_session(intervals=intervals), EPOCH_ORIGINAL, 120.0
+        )
+
+    def test_a_sum_inside_the_stored_figures_band_is_refused(self):
+        # The band is computed from the stored aggregate, the way web/js/cost.js
+        # does — not from the journal-rounded ORIGINAL. Stored 15285.94 has the
+        # same %g rendering as ORIGINAL 15285.9, but its band is 305.7188 Wh
+        # and this list exceeds it by exactly 305.70: inside the band, so the
+        # web already prices the list and no write is owed.
+        intervals = [
+            epoch_interval(305.7, EPOCH_FIRST_START, EPOCH_FIRST_END),
+            epoch_interval(15285.94, EPOCH_SECOND_START, EPOCH_END),
+        ]
+        decision = classify_epoch_only(
+            epoch_only_session(intervals=intervals), 15285.9, 305.7
+        )
+        self.assertEqual(decision.classification, EPOCH_NOT_EPOCH_ONLY)
+        self.assertIsNone(decision.proposed_wh)
+
+    def test_the_stored_figure_sets_the_band(self):
+        # One constant list, two stored figures either side of the cutoff:
+        # stored 15285.94 leaves an excess of 305.70, inside its 305.7188 band
+        # (refused); stored 15285.92 makes the same list's excess 305.72,
+        # outside its 305.7184 band (write). The superseded ORIGINAL basis
+        # measured 305.74 against 305.718 and admitted both.
+        intervals = [
+            epoch_interval(305.7, EPOCH_FIRST_START, EPOCH_FIRST_END),
+            epoch_interval(15285.94, EPOCH_SECOND_START, EPOCH_END),
+        ]
+        refused = classify_epoch_only(
+            epoch_only_session(wh=15285.94, intervals=intervals), 15285.9, 305.7
+        )
+        permitted = classify_epoch_only(
+            epoch_only_session(wh=15285.92, intervals=intervals), 15285.9, 305.7
+        )
+        self.assertEqual(refused.classification, EPOCH_NOT_EPOCH_ONLY)
+        self.assertEqual(permitted.classification, EPOCH_WRITE)
+
+    def test_the_shape_is_judged_before_a_changed_stored_figure(self):
+        # Precedence: a document that is not the shape is reported as such,
+        # even when its stored wh has changed too.
+        intervals = [epoch_interval(15285.94, EPOCH_START, EPOCH_END)]
+        decision = classify_epoch_only(
+            epoch_only_session(wh=15000.0, intervals=intervals),
+            EPOCH_ORIGINAL,
+            EPOCH_PRIOR,
+        )
+        self.assertEqual(decision.classification, EPOCH_NOT_EPOCH_ONLY)
+
+    def test_the_carried_classifier_does_not_distinguish_these_shapes(self):
+        # Mode choice is the operator's, not the document's. The carried
+        # classifier only checks wh against the journal figure, so it happily
+        # proposes a subtractive write (14398.214 here) for this same
+        # epoch-only record — the numbers alone do not prove which defect it is.
+        # The epoch-only mode's interval evidence is what distinguishes them.
+        decision = classify_carried(epoch_only_session(), EPOCH_ORIGINAL, EPOCH_PRIOR)
+        self.assertEqual(decision.classification, CARRIED_WRITE)
+        self.assertAlmostEqual(
+            decision.proposed_wh, EPOCH_ORIGINAL - EPOCH_PRIOR, places=6
+        )
+
+
+class EpochScanCandidate(unittest.TestCase):
+    """The owner scan's discovery predicate (``epoch_candidate``)."""
+
+    def test_the_live_shape_is_a_candidate(self):
+        self.assertTrue(epoch_candidate(epoch_only_session()))
+
+    def test_a_single_interval_is_not_a_candidate(self):
+        document = epoch_only_session()
+        document["intervals"] = document["intervals"][-1:]
+        self.assertFalse(epoch_candidate(document))
+
+    def test_a_list_inside_the_stored_band_is_not_a_candidate(self):
+        intervals = [
+            epoch_interval(120.0, EPOCH_FIRST_START, EPOCH_FIRST_END),
+            epoch_interval(15285.94, EPOCH_SECOND_START, EPOCH_END),
+        ]
+        self.assertFalse(epoch_candidate(epoch_only_session(intervals=intervals)))
+
+    def test_a_stored_figure_that_does_not_match_the_last_interval_is_out(self):
+        intervals = [
+            epoch_interval(305.7, EPOCH_FIRST_START, EPOCH_FIRST_END),
+            epoch_interval(15285.94, EPOCH_SECOND_START, EPOCH_END),
+        ]
+        self.assertFalse(
+            epoch_candidate(epoch_only_session(wh=14000.0, intervals=intervals))
+        )
+
+
+class EpochTargetParsing(unittest.TestCase):
+    """``--epoch-only ID=ORIGINAL/PRIOR``: one target, comma lists, repeats."""
+
+    def test_one_target_parses_its_three_parts(self):
+        (target,) = parse_epoch_targets(["1795538823=15285.9/887.686"])
+        self.assertEqual(target.session_id, "1795538823")
+        self.assertEqual(target.original, 15285.9)
+        self.assertEqual(target.prior, 887.686)
+
+    def test_a_comma_list_and_repeated_flags_both_work(self):
+        targets = parse_epoch_targets(
+            [
+                "1795538823=15285.9/887.686, 1790000001=100.0/90.0",
+                "1790000002=200.0/50.0",
+            ]
+        )
+        self.assertEqual(
+            [target.session_id for target in targets],
+            ["1795538823", "1790000001", "1790000002"],
+        )
+        self.assertEqual([target.prior for target in targets], [887.686, 90.0, 50.0])
+
+    def test_surrounding_whitespace_is_stripped_from_all_three_parts(self):
+        for item in (
+            " 1795538823 = 15285.9 / 887.686 ",
+            "1795538823\t=15285.9/887.686",
+        ):
+            with self.subTest(item=item):
+                (target,) = parse_epoch_targets([item])
+                self.assertEqual(target.session_id, "1795538823")
+                self.assertEqual(target.original, 15285.9)
+                self.assertEqual(target.prior, 887.686)
+
+    def test_an_id_with_inner_whitespace_or_a_slash_is_rejected(self):
+        for item in ("1795 538823=15285.9/887.686", "a/b=1/2"):
+            with self.subTest(item=item):
+                with self.assertRaises(ValueError) as raised:
+                    parse_epoch_targets([item])
+                self.assertIn("session id must not contain", str(raised.exception))
+                self.assertIn(item, str(raised.exception))
+
+    def test_spaced_spellings_of_one_id_are_still_a_duplicate(self):
+        with self.assertRaises(ValueError) as raised:
+            parse_epoch_targets(["5=100/5, 5 = 200/5"])
+        self.assertIn("duplicate target for session 5", str(raised.exception))
+
+    def test_no_targets_is_an_empty_list(self):
+        self.assertEqual(parse_epoch_targets([]), [])
+
+    def test_malformed_targets_are_rejected_with_the_item_named(self):
+        cases = {
+            "1795538823": "expected ID=ORIGINAL/PRIOR",
+            "1795538823=": "expected ID=ORIGINAL/PRIOR",
+            "=15285.9/887.686": "expected ID=ORIGINAL/PRIOR",
+            "1795538823=15285.9": "expected ID=ORIGINAL/PRIOR",
+            "1795538823=15285.9/": "must be numbers",
+            "1795538823=15285.9/887.686/1": "expected ID=ORIGINAL/PRIOR",
+            "1795538823=abc/887.686": "must be numbers",
+            "1795538823=15285.9/abc": "must be numbers",
+            "1795538823=nan/887.686": "must be finite",
+            "1795538823=inf/887.686": "must be finite",
+            "1795538823=15285.9/inf": "must be finite",
+            "1795538823=0/887.686": "must be positive",
+            "1795538823=-1/887.686": "must be positive",
+            "1795538823=15285.9/0": "must be positive",
+        }
+        for item, message in cases.items():
+            with self.subTest(item=item):
+                with self.assertRaises(ValueError) as raised:
+                    parse_epoch_targets([item])
+                self.assertIn(message, str(raised.exception))
+                self.assertIn(item, str(raised.exception))
+
+    def test_an_empty_item_is_rejected(self):
+        for value in ("", " ", "1795538823=15285.9/887.686,"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError) as raised:
+                    parse_epoch_targets([value])
+                self.assertIn("empty target", str(raised.exception))
+
+    def test_the_same_session_named_twice_is_rejected(self):
+        with self.assertRaises(ValueError) as raised:
+            parse_epoch_targets(
+                [
+                    "1795538823=15285.9/887.686",
+                    "1795538823=15285.9/800",
+                ]
+            )
+        self.assertIn("duplicate target for session 1795538823", str(raised.exception))
+
+    def test_the_prior_may_exceed_the_original(self):
+        # The two figures are named evidence, not an ordering: a prior above
+        # the original is the operator's claim about the journal, and the
+        # shape checks refuse a document that does not match it.
+        (target,) = parse_epoch_targets(["5=100/200"])
+        self.assertEqual((target.original, target.prior), (100.0, 200.0))
 
 
 if __name__ == "__main__":
