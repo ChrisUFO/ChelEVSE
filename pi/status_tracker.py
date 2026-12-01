@@ -684,8 +684,14 @@ class StatusTracker:
             self.block_open_live = bool(
                 self.interval_energy_live and self.block_open_wh is not None
             )
-            # A new block starts with no dropped step of its own.
-            self.block_step_rejected = False
+            # The rejected-step fact is per block, and ``_finalize_session``
+            # owns its lifetime: the step classification above set it earlier in
+            # *this* call when the allowance dropped the block's opening step,
+            # and finalize clears it before every early return (it is the only
+            # caller of ``_close_interval``), so no block can open without the
+            # previous block's finalize. Clearing it here would erase a
+            # rejection recorded on this very tick and hand the merge an
+            # accumulation that re-admits the jump it dropped (#248).
             # The wall clock anchors the stored bounds; the boottime stamp is the
             # same instant on the clock a wall-clock step cannot move, so an
             # interval whose endpoints a step inverts still has a measured span.
