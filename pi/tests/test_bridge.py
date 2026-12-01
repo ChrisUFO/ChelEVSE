@@ -1381,15 +1381,19 @@ class IntervalTests(unittest.TestCase):
         (record,) = self.sessions().values()
         self.assertAlmostEqual(record["wh"], 9500.0)
 
-    def test_a_large_boundary_step_with_a_restarted_timer_stays_split(self):
-        # The same step with the timer restarted is not vouched: only the
-        # pre-fix test applies, it needs a grown `elapsed`, and so the two
-        # blocks stay two records -- as they did before #229. This is the
-        # documented limit of an unwitnessed replug, kept rather than guessed
-        # at.
+    def test_a_large_boundary_step_without_provenance_stays_split(self):
+        # The same step with the timer restarted, on a previous document with
+        # no ``counter_close_wh`` (#245): only the pre-fix test applies, it
+        # needs a grown `elapsed`, and so the two blocks stay two records -- the
+        # documented limit of an unwitnessed replug for a legacy record, kept
+        # rather than guessed at. With provenance the raw delta makes it one
+        # exact record (``test_a_large_boundary_step_with_provenance_is_one_exact_record``);
+        # this is the #229 supersession's other half.
         self.tick(3, 0, 0)
         self.tick(3, 6000, 7200, step=timedelta(hours=2))
         self.tick(1, 6000, 7200)  # pause, vehicle still plugged in
+        (first,) = self.sessions().values()
+        first.pop("counter_close_wh")  # a document written before PR-1
         self.tick(3, 9000, 0, step=timedelta(minutes=30))  # timer restarted
         self.tick(3, 9500, 600)
         self.tick(1, 9500, 900)
@@ -2109,6 +2113,296 @@ class IntervalTests(unittest.TestCase):
             for record in self.sessions().values()
         }
         self.assertEqual(closes, {1000.0: 1000.0, 500.0: 500.0})
+
+    # -- #245 PR-2: same-epoch continuation (F2) ----------------------------
+    #
+    # A block whose first live raw reading is at or above the previous
+    # document's ``counter_close_wh`` is the same counter epoch, so its energy
+    # is the raw difference since that close. Rows 3-5 use §1's synthetic
+    # *repaired* prior (``wh 16173.6263``, ``counter_close_wh 15285.94``) --
+    # the shape ``sessions/1795538823`` has after the PR-4 repair. A live
+    # run's prior is the block-2 document, whose ``wh`` equals its close, so
+    # ``max`` and the raw delta agree there and the difference is invisible;
+    # the repaired prior is where ``max`` loses the continuation's energy.
+
+    def restart(self, state, energy, elapsed, total_energy=20.0):
+        """Restart the bridge mid-run, seeding the tracker from status/current."""
+        self.db.data["status"] = {
+            "current": {
+                "state": state,
+                "session_energy": energy,
+                "elapsed": elapsed,
+                "total_energy": total_energy,
+            }
+        }
+        self.tracker = bridge.StatusTracker(self.db)
+        self.assertTrue(self.tracker.seed())
+        return self.tracker
+
+    def block_one(self):
+        """Plug-in 1: 0 -> 887.6863 Wh, then unplugged (two absent ticks)."""
+        self.tick(3, 0, 0)
+        self.tick(3, 887.6863, 1740, step=timedelta(minutes=29))
+        self.tick(1, 887.6863, 1740, vehicle=0)
+        self.tick(1, 887.6863, 1740, vehicle=0, step=timedelta(seconds=60))
+        (document,) = self.sessions().values()
+        return document
+
+    def pair(self, fresh_seed):
+        """Block 1 then block 2 (15,285.94 Wh drawn) as one stored document."""
+        self.block_one()
+        self.tick(1, 887.6863, 1740, step=timedelta(hours=20))
+        if fresh_seed:
+            self.restart(3, 0, 0)
+            self.tick(3, 20, 15, step=timedelta(seconds=15))
+        else:
+            self.restart(1, 0, 0)
+            self.tick(3, 0, 0)
+        self.tick(3, 15285.94, 29809, step=timedelta(hours=2))
+        self.tick(1, 15285.94, 29809)
+        (document,) = self.sessions().values()
+        self.assertAlmostEqual(document["wh"], 15285.94)
+        return document
+
+    def continued_lines(self, log):
+        return [
+            call.args[0]
+            for call in log.call_args_list
+            if "counter continued" in call.args[0]
+        ]
+
+    def test_a_mid_block_restart_continues_the_same_counter_epoch(self):
+        # Row 3: the repaired prior, then the bridge restarts mid-block-3 after
+        # 300 Wh has been drawn. The boot's first live reading (15785.94) is
+        # above the previous close (15285.94), so the counter continued: the
+        # merged figure is the previous figure plus the raw 500 Wh, and the
+        # pre-boot 300 Wh lives only in the aggregate (the documented
+        # boot-mid-block interval shortfall).
+        prior = self.pair(fresh_seed=True)
+        prior["wh"] = 16173.6263
+        self.tick(3, 15285.94, 30000)
+        self.tick(3, 15585.94, 33600, step=timedelta(hours=1))
+        self.restart(3, 15585.94, 33600)
+        self.tick(3, 15785.94, 34800, step=timedelta(minutes=20))
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 15785.94, 34800)
+        self.assertEqual(len(self.sessions()), 1)
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 16673.6263)
+        self.assertEqual(record["counter_close_wh"], 15785.94)
+        (line,) = self.continued_lines(log)
+        self.assertIn("15285.94", line)
+        self.assertIn("15785.94", line)
+        self.assertIn("16173.6263", line)
+        self.assertIn("16673.6263", line)
+
+    def test_a_boot_in_the_gap_continues_the_same_counter_epoch(self):
+        # Row 4: the block-3 document's own figure (15785.94) is *below* the
+        # repaired prior's 16173.6263, so today's cumulative/max test cannot
+        # merge it. The provenance decision can: the counter's first live
+        # reading (15285.94) equals the previous close, so the 500 Wh the block
+        # drew is added to the prior's 16173.6263 -- one document, not two.
+        prior = self.pair(fresh_seed=False)
+        prior["wh"] = 16173.6263
+        self.tick(1, 15285.94, 29809, step=timedelta(hours=20))
+        self.restart(1, 15285.94, 29809)
+        self.tick(3, 15285.94, 30600)
+        self.tick(3, 15785.94, 33000, step=timedelta(hours=1))
+        self.tick(1, 15785.94, 33000)
+        self.assertEqual(len(self.sessions()), 1)
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 16673.6263)
+        self.assertEqual(record["counter_close_wh"], 15785.94)
+
+    def test_a_continuation_after_a_raise_adds_the_raw_delta(self):
+        # Row 5: the same rule one raise later. The prior's wh equals the
+        # counter's 16673.6263 but its close is 15785.94; the next block adds
+        # 100 Wh of counter, so the total is 16773.6263 -- max would keep
+        # 16673.6263 and lose the block.
+        self.db.data["sessions"] = {
+            "prior": {
+                "started_at": self.now - timedelta(seconds=33000),
+                "ended_at": self.now,
+                "wh": 16673.6263,
+                "elapsed": 33000,
+                "counter_close_wh": 15785.94,
+                "intervals": [
+                    {
+                        "started_at": self.now - timedelta(seconds=33000),
+                        "ended_at": self.now,
+                        "wh": 16673.6263,
+                    }
+                ],
+            }
+        }
+        self.restart(1, 15785.94, 33000)
+        self.tick(3, 15785.94, 33600)
+        self.tick(3, 15885.94, 33600, step=timedelta(minutes=4))
+        self.tick(1, 15885.94, 33600)
+        self.assertEqual(set(self.sessions()), {"prior"})
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 16773.6263)
+        self.assertEqual(record["counter_close_wh"], 15885.94)
+
+    def test_a_carried_boot_continuation_keeps_the_raw_total(self):
+        # Row 8: a boot on the carried counter (first live reading 900, above
+        # the 887.6863 close) is F2, not the legacy max -- the same 16000 Wh in
+        # total, but reached by the provenance path. The interval list keeps
+        # its documented shortfall (the pre-boot 12.3 Wh lives in wh alone).
+        self.block_one()
+        self.tick(1, 887.6863, 1740, step=timedelta(hours=20))
+        self.restart(1, 900, 3600)
+        self.tick(3, 900, 3600)
+        self.tick(3, 16000, 30000, step=timedelta(hours=2))
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 16000, 30000)
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 16000.0)
+        self.assertEqual(record["counter_close_wh"], 16000.0)
+        self.assertEqual(
+            [entry["wh"] for entry in record["intervals"]], [887.6863, 15100.0]
+        )
+        self.assertAlmostEqual(
+            sum(entry["wh"] for entry in record["intervals"]), 15987.6863
+        )
+        self.assertEqual(len(self.continued_lines(log)), 1)
+
+    def test_a_stale_seed_step_is_trimmed_from_the_new_interval(self):
+        # Row 10: the seed's baseline (0) predates the previous close
+        # (887.6863), so the block's first measured step contains energy the
+        # previous document already holds. F2's raw delta makes wh exact either
+        # way; the trim keeps the interval list truthful too, so this document's
+        # intervals sum to its wh exactly. No flag: the seed and its first step
+        # are live tracker state at finalize.
+        self.block_one()
+        self.tick(1, 887.6863, 1740, step=timedelta(hours=20))
+        self.restart(3, 0, 0)
+        self.tick(3, 887.6863, 1740, step=timedelta(seconds=15))
+        self.tick(3, 16000, 30000, step=timedelta(hours=2))
+        self.tick(1, 16000, 30000)
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 16000.0)
+        self.assertEqual(record["counter_close_wh"], 16000.0)
+        self.assertEqual(len(record["intervals"]), 2)
+        self.assertAlmostEqual(record["intervals"][0]["wh"], 887.6863)
+        self.assertAlmostEqual(record["intervals"][1]["wh"], 15112.3137)
+        self.assertAlmostEqual(
+            sum(entry["wh"] for entry in record["intervals"]), 16000.0
+        )
+
+    def test_a_large_boundary_step_with_provenance_is_one_exact_record(self):
+        # The #229 limit this removes: a boundary step too large for one
+        # observation window is not vouched, so before #245's provenance the
+        # two blocks stayed two records. With the previous close stored, the
+        # raw delta is exact -- 6000 already counted, 3500 drawn since -- so the
+        # two blocks are one record of the counter epoch's whole 9500 Wh. (Main
+        # wrote 6000 + 9500, counting the carried baseline twice.)
+        self.tick(3, 0, 0)
+        self.tick(3, 6000, 7200, step=timedelta(hours=2))
+        self.tick(1, 6000, 7200)  # pause, vehicle still plugged in
+        self.tick(3, 9000, 0, step=timedelta(minutes=30))  # timer restarted
+        self.tick(3, 9500, 600)
+        self.tick(1, 9500, 900)
+        self.assertEqual(len(self.sessions()), 1)
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 9500.0)
+        self.assertEqual(record["counter_close_wh"], 9500.0)
+
+    def test_a_prior_without_provenance_keeps_the_legacy_decision_mid_block(self):
+        # Position 3 with the field removed: a document written before #245
+        # PR-1 is unknown, not zero, so today's decision stands unchanged. (The
+        # live prior's wh equals its close here, so the figures are main's.)
+        prior = self.pair(fresh_seed=True)
+        prior.pop("counter_close_wh")
+        self.tick(3, 15285.94, 30000)
+        self.tick(3, 15585.94, 33600, step=timedelta(hours=1))
+        self.restart(3, 15585.94, 33600)
+        self.tick(3, 15785.94, 34800, step=timedelta(minutes=20))
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 15785.94, 34800)
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 15785.94)
+        self.assertEqual(self.continued_lines(log), [])
+
+    def test_a_prior_without_provenance_keeps_the_legacy_decision_after_a_raise(self):
+        # Position 5 with the field removed: main's max keeps 15785.94 and then
+        # 15885.94; no continuation line is logged.
+        prior = self.pair(fresh_seed=False)
+        prior.pop("counter_close_wh")
+        self.tick(1, 15285.94, 29809, step=timedelta(hours=20))
+        self.restart(1, 15285.94, 29809)
+        self.tick(3, 15285.94, 30600)
+        self.tick(3, 15785.94, 33000, step=timedelta(hours=1))
+        self.tick(1, 15785.94, 33000)
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 15785.94)
+        record.pop("counter_close_wh")
+        self.tick(1, 15785.94, 33000, step=timedelta(hours=20))
+        self.restart(1, 15785.94, 33000)
+        self.tick(3, 15785.94, 33600)
+        self.tick(3, 15885.94, 33600, step=timedelta(minutes=4))
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 15885.94, 33600)
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 15885.94)
+        self.assertEqual(self.continued_lines(log), [])
+
+    def test_a_usable_prior_close_adds_the_raw_delta_instead_of_max(self):
+        # The control for the malformed-field cases: the same block, with a
+        # usable close (4000), continues the epoch. Main's max would keep the
+        # prior's 5000; the raw delta gives 5000 + (6000 - 4000) = 7000.
+        self.db.data["sessions"] = {
+            "prior": {
+                "started_at": self.now - timedelta(hours=1),
+                "ended_at": self.now,
+                "wh": 5000.0,
+                "elapsed": 3600,
+                "counter_close_wh": 4000.0,
+            }
+        }
+        self.restart(1, 4000, 3600)
+        self.tick(3, 4000, 3600)
+        self.tick(3, 6000, 7200, step=timedelta(hours=1))
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 6000, 7200)
+        self.assertEqual(set(self.sessions()), {"prior"})
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 7000.0)
+        self.assertEqual(len(self.continued_lines(log)), 1)
+
+    def test_a_malformed_prior_close_takes_the_legacy_path(self):
+        # A non-number, NaN, a negative and a bool are all unknown, never a
+        # baseline (#245): each keeps today's decision (max) and raises nothing.
+        for label, value in {
+            "a string": "garbage",
+            "NaN": float("nan"),
+            "a negative figure": -1.0,
+            "a bool": True,
+        }.items():
+            with self.subTest(label):
+                self.db = FakeDB()
+                self.tracker = bridge.StatusTracker(self.db)
+                self.now = datetime(2026, 1, 5, 10, 0, tzinfo=UTC)
+                self.mono = 1000.0
+                self.boot = 5000.0
+                self.db.data["sessions"] = {
+                    "prior": {
+                        "started_at": self.now - timedelta(hours=1),
+                        "ended_at": self.now,
+                        "wh": 5000.0,
+                        "elapsed": 3600,
+                        "counter_close_wh": value,
+                    }
+                }
+                self.restart(1, 4000, 3600)
+                self.tick(3, 4000, 3600)
+                self.tick(3, 6000, 7200, step=timedelta(hours=1))
+                with mock.patch.object(bridge, "log") as log:
+                    self.tick(1, 6000, 7200)
+                self.assertEqual(set(self.sessions()), {"prior"})
+                (record,) = self.sessions().values()
+                self.assertAlmostEqual(record["wh"], 6000.0)
+                self.assertEqual(self.continued_lines(log), [])
 
 
 class MergeIntervalTests(unittest.TestCase):
