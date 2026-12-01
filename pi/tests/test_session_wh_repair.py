@@ -722,11 +722,12 @@ def epoch_only_session(wh=15285.94, intervals=None):
 class EpochOnlyRepair(unittest.TestCase):
     """The epoch-only under-count (#242): sessions/1795538823.
 
-    The counter was cleared between two observed blocks while the vehicle
-    stayed plugged in, so the stored ``wh`` is only the later block's
-    cumulative — the later interval's figure — while the interval list still
-    holds the earlier epoch. (A bridge boot in the idle gap is a known
-    reproducer of that shape, not a journalled event for this record.) The
+    The stored ``wh`` is only the later block's cumulative — the later
+    interval's figure — while the interval list still holds the earlier epoch.
+    The journal shows the later block opening on a cleared counter
+    (``baseline 0 Wh``), which leaves exactly this shape; a bridge boot in the
+    idle gap is one known reproducer, not a journalled event for this record,
+    and the journal leaves same plug-in versus an unobserved replug open. The
     record's own energy is the list's exact sum, and the journal ties the
     repair to it: the recorded ``wh`` is the later epoch's figure (ORIGINAL)
     and the earlier intervals sum to the earlier epoch's (PRIOR).

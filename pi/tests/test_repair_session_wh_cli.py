@@ -135,10 +135,14 @@ def carried_db():
     )
 
 
-# The live #242 record: sessions/1795538823 closed on 26 Nov 2026 after a boot
-# in the idle gap between its two blocks (the first closed 24 Nov 17:16:03Z,
-# the second opened 26 Nov 00:50:14Z). Its stored ``wh`` is the later block's
-# cumulative; the earlier 887.6863 Wh epoch is in the interval list only.
+# The live #242 record: sessions/1795538823 closed on 26 Nov 2026 with two
+# observed blocks (the first closed 24 Nov 17:16:03Z, the second opened
+# 26 Nov 00:50:14Z). The journal shows the later block opening on a cleared
+# counter (``baseline 0 Wh``) but no boot line between the blocks, and leaves
+# same plug-in versus an unobserved replug open; a bridge boot in the idle gap
+# is one reproducer of that shape, not a journalled event. Its stored ``wh`` is
+# the later block's cumulative; the earlier 887.6863 Wh epoch is in the
+# interval list only.
 EPOCH_START = datetime(2026, 11, 24, 16, 47, 3, 236642, tzinfo=UTC)
 EPOCH_FIRST_START = datetime(2026, 11, 24, 16, 47, 2, 100000, tzinfo=UTC)
 EPOCH_FIRST_END = datetime(2026, 11, 24, 17, 16, 3, 236000, tzinfo=UTC)
