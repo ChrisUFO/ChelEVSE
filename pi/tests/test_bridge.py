@@ -1119,7 +1119,9 @@ class IntervalTests(unittest.TestCase):
             sum(entry["wh"] for entry in record["intervals"]), record["wh"]
         )
 
-    def test_a_reset_between_blocks_while_plugged_in_converges_wh_with_the_intervals(self):
+    def test_a_reset_between_blocks_while_plugged_in_converges_wh_with_the_intervals(
+        self,
+    ):
         # The 21 Nov 2026 live shape (#212): session 1795224371 charged
         # 828.36 Wh, the charger's session counter reset to zero while the
         # vehicle stayed plugged in, and the second block drew 16368.62 Wh
@@ -1155,7 +1157,9 @@ class IntervalTests(unittest.TestCase):
         # double-counting that energy beside it.
         self.assertEqual(record["started_at"], started)
 
-    def test_a_boundary_counter_drop_after_a_disconnect_restarts_the_cumulative_path(self):
+    def test_a_boundary_counter_drop_after_a_disconnect_restarts_the_cumulative_path(
+        self,
+    ):
         # A drop between blocks is a new plug-in only once a disconnect was
         # observed in between (#195's replug rule; #212 narrows it to that
         # case): the accumulation restarts there and wh stays exactly the
@@ -1194,7 +1198,9 @@ class IntervalTests(unittest.TestCase):
         self.tick(3, 0, 0)
         self.tick(3, 5000, 3000)
         self.tick(3, 0, 3600)  # reset lands on 0; charging never resumes
-        self.tick(1, 0, 3600, vehicle=0)  # unplug ends the plug-in on the zeroed counter
+        self.tick(
+            1, 0, 3600, vehicle=0
+        )  # unplug ends the plug-in on the zeroed counter
         self.tick(1, 0, 3600, vehicle=0, step=timedelta(seconds=60))  # still gone
         self.tick(3, 0, 0)  # the next plug-in opens at its cleared counter
         self.tick(3, 3000, 1800)
@@ -1936,6 +1942,129 @@ class IntervalTests(unittest.TestCase):
         (record,) = self.sessions().values()
         self.assertEqual(record["wh"], 5000.0)
         self.assertNotIn("intervals", record)
+
+    def test_a_new_session_records_the_raw_counter_close(self):
+        # #245 provenance: the document carries the charger's raw
+        # session_energy at its last charging observation, beside the
+        # aggregates it already wrote.
+        self.tick(3, 0, 0)
+        self.tick(3, 3000, 1200)
+        self.tick(3, 6000, 2400)
+        self.tick(1, 6000, 3600)
+        (record,) = self.sessions().values()
+        self.assertEqual(record["wh"], 6000.0)
+        self.assertEqual(record["counter_close_wh"], 6000.0)
+
+    def test_a_pause_and_resume_merge_keeps_the_latest_raw_close(self):
+        # The merged document's last observation is the new block's close, so
+        # the field moves with it; the merged wh is exactly today's figure.
+        self.tick(3, 0, 0)
+        self.tick(3, 2000, 1200)
+        self.tick(1, 2000, 2400)
+        self.tick(3, 5000, 3600)
+        self.tick(3, 7000, 4800)
+        self.tick(1, 7000, 6000)
+        self.assertEqual(len(self.sessions()), 1)
+        (record,) = self.sessions().values()
+        self.assertEqual(record["wh"], 7000.0)
+        self.assertEqual(record["counter_close_wh"], 7000.0)
+
+    def test_a_zeroed_close_tick_uses_the_last_charging_reading(self):
+        # Firmware may zero session_energy on the end tick. wh already falls
+        # back to the last charging reading; the counter close must be the
+        # same figure, not the unusable 0.
+        self.tick(3, 0, 0)
+        self.tick(3, 6000, 2400)
+        self.tick(1, 0, 2400)
+        (record,) = self.sessions().values()
+        self.assertEqual(record["wh"], 6000.0)
+        self.assertEqual(record["counter_close_wh"], 6000.0)
+
+    def test_a_carried_plug_in_records_the_raw_close_beside_its_own_growth(self):
+        # A plug-in that opened on the previous session's counter writes its
+        # own growth as wh (#229) and the charger's raw figure as provenance:
+        # the two differ by the carried baseline, which is exactly why the
+        # field cannot be derived from wh.
+        self.tick(3, 0, 0)
+        self.tick(3, 6000, 3600)
+        self.tick(1, 6000, 3600, vehicle=0)
+        self.tick(1, 6000, 3600, vehicle=0, step=timedelta(seconds=60))  # gone
+        self.tick(3, 6100, 0, step=timedelta(minutes=30))  # carried replug +100
+        self.tick(3, 9500, 1800)  # 3400 more
+        self.tick(1, 9500, 2400)
+        first, second = sorted(
+            self.sessions().values(), key=lambda record: record["ended_at"]
+        )
+        self.assertEqual(first["wh"], 6000.0)
+        self.assertEqual(second["wh"], 3500.0)
+        self.assertEqual(second["counter_close_wh"], 9500.0)
+
+    def test_a_reset_seen_plug_in_records_the_raw_close_beside_the_accumulation(self):
+        # After an in-block counter reset (#195) wh is the per-tick
+        # accumulation across the epochs; provenance stays the raw counter's
+        # close, which is the last epoch's figure alone.
+        self.tick(3, 1000, 600)
+        self.tick(3, 3000, 1800)
+        self.tick(3, 100, 3000)  # counter reset mid-block
+        self.tick(3, 900, 4200)
+        self.tick(1, 900, 5400)
+        (record,) = self.sessions().values()
+        self.assertEqual(record["wh"], 2800.0)
+        self.assertEqual(record["counter_close_wh"], 900.0)
+
+    def test_a_failed_session_write_retries_with_the_counter_close(self):
+        # The pending payload is the whole document, so the provenance rides
+        # the retry and the landed write keeps it.
+        self.tick(3, 0, 0)
+        self.tick(3, 6000, 2400)
+        self.db.fail_writes = True
+        self.tick(1, 6000, 3600)
+        self.assertEqual(self.sessions(), {})
+        self.assertIsNotNone(self.tracker.pending_session)
+        self.db.fail_writes = False
+        self.tick(1, 6000, 3600, step=timedelta(seconds=60))
+        (record,) = self.sessions().values()
+        self.assertEqual(record["wh"], 6000.0)
+        self.assertEqual(record["counter_close_wh"], 6000.0)
+        self.assertIsNone(self.tracker.pending_session)
+
+    def test_a_legacy_candidate_merges_to_the_same_wh_and_gains_the_field(self):
+        # A candidate written before the field existed takes today's merge
+        # decision unchanged (max); the merged write records the new close, so
+        # the next merge in the chain has provenance.
+        legacy_start = self.now - timedelta(hours=1)
+        self.db.data["sessions"] = {
+            "legacy": {
+                "started_at": legacy_start,
+                "ended_at": self.now,
+                "wh": 5000.0,
+                "elapsed": 3600,
+            }
+        }
+        self.tick(3, 0, 0)
+        self.tick(3, 6000, 7200)
+        self.tick(1, 6000, 7200)
+        self.assertEqual(set(self.sessions()), {"legacy"})
+        (record,) = self.sessions().values()
+        self.assertEqual(record["wh"], 6000.0)
+        self.assertEqual(record["counter_close_wh"], 6000.0)
+
+    def test_a_split_document_carries_its_own_close(self):
+        # A witnessed replug (#229) writes the new plug-in's own document;
+        # its provenance is that block's close, never the earlier record's.
+        self.tick(3, 0, 0)
+        self.tick(3, 1000, 600)
+        self.tick(1, 1000, 600, vehicle=0)
+        self.tick(1, 1000, 600, vehicle=0, step=timedelta(seconds=60))  # gone
+        self.tick(3, 0, 0)
+        self.tick(3, 500, 300)
+        self.tick(1, 500, 300, vehicle=0)
+        self.assertEqual(len(self.sessions()), 2)
+        closes = {
+            record["wh"]: record["counter_close_wh"]
+            for record in self.sessions().values()
+        }
+        self.assertEqual(closes, {1000.0: 1000.0, 500.0: 500.0})
 
 
 class MergeIntervalTests(unittest.TestCase):
