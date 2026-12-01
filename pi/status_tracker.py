@@ -748,21 +748,25 @@ class StatusTracker:
         own record instead of pricing the same energy twice.
 
         Beside the aggregates the record carries ``counter_close_wh`` (#245):
-        the charger's raw ``session_energy`` at this document's last charging
-        observation — the same figure ``wh`` falls back to, ``energy`` here.
-        It is written on every session write (a new document, a merged one,
-        a pending retry) and omitted only when no usable raw figure exists,
-        which includes a close whose last charging reading is a zeroed
-        counter: that reading is unknown, not zero. A merge never substitutes
-        an older document's close for one it lacks (see ``_merge_session``),
-        so a stored figure always belongs to *this* document's own last
-        observation and is a usable delta baseline for a continuation
-        decision — never a value from an earlier block that the merged ``wh``
-        already covers. It describes the **counter**, not the document's
-        energy, so it is written even when ``wh`` becomes the accumulated
-        per-tick total (a reset seen, or a carried plug-in) and the two then
-        differ. The field is durable provenance for a later merge's
-        continuation decision; no decision reads it in this unit.
+        the charger's raw ``session_energy`` at this document's last usable
+        reading — the same figure ``wh`` falls back to, ``energy`` here: the
+        last charging observation when it reported a positive figure,
+        otherwise the close tick's own positive figure. It is written on every
+        session write (a new document, a merged one, a pending retry) and
+        omitted when this write's own record has no usable raw figure, which
+        includes a close whose last charging reading is a zeroed counter and
+        whose close tick reports nothing usable: that reading is unknown, not
+        zero. A merge also omits it when the new record lacks it, even if the
+        previous document had one: it never substitutes an older document's
+        close for one it lacks (see ``_merge_session``). So a stored figure
+        always belongs to *this* document's own last observation and is a
+        usable delta baseline for a continuation decision — never a value from
+        an earlier block that the merged ``wh`` already covers. It describes
+        the **counter**, not the document's energy, so it is written even when
+        ``wh`` becomes the accumulated per-tick total (a reset seen, or a
+        carried plug-in) and the two then differ. The field is durable
+        provenance for a later merge's continuation decision; no decision reads
+        it in this unit.
         """
         intervals = self._close_interval()
         energy = self.last_charging_energy

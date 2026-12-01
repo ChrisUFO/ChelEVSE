@@ -1400,9 +1400,11 @@ Unix timestamp of `started_at`.
 
 Every session write also records `counter_close_wh` when the charger gave a
 usable raw figure: the charger's own `session_energy` at the document's last
-**charging** observation, taken from the same fallback `wh` uses (a close
-tick that reports `0` still yields the last charging reading). A merged write
-keeps the new record's close and **never substitutes the previous document's**:
+**usable** reading, taken from the same fallback `wh` uses — the last charging
+observation when it reported a positive figure, otherwise the close tick's own
+positive figure (a close tick that reports `0` instead keeps the last charging
+reading). A merged write keeps the new record's close and **never substitutes
+the previous document's**:
 the stored figure always belongs to that document's own last observation, so
 it cannot be a value from an earlier block whose energy the merged `wh`
 already covers. It is **the counter, not the document's energy**: a carried
