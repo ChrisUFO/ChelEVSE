@@ -1769,11 +1769,13 @@ is a known reproducer (PR #246's W3), not a journalled event for this record.
 Issue #242 records the later block's cleared opening (`baseline 0 Wh`) but no
 boot line between the blocks and leaves same plug-in versus an unobserved
 replug open — corroborate the cleared-counter opening in the journal before
-relying on that history. The runtime merge stores `max(wh)`, so the newer
-block's cumulative is the document's figure and the earlier epoch's energy
-survives in the interval list alone. The list then fails the web guard — it
-exceeds `wh` by 887.69 Wh, past `max(250 Wh, 2%·wh)` = 305.7 — so the session
-prices its aggregate pro-rata and under-counts the earlier block. Seven
+relying on that history. The merge that wrote this record was the legacy
+`max(wh)` rule (pre-#245; the record carries no stored close for the
+continuation rule to use), so the newer block's cumulative is the document's
+figure and the earlier epoch's energy survives in the interval list alone. The
+list then fails the web guard — it exceeds `wh` by 887.69 Wh, past
+`max(250 Wh, 2%·wh)` = 305.7 — so the session prices its aggregate pro-rata
+and under-counts the earlier block. Seven
 carried records needed the opposite repair; this one needs the interval sum
 written to `wh`.
 
