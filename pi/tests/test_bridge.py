@@ -1912,6 +1912,33 @@ class IntervalTests(unittest.TestCase):
         self.assertAlmostEqual(interval["wh"], 4000.0)
         self.assertIsNone(self.tracker.pending_session)
 
+    def test_a_pending_close_retry_keeps_the_watched_clear_evidence(self):
+        # The close write fails and the retry happens on each idle tick, but
+        # the payload it persists is the *same* candidate. The two 0 Wh idle
+        # polls are still a watched clear, so the regrown counter is a new
+        # epoch: its own document holds its own energy instead of fusing into
+        # the retried 2000 Wh one (the legacy max would write the raw 3200).
+        self.tick(3, 0, 0)
+        self.tick(3, 2000, 3000)
+        self.db.fail_writes = True
+        self.tick(1, 2000, 3000)  # the close write fails; the record is held
+        self.assertIsNotNone(self.tracker.pending_session)
+        self.tick(1, 0, 3000)  # the retry fails; low sample 1
+        self.tick(1, 0, 3000)  # the retry fails; low sample 2
+        self.assertEqual(self.tracker.live_consecutive_wh, 0.0)
+        self.db.fail_writes = False
+        # The pending 2000 Wh record lands on this opening tick, then the
+        # regrown 3000 Wh opens a new epoch of the same plug-in.
+        self.tick(3, 3000, 0, step=timedelta(minutes=30))
+        self.tick(3, 3200, 200, step=timedelta(seconds=60))
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 3200, 300, vehicle=0, step=timedelta(seconds=60))
+        self.assertEqual(
+            sorted(record["wh"] for record in self.sessions().values()),
+            [2000.0, 3200.0],
+        )
+        self.assertEqual(self.continued_lines(log), [])
+
     def test_shutdown_drains_a_still_pending_session_record(self):
         # The per-tick retry dies with the loops: without a final attempt at
         # shutdown, a deploy's systemctl restart landing after a failed
@@ -2680,6 +2707,49 @@ class IntervalTests(unittest.TestCase):
         )
         (line,) = self.continued_lines(log)
         self.assertIn("(0 Wh since that close)", line)
+
+    def test_a_late_first_live_reading_is_the_blocks_opening(self):
+        # The bridge restarts idle, so no seed opens the block, then a charging
+        # tick with no session_energy opens it before any live counter. The
+        # first usable live reading is the block's opening evidence: without it
+        # the continuation falls back to the charger's full cumulative (12500)
+        # instead of the 500 Wh drawn since the previous document's close.
+        self.scoped_continuation()
+        self.restart(1, 12000, 7200)
+        self.tick(3, None, 7200)  # opens the block with no usable reading
+        self.tick(3, 12500, 7500)  # first usable live counter
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 12500, 7500)
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 6500.0)
+        self.assertEqual(record["counter_close_wh"], 12500.0)
+        (line,) = self.continued_lines(log)
+        self.assertIn("block opened 12500 Wh and closed 12500 Wh", line)
+        self.assertIn("(500 Wh since that close)", line)
+
+    def test_a_seeded_opening_yields_to_the_first_live_reading(self):
+        # Boot mid-charge on a stale 11500 Wh seed; the first live charging
+        # tick reports no counter, so the seed would be the block's opening.
+        # The later live 12500 is the live opening: 6000 + (12500 - 12000),
+        # with the seed's step trimmed to the 500 Wh drawn past the close.
+        self.scoped_continuation()
+        self.restart(3, 11500, 7200)
+        self.tick(3, None, 7200)  # opens the block on the inherited seed
+        self.tick(3, 12500, 7500)  # first usable live counter
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 12500, 7500)
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 6500.0)
+        self.assertEqual(record["counter_close_wh"], 12500.0)
+        self.assertEqual(
+            [entry["wh"] for entry in record["intervals"]], [3500.0, 2500.0, 500.0]
+        )
+        self.assertAlmostEqual(
+            sum(entry["wh"] for entry in record["intervals"]), record["wh"]
+        )
+        (line,) = self.continued_lines(log)
+        self.assertIn("block opened 12500 Wh and closed 12500 Wh", line)
+        self.assertIn("stale seed step trimmed by 500 Wh", line)
 
     def test_a_zero_growth_resume_after_a_raise_keeps_the_raised_continuation(self):
         # Row 5's mirror: the raised prior (wh 16673.6263, close 15785.94) is

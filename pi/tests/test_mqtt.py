@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -789,7 +789,91 @@ class StatusSinkTests(unittest.TestCase):
         (day,) = self.db.data["history"]
         self.assertAlmostEqual(self.db.data["history"][day]["kwh"], 0.04)
 
-    def test_a_stale_http_response_cannot_reopen_a_closed_session(self):
+    def test_an_mqtt_cache_replay_is_not_a_second_low_sample(self):
+        # One MQTT stop burst reports the cleared counter; a later liveness-only
+        # temperature burst republishes that cached zero without a second
+        # energy delivery. Only the delivered sample may count toward the
+        # clear-evidence pair: counting the replay would arm the two-reading
+        # veto and make the zero-growth resume write the charger's raw 12000
+        # instead of the prior document's scoped 6000.
+        now = datetime.now(UTC)
+        self.db.data["sessions"] = {
+            "prior": {
+                "started_at": now - timedelta(hours=1),
+                "ended_at": now,
+                "wh": 6000.0,
+                "elapsed": 3600,
+                "counter_close_wh": 12000.0,
+                "intervals": [
+                    {
+                        "started_at": now - timedelta(hours=1),
+                        "ended_at": now - timedelta(minutes=30),
+                        "wh": 3500.0,
+                    },
+                    {
+                        "started_at": now - timedelta(minutes=30),
+                        "ended_at": now,
+                        "wh": 2500.0,
+                    },
+                ],
+            }
+        }
+        self.apply(
+            status_payload(state=3, session_energy=12000, elapsed=7200, vehicle=1),
+            "http",
+        )
+        factory = FakeMqttFactory()
+        records = []
+        source = MqttSource(
+            "192.168.0.224",
+            topic="chelevse",
+            on_status=records.append,
+            debounce=60,
+            client_factory=factory,
+            log=lambda _message: None,
+        )
+        source.start()
+        client = factory.client
+        client.connect()
+        client.ack_subscribe([0])
+        source.seed(status_payload(state=3, session_energy=12000, vehicle=1))
+        self.addCleanup(source.stop)
+        client.deliver("chelevse/state", 1)
+        client.deliver("chelevse/session_energy", 0)
+        source.flush()
+        client.deliver("chelevse/temp1", 247)
+        source.flush()
+        self.assertEqual([record.counter_fresh for record in records], [True, False])
+        for record in records:
+            fields = bridge.parse_snapshot(record.fields)
+            complete = bool(record.complete) and bridge._is_number(fields.get("state"))
+            self.assertTrue(
+                self.sink.apply_status(
+                    fields,
+                    "mqtt",
+                    complete=complete,
+                    arrival=record.arrival,
+                    counter_fresh=record.counter_fresh,
+                )
+            )
+        self.apply(
+            status_payload(state=3, session_energy=12000, elapsed=7200, vehicle=1),
+            "http",
+        )
+        self.apply(
+            status_payload(state=1, session_energy=12000, elapsed=7200, vehicle=1),
+            "http",
+        )
+        (document,) = self.db.data["sessions"].values()
+        self.assertAlmostEqual(document["wh"], 6000.0)
+        self.assertEqual(document["counter_close_wh"], 12000.0)
+        self.assertEqual(
+            [entry["wh"] for entry in document["intervals"]], [3500.0, 2500.0]
+        )
+
+    def test_a_stale_http_response_cannot_reopen_a_closed_session(
+        self,
+    ):
         # The exact race: charging, an MQTT stop, then the reconcile reply that
         # was generated before the stop. Its state=3 must not re-fire an edge.
         self.apply(status_payload(state=3, session_energy=6000, elapsed=3600), "mqtt")

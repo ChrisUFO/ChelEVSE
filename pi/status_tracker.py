@@ -217,9 +217,9 @@ class StatusTracker:
         # rejected; the merge keeps the legacy accepted basis instead.
         self.block_step_rejected = False
         # The higher figure of the lowest *pair of consecutive* live
-        # ``session_energy`` readings this process has observed since it last
-        # wrote a session document (#245 PR-2): the tracker's own evidence of a
-        # counter epoch boundary. Within one epoch the charger's counter only
+        # ``session_energy`` readings this process has observed since the record
+        # it is compared with was finalized (#245 PR-2): the tracker's own
+        # evidence of a counter epoch boundary. Within one epoch the counter only
         # rises, so two consecutive readings below a stored close mean the
         # counter was cleared, and the continuation rule must not fuse across
         # it. Two, not one, on #240's convention: the firmware can zero
@@ -229,11 +229,14 @@ class StatusTracker:
         # block had just corrected. A run is broken by any reading at or above
         # the close, which the pair's own maximum carries. A boot starts it
         # empty -- ``seed`` reads a *persisted* figure, never a live one -- and
-        # every session write restarts it, so the fact covers exactly the
-        # readings taken after the document it is compared with was written.
+        # every newly finalized record restarts it, so the fact covers exactly
+        # the readings taken after the candidate it is compared with. Retrying
+        # persistence of that same payload is not a new candidate and does not
+        # restart it: the retries' own readings are still evidence about it.
         self.live_consecutive_wh = None
-        # The last usable live reading observed since that write, the other
-        # half of the pair above. Restarted with it, so no pair spans a write.
+        # The last usable live reading observed since that record, the other
+        # half of the pair above. Restarted with it, so no pair spans one
+        # document's boundary.
         self.live_reading_wh = None
         # The ``charging_stopped_at`` view for status/current (issue #122):
         # the instant charging last ended while still plugged in, or None.
@@ -333,8 +336,15 @@ class StatusTracker:
         self.seed_retry_at = now + SEED_RETRY_INTERVAL
         self.seed()
 
-    def observe(self, data):
-        """Track charging state from a successful tick; finalize ended sessions."""
+    def observe(self, data, counter_fresh=True):
+        """Track charging state from a successful tick; finalize ended sessions.
+
+        ``counter_fresh`` says this observation's ``session_energy`` was newly
+        delivered (a fresh HTTP poll, or an MQTT burst that carried the counter
+        field), rather than inherited from the MQTT snapshot cache by a
+        liveness-only burst. Only a new delivery is a new live sample for the
+        clear-evidence pair below (#245 PR-2).
+        """
         # Half B of #229: the plug-in a close tick ends was the tracker's own
         # if it was live when the tick arrived -- ``_track_interval`` clears
         # the flag below, before the finalize that needs it.
@@ -399,7 +409,11 @@ class StatusTracker:
         # tick's own reading lands in the fact: that reading is the first
         # observation *after* the document just written, and a cleared counter
         # reports 0 on the unplug ticks while a carried one keeps its figure.
-        reading = _usable_reading(self.session_energy)
+        # A value an MQTT liveness-only burst replayed from the snapshot cache
+        # is not a new sample (``counter_fresh``): counting it would let one
+        # reported zero arm the two-reading veto and re-instate the carried
+        # baseline the continuation rule had just removed.
+        reading = _usable_reading(self.session_energy) if counter_fresh else None
         if reading is not None:
             if self.live_reading_wh is not None:
                 pair = max(self.live_reading_wh, reading)
@@ -674,16 +688,15 @@ class StatusTracker:
             )
             # This block's first live reading: the continuation decision
             # compares it with the previous document's ``counter_close_wh``
-            # (#245 PR-2). It is this tick's own reading, never the seeded
-            # baseline the step is measured from.
-            self.block_open_wh = _usable_reading(current)
-            # Only a reading a live tick supplied confirms a close; an opening
-            # inherited from the seed through a reading-less live tick does not
-            # (#245 PR-2). Tracked here, where the block's opening is taken, so
-            # an opening that happens to equal the seed stays a live one.
-            self.block_open_live = bool(
-                self.interval_energy_live and self.block_open_wh is not None
+            # (#245 PR-2). Only a usable reading a live tick supplied is a live
+            # opening; the seeded baseline the step is measured from is not,
+            # and neither is a reading-less tick, so the block's first usable
+            # live charging counter can still supply it below (the seed stays
+            # in ``block_seed_wh`` for the step and the close-replay guard).
+            self.block_open_wh = (
+                _usable_reading(current) if self.interval_energy_live else None
             )
+            self.block_open_live = self.block_open_wh is not None
             # The rejected-step fact is per block, and ``_finalize_session``
             # owns its lifetime: the step classification above set it earlier in
             # *this* call when the allowance dropped the block's opening step,
@@ -708,6 +721,16 @@ class StatusTracker:
             # restart-mid-charge case (no state change, but no open interval
             # either) clears too.
             self.charging_stopped_at = None
+        if self.block_open_wh is None and self.interval_energy_live:
+            # The block opened before any usable live counter -- a charging
+            # tick that reported no ``session_energy``, or a seed the first
+            # live tick did not replace. Latch the first usable live charging
+            # reading here, whenever it arrives: the direction test needs the
+            # block's own live opening, not the inherited seed and not
+            # nothing. Once latched, later readings leave it alone (only the
+            # first live one is the opening).
+            self.block_open_wh = _usable_reading(current)
+            self.block_open_live = self.block_open_wh is not None
         self.open_interval["wh"] += delta
         # The plug-in total takes the same allowed step the interval does, so
         # a finalized `wh` and the interval list share one observation basis
@@ -981,18 +1004,26 @@ class StatusTracker:
             session_id = str(int(merged["started_at"].timestamp()))
         self.last_charging_energy = None
         self.last_charging_elapsed = None
+        # This document becomes the candidate (or, on a failure, the pending
+        # payload that wins the next lookup) a later continuation is compared
+        # with, so the boundary evidence starts again here (#245 PR-2): only
+        # readings observed after this finalize are evidence about the epoch it
+        # closes, and a pair never spans the two sides of a finalized record.
+        # A retry of the pending payload is the same candidate, so it leaves
+        # the pair alone (``_flush_pending_session``) -- otherwise a failed
+        # close's retries would erase the idle readings that witnessed a clear.
+        self.live_consecutive_wh = None
+        self.live_reading_wh = None
         self._write_session(session_id, merged)
 
     def _write_session(self, session_id, record):
-        """Upsert one session; on failure keep it for the next tick."""
+        """Upsert one session; on failure keep it for the next tick.
+
+        The payload is written exactly as finalized: a retry persists the
+        candidate that ``_finalize_session`` already established, so it never
+        changes the boundary evidence (see the reset there).
+        """
         payload = {key: value for key, value in record.items() if key != "_id"}
-        # This document becomes (or, on a failure, the pending payload that
-        # wins the next lookup) the one a later continuation is compared with,
-        # so the boundary evidence starts again here (#245 PR-2): only
-        # readings observed after it are evidence about the epoch it closes,
-        # and a pair never spans the two sides of a write.
-        self.live_consecutive_wh = None
-        self.live_reading_wh = None
         try:
             self.db.collection("sessions").document(session_id).set(payload)
         except Exception as exc:

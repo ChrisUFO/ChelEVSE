@@ -257,11 +257,20 @@ class Snapshot(NamedTuple):
     facts are frozen with the payload: a pre-seed partial must not be promoted
     to a complete observation later, and its arrival orders it against a
     reconcile that already applied newer data.
+
+    ``counter_fresh`` says this delivery itself carried a ``session_energy``
+    topic. A liveness-only (temp) burst flushes the cached snapshot again
+    without a new counter reading; its ``session_energy`` is inherited, so the
+    tracker must not count it as a second live sample (#245 PR-2). A delivery
+    without the field defaults to True: the HTTP path and a hand-built record
+    are new observations, and treating an unknown sample as fresh keeps the
+    legacy two-reading veto rather than fusing across a boundary.
     """
 
     fields: dict
     arrival: int
     complete: bool
+    counter_fresh: bool = True
 
 
 class MqttSource:
@@ -598,7 +607,16 @@ class MqttSource:
                 return
             self.snapshot.update(pending)
             self.snapshots += 1
-            record = Snapshot(dict(self.snapshot), self.snapshots, self.seeded)
+            # Whether *this* delivery carried the charger's counter, or the
+            # merged snapshot merely replays the cached one (a liveness-only
+            # temp burst). Frozen with the record like the other transport
+            # facts so a later seed cannot make a replay look fresh.
+            record = Snapshot(
+                dict(self.snapshot),
+                self.snapshots,
+                self.seeded,
+                "session_energy" in pending,
+            )
         if self.on_status is not None:
             self.on_status(record)
         # A new status snapshot can satisfy an override confirmation.
