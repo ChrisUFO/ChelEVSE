@@ -181,7 +181,7 @@ class RejectedDocument:
     def __init__(self, document):
         self._document = document
 
-    def update(self, data):
+    def update(self, data, option=None):
         raise RuntimeError("503 The service is currently unavailable.")
 
 
@@ -634,6 +634,34 @@ class EpochOnlyWriteContract(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(self.db.writes, [])
         self.assertIn(f"{'1790000000':<20} {'missing':<18} {'n/a':>12}", out)
+
+    def test_a_document_changed_after_classification_is_not_overwritten(self):
+        # A bridge close/merge can replace the named document between the
+        # classification read and the update. The write is conditioned on the
+        # classified snapshot's update_time, so it must fail rather than
+        # install the old interval sum over the newer aggregate.
+        real_collect = cli.collect_epoch
+
+        def collect_then_replace(target_db, targets):
+            rows, preconditions = real_collect(target_db, targets)
+            target_db.collection("sessions").document("1795538823").set(
+                {"wh": 17000.0, "counter_close_wh": 17000.0}, merge=True
+            )
+            return rows, preconditions
+
+        with mock.patch.object(cli, "collect_epoch", side_effect=collect_then_replace):
+            code, out = run_cli(
+                ["--apply", "--epoch-only", EPOCH_TARGET], self.db, self.key
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("FAILED sessions/1795538823", out)
+        self.assertIn("0 applied, 1 failed", out)
+        self.assertEqual(
+            [write for write in self.db.writes if write[0] == "update"], []
+        )
+        stored = self.db.data["sessions"]["1795538823"]
+        self.assertEqual(stored["wh"], 17000.0)
+        self.assertEqual(stored["counter_close_wh"], 17000.0)
 
     def test_a_write_failure_is_reported_and_the_rerun_writes_it(self):
         self.db.fail_writes = True

@@ -43,8 +43,11 @@ holds every epoch's energy. The record's own energy is the exact interval sum.
 The document cannot prove that reading either, so the repair names the
 journal's evidence: the stored figure (ORIGINAL) must still equal the last
 interval's energy, and the earlier intervals must sum to the earlier epoch's
-recorded figure (PRIOR). A document that no longer matches is reported, never
-written, so a rerun is a no-op.
+recorded figure (PRIOR). The list must also exceed the *stored* aggregate by
+more than the web guard's band — computed from that stored ``wh``, the way
+``web/js/cost.js`` does — or the web already prices it and no write is owed. A
+document that no longer matches is reported, never written, so a rerun is a
+no-op.
 """
 
 import math
@@ -480,13 +483,16 @@ def _is_epoch_only_shape(document, original, prior):
 
     The evidence, all at journal precision: at least two usable, non-
     overlapping intervals in start order, the last interval's energy equal to
-    the record's stored figure (ORIGINAL — the later epoch's cumulative), the
-    earlier intervals summing to the earlier epoch's recorded figure (PRIOR),
-    and that total exceeding ORIGINAL by more than the web guard's band (so
-    the list is genuinely unpriceable and the stored figure is the undercount,
-    not a reconciling list). None of these checks reads the document's
-    current ``wh``: a changed figure is reported as CHANGED after the shape
-    passes, so the precedence cannot depend on the value being repaired.
+    the record's stored figure (ORIGINAL — the later epoch's cumulative), and
+    the earlier intervals summing to the earlier epoch's recorded figure
+    (PRIOR). None of these checks reads the document's current ``wh``: a
+    changed figure is reported as CHANGED after the shape passes, so the
+    precedence cannot depend on the value being repaired.
+
+    The band test is deliberately *not* here. ``web/js/cost.js`` computes the
+    excess and the band from the stored ``wh``, so the write decision needs
+    the stored figure — which may already have moved away from ORIGINAL. See
+    ``_exceeds_web_band`` and ``classify_epoch_only``.
     """
     intervals = document.get("intervals")
     if not isinstance(intervals, (list, tuple)) or len(intervals) < 2:
@@ -502,10 +508,51 @@ def _is_epoch_only_shape(document, original, prior):
     if not same_at_journal_precision(intervals[-1]["wh"], original):
         return False
     earlier = float(sum(float(entry["wh"]) for entry in intervals[:-1]))
-    if not same_at_journal_precision(earlier, prior):
+    return same_at_journal_precision(earlier, prior)
+
+
+def _exceeds_web_band(stored, total):
+    """True when ``total`` exceeds the stored aggregate by more than the band.
+
+    ``web/js/cost.js`` (``sessionIntervalsValid``) computes both the excess and
+    the band from the document's stored ``wh`` — the figure it prices — so the
+    write decision must too. Using the journal-rounded ORIGINAL here would
+    shrink the band (``%g`` rounds 15285.94 down to 15285.9) and admit a list
+    the web already accepts. The caller has established that ``stored`` is a
+    finite number matching ORIGINAL at journal precision.
+    """
+    return total - float(stored) > energy_tolerance(float(stored))
+
+
+def epoch_candidate(document):
+    """True when a document's shape *could* be the epoch-only under-count.
+
+    The owner scan's discovery predicate, not proof. It reads no journal
+    figure: the stored ``wh`` must equal the last interval's energy at the
+    journal's precision (the same ``%g`` comparison the classifier uses), an
+    earlier interval must exist, and the interval sum must exceed that stored
+    figure by more than the web band computed from it. A positive hit still
+    needs the record's own ORIGINAL/PRIOR from the journal and a
+    ``classify_epoch_only`` dry run. The scan deliberately does not check the
+    interval endpoints' usability or overlap — the classifier does — so a hit
+    is candidate evidence only, and may still be refused there.
+    """
+    if not isinstance(document, dict):
         return False
-    total = earlier + float(intervals[-1]["wh"])
-    return total > float(original) + energy_tolerance(float(original))
+    intervals = document.get("intervals")
+    stored = document.get("wh")
+    if not isinstance(intervals, (list, tuple)) or len(intervals) < 2:
+        return False
+    if not _is_number(stored) or stored < 0:
+        return False
+    figures = [
+        entry.get("wh") if isinstance(entry, dict) else None for entry in intervals
+    ]
+    if not all(_is_number(figure) and figure >= 0 for figure in figures):
+        return False
+    if not same_at_journal_precision(figures[-1], stored):
+        return False
+    return _exceeds_web_band(stored, float(sum(figures)))
 
 
 def classify_epoch_only(document, original, prior):
@@ -514,14 +561,21 @@ def classify_epoch_only(document, original, prior):
     Precedence, most specific state first: a missing document is
     EPOCH_MISSING; a document already carrying the interval sum — at the
     journal's precision — is EPOCH_CORRECTED; a document that is not the
-    evidenced shape is EPOCH_NOT_EPOCH_ONLY; a stored figure that no longer
-    equals ``original`` is EPOCH_CHANGED; only then is the write proposed,
-    with ``proposed_wh`` the exact interval sum.
+    evidenced interval shape is EPOCH_NOT_EPOCH_ONLY; a stored figure that no
+    longer equals ``original`` is EPOCH_CHANGED; a document whose interval
+    list is already inside the web guard's band of its stored figure is
+    EPOCH_NOT_EPOCH_ONLY (the web prices it, so there is no under-count to
+    repair); only then is the write proposed, with ``proposed_wh`` the exact
+    interval sum.
 
     The order puts the idempotency check first, so the corrected figure can
     never be mistaken for a shape refusal (the corrected document's stored
     ``wh`` is no longer the last interval's energy, so the shape checks would
-    otherwise reject it). Nothing outside the write state is ever written.
+    otherwise reject it). The band gate follows the ``changed`` check: a
+    stored figure that moved is reported as changed however near the list it
+    now sits, while a figure still matching the evidence is refused as
+    not-epoch-only when the list needs no repair. Nothing outside the write
+    state is ever written.
     """
     original = float(original)
     prior = float(prior)
@@ -541,6 +595,10 @@ def classify_epoch_only(document, original, prior):
         )
     if not same_at_journal_precision(stored, original):
         return EpochDecision(EPOCH_CHANGED, stored, interval_sum, prior, original, None)
+    if not _exceeds_web_band(stored, interval_sum):
+        return EpochDecision(
+            EPOCH_NOT_EPOCH_ONLY, stored, interval_sum, prior, original, None
+        )
     return EpochDecision(
         EPOCH_WRITE, stored, interval_sum, prior, original, interval_sum
     )

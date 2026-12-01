@@ -39,6 +39,7 @@ from session_wh_repair import (  # noqa: E402
     classify_epoch_only,
     classify_session,
     energy_tolerance,
+    epoch_candidate,
     parse_before,
     parse_carried_targets,
     parse_epoch_targets,
@@ -800,6 +801,20 @@ class EpochOnlyRepair(unittest.TestCase):
         self.assertEqual(decision.classification, EPOCH_WRITE)
         self.assertEqual(decision.proposed_wh, 6500.0)
 
+    def test_the_owner_scan_matches_at_journal_precision(self):
+        # The scan's stored/last comparison uses the classifier's %g
+        # comparison, not an absolute epsilon. The live last interval 15285.94
+        # and a stored 15285.93 render as the same journal figure and the
+        # document is a write, but |15285.94 - 15285.93| = 0.01 sits far beyond
+        # 1e-6, so the old scan omitted the row entirely.
+        self.assertTrue(same_at_journal_precision(15285.94, 15285.93))
+        self.assertGreater(abs(15285.94 - 15285.93), 1e-6)
+        self.assertTrue(epoch_candidate(epoch_only_session(wh=15285.93)))
+        decision = classify_epoch_only(
+            epoch_only_session(wh=15285.93), EPOCH_ORIGINAL, EPOCH_PRIOR
+        )
+        self.assertEqual(decision.classification, EPOCH_WRITE)
+
 
 class EpochOnlyShapeRefusals(unittest.TestCase):
     """Everything that is not the evidenced epoch-only shape."""
@@ -870,6 +885,40 @@ class EpochOnlyShapeRefusals(unittest.TestCase):
             epoch_only_session(intervals=intervals), EPOCH_ORIGINAL, 120.0
         )
 
+    def test_a_sum_inside_the_stored_figures_band_is_refused(self):
+        # The band is computed from the stored aggregate, the way web/js/cost.js
+        # does — not from the journal-rounded ORIGINAL. Stored 15285.94 has the
+        # same %g rendering as ORIGINAL 15285.9, but its band is 305.7188 Wh
+        # and this list exceeds it by exactly 305.70: inside the band, so the
+        # web already prices the list and no write is owed.
+        intervals = [
+            epoch_interval(305.7, EPOCH_FIRST_START, EPOCH_FIRST_END),
+            epoch_interval(15285.94, EPOCH_SECOND_START, EPOCH_END),
+        ]
+        decision = classify_epoch_only(
+            epoch_only_session(intervals=intervals), 15285.9, 305.7
+        )
+        self.assertEqual(decision.classification, EPOCH_NOT_EPOCH_ONLY)
+        self.assertIsNone(decision.proposed_wh)
+
+    def test_the_stored_figure_sets_the_band(self):
+        # One constant list, two stored figures either side of the cutoff:
+        # 305.72 Wh of excess is inside the stored 15285.94's band but outside
+        # the journal-rounded ORIGINAL 15285.9's smaller one. Only the stored
+        # basis refuses the first and permits the second.
+        intervals = [
+            epoch_interval(305.7, EPOCH_FIRST_START, EPOCH_FIRST_END),
+            epoch_interval(15285.94, EPOCH_SECOND_START, EPOCH_END),
+        ]
+        refused = classify_epoch_only(
+            epoch_only_session(wh=15285.94, intervals=intervals), 15285.9, 305.7
+        )
+        permitted = classify_epoch_only(
+            epoch_only_session(wh=15285.92, intervals=intervals), 15285.9, 305.7
+        )
+        self.assertEqual(refused.classification, EPOCH_NOT_EPOCH_ONLY)
+        self.assertEqual(permitted.classification, EPOCH_WRITE)
+
     def test_the_shape_is_judged_before_a_changed_stored_figure(self):
         # Precedence: a document that is not the shape is reported as such,
         # even when its stored wh has changed too.
@@ -881,13 +930,44 @@ class EpochOnlyShapeRefusals(unittest.TestCase):
         )
         self.assertEqual(decision.classification, EPOCH_NOT_EPOCH_ONLY)
 
-    def test_the_shapes_stay_out_of_the_carried_mode(self):
-        # The carried mode subtracts a baseline from an over-counted wh; the
-        # epoch-only defect runs the other way, so it proposes nothing there.
+    def test_the_carried_classifier_does_not_distinguish_these_shapes(self):
+        # Mode choice is the operator's, not the document's. The carried
+        # classifier only checks wh against the journal figure, so it happily
+        # proposes a subtractive write (14398.214 here) for this same
+        # epoch-only record — the numbers alone do not prove which defect it is.
+        # The epoch-only mode's interval evidence is what distinguishes them.
         decision = classify_carried(epoch_only_session(), EPOCH_ORIGINAL, EPOCH_PRIOR)
         self.assertEqual(decision.classification, CARRIED_WRITE)
         self.assertAlmostEqual(
             decision.proposed_wh, EPOCH_ORIGINAL - EPOCH_PRIOR, places=6
+        )
+
+
+class EpochScanCandidate(unittest.TestCase):
+    """The owner scan's discovery predicate (``epoch_candidate``)."""
+
+    def test_the_live_shape_is_a_candidate(self):
+        self.assertTrue(epoch_candidate(epoch_only_session()))
+
+    def test_a_single_interval_is_not_a_candidate(self):
+        document = epoch_only_session()
+        document["intervals"] = document["intervals"][-1:]
+        self.assertFalse(epoch_candidate(document))
+
+    def test_a_list_inside_the_stored_band_is_not_a_candidate(self):
+        intervals = [
+            epoch_interval(120.0, EPOCH_FIRST_START, EPOCH_FIRST_END),
+            epoch_interval(15285.94, EPOCH_SECOND_START, EPOCH_END),
+        ]
+        self.assertFalse(epoch_candidate(epoch_only_session(intervals=intervals)))
+
+    def test_a_stored_figure_that_does_not_match_the_last_interval_is_out(self):
+        intervals = [
+            epoch_interval(305.7, EPOCH_FIRST_START, EPOCH_FIRST_END),
+            epoch_interval(15285.94, EPOCH_SECOND_START, EPOCH_END),
+        ]
+        self.assertFalse(
+            epoch_candidate(epoch_only_session(wh=14000.0, intervals=intervals))
         )
 
 

@@ -59,11 +59,16 @@ summing 16173.6263. Each target names the record, the `wh` the journal
 recorded for it (ORIGINAL, the later epoch) and the earlier epoch's figure
 (PRIOR); a write is proposed only while the document is still that exact
 shape — its stored `wh` equals ORIGINAL, the last interval equals it, the
-earlier intervals sum to PRIOR, and the total exceeds the web band — and then
+earlier intervals sum to PRIOR, and the interval sum exceeds the stored `wh`
+by more than the web band computed from that stored figure — and then
 writes the exact interval sum. A corrected document reads
 `already-corrected`, anything else `changed` or `not-epoch-only`, and a named
 id with no document `missing`; none of those is ever written, so a rerun is a
-no-op. `--before` does not apply here either.
+no-op. Because classification reads one snapshot and the write follows, the
+update is conditioned on that snapshot's `update_time`: a document replaced by
+a bridge close or merge in between fails as a write failure and must be
+re-classified by a fresh run, never overwritten with the old interval sum.
+`--before` does not apply here either.
 
 Credentials resolve the way the bridge's tooling does —
 `GOOGLE_APPLICATION_CREDENTIALS` (the deploy guard's variable), else
@@ -516,6 +521,20 @@ def _named_documents(db):
     return documents
 
 
+def _named_snapshots(db):
+    """One read of the collection as ``{id: snapshot}``, version included.
+
+    The epoch mode needs each snapshot's ``update_time`` as the compare-and-set
+    precondition for its write: classification and write are separate steps,
+    and a bridge close or merge between them replaces the document. Keeping the
+    snapshot (not just ``to_dict()``) retains that version.
+    """
+    snapshots = {}
+    for snapshot in db.collection(SESSIONS).stream():
+        snapshots[snapshot.id] = snapshot
+    return snapshots
+
+
 def collect_carried(db, targets):
     """The verdict for every named target, in the operator's order.
 
@@ -585,22 +604,41 @@ def print_carried_summary(rows):
     )
 
 
-def _write_wh_rows(db, rows, verdict):
+def _write_wh_rows(db, rows, verdict, preconditions=None):
     """Write only the wh field of each row carrying ``verdict``; log every write.
 
     Returns ``(applied, failed)`` — what actually happened, not what the plan
     proposed, so the apply-mode summary can report the outcome. A single-field
     update: every other field — intervals included — is untouched, and no
     document is ever replaced.
+
+    With ``preconditions`` (``{id: update_time}``, the epoch mode) each update
+    is a compare-and-set: the write succeeds only while the document is still
+    the version that was classified, so a bridge close or merge that replaced
+    it between classification and write fails as a write failure instead of
+    installing the old interval sum over a newer aggregate. A row without a
+    retained version is never written. Without ``preconditions`` (the carried
+    mode) the update is unconditional, exactly as before.
     """
     applied = 0
     failures = 0
     for doc_id, decision in rows:
         if decision.classification != verdict:
             continue
+        options = {}
+        if preconditions is not None:
+            precondition = preconditions.get(doc_id)
+            if precondition is None:
+                failures += 1
+                print(
+                    f"FAILED sessions/{doc_id}: no snapshot version to condition "
+                    "the write on; re-run"
+                )
+                continue
+            options["option"] = db.write_option(last_update_time=precondition)
         try:
             db.collection(SESSIONS).document(doc_id).update(
-                {"wh": decision.proposed_wh}
+                {"wh": decision.proposed_wh}, **options
             )
         except Exception as error:  # noqa: BLE001 — report and keep going
             failures += 1
@@ -679,17 +717,25 @@ def collect_epoch(db, targets):
 
     The same one-snapshot read as the carried mode: every verdict sees one
     evidence snapshot, and a named id that is absent is reported, not guessed.
+    Returns ``(rows, preconditions)``, where ``preconditions`` maps each named
+    id to the snapshot's ``update_time`` — the compare-and-set token its write
+    must still match when ``--apply`` runs.
     """
-    documents = _named_documents(db)
-    return [
-        (
-            target.session_id,
-            classify_epoch_only(
-                documents.get(target.session_id), target.original, target.prior
-            ),
+    snapshots = _named_snapshots(db)
+    rows = []
+    preconditions = {}
+    for target in targets:
+        snapshot = snapshots.get(target.session_id)
+        document = snapshot.to_dict() if snapshot is not None else None
+        rows.append(
+            (
+                target.session_id,
+                classify_epoch_only(document, target.original, target.prior),
+            )
         )
-        for target in targets
-    ]
+        if snapshot is not None:
+            preconditions[target.session_id] = snapshot.update_time
+    return rows, preconditions
 
 
 def print_epoch_report(rows):
@@ -755,6 +801,17 @@ def print_epoch_outcome(rows, applied, failed):
     )
 
 
+def apply_epoch(db, rows, preconditions):
+    """Write only the wh field of each 'write' row, conditioned on its version.
+
+    Returns ``(applied, failed)``. Every write is a compare-and-set against the
+    ``update_time`` retained by ``collect_epoch``: a document replaced between
+    classification and write fails the precondition and is reported as a write
+    failure, so the run must be redone against the new evidence.
+    """
+    return _write_wh_rows(db, rows, EPOCH_WRITE, preconditions)
+
+
 def run_epoch(db, key_file, args):
     """The epoch-only mode's run: its own report and summary, --before unused."""
     mode = (
@@ -770,11 +827,11 @@ def run_epoch(db, key_file, args):
     )
     print()
 
-    rows = collect_epoch(db, args.epoch_only)
+    rows, preconditions = collect_epoch(db, args.epoch_only)
     print_epoch_report(rows)
     print()
     if args.apply:
-        applied, failures = _write_wh_rows(db, rows, EPOCH_WRITE)
+        applied, failures = apply_epoch(db, rows, preconditions)
         if failures:
             print(f"\n{failures} write(s) failed")
         print()
