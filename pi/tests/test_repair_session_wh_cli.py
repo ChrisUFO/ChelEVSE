@@ -132,6 +132,35 @@ def carried_db():
     )
 
 
+# The live #242 record: sessions/1795538823 closed on 26 Nov 2026 after a boot
+# in the idle gap. Its stored ``wh`` is the later block's cumulative; the
+# earlier 887.6863 Wh epoch is in the interval list only.
+EPOCH_START = datetime(2026, 11, 24, 16, 47, 3, 236642, tzinfo=UTC)
+EPOCH_END = datetime(2026, 11, 26, 9, 7, 7, 542194, tzinfo=UTC)
+EPOCH_TARGET = "1795538823=15285.9/887.686"
+EPOCH_SUM = 887.6863 + 15285.94
+
+
+def epoch_doc(wh=15285.94):
+    """The live #242 document: ``wh`` is the later epoch's cumulative."""
+    split_at = EPOCH_START + timedelta(hours=12)
+    return {
+        "started_at": EPOCH_START,
+        "ended_at": EPOCH_END,
+        "wh": wh,
+        "elapsed": 29809,
+        "counter_close_wh": 15285.94,
+        "intervals": [
+            {"started_at": EPOCH_START, "ended_at": split_at, "wh": 887.6863},
+            {"started_at": split_at, "ended_at": EPOCH_END, "wh": 15285.94},
+        ],
+    }
+
+
+def epoch_db(wh=15285.94):
+    return RepairDB({"sessions": {"1795538823": epoch_doc(wh)}})
+
+
 class RejectedDocument:
     """A document reference whose one write the server refuses."""
 
@@ -344,9 +373,7 @@ class CarriedWriteContract(unittest.TestCase):
         self.assertIn("1 to write", out)
 
     def test_apply_writes_only_wh_of_the_named_ids(self):
-        code, _ = run_cli(
-            ["--apply", "--carried", CARRIED_TARGETS], self.db, self.key
-        )
+        code, _ = run_cli(["--apply", "--carried", CARRIED_TARGETS], self.db, self.key)
         self.assertEqual(code, 0)
         self.assertEqual({w[2] for w in self.db.writes}, set(CARRIED_IN_DB))
         for kind, collection, _doc_id, data, _merge in self.db.writes:
@@ -449,9 +476,7 @@ class CarriedWriteContract(unittest.TestCase):
         )
         self.assertEqual(code, 0)
         self.assertEqual(self.db.writes, [])
-        self.assertIn(
-            f"{'1790000000':<20} {'missing':<18} {'n/a':>12}", out
-        )
+        self.assertIn(f"{'1790000000':<20} {'missing':<18} {'n/a':>12}", out)
 
     def test_a_write_failure_is_reported_and_exits_1(self):
         self.db.fail_writes = True
@@ -469,9 +494,7 @@ class CarriedWriteContract(unittest.TestCase):
         # outcome, not restate the seven-row pre-write plan, and the re-run
         # must write only the id that failed.
         db = all_carried_db(rejected={"1793541882"})
-        code, out = run_cli(
-            ["--apply", "--carried", CARRIED_TARGETS], db, self.key
-        )
+        code, out = run_cli(["--apply", "--carried", CARRIED_TARGETS], db, self.key)
         self.assertEqual(code, 1)
         self.assertIn("FAILED sessions/1793541882", out)
         self.assertIn("summary: 6 applied, 1 failed, 0 skipped", out)
@@ -480,9 +503,7 @@ class CarriedWriteContract(unittest.TestCase):
         self.assertEqual(db.data["sessions"]["1793541882"]["wh"], 7237.31)
 
         db.rejected.clear()
-        code, out = run_cli(
-            ["--apply", "--carried", CARRIED_TARGETS], db, self.key
-        )
+        code, out = run_cli(["--apply", "--carried", CARRIED_TARGETS], db, self.key)
         self.assertEqual(code, 0)
         self.assertIn("summary: 1 applied, 0 failed, 6 skipped", out)
         self.assertEqual([write[2] for write in db.writes[6:]], ["1793541882"])
@@ -508,6 +529,205 @@ class CarriedWriteContract(unittest.TestCase):
                     "--apply refused" in err.getvalue(), argv[0] == "--apply"
                 )
                 self.assertEqual(self.db.writes, [])
+
+
+class EpochOnlyWriteContract(unittest.TestCase):
+    """--epoch-only (#242): dry run writes nothing, --apply writes only wh.
+
+    The same evidence-tied contract as the carried mode: the stored ``wh``
+    must still equal the journal's recorded figure (ORIGINAL) and the list
+    must be the evidenced epoch-only shape, so the second run of the same
+    invocation proposes nothing.
+    """
+
+    def setUp(self):
+        self.db = epoch_db()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.key = write_key(tmp.name)
+
+    def test_the_dry_run_writes_nothing_and_prints_the_figures(self):
+        code, out = run_cli(["--epoch-only", EPOCH_TARGET], self.db, self.key)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertIn("DRY RUN", out)
+        self.assertIn("epoch-only mode: 1 named session(s)", out)
+        self.assertIn("--before does not apply", out)
+        # Session, verdict, stored wh, interval sum, prior, original, proposed.
+        self.assertIn(
+            f"{'1795538823':<20} {'write':<18} {'15285.94':>12} "
+            f"{'16173.63':>12} {'887.69':>10} {'15285.90':>10} {'16173.63':>12}",
+            out,
+        )
+        self.assertIn("1 to write", out)
+
+    def test_apply_writes_only_wh_of_the_named_id(self):
+        before = epoch_doc()
+        code, _ = run_cli(["--apply", "--epoch-only", EPOCH_TARGET], self.db, self.key)
+        self.assertEqual(code, 0)
+        self.assertEqual([write[2] for write in self.db.writes], ["1795538823"])
+        kind, collection, _doc_id, data, _merge = self.db.writes[0]
+        self.assertEqual(kind, "update", f"a {kind}() was issued")
+        self.assertEqual(collection, "sessions")
+        self.assertEqual(set(data), {"wh"})
+        self.assertAlmostEqual(data["wh"], EPOCH_SUM, places=6)
+        stored = self.db.data["sessions"]["1795538823"]
+        self.assertAlmostEqual(stored["wh"], EPOCH_SUM, places=6)
+        # Every other field is untouched — intervals, elapsed, the span, the
+        # counter provenance.
+        for field in (
+            "started_at",
+            "ended_at",
+            "elapsed",
+            "intervals",
+            "counter_close_wh",
+        ):
+            with self.subTest(field=field):
+                self.assertEqual(stored[field], before[field])
+
+    def test_a_second_run_proposes_nothing(self):
+        run_cli(["--apply", "--epoch-only", EPOCH_TARGET], self.db, self.key)
+        first_run = list(self.db.writes)
+        code, out = run_cli(
+            ["--apply", "--epoch-only", EPOCH_TARGET], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, first_run)
+        self.assertIn(
+            "summary: 0 applied, 0 failed, 1 skipped "
+            "(1 already-corrected, 0 changed, 0 missing, 0 not-epoch-only)",
+            out,
+        )
+        code, out = run_cli(["--epoch-only", EPOCH_TARGET], self.db, self.key)
+        self.assertEqual(code, 0)
+        self.assertIn("already-corrected", out)
+        self.assertIn("0 to write", out)
+
+    def test_a_changed_document_is_reported_and_not_written(self):
+        self.db.data["sessions"]["1795538823"]["wh"] = 15000.0
+        code, out = run_cli(
+            ["--apply", "--epoch-only", EPOCH_TARGET], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertEqual(self.db.data["sessions"]["1795538823"]["wh"], 15000.0)
+        self.assertIn("changed", out)
+
+    def test_a_named_absent_document_is_reported_not_written(self):
+        code, out = run_cli(
+            ["--apply", "--epoch-only", "1790000000=100.0/90.0"], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertIn(f"{'1790000000':<20} {'missing':<18} {'n/a':>12}", out)
+
+    def test_a_write_failure_is_reported_and_the_rerun_writes_it(self):
+        self.db.fail_writes = True
+        code, out = run_cli(
+            ["--apply", "--epoch-only", EPOCH_TARGET], self.db, self.key
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAILED sessions/1795538823", out)
+        self.assertIn("1 write(s) failed", out)
+        self.assertEqual(self.db.data["sessions"]["1795538823"]["wh"], 15285.94)
+
+        self.db.fail_writes = False
+        code, out = run_cli(
+            ["--apply", "--epoch-only", EPOCH_TARGET], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("summary: 1 applied, 0 failed, 0 skipped", out)
+        self.assertAlmostEqual(
+            self.db.data["sessions"]["1795538823"]["wh"], EPOCH_SUM, places=6
+        )
+
+    def test_epoch_only_bypasses_the_before_bound(self):
+        # The record closed after the #195 bound, so the legacy mode would
+        # file it after-bound and never write it.
+        legacy = epoch_db()
+        code, out = run_cli(["--apply"], legacy, self.key)
+        self.assertEqual(code, 0)
+        self.assertEqual(legacy.writes, [])
+        self.assertIn("after-bound", out)
+        # An explicit bound is ignored too, and the mode says so.
+        for bound in ("2020-01-01T00:00:00Z", "2026-12-01T00:00:00Z"):
+            with self.subTest(bound=bound):
+                db = epoch_db()
+                code, out = run_cli(
+                    ["--apply", "--before", bound, "--epoch-only", EPOCH_TARGET],
+                    db,
+                    self.key,
+                )
+                self.assertEqual(code, 0)
+                self.assertEqual({write[2] for write in db.writes}, {"1795538823"})
+                self.assertNotIn("era bound:", out)
+                self.assertIn("--before does not apply", out)
+
+    def test_the_missing_key_refusal_applies_to_the_epoch_mode(self):
+        missing = self.key.parent / "absent.json"
+        for argv in (
+            ["--epoch-only", EPOCH_TARGET],
+            ["--apply", "--epoch-only", EPOCH_TARGET],
+        ):
+            with self.subTest(mode="apply" if argv[0] == "--apply" else "dry-run"):
+                err = io.StringIO()
+                with (
+                    redirect_stderr(err),
+                    mock.patch.object(
+                        cli, "resolve_service_account_key", return_value=missing
+                    ),
+                ):
+                    code = cli.main(argv)
+                self.assertEqual(code, 1)
+                self.assertIn("no service-account key", err.getvalue())
+                self.assertEqual(
+                    "--apply refused" in err.getvalue(), argv[0] == "--apply"
+                )
+                self.assertEqual(self.db.writes, [])
+
+
+class EpochOnlyArgumentContract(unittest.TestCase):
+    """argparse: the epoch mode's exit-2 refusals."""
+
+    def test_an_epoch_target_parses_into_the_args(self):
+        args = cli.parse_args(["--epoch-only", EPOCH_TARGET])
+        self.assertEqual(
+            [(t.session_id, t.original, t.prior) for t in args.epoch_only],
+            [("1795538823", 15285.9, 887.686)],
+        )
+        self.assertEqual(args.carried, [])
+
+    def test_carried_and_epoch_only_are_mutually_exclusive(self):
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as raised, redirect_stderr(err):
+            cli.parse_args(
+                [
+                    "--carried",
+                    "1795512899=11390.1/11143.5",
+                    "--epoch-only",
+                    EPOCH_TARGET,
+                ]
+            )
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("not allowed with argument", err.getvalue())
+
+    def test_a_malformed_epoch_target_exits_2_with_the_item_named(self):
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as raised, redirect_stderr(err):
+            cli.parse_args(["--epoch-only", "1795538823=15285.9"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("expected ID=ORIGINAL/PRIOR", err.getvalue())
+        self.assertIn("1795538823=15285.9", err.getvalue())
+
+    def test_a_duplicate_epoch_target_exits_2(self):
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as raised, redirect_stderr(err):
+            cli.parse_args(["--epoch-only", EPOCH_TARGET, "--epoch-only", EPOCH_TARGET])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("duplicate target for session 1795538823", err.getvalue())
+
+    def test_no_epoch_targets_leaves_the_legacy_mode(self):
+        self.assertEqual(cli.parse_args([]).epoch_only, [])
 
 
 class ArgumentContract(unittest.TestCase):
@@ -656,6 +876,24 @@ class ProjectMismatchRefusal(unittest.TestCase):
         for argv in (
             ["--carried", "1795281665=14890.8/2629.64"],
             ["--apply", "--carried", "1795281665=14890.8/2629.64"],
+        ):
+            with self.subTest(mode="apply" if argv[0] == "--apply" else "dry-run"):
+                code, _, err, _ = self.run_with_environ(
+                    argv, self.environ(gac, fsa), client=guard
+                )
+                self.assertEqual(code, 1)
+                self.assertIn(str(gac), err)
+                self.assertIn(str(fsa), err)
+                self.assertIn("unset GOOGLE_APPLICATION_CREDENTIALS", err)
+        guard.assert_not_called()
+
+    def test_differing_projects_refuse_in_the_epoch_mode_too(self):
+        gac = self.key("deploy.json", "deploy-proj")
+        fsa = self.key("bridge.json", "bridge-proj")
+        guard = mock.MagicMock(side_effect=AssertionError("client built"))
+        for argv in (
+            ["--epoch-only", EPOCH_TARGET],
+            ["--apply", "--epoch-only", EPOCH_TARGET],
         ):
             with self.subTest(mode="apply" if argv[0] == "--apply" else "dry-run"):
                 code, _, err, _ = self.run_with_environ(
