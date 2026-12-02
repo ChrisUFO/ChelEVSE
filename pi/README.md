@@ -1579,9 +1579,13 @@ unknown) also keep the legacy tests. One journal line names a continuation:
 corrected. One names every cleared decision:
 `session <label>: counter cleared from <n> Wh; block opened <m> Wh and closed
 <k> Wh; split into a new document (wh <w> Wh)` or `…; fused into the previous
-document (wh <old> -> <new> Wh)`. The split line names the document the decision
-was compared against — the `session recorded:` line that follows names the new
-document's id. The legacy path stays silent.
+document (wh <old> -> <new> Wh)`. `<m>` is `unknown` (no unit) when the block's
+opening tick carried no usable `session_energy` and no positive live charging
+reading ever latched; the shape decision never reads it, so the clear is decided
+by the continuation rule or the witness exactly as a zero opening is. The split
+line names the document the decision was compared against — the
+`session recorded:` line that follows names the new document's id. The legacy
+path stays silent.
 
 `wh` is never negative and never lowered by a merge. A merged record's
 intervals are concatenated in start order (one corrupt entry is dropped without
