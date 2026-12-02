@@ -3807,6 +3807,79 @@ class SessionProvenanceTests(unittest.TestCase):
         self.assertIn("counter cleared from 50 Wh", line)
         self.assertIn("fused into the previous document (wh 50 -> 650 Wh)", line)
 
+    def test_252_ac1_a_no_opening_witnessed_clear_fuses_like_a_zero_opening(self):
+        # The B half of #252's A/B: a block whose opening tick carried no usable
+        # ``session_energy`` and which never received a positive live reading.
+        # Formatting that ``None`` opening with ``%g`` raised ``TypeError``, and
+        # ``_finalize_session`` swallowed it as a corrupt previous record
+        # (``session merge skipped``) and wrote the block standalone -- a
+        # logging error deciding the document shape. The shape decision never
+        # read the opening (only the direction test does), so this contiguous
+        # witnessed clear fuses exactly as the zero-opening A half does
+        # (``test_f1_a_witnessed_fresh_zero_fuses_the_new_epoch_on_a_short_prior``):
+        # 5000 + 600. The new epoch's 600 Wh arrived on the close tick, so it is
+        # in ``wh`` only and no interval holds it -- H.24's shortfall shape.
+        prior = self.insert_prior(
+            wh=5000.0, close=50.0, elapsed=3600, intervals=[5000.0]
+        )
+        self.restart(1, 0, 0)
+        self.tick(1, 0, 0, step=timedelta(seconds=20))  # live idle 0
+        self.tick(1, 0, 0, step=timedelta(seconds=20))  # live idle 0 (witness)
+        self.tick(3, None, None, step=timedelta(seconds=20))  # opens: no counter
+        self.tick(3, None, None, step=timedelta(seconds=60))
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 600, 540, step=timedelta(seconds=480))
+        self.assertEqual(set(self.sessions()), {"prior"})
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 5600.0)
+        self.assertEqual(record["counter_close_wh"], 600.0)
+        self.assertEqual(record["started_at"], prior["started_at"])
+        # Deliberately not ``assert_intervals_sum_to_wh``: the 600 Wh was never
+        # measured as an interval, so the fused figure sits over a 5000 list.
+        self.assertEqual([entry["wh"] for entry in record["intervals"]], [5000.0])
+        self.assertAlmostEqual(self.total_wh(), 5600.0)
+        (line,) = self.cleared_lines(log)
+        self.assertIn("counter cleared from 50 Wh", line)
+        self.assertIn("block opened unknown and closed 600 Wh", line)
+        self.assertIn("fused into the previous document (wh 5000 -> 5600 Wh)", line)
+        self.assertEqual(self.continued_lines(log), [])
+        self.assertEqual(
+            [c.args[0] for c in log.call_args_list if "merge skipped" in c.args[0]], []
+        )
+
+    def test_252_ac1_a_no_opening_witnessed_clear_splits_when_it_does_not_touch(self):
+        # The F-2 layout with the same absent opening: the prior closed earlier,
+        # so the witnessed clear is not contiguous and the recorded policy
+        # splits. The new epoch's document holds its whole 600 Wh close and no
+        # interval (its only reading was the close tick), the prior is
+        # unchanged, and the journal line names the unknown opening instead of
+        # raising into the corrupt-record guard.
+        prior = self.insert_prior(wh=50.0, close=50.0, elapsed=120, intervals=[50.0])
+        self.restart(1, 0, 0)
+        self.tick(1, 0, 0, step=timedelta(minutes=22))  # live idle 0
+        self.tick(1, 0, 0, step=timedelta(minutes=22))  # live idle 0 (witness)
+        self.tick(3, None, None, step=timedelta(minutes=1))  # opens: no counter
+        self.tick(3, None, None, step=timedelta(minutes=9))
+        with mock.patch.object(bridge, "log") as log:
+            ended = self.tick(1, 600, 600, step=timedelta(seconds=20))
+        new_id = str(int((ended - timedelta(seconds=600)).timestamp()))
+        self.assertEqual(set(self.sessions()), {"prior", new_id})
+        self.assertEqual(self.sessions()["prior"], prior)
+        new = self.sessions()[new_id]
+        self.assertAlmostEqual(new["wh"], 600.0)
+        self.assertEqual(new["counter_close_wh"], 600.0)
+        self.assertEqual(new["started_at"], ended - timedelta(seconds=600))
+        self.assertEqual(new["elapsed"], 600)
+        self.assertNotIn("intervals", new)
+        self.assertAlmostEqual(self.total_wh(), 650.0)
+        (line,) = self.cleared_lines(log)
+        self.assertIn("counter cleared from 50 Wh", line)
+        self.assertIn("block opened unknown and closed 600 Wh", line)
+        self.assertIn("split into a new document", line)
+        self.assertEqual(
+            [c.args[0] for c in log.call_args_list if "merge skipped" in c.args[0]], []
+        )
+
     def test_242_ac1_a_non_zero_opening_keeps_the_pre_observation_energy(self):
         # The same #242 AC1 split when the block's first live reading is a
         # non-zero baseline (2000): the clear happened before that observation,
