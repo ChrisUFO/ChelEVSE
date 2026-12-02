@@ -1428,6 +1428,16 @@ def _merge_session(
     previous_close = _usable_counter_close(candidate.get("counter_close_wh"))
     block_open = _usable_reading(block_open_wh)
     block_close = _usable_counter_close(record.get("counter_close_wh"))
+    # The journal's opening field is formatted here, once, from a value that
+    # is never ``None``. Formatting ``block_open`` directly raises
+    # ``TypeError`` for a block whose opening tick carried no usable counter,
+    # and that error reaches ``_finalize_session``'s corrupt-record guard --
+    # which treats it as a corrupt *previous* record, logs ``session merge
+    # skipped`` and writes this block standalone. A logging error must never
+    # decide the document shape (#252), so an unknown opening is named instead
+    # (``block opened unknown``, no unit) and the split/fuse decision below is
+    # made exactly as it is for a zero opening.
+    opening_text = "unknown" if block_open is None else f"{block_open:g} Wh"
     delta = None
     cleared_boundary = False
     if not reset_seen and not (block_step_rejected and carried_accumulation):
@@ -1489,7 +1499,7 @@ def _merge_session(
         if cleared_epoch_policy() == "split":
             log(
                 f"session {candidate.get('_id') or 'pending'}: counter cleared "
-                f"from {previous_close:g} Wh; block opened {block_open:g} Wh and "
+                f"from {previous_close:g} Wh; block opened {opening_text} and "
                 f"closed {block_close:g} Wh; split into a new document "
                 f"(wh {record['wh']:g} Wh)"
             )
@@ -1547,7 +1557,7 @@ def _merge_session(
         merged["wh"] = existing_wh + block_close
         log(
             f"session {candidate.get('_id') or 'pending'}: counter cleared "
-            f"from {previous_close:g} Wh; block opened {block_open:g} Wh and "
+            f"from {previous_close:g} Wh; block opened {opening_text} and "
             f"closed {block_close:g} Wh; fused into the previous document "
             f"(wh {existing_wh:g} -> {merged['wh']:g} Wh)"
         )
@@ -1576,7 +1586,7 @@ def _merge_session(
             trimmed_note = f"; stale seed step trimmed by {trim_wh:g} Wh"
         log(
             f"session {candidate.get('_id') or 'pending'}: counter continued "
-            f"from {previous_close:g} Wh; block opened {block_open:g} Wh and "
+            f"from {previous_close:g} Wh; block opened {opening_text} and "
             f"closed {block_close:g} Wh ({delta:g} Wh since that close), wh "
             f"{existing_wh:g} -> {merged['wh']:g}{trimmed_note}"
         )
