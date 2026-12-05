@@ -983,6 +983,27 @@ class EpochSuffixWriteContract(unittest.TestCase):
                 self.assertEqual(db.writes, [])
                 self.assertEqual(db.data["sessions"]["1795978254"]["wh"], 9211.117)
 
+    def test_epoch_suffix_bypasses_the_before_bound(self):
+        # The record closed after the default #195 bound, and the shared
+        # run_named seam never reads args.before: an explicit bound — past or
+        # future — must not turn the #255 record into a silent skip.
+        for bound in ("2020-01-01T00:00:00Z", "2026-12-01T00:00:00Z"):
+            with self.subTest(bound=bound):
+                db = suffix_db()
+                code, out = run_cli(
+                    ["--apply", "--before", bound, "--epoch-suffix", SUFFIX_TARGET],
+                    db,
+                    self.key,
+                )
+                self.assertEqual(code, 0)
+                self.assertEqual([write[2] for write in db.writes], ["1795978254"])
+                kind, _collection, _doc_id, data, _merge = db.writes[0]
+                self.assertEqual(kind, "update", f"a {kind}() was issued")
+                self.assertEqual(set(data), {"wh"})
+                self.assertAlmostEqual(data["wh"], SUFFIX_SUM, places=6)
+                self.assertNotIn("era bound:", out)
+                self.assertIn("--before does not apply", out)
+
 
 class EpochSuffixArgumentContract(unittest.TestCase):
     """argparse: the epoch-suffix mode's exit-2 refusals."""
