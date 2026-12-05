@@ -34,9 +34,16 @@ from session_wh_repair import (  # noqa: E402
     NO_INTERVALS,
     RECONCILE,
     REPAIR,
+    SUFFIX_AMBIGUOUS,
+    SUFFIX_CHANGED,
+    SUFFIX_CORRECTED,
+    SUFFIX_MISSING,
+    SUFFIX_NOT_SHAPE,
+    SUFFIX_WRITE,
     UNUSABLE_INTERVALS,
     classify_carried,
     classify_epoch_only,
+    classify_epoch_suffix,
     classify_session,
     energy_tolerance,
     epoch_candidate,
@@ -45,6 +52,7 @@ from session_wh_repair import (  # noqa: E402
     parse_epoch_targets,
     repair_wh,
     same_at_journal_precision,
+    suffix_candidate,
     usable_interval,
 )
 
@@ -973,6 +981,345 @@ class EpochScanCandidate(unittest.TestCase):
         self.assertFalse(
             epoch_candidate(epoch_only_session(wh=14000.0, intervals=intervals))
         )
+
+
+# The live #255 record: sessions/1795978254, closed 2026-11-30T23:59:59Z. A
+# counter cleared in the 29 Nov idle gap and its post-clear epoch then continued
+# across a pause on the *carried* counter, so it was observed as two blocks
+# (iv2 9210.577, iv3 0.54) that each closed on the carried cumulative — the
+# journal's 9210.58, then 9211.12. The earlier epoch is iv1 alone and closed at
+# the journal's 3951.91, so the boundary is iv1 │ iv2 and the record's own
+# energy is the whole list's sum.
+SUFFIX_START = datetime(2026, 11, 29, 18, 50, 54, 675000, tzinfo=timezone.utc)
+SUFFIX_FIRST_START = datetime(2026, 11, 29, 18, 50, 51, tzinfo=timezone.utc)
+SUFFIX_FIRST_END = datetime(2026, 11, 29, 20, 59, 16, tzinfo=timezone.utc)
+SUFFIX_SECOND_START = datetime(2026, 11, 30, 14, 22, 27, tzinfo=timezone.utc)
+SUFFIX_SECOND_END = datetime(2026, 11, 30, 19, 25, 4, tzinfo=timezone.utc)
+SUFFIX_TAIL_START = datetime(2026, 11, 30, 23, 59, 48, tzinfo=timezone.utc)
+SUFFIX_END = datetime(2026, 11, 30, 23, 59, 59, 270000, tzinfo=timezone.utc)
+SUFFIX_ORIGINAL = 9211.12
+SUFFIX_PRIOR = 3951.91
+SUFFIX_SUM = 3951.91 + 9210.577 + 0.54
+
+
+def suffix_intervals():
+    """The live list: the earlier epoch, then the post-clear epoch's two blocks."""
+    return [
+        epoch_interval(3951.91, SUFFIX_FIRST_START, SUFFIX_FIRST_END),
+        epoch_interval(9210.577, SUFFIX_SECOND_START, SUFFIX_SECOND_END),
+        epoch_interval(0.54, SUFFIX_TAIL_START, SUFFIX_END),
+    ]
+
+
+def suffix_session(wh=9211.117, intervals=None):
+    """The live #255 document shape: wh is the post-clear epoch's cumulative."""
+    return {
+        "started_at": SUFFIX_START,
+        "ended_at": SUFFIX_END,
+        "wh": wh,
+        "elapsed": 18162,
+        "intervals": suffix_intervals() if intervals is None else intervals,
+    }
+
+
+class EpochSuffixRepair(unittest.TestCase):
+    """The split post-clear epoch (#255): sessions/1795978254.
+
+    The counter cleared in the idle gap and the post-clear epoch then continued
+    across a pause on the *carried* counter, so it was observed as two blocks
+    (the tail), 9210.577 then 0.54, that closed once per block on the carried
+    cumulative and sum to the journal's 9211.12. The earlier epoch closed at
+    the journal's 3951.91 and is the document's iv1 alone, so the boundary is
+    iv1 │ iv2. The stored ``wh`` is the post-clear epoch's closing cumulative,
+    exactly the tail's sum; the record's own energy is the whole list's exact
+    sum.
+    """
+
+    def test_the_live_255_document_proposes_its_interval_sum(self):
+        decision = classify_epoch_suffix(
+            suffix_session(), SUFFIX_ORIGINAL, SUFFIX_PRIOR
+        )
+        self.assertEqual(decision.classification, SUFFIX_WRITE)
+        self.assertAlmostEqual(decision.proposed_wh, SUFFIX_SUM, places=6)
+        self.assertEqual(decision.stored_wh, 9211.117)
+        self.assertAlmostEqual(decision.interval_sum, SUFFIX_SUM, places=6)
+        self.assertEqual(decision.original, SUFFIX_ORIGINAL)
+        self.assertEqual(decision.prior, SUFFIX_PRIOR)
+        self.assertEqual(decision.tail, 2)
+        self.assertEqual(decision.tail_from, SUFFIX_SECOND_START)
+
+    def test_a_rerun_on_the_corrected_document_proposes_nothing(self):
+        decision = classify_epoch_suffix(
+            suffix_session(wh=SUFFIX_SUM), SUFFIX_ORIGINAL, SUFFIX_PRIOR
+        )
+        self.assertEqual(decision.classification, SUFFIX_CORRECTED)
+        self.assertIsNone(decision.proposed_wh)
+
+    def test_the_corrected_figure_matches_at_journal_precision(self):
+        # A stored float carrying binary noise is the same evidence as the
+        # exact sum, the way the carried mode reads the journal's %g.
+        decision = classify_epoch_suffix(
+            suffix_session(wh=13163.027000000001), SUFFIX_ORIGINAL, SUFFIX_PRIOR
+        )
+        self.assertEqual(decision.classification, SUFFIX_CORRECTED)
+
+    def test_a_changed_stored_figure_is_reported_and_not_written(self):
+        for stored in (15000.0, 9210.577, 0.54, 0.0):
+            with self.subTest(stored=stored):
+                decision = classify_epoch_suffix(
+                    suffix_session(wh=stored), SUFFIX_ORIGINAL, SUFFIX_PRIOR
+                )
+                self.assertEqual(decision.classification, SUFFIX_CHANGED)
+                self.assertIsNone(decision.proposed_wh)
+                self.assertEqual(decision.stored_wh, stored)
+
+    def test_an_unusable_stored_wh_is_changed(self):
+        for stored in (None, "9211.12", math.inf, math.nan, True, -1):
+            with self.subTest(stored=stored):
+                decision = classify_epoch_suffix(
+                    suffix_session(wh=stored), SUFFIX_ORIGINAL, SUFFIX_PRIOR
+                )
+                self.assertEqual(decision.classification, SUFFIX_CHANGED)
+                self.assertIsNone(decision.proposed_wh)
+
+    def test_a_missing_document_is_missing(self):
+        decision = classify_epoch_suffix(None, SUFFIX_ORIGINAL, SUFFIX_PRIOR)
+        self.assertEqual(decision.classification, SUFFIX_MISSING)
+        self.assertIsNone(decision.stored_wh)
+        self.assertIsNone(decision.proposed_wh)
+
+    def test_a_non_dict_document_is_changed(self):
+        for document in ("sessions/1795978254", [1], 7):
+            with self.subTest(document=document):
+                self.assertEqual(
+                    classify_epoch_suffix(
+                        document, SUFFIX_ORIGINAL, SUFFIX_PRIOR
+                    ).classification,
+                    SUFFIX_CHANGED,
+                )
+
+    def test_the_tail_is_found_across_interval_counts(self):
+        # A four-interval list holds the same evidence in two shapes: the
+        # earlier epoch split in two leaves a two-interval tail; the post-clear
+        # epoch split at its own pause leaves a three-interval tail. The
+        # boundary is fixed by the journal figures, not by N, so both propose
+        # the same figure.
+        split_prior = SUFFIX_FIRST_START + timedelta(hours=1)
+        two_tail = [
+            epoch_interval(2000.0, SUFFIX_FIRST_START, split_prior),
+            epoch_interval(1951.91, split_prior, SUFFIX_FIRST_END),
+            epoch_interval(9210.577, SUFFIX_SECOND_START, SUFFIX_SECOND_END),
+            epoch_interval(0.54, SUFFIX_TAIL_START, SUFFIX_END),
+        ]
+        split_tail = SUFFIX_SECOND_START + timedelta(hours=2)
+        three_tail = [
+            epoch_interval(3951.91, SUFFIX_FIRST_START, SUFFIX_FIRST_END),
+            epoch_interval(9000.577, SUFFIX_SECOND_START, split_tail),
+            epoch_interval(210.0, split_tail, SUFFIX_SECOND_END),
+            epoch_interval(0.54, SUFFIX_TAIL_START, SUFFIX_END),
+        ]
+        for intervals, tail in ((two_tail, 2), (three_tail, 3)):
+            with self.subTest(tail=tail):
+                decision = classify_epoch_suffix(
+                    suffix_session(intervals=intervals),
+                    SUFFIX_ORIGINAL,
+                    SUFFIX_PRIOR,
+                )
+                self.assertEqual(decision.classification, SUFFIX_WRITE)
+                self.assertAlmostEqual(decision.proposed_wh, SUFFIX_SUM, places=6)
+                self.assertEqual(decision.tail, tail)
+                self.assertEqual(decision.tail_from, SUFFIX_SECOND_START)
+                # Every write is discoverable by the owner scan's predicate.
+                self.assertTrue(suffix_candidate(suffix_session(intervals=intervals)))
+
+    def test_integer_figures_match_their_float_rendering(self):
+        intervals = [
+            epoch_interval(3952, SUFFIX_FIRST_START, SUFFIX_FIRST_END),
+            epoch_interval(9211, SUFFIX_SECOND_START, SUFFIX_SECOND_END),
+            epoch_interval(0.12, SUFFIX_TAIL_START, SUFFIX_END),
+        ]
+        decision = classify_epoch_suffix(
+            suffix_session(9211.12, intervals), 9211.12, 3952
+        )
+        self.assertEqual(decision.classification, SUFFIX_WRITE)
+        self.assertAlmostEqual(decision.proposed_wh, 13163.12, places=6)
+        # Integer figures reach the same discovery as their float rendering.
+        self.assertTrue(suffix_candidate(suffix_session(9211.12, intervals)))
+
+
+class EpochSuffixShapeRefusals(unittest.TestCase):
+    """Everything that is not the evidenced split post-clear epoch shape."""
+
+    def assert_not_epoch_suffix(
+        self, document, original=SUFFIX_ORIGINAL, prior=SUFFIX_PRIOR
+    ):
+        decision = classify_epoch_suffix(document, original, prior)
+        self.assertEqual(decision.classification, SUFFIX_NOT_SHAPE)
+        self.assertIsNone(decision.proposed_wh)
+
+    def test_a_below_granularity_interval_makes_the_boundary_ambiguous(self):
+        # A 0.001 Wh interval whose own %g rendering disappears: the boundary
+        # matches both before and after it, so the journal cannot name it.
+        intervals = [
+            epoch_interval(SUFFIX_PRIOR, SUFFIX_FIRST_START, SUFFIX_FIRST_END),
+            epoch_interval(0.001, SUFFIX_FIRST_END, SUFFIX_SECOND_START),
+            epoch_interval(9210.577, SUFFIX_SECOND_START, SUFFIX_SECOND_END),
+            epoch_interval(0.54, SUFFIX_TAIL_START, SUFFIX_END),
+        ]
+        decision = classify_epoch_suffix(
+            suffix_session(intervals=intervals), SUFFIX_ORIGINAL, SUFFIX_PRIOR
+        )
+        self.assertEqual(decision.classification, SUFFIX_AMBIGUOUS)
+        self.assertIsNone(decision.proposed_wh)
+
+    def test_a_tail_that_already_reconciles_is_refused(self):
+        # The prefix sits inside the web band of the stored figure, so the web
+        # prices the list and no write is owed.
+        intervals = [
+            epoch_interval(10.0, SUFFIX_FIRST_START, SUFFIX_FIRST_END),
+            epoch_interval(100.0, SUFFIX_SECOND_START, SUFFIX_SECOND_END),
+            epoch_interval(200.0, SUFFIX_TAIL_START, SUFFIX_END),
+        ]
+        self.assert_not_epoch_suffix(
+            suffix_session(wh=300.0, intervals=intervals), 300.0, 10.0
+        )
+
+    def test_the_stored_figure_sets_the_band(self):
+        # One 251 Wh prefix, two stored figures either side of the band's
+        # max(250 Wh, 2%) cutoff at 12500 Wh: stored 12500 leaves a 251 Wh
+        # excess outside its 250 Wh band (write); stored 12600 leaves the same
+        # excess inside its 252 Wh band (refused).
+        permitted_doc = suffix_session(
+            wh=12500.0,
+            intervals=[
+                epoch_interval(251.0, SUFFIX_FIRST_START, SUFFIX_FIRST_END),
+                epoch_interval(6000.0, SUFFIX_SECOND_START, SUFFIX_SECOND_END),
+                epoch_interval(6500.0, SUFFIX_TAIL_START, SUFFIX_END),
+            ],
+        )
+        refused_doc = suffix_session(
+            wh=12600.0,
+            intervals=[
+                epoch_interval(251.0, SUFFIX_FIRST_START, SUFFIX_FIRST_END),
+                epoch_interval(6100.0, SUFFIX_SECOND_START, SUFFIX_SECOND_END),
+                epoch_interval(6500.0, SUFFIX_TAIL_START, SUFFIX_END),
+            ],
+        )
+        permitted = classify_epoch_suffix(permitted_doc, 12500.0, 251.0)
+        refused = classify_epoch_suffix(refused_doc, 12600.0, 251.0)
+        self.assertEqual(permitted.classification, SUFFIX_WRITE)
+        self.assertEqual(refused.classification, SUFFIX_NOT_SHAPE)
+        # The discovery predicate cuts on the same band as the verdict.
+        self.assertTrue(suffix_candidate(permitted_doc))
+        self.assertFalse(suffix_candidate(refused_doc))
+
+    def test_a_trailing_interval_outside_the_matched_run_is_refused(self):
+        intervals = suffix_intervals()
+        intervals.append(
+            epoch_interval(5.0, SUFFIX_END, SUFFIX_END + timedelta(minutes=10))
+        )
+        self.assert_not_epoch_suffix(suffix_session(intervals=intervals))
+
+    def test_an_overlap_inside_the_run_is_refused(self):
+        # The tail's last block reaching into the block before it would count
+        # the same energy twice.
+        intervals = suffix_intervals()
+        intervals[2]["started_at"] = SUFFIX_SECOND_END - timedelta(minutes=1)
+        self.assert_not_epoch_suffix(suffix_session(intervals=intervals))
+
+    def test_a_run_out_of_start_order_is_refused(self):
+        intervals = suffix_intervals()
+        intervals[1], intervals[2] = intervals[2], intervals[1]
+        self.assert_not_epoch_suffix(suffix_session(intervals=intervals))
+
+    def test_a_one_interval_tail_is_outside_this_mode(self):
+        # k = n−1 is the epoch-only shape: the last interval alone is the
+        # stored figure and the earlier intervals sum to the prior. That mode
+        # owns it; this one refuses rather than duplicate the write. The
+        # earlier epoch is split in two blocks so the refusal comes from the
+        # k-range's own upper bound, not from the three-interval guard.
+        intervals = [
+            epoch_interval(2000.0, SUFFIX_FIRST_START, SUFFIX_FIRST_END),
+            epoch_interval(1951.91, SUFFIX_FIRST_END, SUFFIX_SECOND_START),
+            epoch_interval(SUFFIX_ORIGINAL, SUFFIX_SECOND_START, SUFFIX_END),
+        ]
+        document = suffix_session(wh=SUFFIX_ORIGINAL, intervals=intervals)
+        self.assert_not_epoch_suffix(document)
+        self.assertFalse(suffix_candidate(document))
+        self.assertEqual(
+            classify_epoch_only(document, SUFFIX_ORIGINAL, SUFFIX_PRIOR).classification,
+            EPOCH_WRITE,
+        )
+
+    def test_fewer_than_three_intervals_is_refused(self):
+        for count in (0, 1, 2):
+            with self.subTest(count=count):
+                self.assert_not_epoch_suffix(
+                    suffix_session(intervals=suffix_intervals()[:count])
+                )
+
+    def test_an_unusable_entry_is_refused(self):
+        intervals = suffix_intervals()
+        intervals[0]["wh"] = 0
+        self.assert_not_epoch_suffix(suffix_session(intervals=intervals))
+
+    def test_a_prefix_that_is_not_the_prior_is_refused(self):
+        self.assert_not_epoch_suffix(suffix_session(), SUFFIX_ORIGINAL, 4000.0)
+
+    def test_the_shape_is_judged_before_a_changed_stored_figure(self):
+        document = suffix_session(
+            wh=15000.0,
+            intervals=[epoch_interval(SUFFIX_ORIGINAL, SUFFIX_START, SUFFIX_END)],
+        )
+        self.assert_not_epoch_suffix(document)
+
+
+class EpochSuffixCrossMode(unittest.TestCase):
+    """The existing modes are not widened to cover the new shape."""
+
+    def test_the_epoch_only_classifier_still_refuses_the_suffix_shape(self):
+        decision = classify_epoch_only(
+            suffix_session(), SUFFIX_ORIGINAL, SUFFIX_PRIOR
+        )
+        self.assertEqual(decision.classification, EPOCH_NOT_EPOCH_ONLY)
+        self.assertIsNone(decision.proposed_wh)
+
+
+class EpochSuffixScanCandidate(unittest.TestCase):
+    """The owner scan's discovery predicate (``suffix_candidate``)."""
+
+    def test_the_live_shape_is_a_candidate(self):
+        self.assertTrue(suffix_candidate(suffix_session()))
+
+    def test_the_242_two_interval_shape_is_not_a_candidate(self):
+        self.assertFalse(suffix_candidate(epoch_only_session()))
+
+    def test_a_list_inside_the_stored_band_is_not_a_candidate(self):
+        intervals = [
+            epoch_interval(10.0, SUFFIX_FIRST_START, SUFFIX_FIRST_END),
+            epoch_interval(9210.577, SUFFIX_SECOND_START, SUFFIX_SECOND_END),
+            epoch_interval(0.54, SUFFIX_TAIL_START, SUFFIX_END),
+        ]
+        self.assertFalse(suffix_candidate(suffix_session(intervals=intervals)))
+
+    def test_a_stored_figure_matching_no_trailing_run_is_not_a_candidate(self):
+        self.assertFalse(suffix_candidate(suffix_session(wh=14000.0)))
+
+    def test_integer_figures_above_2_to_the_53_are_still_a_candidate(self):
+        # Above 2^53 an integer sum and the float sum of the same figures
+        # render differently at journal precision; the scan must sum what the
+        # classifier sums, or it misses a record the mode writes.
+        document = suffix_session(
+            wh=9007205000000002,
+            intervals=[
+                epoch_interval(300000000000000, SUFFIX_FIRST_START, SUFFIX_FIRST_END),
+                epoch_interval(9007204999999999, SUFFIX_FIRST_END, SUFFIX_SECOND_START),
+                epoch_interval(2, SUFFIX_SECOND_START, SUFFIX_END),
+            ],
+        )
+        decision = classify_epoch_suffix(document, 9007205000000002, 300000000000000)
+        self.assertEqual(decision.classification, SUFFIX_WRITE)
+        self.assertTrue(suffix_candidate(document))
 
 
 class EpochTargetParsing(unittest.TestCase):

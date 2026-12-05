@@ -49,6 +49,23 @@ more than the web guard's band — computed from that stored ``wh``, the way
 ``web/js/cost.js`` does — or the web already prices it and no write is owed. A
 document that no longer matches is reported, never written, so a rerun is a
 no-op.
+
+``classify_epoch_suffix`` — the split post-clear epoch (issue #255). A counter
+cleared in an idle gap and the post-clear epoch then continued across a pause
+on the *carried* counter: the epoch was observed as a trailing run of two or
+more intervals, each block closing on the carried cumulative, so the stored
+``wh`` is the last block's closing figure — the run's sum — and the earlier
+epoch sits in the intervals before it. Only the last block's ``session
+recorded`` line is ORIGINAL; earlier blocks' lines are intra-epoch
+corroboration, not PRIOR. The journal fixes the boundary the way it fixes
+every figure: the run's sum (ORIGINAL) and the earlier intervals' sum (PRIOR)
+must both match at journal precision, and exactly one split may. The repair
+proposes the whole list's exact sum. Three refusals are named: no split matches
+(``not-epoch-suffix``), more than one does (``ambiguous-boundary``, real only
+for sub-granularity intervals), and a list already inside the web band of its
+stored figure (the web prices it; no write is owed). A one-interval tail is the
+epoch-only shape and stays outside this mode. Everything else is reported,
+never written, so a rerun is a no-op.
 """
 
 import math
@@ -93,6 +110,19 @@ EPOCH_CORRECTED = CARRIED_CORRECTED
 EPOCH_CHANGED = CARRIED_CHANGED
 EPOCH_MISSING = CARRIED_MISSING
 EPOCH_NOT_EPOCH_ONLY = "not-epoch-only"
+
+# The epoch-suffix mode's verdicts (#255). The post-clear epoch was itself
+# observed as a trailing run of two or more intervals (a carried counter
+# continued across a pause), so the stored wh is one cumulative and the
+# record's own energy is the whole list's sum. ``not-epoch-suffix`` is the
+# shape refusal; ``ambiguous-boundary`` names the one shape the journal's %g
+# precision cannot split uniquely.
+SUFFIX_WRITE = CARRIED_WRITE
+SUFFIX_CORRECTED = CARRIED_CORRECTED
+SUFFIX_CHANGED = CARRIED_CHANGED
+SUFFIX_MISSING = CARRIED_MISSING
+SUFFIX_NOT_SHAPE = "not-epoch-suffix"
+SUFFIX_AMBIGUOUS = "ambiguous-boundary"
 
 
 def energy_tolerance(wh):
@@ -603,3 +633,170 @@ def classify_epoch_only(document, original, prior):
     return EpochDecision(
         EPOCH_WRITE, stored, interval_sum, prior, original, interval_sum
     )
+
+
+# The epoch-suffix repair (#255).
+
+
+class EpochSuffixDecision(NamedTuple):
+    """One named record's verdict, its figures and the selected tail.
+
+    The six fields mirror ``EpochDecision``; ``tail`` is the matched run's
+    interval count (0 when no run matched) and ``tail_from`` is the boundary
+    interval's ``started_at`` as stored — the instant the dry run ties to the
+    journal's ``interval opened: baseline 0 Wh`` line.
+    """
+
+    classification: str
+    stored_wh: object
+    interval_sum: Optional[float]
+    prior: float
+    original: float
+    proposed_wh: Optional[float]
+    tail: int
+    tail_from: object
+
+
+def _suffix_boundary(document, original, prior):
+    """Every split the journal evidence admits, as indices into ``intervals``.
+
+    An empty list means the shape does not hold at all: fewer than three
+    usable intervals, not in start order or overlapping (the same pairwise test
+    ``_is_epoch_only_shape`` applies), or no ``k`` whose suffix sums to
+    ``original`` while its prefix sums to ``prior`` — all at journal precision.
+    More than one index is the ambiguity the caller must refuse; ``k`` runs
+    from 1 to n−2, so the tail is always two or more intervals (a one-interval
+    tail is the epoch-only shape).
+    """
+    intervals = document.get("intervals")
+    if not isinstance(intervals, (list, tuple)) or len(intervals) < 3:
+        return []
+    if not all(usable_interval(entry) for entry in intervals):
+        return []
+    previous_end = None
+    for entry in intervals:
+        started_at = _endpoint_ms(entry["started_at"])
+        if previous_end is not None and started_at < previous_end:
+            return []
+        previous_end = _endpoint_ms(entry["ended_at"])
+    figures = [float(entry["wh"]) for entry in intervals]
+    splits = []
+    for k in range(1, len(figures) - 1):
+        suffix = sum(figures[k:])
+        if same_at_journal_precision(suffix, original) and same_at_journal_precision(
+            sum(figures[:k]), prior
+        ):
+            splits.append(k)
+    return splits
+
+
+def classify_epoch_suffix(document, original, prior):
+    """Verdict for one split post-clear epoch: write, corrected, changed, etc.
+
+    Precedence, most specific state first: a missing document is
+    SUFFIX_MISSING; a document already carrying the interval sum — at the
+    journal's precision — is SUFFIX_CORRECTED; a document whose interval list
+    admits no unique journal-precision split into (PRIOR, ORIGINAL) is
+    SUFFIX_NOT_SHAPE, or SUFFIX_AMBIGUOUS when more than one split matches; a
+    stored figure that no longer equals ``original`` is SUFFIX_CHANGED; a list
+    already inside the web guard's band of its stored figure is
+    SUFFIX_NOT_SHAPE (the web prices it, so no write is owed); only then is the
+    write proposed, with ``proposed_wh`` the exact interval sum.
+
+    The idempotency check comes first so the corrected figure is never mistaken
+    for a shape refusal, and the shape is judged before the stored figure so a
+    document that is not the evidenced shape is reported as such even when its
+    ``wh`` has also moved. Nothing outside the write state is ever written.
+    """
+    original = float(original)
+    prior = float(prior)
+    if document is None:
+        return EpochSuffixDecision(
+            SUFFIX_MISSING, None, None, prior, original, None, 0, None
+        )
+    if not isinstance(document, dict):
+        return EpochSuffixDecision(
+            SUFFIX_CHANGED, None, None, prior, original, None, 0, None
+        )
+    stored = document.get("wh")
+    interval_sum = _interval_sum(document.get("intervals"))
+    if interval_sum is not None and same_at_journal_precision(stored, interval_sum):
+        return EpochSuffixDecision(
+            SUFFIX_CORRECTED, stored, interval_sum, prior, original, None, 0, None
+        )
+    splits = _suffix_boundary(document, original, prior)
+    if len(splits) > 1:
+        return EpochSuffixDecision(
+            SUFFIX_AMBIGUOUS, stored, interval_sum, prior, original, None, 0, None
+        )
+    if not splits:
+        return EpochSuffixDecision(
+            SUFFIX_NOT_SHAPE, stored, interval_sum, prior, original, None, 0, None
+        )
+    boundary = splits[0]
+    tail = len(document["intervals"]) - boundary
+    tail_from = document["intervals"][boundary]["started_at"]
+    if not same_at_journal_precision(stored, original):
+        return EpochSuffixDecision(
+            SUFFIX_CHANGED, stored, interval_sum, prior, original, None, tail, tail_from
+        )
+    if not _exceeds_web_band(stored, interval_sum):
+        return EpochSuffixDecision(
+            SUFFIX_NOT_SHAPE,
+            stored,
+            interval_sum,
+            prior,
+            original,
+            None,
+            tail,
+            tail_from,
+        )
+    return EpochSuffixDecision(
+        SUFFIX_WRITE,
+        stored,
+        interval_sum,
+        prior,
+        original,
+        interval_sum,
+        tail,
+        tail_from,
+    )
+
+
+def suffix_candidate(document):
+    """True when a document's shape *could* be the split post-clear epoch.
+
+    The owner scan's discovery predicate, not proof, and it reads no journal
+    figure: at least three intervals with finite non-negative figures, a stored
+    ``wh`` that equals some trailing run's sum at journal precision, and a
+    whole list that exceeds that stored figure by more than the web band. A
+    ``write`` requires the same suffix/stored match and band test — ORIGINAL
+    equals the run's sum and the stored figure equals ORIGINAL — so the
+    predicate cannot omit a record the mode would write. A positive hit still
+    needs the record's own ORIGINAL/PRIOR from the journal and a dry run; the
+    scan deliberately skips the classifier's usability and ordering checks, so
+    a hit may still be refused there.
+    """
+    if not isinstance(document, dict):
+        return False
+    intervals = document.get("intervals")
+    stored = document.get("wh")
+    if not isinstance(intervals, (list, tuple)) or len(intervals) < 3:
+        return False
+    if not _is_number(stored) or stored < 0:
+        return False
+    figures = [
+        entry.get("wh") if isinstance(entry, dict) else None for entry in intervals
+    ]
+    if not all(_is_number(figure) and figure >= 0 for figure in figures):
+        return False
+    # The classifier sums ``float`` figures; summing the stored ints here would
+    # render differently above 2^53 and let the scan miss a record the mode
+    # writes.
+    figures = [float(figure) for figure in figures]
+    if not any(
+        same_at_journal_precision(sum(figures[k:]), stored)
+        for k in range(1, len(figures) - 1)
+    ):
+        return False
+    return _exceeds_web_band(stored, sum(figures))
