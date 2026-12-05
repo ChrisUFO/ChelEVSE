@@ -1401,6 +1401,19 @@ class EpochPartialRepair(unittest.TestCase):
         self.assertEqual(decision.classification, PARTIAL_CORRECTED)
         self.assertIsNone(decision.proposed_wh)
 
+    def test_the_corrected_record_stays_short_and_leaves_every_scan(self):
+        # The stated residual, pinned: the list stays past the corrected
+        # figure's band (the web pro-rates), the legacy mode files it
+        # intervals-short and no scan predicate selects it again.
+        corrected = partial_session(wh=PARTIAL_TARGET)
+        self.assertGreater(
+            PARTIAL_TARGET - PARTIAL_SUM, energy_tolerance(PARTIAL_TARGET)
+        )
+        self.assertEqual(classify_session(corrected).classification, INTERVALS_SHORT)
+        self.assertIsNone(classify_session(corrected).repaired_wh)
+        for predicate in (epoch_candidate, partial_candidate, suffix_candidate):
+            self.assertFalse(predicate(corrected))
+
     def test_the_corrected_figure_matches_at_journal_precision(self):
         # A stored float carrying binary noise is the same evidence as the
         # exact target, the way the carried mode reads the journal's %g.
