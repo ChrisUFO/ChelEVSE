@@ -846,12 +846,12 @@ def run_carried(db, key_file, args):
 def _collect_named(db, targets, classify):
     """One evidence snapshot, one verdict per named target.
 
-    ``classify`` is the mode's verdict: ``classify_epoch_only`` or
-    ``classify_epoch_suffix``. Every verdict sees the same snapshot, and a
-    named id that is absent is reported, not guessed. Returns
-    ``(rows, preconditions)``, where ``preconditions`` maps each named id to
-    the snapshot's ``update_time`` — the compare-and-set token its write must
-    still match when ``--apply`` runs.
+    ``classify`` is the mode's verdict: ``classify_epoch_only``,
+    ``classify_epoch_suffix`` or ``classify_epoch_partial``. Every verdict sees
+    the same snapshot, and a named id that is absent is reported, not guessed.
+    Returns ``(rows, preconditions)``, where ``preconditions`` maps each named
+    id to the snapshot's ``update_time`` — the compare-and-set token its write
+    must still match when ``--apply`` runs.
     """
     snapshots = _named_snapshots(db)
     rows = []
