@@ -1666,7 +1666,7 @@ two under-counts of its own, and the debounced boundary adds one blind spot
   aggregate when the shortfall exceeds its band. A _fused_ record whose
   boot-truncated earlier epoch the legacy `max` then dropped is restored to the
   journal's recorded figure by `--epoch-partial` (below) and keeps exactly this
-  shape: the total and cost exact, the within-day attribution pro-rated;
+  shape: the total exact, the cost and the within-day attribution pro-rated;
 - a scoped continuation (a carried record's `wh` below its close) followed by a
   block in which a counter reset is seen keeps the legacy `max`, which can
   under-count twice over: its figure is the earlier document's — already short
@@ -2213,10 +2213,13 @@ bound (the legacy mode files it `after-bound`).
 short** of the corrected total (17196.984 against 21580.57), past the band of
 431.61, so the web's guard keeps pro-rating the aggregate over the record's
 span rather than pricing per interval — the boot-mid-block shape the accepted
-limits above already list. The document's **total and cost are exact**; only
-the within-day attribution is approximate. That is stated, not hidden: the
-repair's job is the record's own energy, and the unmeasured energy's instant
-is unknown by construction.
+limits above already list. The document's **energy total is exact** — to the
+journal's own 0.01 Wh. Its **cost** is exact under a flat rate; under a rate
+schedule the web prices that total as one constant-power span (the pricer's
+own pro-rated approximation), so the cost carries the same time-attribution
+uncertainty as the day figures. That is stated, not hidden: the repair's job
+is the record's own energy, and the unmeasured energy's instant is unknown by
+construction.
 
 **Procedure** (on the Pi, as the owner):
 
@@ -2237,7 +2240,8 @@ is unknown by construction.
    16368.62 Wh — 21.58 kWh where it read 16.37. Because the list stays short
    past the band, the day figures follow the pro-rata split of the corrected
    total, and the 4383.586 Wh residual is attributed by time rather than
-   measured; the record's total and cost are exact.
+   measured; the record's energy total is exact, and its cost is the pro-rated
+   figure for that total.
 
 **Is it the only one?** The read-only scan PR #246 wrote for this unit answers
 issue #242's open question, and it stays owner-run: the local attempt found no
@@ -2249,37 +2253,44 @@ uses, not an absolute epsilon), an earlier interval exists, and the sum exceeds
 `wh` by more than `max(250 Wh, 2%·wh)`. `suffix_candidate` is the split
 post-clear shape — at least three intervals with finite non-negative figures,
 the stored `wh` equal to some **trailing run's** sum at `%g`, and the whole list
-past that same band. Neither reads a journal figure. Every other document with
-at least two intervals whose list exceeds `wh` past the band and which neither
-predicate selected is printed as an **unexplained row**; that count must be zero
-after the #253–#255 repairs, and any row needs its own journal evidence, its own
-mode and its own issue — never a figure derived from the document.
+past that same band. `partial_candidate` is the boot-truncated earlier-epoch
+shape — at least two intervals with finite non-negative figures and a stored
+`wh` equal to the **last** interval at `%g`, with no band test: the unmeasured
+energy is in no interval, so the list's excess over `wh` is only the measured
+remainder, which can sit inside the band. None reads a journal figure. Every
+other document with at least two intervals whose list exceeds `wh` past the
+band and which no predicate selected is printed as an **unexplained row**; that
+count must be zero after the #253–#255 repairs, and any row needs its own
+journal evidence, its own mode and its own issue — never a figure derived from
+the document.
 
 A candidate whose `--epoch-only` dry run refuses because the earlier intervals
 sum **below** the journal's PRIOR is the #254 shape: dry-run it with
-`--epoch-partial` and the record's ORIGINAL/PRIOR from the journal.
-`epoch_candidate` already selects the live record — the stored `wh` equals the
-last interval and the list exceeds it by 828.364 Wh, past the band — so the
-scan needs no new predicate. The predicate's band test reads the whole list
-(the web's own excess), so a boot-truncated record whose measured remainder is
-already inside that band is not selected; no such record is evidenced, and one
-would need its own journal evidence and issue.
+`--epoch-partial` and the record's ORIGINAL/PRIOR from the journal. A row
+selected **only** by `partial_candidate` — the stored `wh` equals the last
+interval and the earlier intervals sit inside the stored figure's band — is
+checked in the journal for an earlier `session recorded: <id>` line: none means
+nothing is owed, while one gives ORIGINAL (the last line) and PRIOR (that line)
+for a `--epoch-partial` dry run. The live record is an `epoch_candidate` hit as
+well, because its 828.364 Wh remainder is past the band; the predicate covers
+the records that test cannot see.
 
-The invariant that makes the net trustworthy: a `write` under either mode
-satisfies the matching predicate, because each write's stored-to-ORIGINAL match,
-suffix equality and band test are the predicate's own tests, so the scan cannot
-omit a record `--epoch-only` or `--epoch-suffix` would write. Every hit is still
-candidate evidence, not proof: the predicates skip the classifier's usability
-and ordering checks, so a hit can be refused there. Each hit needs its own
-ORIGINAL/PRIOR from the journal and a dry run before anything is written. Run
-it on the Pi before the applies:
+The invariant that makes the net trustworthy: a `write` under any of the three
+modes satisfies the matching predicate — the stored-to-ORIGINAL match every
+write requires is the partial predicate's own test, and the suffix write's run
+equality and band test are the suffix predicate's — so the scan cannot omit a
+record `--epoch-only`, `--epoch-suffix` or `--epoch-partial` would write. Every
+hit is still candidate evidence, not proof: the predicates skip the
+classifier's usability and ordering checks, so a hit can be refused there. Each
+hit needs its own ORIGINAL/PRIOR from the journal and a dry run before anything
+is written. Run it on the Pi before the applies:
 
 ```bash
 cd ~/ChelEVSE && pi/.venv/bin/python - <<'PY'
 import os, sys
 sys.path.insert(0, "pi")
 import repair_session_wh as repair
-from session_wh_repair import energy_tolerance, epoch_candidate, suffix_candidate
+from session_wh_repair import energy_tolerance, epoch_candidate, partial_candidate, suffix_candidate
 
 key = repair.resolve_service_account_key(dict(os.environ))
 if not key.is_file():
@@ -2298,7 +2309,7 @@ def figures(doc):
     return [float(v) for v in values]
 
 
-counts = {"epoch-only": 0, "epoch-suffix": 0, "unexplained": 0}
+counts = {"epoch-only": 0, "epoch-suffix": 0, "epoch-partial": 0, "unexplained": 0}
 for snap in db.collection("sessions").stream():
     doc = snap.to_dict() or {}
     values = figures(doc) or []
@@ -2307,6 +2318,8 @@ for snap in db.collection("sessions").stream():
         shape = "epoch-only"
     elif suffix_candidate(doc):
         shape = "epoch-suffix"
+    elif partial_candidate(doc):
+        shape = "epoch-partial"
     elif (
         len(values) >= 2
         and isinstance(wh, (int, float))
@@ -2320,6 +2333,7 @@ for snap in db.collection("sessions").stream():
     print(f"{snap.id}: {shape} wh={wh:g} sum={sum(values):g} "
           f"ended_at={doc.get('ended_at')}")
 print(f"{counts['epoch-only']} epoch-only, {counts['epoch-suffix']} epoch-suffix, "
+      f"{counts['epoch-partial']} epoch-partial, "
       f"{counts['unexplained']} unexplained; nothing written")
 PY
 ```

@@ -1,4 +1,4 @@
-"""Repair-decision tests for stored session ``wh`` (#195, #229, #242, #254).
+"""Repair-decision tests for stored session ``wh`` (#195, #229, #242, #254, #255).
 
 No Firestore, bridge or web import: the decisions are pure, so every
 criterion, boundary and classification is tested on plain dicts — the shapes
@@ -7,8 +7,9 @@ that motivated the repairs (November 2026) appear here as fixtures so the
 exact production cases stay pinned: the eight undercounts the legacy mode
 repairs (#195), the seven over-counted records the carried mode corrects
 (#229) with their evidencing figures, the one epoch-only under-count the
-named mode corrects to its interval sum (#242), and the one boot-truncated
-earlier epoch the partial mode restores from the journal (#254).
+named mode corrects to its interval sum (#242), the split post-clear tails
+the suffix mode reconciles (#255), and the one boot-truncated earlier epoch
+the partial mode restores from the journal (#254).
 """
 
 import math
@@ -57,6 +58,7 @@ from session_wh_repair import (  # noqa: E402
     parse_before,
     parse_carried_targets,
     parse_epoch_targets,
+    partial_candidate,
     repair_wh,
     same_at_journal_precision,
     suffix_candidate,
@@ -1491,8 +1493,10 @@ class EpochPartialShapeRefusals(unittest.TestCase):
         # 12750. Stored 12499.96 and 12500.04 both render as the journal's
         # 12500, but the excess is 250.04 against the first band (max(250,
         # 2%·stored) = 250) and 249.96 against the second (250.0008) — outside
-        # then inside, so one writes and one is refused. The journal-rounded
-        # ORIGINAL would admit both.
+        # then inside, so one writes and one is refused. The pair pins the
+        # 250 Wh cutoff but not the band's basis: the journal-rounded ORIGINAL
+        # (12500, band 250) also refuses both, so the next test supplies the
+        # case that separates the stored figure from ORIGINAL.
         intervals = [
             epoch_interval(200.0, PARTIAL_IV1_START, PARTIAL_IV1_END),
             epoch_interval(12500.0, PARTIAL_IV2_START, PARTIAL_END),
@@ -1505,6 +1509,21 @@ class EpochPartialShapeRefusals(unittest.TestCase):
         )
         self.assertEqual(permitted.classification, PARTIAL_WRITE)
         self.assertEqual(refused.classification, PARTIAL_NOT_SHAPE)
+
+    def test_the_band_follows_the_stored_figure_not_the_journal_original(self):
+        # stored = last = 12500.04, ORIGINAL 12500.0, PRIOR 250.0005: the
+        # proposed excess 250.0005 sits inside the stored figure's band
+        # (250.0008) and outside the journal-rounded ORIGINAL's (250.0), so
+        # only the stored-figure basis refuses; an ORIGINAL basis would write.
+        intervals = [
+            epoch_interval(249.5, PARTIAL_IV1_START, PARTIAL_IV1_END),
+            epoch_interval(12500.04, PARTIAL_IV2_START, PARTIAL_END),
+        ]
+        decision = classify_epoch_partial(
+            partial_session(12500.04, intervals), 12500.0, 250.0005
+        )
+        self.assertEqual(decision.classification, PARTIAL_NOT_SHAPE)
+        self.assertIsNone(decision.proposed_wh)
 
     def test_one_interval_is_refused(self):
         document = partial_session()
@@ -1561,10 +1580,69 @@ class EpochPartialCrossMode(unittest.TestCase):
         self.assertIsNone(decision.proposed_wh)
 
     def test_the_owner_scan_already_selects_this_shape(self):
-        # No new predicate: the stored figure equals the last interval, so the
-        # epoch-only discovery query already returns the record. The triage is
-        # the dry run's refusal above.
+        # The live record stays an ``epoch_candidate`` hit — its remainder,
+        # 828.364 Wh, is past the band — so the epoch-only discovery query
+        # returns it and the triage is the dry run's refusal above.
+        # ``partial_candidate`` covers the records whose remainder the band
+        # test cannot see.
         self.assertTrue(epoch_candidate(partial_session()))
+
+
+class EpochPartialScanCandidate(unittest.TestCase):
+    """``partial_candidate``: the owner scan's predicate for #254.
+
+    The live record stays an ``epoch_candidate`` hit because its measured
+    remainder (828.364 Wh) is past the band; the partial predicate adds the
+    records whose remainder sits inside it, which no other predicate selects.
+    """
+
+    def test_the_live_shape_is_a_candidate(self):
+        self.assertTrue(partial_candidate(partial_session()))
+
+    def test_a_remainder_inside_the_band_is_written_and_still_selected(self):
+        # The regression: a 200 Wh measured remainder sits inside the stored
+        # figure's band (327.37), so ``epoch_candidate``'s whole-list excess
+        # test misses the record the mode writes. ``partial_candidate`` has no
+        # band test, because the unmeasured energy is in no interval.
+        intervals = [
+            epoch_interval(200.0, PARTIAL_IV1_START, PARTIAL_IV1_END),
+            epoch_interval(PARTIAL_LATER, PARTIAL_IV2_START, PARTIAL_END),
+        ]
+        document = partial_session(intervals=intervals)
+        self.assertEqual(
+            classify_epoch_partial(
+                document, PARTIAL_ORIGINAL, PARTIAL_PRIOR
+            ).classification,
+            PARTIAL_WRITE,
+        )
+        self.assertTrue(partial_candidate(document))
+        self.assertFalse(epoch_candidate(document))
+        self.assertFalse(suffix_candidate(document))
+
+    def test_one_interval_is_not_a_candidate(self):
+        document = partial_session()
+        document["intervals"] = [
+            epoch_interval(PARTIAL_LATER, PARTIAL_START, PARTIAL_END)
+        ]
+        self.assertFalse(partial_candidate(document))
+
+    def test_a_stored_figure_unequal_to_the_last_interval_is_not_a_candidate(self):
+        self.assertFalse(partial_candidate(partial_session(wh=15000.0)))
+
+    def test_an_unusable_stored_figure_is_not_a_candidate(self):
+        for stored in (None, "16368.62", math.inf, math.nan, True, -1):
+            with self.subTest(stored=stored):
+                self.assertFalse(partial_candidate(partial_session(wh=stored)))
+
+    def test_a_non_mapping_is_not_a_candidate(self):
+        for document in ("sessions/1795224371", [1], 7, None):
+            with self.subTest(document=document):
+                self.assertFalse(partial_candidate(document))
+
+    def test_an_unusable_interval_figure_is_not_a_candidate(self):
+        intervals = partial_intervals()
+        intervals[0]["wh"] = None
+        self.assertFalse(partial_candidate(partial_session(intervals=intervals)))
 
 
 class EpochTargetParsing(unittest.TestCase):

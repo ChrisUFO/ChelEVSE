@@ -258,7 +258,7 @@ def parse_args(argv):
             "exactly one trailing run of the list matches the journal's "
             "figures. Epoch-partial mode (#254): for each --epoch-partial "
             "target, sets wh to the journal's earlier-epoch figure plus the "
-            "truncated later epoch's exact energy while the earlier "
+            "later epoch's exact energy while the earlier "
             "intervals sum below that figure. Dry-run by default; --apply "
             "writes only the wh field of the selected documents."
         ),

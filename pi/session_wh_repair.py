@@ -79,8 +79,8 @@ and a sum equal to or above PRIOR is refused here. The target is not derivable
 from the document (the earlier intervals are short by the unobserved
 remainder), and the write leaves the list short by that remainder: the
 boot-mid-block shape the README already lists among the accepted limits (the
-total and cost exact, the within-day attribution pro-rated). Everything else
-is reported, never written, so a rerun is a no-op.
+total exact, the cost and the within-day attribution pro-rated). Everything
+else is reported, never written, so a rerun is a no-op.
 """
 
 import math
@@ -834,6 +834,39 @@ def suffix_candidate(document):
 
 
 # The epoch-partial repair (#254).
+
+
+def partial_candidate(document):
+    """True when a document's shape *could* be the boot-truncated earlier epoch.
+
+    The owner scan's discovery predicate, not proof, and it reads no journal
+    figure: at least two intervals with finite non-negative figures, and a
+    finite non-negative stored ``wh`` equal to the **last** interval's energy
+    at journal precision. There is deliberately **no band test**: the
+    unmeasured energy is in no interval, so the list's excess over ``wh`` is
+    only the measured remainder — which a boot-truncated record can leave
+    inside the web band that ``epoch_candidate`` tests. Completeness: a
+    ``write`` requires every entry usable, the last interval equal to ORIGINAL
+    and the stored figure equal to ORIGINAL, hence the last interval equals
+    the stored figure, so the predicate cannot omit a record the mode would
+    write. A positive hit still needs the record's own ORIGINAL/PRIOR from the
+    journal and a dry run; the scan deliberately skips the classifier's
+    usability and ordering checks, so a hit may still be refused there.
+    """
+    if not isinstance(document, dict):
+        return False
+    intervals = document.get("intervals")
+    stored = document.get("wh")
+    if not isinstance(intervals, (list, tuple)) or len(intervals) < 2:
+        return False
+    if not _is_number(stored) or stored < 0:
+        return False
+    figures = [
+        entry.get("wh") if isinstance(entry, dict) else None for entry in intervals
+    ]
+    if not all(_is_number(figure) and figure >= 0 for figure in figures):
+        return False
+    return same_at_journal_precision(figures[-1], stored)
 
 
 class PartialDecision(NamedTuple):
