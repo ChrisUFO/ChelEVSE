@@ -1,4 +1,4 @@
-"""CLI write-contract tests for ``repair_session_wh.py`` (#195, #229, #242).
+"""CLI write-contract tests for ``repair_session_wh.py`` (#195, #229, #242, #254).
 
 The out-of-repo fake-Firestore smoke, ported in-repo against
 ``pi/tests/fakes.py``: this is a production-write tool, so its write
@@ -15,7 +15,10 @@ is updated to the interval sum, a changed or non-shape document is reported
 and never written, and the rerun is ``already-corrected`` with ``0 to write``.
 The epoch-suffix mode (``--epoch-suffix``, #255) is the same contract for the
 split post-clear epoch, plus the tail column that names the matched trailing
-run and its ``ambiguous-boundary`` refusal.
+run and its ``ambiguous-boundary`` refusal. The epoch-partial mode
+(``--epoch-partial``, #254) carries it to the boot-truncated earlier epoch:
+PRIOR plus the later epoch's exact energy, written only while the earlier
+intervals sum below PRIOR.
 """
 
 import io

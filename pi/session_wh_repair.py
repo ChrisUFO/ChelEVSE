@@ -1,4 +1,4 @@
-"""Repair decisions for stored session ``wh`` (issues #195, #229, #242).
+"""Repair decisions for stored session ``wh`` (issues #195, #229, #242, #254, #255).
 
 Pure logic, no I/O: given a session document as a plain dict (the shape
 ``.to_dict()`` returns), decide what to write, if anything.

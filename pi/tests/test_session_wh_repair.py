@@ -1,4 +1,4 @@
-"""Repair-decision tests for stored session ``wh`` (#195, #229, #242).
+"""Repair-decision tests for stored session ``wh`` (#195, #229, #242, #254).
 
 No Firestore, bridge or web import: the decisions are pure, so every
 criterion, boundary and classification is tested on plain dicts — the shapes
@@ -6,8 +6,9 @@ criterion, boundary and classification is tested on plain dicts — the shapes
 that motivated the repairs (November 2026) appear here as fixtures so the
 exact production cases stay pinned: the eight undercounts the legacy mode
 repairs (#195), the seven over-counted records the carried mode corrects
-(#229) with their evidencing figures, and the one epoch-only under-count the
-named mode corrects to its interval sum (#242).
+(#229) with their evidencing figures, the one epoch-only under-count the
+named mode corrects to its interval sum (#242), and the one boot-truncated
+earlier epoch the partial mode restores from the journal (#254).
 """
 
 import math
