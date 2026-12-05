@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Owner-run repair for stored session ``wh`` (#195, #229, #242).
+"""Owner-run repair for stored session ``wh`` (#195, #229, #242, #255).
 
-Three modes, all dry-run by default with ``--apply`` as the only write mode;
+Four modes, all dry-run by default with ``--apply`` as the only write mode;
 each writes only the ``wh`` field of the documents it selects and nothing
 else.
 
@@ -72,6 +72,27 @@ a bridge close or merge in between fails as a write failure and must be
 re-classified by a fresh run, never overwritten with the old interval sum.
 `--before` does not apply here either.
 
+**The epoch-suffix mode — `--epoch-suffix ID=ORIGINAL/PRIOR` (#255).** The
+same merge's other shape: the counter cleared in an idle gap and the post-clear
+epoch then continued across a pause on the *carried* counter, so the record
+closed once per block and the pre-#245 merge kept the last cumulative.
+`sessions/1795978254` reads 9211.117 against a list of 3951.91, 9210.577 and
+0.54: the stored figure is the closing cumulative of a two-interval trailing
+run, and the earlier epoch sits before it. Each target names the record,
+ORIGINAL — the last block's `session recorded` line, which is that epoch's
+closing cumulative and the run's sum — and PRIOR, the earlier epoch's line (a
+middle line on the same epoch is corroboration, not a figure). A write is
+proposed only while exactly one split of the interval list matches both
+figures at journal precision, the stored `wh` still equals ORIGINAL, and the
+list exceeds it by more than the web band; the write is the exact interval
+sum. No split is `not-epoch-suffix`, more than one is `ambiguous-boundary`
+(real only for sub-granularity intervals), and a list already inside the band
+is `not-epoch-suffix` too. A one-interval tail is the epoch-only shape and
+stays outside this mode. A corrected document reads `already-corrected`,
+anything else `changed` or `missing`; none of those is ever written, so a
+rerun is a no-op. The write is conditioned on the classified snapshot's
+`update_time`, exactly as the epoch-only mode's is. `--before` does not apply.
+
 Credentials resolve the way the bridge's tooling does —
 `GOOGLE_APPLICATION_CREDENTIALS` (the deploy guard's variable), else
 `FIREBASE_SERVICE_ACCOUNT` from the environment or `private/bridge.env`
@@ -91,6 +112,8 @@ Run on the Pi with the venv that has google-cloud-firestore:
         --carried 1795512899=11390.1/11143.5             # one named record
     pi/.venv/bin/python pi/repair_session_wh.py \\
         --epoch-only 1795538823=15285.9/887.686          # the #242 record
+    pi/.venv/bin/python pi/repair_session_wh.py \\
+        --epoch-suffix 1795978254=9211.12/3951.91        # the #255 record
 """
 
 import argparse
@@ -118,10 +141,17 @@ from session_wh_repair import (  # noqa: E402
     NO_INTERVALS,
     RECONCILE,
     REPAIR,
+    SUFFIX_AMBIGUOUS,
+    SUFFIX_CHANGED,
+    SUFFIX_CORRECTED,
+    SUFFIX_MISSING,
+    SUFFIX_NOT_SHAPE,
+    SUFFIX_WRITE,
     UNUSABLE_INTERVALS,
     _endpoint_ms,
     classify_carried,
     classify_epoch_only,
+    classify_epoch_suffix,
     classify_session,
     parse_before,
     parse_carried_targets,
@@ -140,6 +170,21 @@ SESSIONS = "sessions"
 # the tool off the post-#195 reset-to-exactly-0 resume corner
 # (ARCHITECTURE §4) where wh is the better figure.
 DEFAULT_BEFORE = "2026-11-20T18:41:52Z"
+
+# The named modes' skip breakdowns, in the report's verdict order.
+EPOCH_REFUSALS = (
+    EPOCH_CORRECTED,
+    EPOCH_CHANGED,
+    EPOCH_MISSING,
+    EPOCH_NOT_EPOCH_ONLY,
+)
+SUFFIX_REFUSALS = (
+    SUFFIX_CORRECTED,
+    SUFFIX_CHANGED,
+    SUFFIX_MISSING,
+    SUFFIX_NOT_SHAPE,
+    SUFFIX_AMBIGUOUS,
+)
 
 EXPECTED_KEY_PATHS = (
     "  1. $GOOGLE_APPLICATION_CREDENTIALS (absolute, or relative to the "
@@ -164,20 +209,24 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(
         prog="repair_session_wh.py",
         description=(
-            "Owner-run repair of stored session wh, in three modes. Legacy "
+            "Owner-run repair of stored session wh, in four modes. Legacy "
             "mode (#195): sets wh to the interval sum when the sum exceeds "
             "wh by more than max(250 Wh, 2%), era-bounded by --before. "
             "Carried mode (#229): for each --carried target, sets wh to "
             "original - baseline while the stored wh still equals original. "
             "Epoch-only mode (#242): for each --epoch-only target, sets wh "
             "to the exact interval sum while the document is still that "
-            "evidenced shape. Dry-run by default; --apply writes only the "
-            "wh field of the selected documents."
+            "evidenced shape. Epoch-suffix mode (#255): for each "
+            "--epoch-suffix target, sets wh to the exact interval sum while "
+            "exactly one trailing run of the list matches the journal's "
+            "figures. Dry-run by default; --apply writes only the wh field "
+            "of the selected documents."
         ),
         epilog=(
             "Idempotent in every mode: repaired documents reconcile (legacy), "
-            "carry the corrected figure (carried) or the interval sum "
-            "(epoch-only), and are skipped on rerun."
+            "carry the corrected figure (carried), the interval sum "
+            "(epoch-only) or the whole list's sum (epoch-suffix), and are "
+            "skipped on rerun."
         ),
         allow_abbrev=False,
     )
@@ -208,7 +257,8 @@ def parse_args(argv):
             "written: post-#195 the same-plug-in reset-to-exactly-0 resume "
             "(ARCHITECTURE §4) legitimately exceeds wh, and there wh is the "
             "better figure. Same-day pre-fix closes before the bound stay "
-            "eligible. Does not apply to --carried or --epoch-only targets."
+            "eligible. Does not apply to --carried, --epoch-only or "
+            "--epoch-suffix targets."
         ),
     )
     named = parser.add_mutually_exclusive_group()
@@ -225,6 +275,23 @@ def parse_args(argv):
             "closing wh; a write is proposed only while the stored wh still "
             "equals ORIGINAL and sets it to ORIGINAL - BASELINE. Comma lists "
             "and repeated flags both work; --before does not apply."
+        ),
+    )
+    named.add_argument(
+        "--epoch-suffix",
+        metavar="ID=ORIGINAL/PRIOR",
+        action="append",
+        default=[],
+        help=(
+            "repair a named record whose wh is the closing cumulative of a "
+            "post-clear counter epoch observed as a trailing run of two or "
+            "more intervals (#255). ID is the session id, ORIGINAL the "
+            "closing cumulative the journal recorded for the run's last "
+            "block and PRIOR the earlier epoch's figure; a write is "
+            "proposed only while exactly one split of the interval list "
+            "matches both at journal precision and sets wh to the exact "
+            "interval sum. Comma lists and repeated flags both work; "
+            "--before does not apply."
         ),
     )
     named.add_argument(
@@ -246,6 +313,7 @@ def parse_args(argv):
     try:
         args.carried = parse_carried_targets(args.carried)
         args.epoch_only = parse_epoch_targets(args.epoch_only)
+        args.epoch_suffix = parse_epoch_targets(args.epoch_suffix, flag="--epoch-suffix")
     except ValueError as error:
         # A usage error, exit 2, before any credential or collection is read.
         parser.error(str(error))
@@ -714,14 +782,15 @@ def run_carried(db, key_file, args):
     return 0
 
 
-def collect_epoch(db, targets):
-    """The verdict for every named target, in the operator's order.
+def _collect_named(db, targets, classify):
+    """One evidence snapshot, one verdict per named target.
 
-    The same one-snapshot read as the carried mode: every verdict sees one
-    evidence snapshot, and a named id that is absent is reported, not guessed.
-    Returns ``(rows, preconditions)``, where ``preconditions`` maps each named
-    id to the snapshot's ``update_time`` — the compare-and-set token its write
-    must still match when ``--apply`` runs.
+    ``classify`` is the mode's verdict: ``classify_epoch_only`` or
+    ``classify_epoch_suffix``. Every verdict sees the same snapshot, and a
+    named id that is absent is reported, not guessed. Returns
+    ``(rows, preconditions)``, where ``preconditions`` maps each named id to
+    the snapshot's ``update_time`` — the compare-and-set token its write must
+    still match when ``--apply`` runs.
     """
     snapshots = _named_snapshots(db)
     rows = []
@@ -732,7 +801,7 @@ def collect_epoch(db, targets):
         rows.append(
             (
                 target.session_id,
-                classify_epoch_only(document, target.original, target.prior),
+                classify(document, target.original, target.prior),
             )
         )
         if snapshot is not None:
@@ -740,66 +809,132 @@ def collect_epoch(db, targets):
     return rows, preconditions
 
 
+def collect_epoch(db, targets):
+    """The verdict for every named target, in the operator's order.
+
+    The epoch-only mode's call: ``classify_epoch_only`` over the shared
+    one-snapshot read. The retained snapshot versions are the write's
+    compare-and-set preconditions (see ``_collect_named``).
+    """
+    return _collect_named(db, targets, classify_epoch_only)
+
+
+def collect_suffix(db, targets):
+    """The verdict for every named target, in the operator's order.
+
+    The epoch-suffix mode's call: the same one-snapshot read and retained
+    versions as the epoch mode, with ``classify_epoch_suffix`` as the verdict.
+    """
+    return _collect_named(db, targets, classify_epoch_suffix)
+
+
 def print_epoch_report(rows):
     """The epoch-only table: per named record, the stored ``wh``, the interval
     sum (the proposed figure), the prior, the evidenced original, the proposed
     ``wh`` and the verdict."""
+    _print_named_report(rows)
+
+
+def print_suffix_report(rows):
+    """The epoch-suffix table: the epoch-only columns plus the selected run.
+
+    The last column names the trailing run the evidence selected — its
+    interval count and the instant it begins, the boundary the operator ties
+    to the journal's ``interval opened: baseline 0 Wh`` line — or ``-`` when
+    no run matched.
+    """
+    _print_named_report(rows, tail=True)
+
+
+def _format_instant(value):
+    """A stored interval endpoint rendered as UTC ``YYYY-MM-DDTHH:MM:SSZ``."""
+    ms = _endpoint_ms(value)
+    if ms is None:
+        return "n/a"
+    try:
+        instant = datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return "n/a"
+    return instant.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _tail(decision):
+    """The selected trailing run: ``N from <instant>``, or ``-`` when none."""
+    if decision.tail == 0:
+        return "-"
+    return f"{decision.tail} from {_format_instant(decision.tail_from)}"
+
+
+def _print_named_report(rows, tail=False):
+    """The shared named-mode table; ``tail`` adds the selected-run column."""
     header = (
         f"{'session':<20} {'verdict':<18} {'stored wh':>12} {'int. sum':>12} "
         f"{'prior':>10} {'original':>10} {'proposed wh':>12}"
     )
+    if tail:
+        header += f" {'tail':>27}"
     print(header)
     print("-" * len(header))
     for doc_id, decision in rows:
         total = (
-            _energy(decision.interval_sum)
-            if decision.interval_sum is not None
-            else "n/a"
+            _energy(decision.interval_sum) if decision.interval_sum is not None else "n/a"
         )
         proposed = (
             _energy(decision.proposed_wh) if decision.proposed_wh is not None else "-"
         )
-        print(
+        row = (
             f"{doc_id:<20} {decision.classification:<18} "
             f"{_raw_figure(decision.stored_wh):>12} {total:>12} "
             f"{_energy(decision.prior):>10} {_energy(decision.original):>10} "
             f"{proposed:>12}"
         )
+        if tail:
+            row += f" {_tail(decision):>27}"
+        print(row)
 
 
-def _epoch_skipped(counts):
-    """The epoch mode's skip breakdown, in the report's verdict order."""
-    return ", ".join(
-        f"{counts.get(name, 0)} {name}"
-        for name in (
-            EPOCH_CORRECTED,
-            EPOCH_CHANGED,
-            EPOCH_MISSING,
-            EPOCH_NOT_EPOCH_ONLY,
-        )
-    )
+def _skipped(counts, refused):
+    """The skip breakdown, in the report's verdict order."""
+    return ", ".join(f"{counts.get(name, 0)} {name}" for name in refused)
 
 
 def print_epoch_summary(rows):
+    _print_named_summary(rows, EPOCH_WRITE, EPOCH_REFUSALS)
+
+
+def print_suffix_summary(rows):
+    _print_named_summary(rows, SUFFIX_WRITE, SUFFIX_REFUSALS)
+
+
+def _print_named_summary(rows, verdict, refused):
     counts = {}
     for _, decision in rows:
         counts[decision.classification] = counts.get(decision.classification, 0) + 1
     print(
-        f"summary: {counts.get(EPOCH_WRITE, 0)} to write, "
-        f"{len(rows) - counts.get(EPOCH_WRITE, 0)} skipped "
-        f"({_epoch_skipped(counts)})"
+        f"summary: {counts.get(verdict, 0)} to write, "
+        f"{len(rows) - counts.get(verdict, 0)} skipped "
+        f"({_skipped(counts, refused)})"
     )
 
 
 def print_epoch_outcome(rows, applied, failed):
     """The apply mode's summary: what the writes did, not what the plan said."""
+    _print_named_outcome(rows, applied, failed, EPOCH_WRITE, EPOCH_REFUSALS)
+
+
+def print_suffix_outcome(rows, applied, failed):
+    """The epoch-suffix apply summary: writes landed, failed and skips."""
+    _print_named_outcome(rows, applied, failed, SUFFIX_WRITE, SUFFIX_REFUSALS)
+
+
+def _print_named_outcome(rows, applied, failed, verdict, refused):
     counts = {}
     for _, decision in rows:
         counts[decision.classification] = counts.get(decision.classification, 0) + 1
     print(
         f"summary: {applied} applied, {failed} failed, "
-        f"{len(rows) - counts.get(EPOCH_WRITE, 0)} skipped "
-        f"({_epoch_skipped(counts)})"
+        f"{len(rows) - counts.get(verdict, 0)} skipped "
+        f"({_skipped(counts, refused)})"
     )
 
 
@@ -814,8 +949,25 @@ def apply_epoch(db, rows, preconditions):
     return _write_wh_rows(db, rows, EPOCH_WRITE, preconditions)
 
 
-def run_epoch(db, key_file, args):
-    """The epoch-only mode's run: its own report and summary, --before unused."""
+def apply_suffix(db, rows, preconditions):
+    """Write only the wh field of each 'write' row, conditioned on its version.
+
+    The epoch mode's conditioned write for the suffix verdict: a document
+    replaced between classification and write fails the precondition and is
+    reported as a write failure, so the run must be redone against the new
+    evidence.
+    """
+    return _write_wh_rows(db, rows, SUFFIX_WRITE, preconditions)
+
+
+def run_named(db, key_file, args, label, targets, collect, report, apply_rows, summary, outcome):
+    """One named-target mode's run: header, report, write or dry-run summary.
+
+    The modes differ only in their label, verdict and output callables, so the
+    dry-run default, the conditioned apply and the exit code live here once.
+    ``--before`` is never read: these modes repair records long after that
+    bound.
+    """
     mode = (
         "APPLY - writing only the wh field of 'write' rows"
         if args.apply
@@ -824,25 +976,56 @@ def run_epoch(db, key_file, args):
     print(mode)
     print(f"project {db.project} / collection {SESSIONS} / key {key_file}")
     print(
-        f"epoch-only mode: {len(args.epoch_only)} named session(s); "
-        "--before does not apply"
+        f"{label} mode: {len(targets)} named session(s); --before does not apply"
     )
     print()
 
-    rows, preconditions = collect_epoch(db, args.epoch_only)
-    print_epoch_report(rows)
+    rows, preconditions = collect(db, targets)
+    report(rows)
     print()
     if args.apply:
-        applied, failures = apply_epoch(db, rows, preconditions)
+        applied, failures = apply_rows(db, rows, preconditions)
         if failures:
             print(f"\n{failures} write(s) failed")
         print()
-        print_epoch_outcome(rows, applied, failures)
+        outcome(rows, applied, failures)
         return 1 if failures else 0
     print("dry run: no writes. Re-run with --apply to write the proposed wh.")
     print()
-    print_epoch_summary(rows)
+    summary(rows)
     return 0
+
+
+def run_epoch(db, key_file, args):
+    """The epoch-only mode's run: its own report and summary, --before unused."""
+    return run_named(
+        db,
+        key_file,
+        args,
+        "epoch-only",
+        args.epoch_only,
+        collect_epoch,
+        print_epoch_report,
+        apply_epoch,
+        print_epoch_summary,
+        print_epoch_outcome,
+    )
+
+
+def run_suffix(db, key_file, args):
+    """The epoch-suffix mode's run: its own report and summary, --before unused."""
+    return run_named(
+        db,
+        key_file,
+        args,
+        "epoch-suffix",
+        args.epoch_suffix,
+        collect_suffix,
+        print_suffix_report,
+        apply_suffix,
+        print_suffix_summary,
+        print_suffix_outcome,
+    )
 
 
 def main(argv=None):
@@ -858,6 +1041,9 @@ def main(argv=None):
     except RuntimeError as error:
         print(f"repair_session_wh: {error}", file=sys.stderr)
         return 1
+
+    if args.epoch_suffix:
+        return run_suffix(db, key_file, args)
 
     if args.epoch_only:
         return run_epoch(db, key_file, args)

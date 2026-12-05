@@ -483,16 +483,19 @@ def _epoch_target(item):
     return EpochTarget(session_id, original_value, prior_value)
 
 
-def parse_epoch_targets(values):
-    """Expand the ``--epoch-only`` arguments into targets.
+def parse_epoch_targets(values, flag="--epoch-only"):
+    """Expand a named epoch mode's arguments into targets.
 
-    Each argument is ``ID=ORIGINAL/PRIOR``; one argument may list several
-    comma-separated targets and the flag repeats, so a paste of the evidenced
-    table works as-is. Order is the operator's. Each of the three parts is
-    stripped of surrounding whitespace. Raises ValueError naming the offending
-    item: a malformed target, an id with whitespace or ``/`` inside it, a
-    non-number, a figure that is not finite and positive, or the same session
-    named twice (which of the two would win?).
+    ``flag`` names the mode in the empty-item refusal, so each caller's
+    message names the flag it was invoked with; the default preserves
+    ``--epoch-only``'s wording. Each argument is ``ID=ORIGINAL/PRIOR``; one
+    argument may list several comma-separated targets and the flag repeats, so
+    a paste of the evidenced table works as-is. Order is the operator's. Each
+    of the three parts is stripped of surrounding whitespace. Raises
+    ValueError naming the offending item: a malformed target, an id with
+    whitespace or ``/`` inside it, a non-number, a figure that is not finite
+    and positive, or the same session named twice (which of the two would
+    win?).
     """
     targets = []
     seen = set()
@@ -500,7 +503,7 @@ def parse_epoch_targets(values):
         for item in value.split(","):
             item = item.strip()
             if not item:
-                raise ValueError("empty target in --epoch-only")
+                raise ValueError(f"empty target in {flag}")
             target = _epoch_target(item)
             if target.session_id in seen:
                 raise ValueError(f"duplicate target for session {target.session_id}")

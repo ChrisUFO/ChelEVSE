@@ -13,6 +13,9 @@ writes nothing on a second run. The epoch-only mode (``--epoch-only``, #242)
 carries that same contract to the inverse defect: the named id's ``wh`` alone
 is updated to the interval sum, a changed or non-shape document is reported
 and never written, and the rerun is ``already-corrected`` with ``0 to write``.
+The epoch-suffix mode (``--epoch-suffix``, #255) is the same contract for the
+split post-clear epoch, plus the tail column that names the matched trailing
+run and its ``ambiguous-boundary`` refusal.
 """
 
 import io
@@ -177,6 +180,65 @@ def epoch_doc(wh=15285.94):
 
 def epoch_db(wh=15285.94):
     return RepairDB({"sessions": {"1795538823": epoch_doc(wh)}})
+
+
+# The live #255 record: sessions/1795978254 closed 30 Nov 2026 23:59:59Z. A
+# counter cleared in the 17.39 h idle gap (iv1 closed 20:59:16Z; iv2 opened
+# 14:22:27Z the next day on a cleared counter, so the epoch boundary is
+# iv1 │ iv2) and the post-clear epoch then continued across a 4.58 h pause on
+# the *carried* counter (iv3 opened 23:59:48Z on baseline 9211 Wh). The record
+# therefore closed once per block and the pre-#245 merge kept the last
+# cumulative: the stored ``wh`` is iv2 + iv3, and iv1 is the earlier epoch.
+# The middle journal line (9210.58 Wh) is intra-epoch corroboration
+# (9210.577 + 0.54 = 9211.117), not PRIOR.
+SUFFIX_START = datetime(2026, 11, 29, 18, 50, 54, 675000, tzinfo=UTC)
+SUFFIX_IV1_START = datetime(2026, 11, 29, 18, 50, 51, tzinfo=UTC)
+SUFFIX_IV1_END = datetime(2026, 11, 29, 20, 59, 16, tzinfo=UTC)
+SUFFIX_IV2_START = datetime(2026, 11, 30, 14, 22, 27, tzinfo=UTC)
+SUFFIX_IV2_END = datetime(2026, 11, 30, 19, 25, 4, tzinfo=UTC)
+SUFFIX_IV3_START = datetime(2026, 11, 30, 23, 59, 48, tzinfo=UTC)
+SUFFIX_IV3_END = datetime(2026, 11, 30, 23, 59, 59, tzinfo=UTC)
+SUFFIX_END = datetime(2026, 11, 30, 23, 59, 59, 270000, tzinfo=UTC)
+SUFFIX_TARGET = "1795978254=9211.12/3951.91"
+SUFFIX_SUM = 3951.91 + 9210.577 + 0.54
+
+
+def suffix_doc(wh=9211.117, intervals=None):
+    """The live #255 document: ``wh`` is the post-clear epoch's closing
+    cumulative, and the list holds the earlier epoch then that epoch's two
+    blocks."""
+    return {
+        "started_at": SUFFIX_START,
+        "ended_at": SUFFIX_END,
+        "wh": wh,
+        "elapsed": 18162,
+        "counter_close_wh": None,
+        "intervals": (
+            [
+                {
+                    "started_at": SUFFIX_IV1_START,
+                    "ended_at": SUFFIX_IV1_END,
+                    "wh": 3951.91,
+                },
+                {
+                    "started_at": SUFFIX_IV2_START,
+                    "ended_at": SUFFIX_IV2_END,
+                    "wh": 9210.577,
+                },
+                {
+                    "started_at": SUFFIX_IV3_START,
+                    "ended_at": SUFFIX_IV3_END,
+                    "wh": 0.54,
+                },
+            ]
+            if intervals is None
+            else intervals
+        ),
+    }
+
+
+def suffix_db(wh=9211.117):
+    return RepairDB({"sessions": {"1795978254": suffix_doc(wh)}})
 
 
 class RejectedDocument:
@@ -741,6 +803,274 @@ class EpochOnlyWriteContract(unittest.TestCase):
                     "--apply refused" in err.getvalue(), argv[0] == "--apply"
                 )
                 self.assertEqual(self.db.writes, [])
+
+
+class EpochSuffixWriteContract(unittest.TestCase):
+    """--epoch-suffix (#255): dry run writes nothing, --apply writes only wh.
+
+    The epoch-only contract carried to the split post-clear epoch: the stored
+    ``wh`` must still equal ORIGINAL and exactly one split of the interval list
+    must match the journal's PRIOR/ORIGINAL, so a second run of the same
+    invocation proposes nothing.
+    """
+
+    def setUp(self):
+        self.db = suffix_db()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.key = write_key(tmp.name)
+
+    def test_the_dry_run_writes_nothing_and_prints_the_figures_and_tail(self):
+        code, out = run_cli(["--epoch-suffix", SUFFIX_TARGET], self.db, self.key)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertIn("DRY RUN", out)
+        self.assertIn("epoch-suffix mode: 1 named session(s)", out)
+        self.assertIn("--before does not apply", out)
+        self.assertIn("tail", out)
+        # Session, verdict, stored wh, interval sum, prior, original, proposed,
+        # and the selected trailing run (count and the instant it begins).
+        self.assertIn(
+            f"{'1795978254':<20} {'write':<18} {'9211.117':>12} "
+            f"{'13163.03':>12} {'3951.91':>10} {'9211.12':>10} {'13163.03':>12} "
+            f"{'2 from 2026-11-30T14:22:27Z':>27}",
+            out,
+        )
+        self.assertIn("1 to write", out)
+
+    def test_apply_writes_only_wh_of_the_named_id(self):
+        before = suffix_doc()
+        code, out = run_cli(
+            ["--apply", "--epoch-suffix", SUFFIX_TARGET], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual([write[2] for write in self.db.writes], ["1795978254"])
+        kind, collection, _doc_id, data, _merge = self.db.writes[0]
+        self.assertEqual(kind, "update", f"a {kind}() was issued")
+        self.assertEqual(collection, "sessions")
+        self.assertEqual(set(data), {"wh"})
+        self.assertAlmostEqual(data["wh"], SUFFIX_SUM, places=6)
+        stored = self.db.data["sessions"]["1795978254"]
+        self.assertAlmostEqual(stored["wh"], SUFFIX_SUM, places=6)
+        # Every other field is untouched — intervals, elapsed, the span, the
+        # counter provenance.
+        for field in (
+            "started_at",
+            "ended_at",
+            "elapsed",
+            "intervals",
+            "counter_close_wh",
+        ):
+            with self.subTest(field=field):
+                self.assertEqual(stored[field], before[field])
+        self.assertIn(
+            "applied sessions/1795978254: wh 9211.117 -> 13163.03", out
+        )
+
+    def test_a_second_run_proposes_nothing(self):
+        run_cli(["--apply", "--epoch-suffix", SUFFIX_TARGET], self.db, self.key)
+        first_run = list(self.db.writes)
+        code, out = run_cli(
+            ["--apply", "--epoch-suffix", SUFFIX_TARGET], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, first_run)
+        self.assertIn(
+            "summary: 0 applied, 0 failed, 1 skipped "
+            "(1 already-corrected, 0 changed, 0 missing, 0 not-epoch-suffix, "
+            "0 ambiguous-boundary)",
+            out,
+        )
+        code, out = run_cli(["--epoch-suffix", SUFFIX_TARGET], self.db, self.key)
+        self.assertEqual(code, 0)
+        self.assertIn("already-corrected", out)
+        self.assertIn("0 to write", out)
+
+    def test_a_changed_document_is_reported_and_not_written(self):
+        self.db.data["sessions"]["1795978254"]["wh"] = 15000.0
+        code, out = run_cli(
+            ["--apply", "--epoch-suffix", SUFFIX_TARGET], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertEqual(self.db.data["sessions"]["1795978254"]["wh"], 15000.0)
+        self.assertIn("changed", out)
+
+    def test_a_named_absent_document_is_reported_not_written(self):
+        code, out = run_cli(
+            ["--apply", "--epoch-suffix", "1790000000=100.0/90.0"],
+            self.db,
+            self.key,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertIn(f"{'1790000000':<20} {'missing':<18} {'n/a':>12}", out)
+
+    def test_a_document_changed_after_classification_is_not_overwritten(self):
+        # The suffix mode writes through the same conditioned update as the
+        # epoch mode: the classified snapshot's update_time is the
+        # compare-and-set token, so a bridge close or merge in between fails
+        # the write instead of installing the old interval sum.
+        real_collect = cli.collect_suffix
+        retained = []
+
+        def collect_then_replace(target_db, targets):
+            rows, preconditions = real_collect(target_db, targets)
+            retained.append(preconditions)
+            target_db.collection("sessions").document("1795978254").set(
+                {"wh": 14000.0, "counter_close_wh": 14000.0}, merge=True
+            )
+            return rows, preconditions
+
+        with mock.patch.object(cli, "collect_suffix", side_effect=collect_then_replace):
+            code, out = run_cli(
+                ["--apply", "--epoch-suffix", SUFFIX_TARGET], self.db, self.key
+            )
+        self.assertEqual(set(retained[0]), {"1795978254"})
+        self.assertIn(
+            "FAILED sessions/1795978254: Failed precondition: "
+            "the document changed since it was read",
+            out,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("0 applied, 1 failed", out)
+        self.assertEqual([write for write in self.db.writes if write[0] == "update"], [])
+        stored = self.db.data["sessions"]["1795978254"]
+        self.assertEqual(stored["wh"], 14000.0)
+        self.assertEqual(stored["counter_close_wh"], 14000.0)
+
+    def test_an_ambiguous_split_is_reported_and_writes_nothing(self):
+        # Two splits match at journal precision: a sub-granularity 0.001 Wh
+        # interval before iv2 moves neither the suffix nor the prefix at %g.
+        db = RepairDB(
+            {
+                "sessions": {
+                    "1795978254": suffix_doc(
+                        intervals=[
+                            {
+                                "started_at": SUFFIX_IV1_START,
+                                "ended_at": SUFFIX_IV1_END,
+                                "wh": 3951.91,
+                            },
+                            {
+                                "started_at": SUFFIX_IV2_START,
+                                "ended_at": SUFFIX_IV2_START + timedelta(seconds=30),
+                                "wh": 0.001,
+                            },
+                            {
+                                "started_at": SUFFIX_IV2_START + timedelta(minutes=1),
+                                "ended_at": SUFFIX_IV2_END,
+                                "wh": 9210.577,
+                            },
+                            {
+                                "started_at": SUFFIX_IV3_START,
+                                "ended_at": SUFFIX_IV3_END,
+                                "wh": 0.54,
+                            },
+                        ]
+                    )
+                }
+            }
+        )
+        for argv in (
+            ["--epoch-suffix", SUFFIX_TARGET],
+            ["--apply", "--epoch-suffix", SUFFIX_TARGET],
+        ):
+            with self.subTest(mode="apply" if argv[0] == "--apply" else "dry-run"):
+                code, out = run_cli(argv, db, self.key)
+                self.assertEqual(code, 0)
+                self.assertIn("ambiguous-boundary", out)
+                self.assertEqual(db.writes, [])
+                self.assertEqual(db.data["sessions"]["1795978254"]["wh"], 9211.117)
+
+    def test_epoch_suffix_bypasses_the_before_bound(self):
+        # The record closed after the default #195 bound, and the shared
+        # run_named seam never reads args.before: an explicit bound — past or
+        # future — must not turn the #255 record into a silent skip.
+        for bound in ("2020-01-01T00:00:00Z", "2026-12-01T00:00:00Z"):
+            with self.subTest(bound=bound):
+                db = suffix_db()
+                code, out = run_cli(
+                    ["--apply", "--before", bound, "--epoch-suffix", SUFFIX_TARGET],
+                    db,
+                    self.key,
+                )
+                self.assertEqual(code, 0)
+                self.assertEqual([write[2] for write in db.writes], ["1795978254"])
+                kind, _collection, _doc_id, data, _merge = db.writes[0]
+                self.assertEqual(kind, "update", f"a {kind}() was issued")
+                self.assertEqual(set(data), {"wh"})
+                self.assertAlmostEqual(data["wh"], SUFFIX_SUM, places=6)
+                self.assertNotIn("era bound:", out)
+                self.assertIn("--before does not apply", out)
+
+
+class EpochSuffixArgumentContract(unittest.TestCase):
+    """argparse: the epoch-suffix mode's exit-2 refusals."""
+
+    def test_an_epoch_suffix_target_parses_into_the_args(self):
+        args = cli.parse_args(["--epoch-suffix", SUFFIX_TARGET])
+        self.assertEqual(
+            [(t.session_id, t.original, t.prior) for t in args.epoch_suffix],
+            [("1795978254", 9211.12, 3951.91)],
+        )
+        self.assertEqual(args.carried, [])
+        self.assertEqual(args.epoch_only, [])
+
+    def test_epoch_suffix_and_epoch_only_are_mutually_exclusive(self):
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as raised, redirect_stderr(err):
+            cli.parse_args(
+                [
+                    "--epoch-suffix",
+                    SUFFIX_TARGET,
+                    "--epoch-only",
+                    EPOCH_TARGET,
+                ]
+            )
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("not allowed with argument", err.getvalue())
+
+    def test_epoch_suffix_and_carried_are_mutually_exclusive(self):
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as raised, redirect_stderr(err):
+            cli.parse_args(
+                [
+                    "--carried",
+                    "1795512899=11390.1/11143.5",
+                    "--epoch-suffix",
+                    SUFFIX_TARGET,
+                ]
+            )
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("not allowed with argument", err.getvalue())
+
+    def test_a_malformed_epoch_suffix_target_exits_2_with_the_item_named(self):
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as raised, redirect_stderr(err):
+            cli.parse_args(["--epoch-suffix", "1795978254=9211.12"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("expected ID=ORIGINAL/PRIOR", err.getvalue())
+        self.assertIn("1795978254=9211.12", err.getvalue())
+
+    def test_an_empty_epoch_suffix_item_names_the_suffix_flag(self):
+        for value in ("", "   ", ",", f"{SUFFIX_TARGET},"):
+            with self.subTest(value=value):
+                err = io.StringIO()
+                with self.assertRaises(SystemExit) as raised, redirect_stderr(err):
+                    cli.parse_args(["--epoch-suffix", value])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("error: empty target in --epoch-suffix", err.getvalue())
+
+    def test_the_epoch_only_empty_item_still_names_its_own_flag(self):
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as raised, redirect_stderr(err):
+            cli.parse_args(["--epoch-only", ""])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("error: empty target in --epoch-only", err.getvalue())
+
+    def test_no_epoch_suffix_targets_leaves_the_legacy_mode(self):
+        self.assertEqual(cli.parse_args([]).epoch_suffix, [])
 
 
 class EpochOnlyArgumentContract(unittest.TestCase):
