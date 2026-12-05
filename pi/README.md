@@ -1663,7 +1663,10 @@ two under-counts of its own, and the debounced boundary adds one blind spot
   drawn between the previous close and the boot's first live reading into `wh`
   (via the raw difference) and into no interval, so the document total is exact
   while the interval list can be short — the web's guard then pro-rates the
-  aggregate when the shortfall exceeds its band;
+  aggregate when the shortfall exceeds its band. A _fused_ record whose
+  boot-truncated earlier epoch the legacy `max` then dropped is restored to the
+  journal's recorded figure by `--epoch-partial` (below) and keeps exactly this
+  shape: the total and cost exact, the within-day attribution pro-rated;
 - a scoped continuation (a carried record's `wh` below its close) followed by a
   block in which a counter reset is seen keeps the legacy `max`, which can
   under-count twice over: its figure is the earlier document's — already short
@@ -1701,8 +1704,8 @@ temperatures no longer reach it (#159): they are parsed from the live
 
 ### Maintenance: repairing legacy session energy
 
-`pi/repair_session_wh.py` is the owner-run repair for the four ways a stored
-session `wh` can misstate a record's own energy. All four modes are dry-run by
+`pi/repair_session_wh.py` is the owner-run repair for the five ways a stored
+session `wh` can misstate a record's own energy. All five modes are dry-run by
 default, `--apply` is the only write mode, and each writes only the `wh`
 field of the documents it selects.
 
@@ -2095,6 +2098,147 @@ mode.
    (23:59:48–23:59:59Z is 16:59 MST) at 0.54 Wh. The earlier 3951.91 Wh
    under-count on 29 Nov disappears.
 
+**A boot-truncated earlier epoch (#254) — `--epoch-partial`.** The merge's
+third shape: the stored `wh` is the **later** epoch's own energy, but the
+earlier epoch was **boot-truncated** — the bridge restarted mid-charge, so the
+interval list holds only the part measured after the last boot, while the
+journal recorded that epoch's full cumulative at its close. The live record is
+`sessions/1795224371`, closed 21 Nov 2026 13:40:51Z; `wh` 16368.62, `elapsed`
+31926, two intervals:
+
+| interval | span (UTC)               | energy      | counter                                                     |
+| -------- | ------------------------ | ----------- | ----------------------------------------------------------- |
+| iv1      | 21 Nov 03:49:11–04:15:28 | 828.364 Wh  | epoch 1, the part measured after the second mid-charge boot |
+| iv2      | 21 Nov 04:48:43–13:40:51 | 16368.62 Wh | epoch 2, opened on a cleared counter (`baseline 0 Wh`)      |
+
+The list sums **17196.984**. Epoch 1 opened on a cleared counter at 01:26:07Z
+and closed at its **full cumulative 5211.95 Wh**, so the record's own energy
+is **5211.95 + 16368.62 = 21580.57**. The list is short by 4383.586 Wh — the
+energy epoch 1 drew between its cleared opening and the last boot's first
+measured interval (5211.95 − 828.364) — and epoch 2 opened cleared at
+04:48:43Z with no `vehicle gone` between, so the pre-#245 merge fused both
+epochs into one id with `max(wh)` and kept epoch 2's figure.
+
+The journal (UTC, the bridge's own timestamps) fixes both figures:
+
+```
+11-21T01:26:07Z  interval opened: baseline 0 Wh             epoch 1 opens cleared
+11-21T01:41:54Z  bridge started; interval opened: baseline 485 Wh   first mid-charge boot
+11-21T03:49:11Z  bridge started; interval opened: baseline 4405 Wh  second boot; iv1 starts here
+11-21T04:15:28Z  session recorded: 1795224371 (5211.95 Wh)  epoch 1 closes — PRIOR
+11-21T04:48:43Z  interval opened: baseline 0 Wh             epoch 2 opens cleared
+11-21T13:40:51Z  session recorded: 1795224371 (16368.6 Wh)  epoch 2 closes — ORIGINAL
+11-21T15:40:57Z  interval opened: baseline 0 Wh             the next plug-in
+```
+
+**Why `--epoch-only` refuses it:** that mode expects the earlier intervals to
+sum to PRIOR; here they sum to 828.364, far below the journal's 5211.95 (the
+shortfall is exactly what the boots left unmeasured), so its dry run prints
+`not-epoch-only`, exit 0, nothing written. The evidence test is not widened
+for #254 — this is a separate mode.
+
+**The evidence source and the non-tautology (#254 AC1):** PRIOR is the
+journal's `session recorded` cumulative at the earlier epoch's close, which is
+that epoch's own energy because the epoch's opening is journaled on a cleared
+counter (`baseline 0 Wh`, 01:26:07Z). ORIGINAL is the later epoch's own energy
+for the same reason (`baseline 0 Wh`, 04:48:43Z), so adding them does not
+double count. The target cannot be produced from the document: its earlier
+intervals sum to **less** than PRIOR — which is precisely why `--epoch-only`
+refuses — while a document whose earlier intervals _do_ sum to PRIOR is
+refused by this mode and belongs to `--epoch-only`. The issue's premise that
+"the earlier epoch's first observation was a non-zero baseline" holds only for
+the bridge's last boot; the epoch's cleared opening is journaled.
+
+```bash
+# Always dry-run first (the default) and compare the row with the table below.
+pi/.venv/bin/python pi/repair_session_wh.py --epoch-partial 1795224371=16368.6/5211.95
+# Then write — only the wh field of the rows whose verdict is "write".
+pi/.venv/bin/python pi/repair_session_wh.py --apply --epoch-partial 1795224371=16368.6/5211.95
+```
+
+Each target is `ID=ORIGINAL/PRIOR`; the grammar is the epoch modes' (whitespace
+tolerated, an id with whitespace or `/` rejected, comma lists and repeated
+flags, a malformed or non-positive figure a usage error, exit 2 before
+anything is read). The mode is **mutually exclusive with `--carried`,
+`--epoch-only` and `--epoch-suffix`**: one invocation repairs one kind of
+defect.
+
+- **ORIGINAL** is the `wh` on the **last** `session recorded: <id> (<wh:g> Wh)`
+  line — the later epoch's own energy, which is also the last interval's
+  energy in the document. Here the line prints 16368.6; the document stores
+  16368.62. **PRIOR** is the **earlier** epoch's recorded cumulative at its
+  close — 5211.95. Both are compared at the journal's own precision (`%g`, six
+  significant digits).
+- The document must still be the evidenced shape: at least two usable,
+  non-overlapping intervals in start order; the last interval equal to
+  ORIGINAL; the earlier intervals summing **strictly below** PRIOR (a sum
+  equal to PRIOR is the epoch-only shape, a sum above it means the list
+  carries more than the journal recorded); the stored `wh` equal to ORIGINAL;
+  and the proposed figure outside the **stored** `wh`'s web band,
+  `max(250 Wh, 2%·stored wh)`, the band the web guard itself computes.
+- The written `wh` is **PRIOR plus the last interval's energy** — 21580.57
+  here.
+
+**Evidence-tied and idempotent.** The verdicts, in precedence order: `missing`
+(no such document); `already-corrected` (the stored `wh` already equals PRIOR
+plus the last interval at journal precision — the rerun state);
+`not-epoch-partial` (the interval list or the evidenced figures do not match
+the shape: earlier sum at or above PRIOR, last interval not ORIGINAL, fewer
+than two intervals, an unusable entry or an overlap); `changed` (the stored
+`wh` no longer equals ORIGINAL); `not-epoch-partial` again when the proposed
+figure already sits inside the stored figure's web band (the correction is not
+owed); and only then `write`. The shape is judged before the stored figure
+deliberately: a document that is not the evidenced shape is reported as such
+even when its `wh` has also moved. Nothing outside `write` is ever written, so
+a second run proposes nothing.
+
+The dry run prints, per named record: the stored `wh` (raw, as Firestore
+returned it), the interval sum, the prior, the evidenced original, the
+proposed `wh` and the verdict. For the live record:
+
+```
+session              verdict               stored wh     int. sum      prior   original  proposed wh
+----------------------------------------------------------------------------------------------------
+1795224371           write                  16368.62     17196.98    5211.95   16368.60     21580.57
+```
+
+| record id  | recorded `wh` (ORIGINAL) | prior (earlier epoch) | interval sum | written `wh` |
+| ---------- | ------------------------ | --------------------- | ------------ | ------------ |
+| 1795224371 | 16368.6                  | 5211.95               | 17196.98     | 21580.57     |
+
+`--before` does not apply to these records: this one closed long after that
+bound (the legacy mode files it `after-bound`).
+
+**The stated residual.** The write leaves the interval list **4383.586 Wh
+short** of the corrected total (17196.984 against 21580.57), past the band of
+431.61, so the web's guard keeps pro-rating the aggregate over the record's
+span rather than pricing per interval — the boot-mid-block shape the accepted
+limits above already list. The document's **total and cost are exact**; only
+the within-day attribution is approximate. That is stated, not hidden: the
+repair's job is the record's own energy, and the unmeasured energy's instant
+is unknown by construction.
+
+**Procedure** (on the Pi, as the owner):
+
+1. Dry run the command above and compare every figure with the table. The row
+   must read `write`; anything else means the stored document is not the
+   evidenced one — investigate before writing.
+2. Run the same command with `--apply`. Only the `wh` field changes; the
+   interval list, `elapsed`, the span and `counter_close_wh` stay exactly as
+   they were. The update is conditioned on the document version the run
+   classified, so a bridge close or merge in between makes it fail rather than
+   overwrite newer evidence. A rejected or precondition-failed write prints
+   `FAILED sessions/<id>` and exits 1; re-run the dry run to re-classify
+   before retrying.
+3. Re-run the dry run: the row must read `already-corrected` and the summary
+   `0 to write`. That is the idempotency check.
+4. Check History: the record now prices its exact 21580.57 Wh, pro-rated over
+   the span 20 Nov 18:26 MST → 21 Nov 06:40 MST (01:26–13:40Z), instead of
+   16368.62 Wh — 21.58 kWh where it read 16.37. Because the list stays short
+   past the band, the day figures follow the pro-rata split of the corrected
+   total, and the 4383.586 Wh residual is attributed by time rather than
+   measured; the record's total and cost are exact.
+
 **Is it the only one?** The read-only scan PR #246 wrote for this unit answers
 issue #242's open question, and it stays owner-run: the local attempt found no
 service-account key and exited 1 having read nothing. It streams `sessions`
@@ -2110,6 +2254,16 @@ at least two intervals whose list exceeds `wh` past the band and which neither
 predicate selected is printed as an **unexplained row**; that count must be zero
 after the #253–#255 repairs, and any row needs its own journal evidence, its own
 mode and its own issue — never a figure derived from the document.
+
+A candidate whose `--epoch-only` dry run refuses because the earlier intervals
+sum **below** the journal's PRIOR is the #254 shape: dry-run it with
+`--epoch-partial` and the record's ORIGINAL/PRIOR from the journal.
+`epoch_candidate` already selects the live record — the stored `wh` equals the
+last interval and the list exceeds it by 828.364 Wh, past the band — so the
+scan needs no new predicate. The predicate's band test reads the whole list
+(the web's own excess), so a boot-truncated record whose measured remainder is
+already inside that band is not selected; no such record is evidenced, and one
+would need its own journal evidence and issue.
 
 The invariant that makes the net trustworthy: a `write` under either mode
 satisfies the matching predicate, because each write's stored-to-ORIGINAL match,
@@ -2170,7 +2324,7 @@ print(f"{counts['epoch-only']} epoch-only, {counts['epoch-suffix']} epoch-suffix
 PY
 ```
 
-The credential rules are the same for all four modes. The tool refuses `--apply`
+The credential rules are the same for all five modes. The tool refuses `--apply`
 without a service-account key, printing the expected
 paths (`GOOGLE_APPLICATION_CREDENTIALS`, `FIREBASE_SERVICE_ACCOUNT` from
 `private/bridge.env`, or `private/service-account.json`). It also refuses
