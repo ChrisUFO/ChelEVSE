@@ -1235,13 +1235,17 @@ class EpochSuffixShapeRefusals(unittest.TestCase):
     def test_a_one_interval_tail_is_outside_this_mode(self):
         # k = n−1 is the epoch-only shape: the last interval alone is the
         # stored figure and the earlier intervals sum to the prior. That mode
-        # owns it; this one refuses rather than duplicate the write.
+        # owns it; this one refuses rather than duplicate the write. The
+        # earlier epoch is split in two blocks so the refusal comes from the
+        # k-range's own upper bound, not from the three-interval guard.
         intervals = [
-            epoch_interval(SUFFIX_PRIOR, SUFFIX_FIRST_START, SUFFIX_FIRST_END),
+            epoch_interval(2000.0, SUFFIX_FIRST_START, SUFFIX_FIRST_END),
+            epoch_interval(1951.91, SUFFIX_FIRST_END, SUFFIX_SECOND_START),
             epoch_interval(SUFFIX_ORIGINAL, SUFFIX_SECOND_START, SUFFIX_END),
         ]
         document = suffix_session(wh=SUFFIX_ORIGINAL, intervals=intervals)
         self.assert_not_epoch_suffix(document)
+        self.assertFalse(suffix_candidate(document))
         self.assertEqual(
             classify_epoch_only(document, SUFFIX_ORIGINAL, SUFFIX_PRIOR).classification,
             EPOCH_WRITE,
@@ -1300,6 +1304,22 @@ class EpochSuffixScanCandidate(unittest.TestCase):
 
     def test_a_stored_figure_matching_no_trailing_run_is_not_a_candidate(self):
         self.assertFalse(suffix_candidate(suffix_session(wh=14000.0)))
+
+    def test_integer_figures_above_2_to_the_53_are_still_a_candidate(self):
+        # Above 2^53 an integer sum and the float sum of the same figures
+        # render differently at journal precision; the scan must sum what the
+        # classifier sums, or it misses a record the mode writes.
+        document = suffix_session(
+            wh=9007205000000002,
+            intervals=[
+                epoch_interval(300000000000000, SUFFIX_FIRST_START, SUFFIX_FIRST_END),
+                epoch_interval(9007204999999999, SUFFIX_FIRST_END, SUFFIX_SECOND_START),
+                epoch_interval(2, SUFFIX_SECOND_START, SUFFIX_END),
+            ],
+        )
+        decision = classify_epoch_suffix(document, 9007205000000002, 300000000000000)
+        self.assertEqual(decision.classification, SUFFIX_WRITE)
+        self.assertTrue(suffix_candidate(document))
 
 
 class EpochTargetParsing(unittest.TestCase):

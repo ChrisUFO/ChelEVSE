@@ -790,9 +790,13 @@ def suffix_candidate(document):
     ]
     if not all(_is_number(figure) and figure >= 0 for figure in figures):
         return False
+    # The classifier sums ``float`` figures; summing the stored ints here would
+    # render differently above 2^53 and let the scan miss a record the mode
+    # writes.
+    figures = [float(figure) for figure in figures]
     if not any(
         same_at_journal_precision(sum(figures[k:]), stored)
         for k in range(1, len(figures) - 1)
     ):
         return False
-    return _exceeds_web_band(stored, float(sum(figures)))
+    return _exceeds_web_band(stored, sum(figures))
