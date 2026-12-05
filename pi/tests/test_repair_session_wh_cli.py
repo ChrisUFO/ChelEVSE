@@ -1032,6 +1032,22 @@ class EpochSuffixArgumentContract(unittest.TestCase):
         self.assertIn("expected ID=ORIGINAL/PRIOR", err.getvalue())
         self.assertIn("1795978254=9211.12", err.getvalue())
 
+    def test_an_empty_epoch_suffix_item_names_the_suffix_flag(self):
+        for value in ("", "   ", ",", f"{SUFFIX_TARGET},"):
+            with self.subTest(value=value):
+                err = io.StringIO()
+                with self.assertRaises(SystemExit) as raised, redirect_stderr(err):
+                    cli.parse_args(["--epoch-suffix", value])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("error: empty target in --epoch-suffix", err.getvalue())
+
+    def test_the_epoch_only_empty_item_still_names_its_own_flag(self):
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as raised, redirect_stderr(err):
+            cli.parse_args(["--epoch-only", ""])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("error: empty target in --epoch-only", err.getvalue())
+
     def test_no_epoch_suffix_targets_leaves_the_legacy_mode(self):
         self.assertEqual(cli.parse_args([]).epoch_suffix, [])
 

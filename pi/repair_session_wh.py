@@ -313,7 +313,7 @@ def parse_args(argv):
     try:
         args.carried = parse_carried_targets(args.carried)
         args.epoch_only = parse_epoch_targets(args.epoch_only)
-        args.epoch_suffix = parse_epoch_targets(args.epoch_suffix)
+        args.epoch_suffix = parse_epoch_targets(args.epoch_suffix, flag="--epoch-suffix")
     except ValueError as error:
         # A usage error, exit 2, before any credential or collection is read.
         parser.error(str(error))
