@@ -32,6 +32,11 @@ from session_wh_repair import (  # noqa: E402
     EPOCH_WRITE,
     INTERVALS_SHORT,
     NO_INTERVALS,
+    PARTIAL_CHANGED,
+    PARTIAL_CORRECTED,
+    PARTIAL_MISSING,
+    PARTIAL_NOT_SHAPE,
+    PARTIAL_WRITE,
     RECONCILE,
     REPAIR,
     SUFFIX_AMBIGUOUS,
@@ -43,6 +48,7 @@ from session_wh_repair import (  # noqa: E402
     UNUSABLE_INTERVALS,
     classify_carried,
     classify_epoch_only,
+    classify_epoch_partial,
     classify_epoch_suffix,
     classify_session,
     energy_tolerance,
@@ -1320,6 +1326,244 @@ class EpochSuffixScanCandidate(unittest.TestCase):
         decision = classify_epoch_suffix(document, 9007205000000002, 300000000000000)
         self.assertEqual(decision.classification, SUFFIX_WRITE)
         self.assertTrue(suffix_candidate(document))
+
+
+# The live #254 record: sessions/1795224371, closed 2026-11-21T13:40:51.531Z.
+# Epoch 1 opened on a cleared counter (``baseline 0 Wh``, 01:26:07Z) and closed
+# at its full cumulative 5211.95 Wh — but two mid-charge boots (baselines 485,
+# then 4405) left only the post-boot 828.364 Wh in the interval list. Epoch 2
+# opened on a cleared counter (``baseline 0 Wh``, 04:48:43Z) with no ``vehicle
+# gone`` between, and the pre-#245 merge fused it into the same id with
+# ``max(wh)``, so the stored figure is epoch 2's own energy (16368.62) and
+# epoch 1's recorded figure survives only in the journal.
+PARTIAL_START = datetime(2026, 11, 21, 1, 26, 11, 680000, tzinfo=timezone.utc)
+PARTIAL_IV1_START = datetime(2026, 11, 21, 3, 49, 11, tzinfo=timezone.utc)
+PARTIAL_IV1_END = datetime(2026, 11, 21, 4, 15, 28, tzinfo=timezone.utc)
+PARTIAL_IV2_START = datetime(2026, 11, 21, 4, 48, 43, tzinfo=timezone.utc)
+PARTIAL_END = datetime(2026, 11, 21, 13, 40, 51, 531000, tzinfo=timezone.utc)
+PARTIAL_ORIGINAL = 16368.6
+PARTIAL_PRIOR = 5211.95
+PARTIAL_LATER = 16368.62
+PARTIAL_SUM = 828.364 + PARTIAL_LATER
+PARTIAL_TARGET = PARTIAL_PRIOR + PARTIAL_LATER
+
+
+def partial_intervals():
+    """The live list: epoch 1's post-boot remainder, then epoch 2's energy."""
+    return [
+        epoch_interval(828.364, PARTIAL_IV1_START, PARTIAL_IV1_END),
+        epoch_interval(PARTIAL_LATER, PARTIAL_IV2_START, PARTIAL_END),
+    ]
+
+
+def partial_session(wh=PARTIAL_LATER, intervals=None):
+    """The live #254 document shape: ``wh`` is epoch 2's own energy."""
+    return {
+        "started_at": PARTIAL_START,
+        "ended_at": PARTIAL_END,
+        "wh": wh,
+        "elapsed": 31926,
+        "intervals": partial_intervals() if intervals is None else intervals,
+    }
+
+
+class EpochPartialRepair(unittest.TestCase):
+    """The boot-truncated earlier epoch (#254): sessions/1795224371.
+
+    The stored ``wh`` is the later epoch's own energy, exactly the last
+    interval, while the earlier epoch's interval list holds only the part
+    measured after the last of two mid-charge boots. The journal recorded that
+    epoch's full cumulative at its close (5211.95 Wh) and both epochs' cleared
+    openings, so the record's own energy is PRIOR plus the later epoch's exact
+    energy. The list sums to less than PRIOR, which is exactly why
+    ``--epoch-only`` refuses this shape.
+    """
+
+    def test_the_live_254_document_proposes_prior_plus_the_last_interval(self):
+        decision = classify_epoch_partial(
+            partial_session(), PARTIAL_ORIGINAL, PARTIAL_PRIOR
+        )
+        self.assertEqual(decision.classification, PARTIAL_WRITE)
+        self.assertAlmostEqual(decision.proposed_wh, PARTIAL_TARGET, places=6)
+        self.assertAlmostEqual(decision.proposed_wh, 21580.57, places=2)
+        self.assertEqual(decision.stored_wh, PARTIAL_LATER)
+        self.assertAlmostEqual(decision.interval_sum, PARTIAL_SUM, places=6)
+        self.assertEqual(decision.original, PARTIAL_ORIGINAL)
+        self.assertEqual(decision.prior, PARTIAL_PRIOR)
+
+    def test_a_rerun_on_the_corrected_document_proposes_nothing(self):
+        decision = classify_epoch_partial(
+            partial_session(wh=PARTIAL_TARGET), PARTIAL_ORIGINAL, PARTIAL_PRIOR
+        )
+        self.assertEqual(decision.classification, PARTIAL_CORRECTED)
+        self.assertIsNone(decision.proposed_wh)
+
+    def test_the_corrected_figure_matches_at_journal_precision(self):
+        # A stored float carrying binary noise is the same evidence as the
+        # exact target, the way the carried mode reads the journal's %g.
+        decision = classify_epoch_partial(
+            partial_session(wh=21580.570000000001),
+            PARTIAL_ORIGINAL,
+            PARTIAL_PRIOR,
+        )
+        self.assertEqual(decision.classification, PARTIAL_CORRECTED)
+
+    def test_a_changed_stored_figure_is_reported_and_not_written(self):
+        for stored in (15000.0, 5211.95, 828.364, 0.0):
+            with self.subTest(stored=stored):
+                decision = classify_epoch_partial(
+                    partial_session(wh=stored), PARTIAL_ORIGINAL, PARTIAL_PRIOR
+                )
+                self.assertEqual(decision.classification, PARTIAL_CHANGED)
+                self.assertIsNone(decision.proposed_wh)
+                self.assertEqual(decision.stored_wh, stored)
+
+    def test_an_unusable_stored_wh_is_changed(self):
+        for stored in (None, "16368.62", math.inf, math.nan, True, -1):
+            with self.subTest(stored=stored):
+                decision = classify_epoch_partial(
+                    partial_session(wh=stored), PARTIAL_ORIGINAL, PARTIAL_PRIOR
+                )
+                self.assertEqual(decision.classification, PARTIAL_CHANGED)
+                self.assertIsNone(decision.proposed_wh)
+
+    def test_a_missing_document_is_missing(self):
+        decision = classify_epoch_partial(None, PARTIAL_ORIGINAL, PARTIAL_PRIOR)
+        self.assertEqual(decision.classification, PARTIAL_MISSING)
+        self.assertIsNone(decision.stored_wh)
+        self.assertIsNone(decision.proposed_wh)
+
+    def test_a_non_dict_document_is_changed(self):
+        for document in ("sessions/1795224371", [1], 7):
+            with self.subTest(document=document):
+                self.assertEqual(
+                    classify_epoch_partial(
+                        document, PARTIAL_ORIGINAL, PARTIAL_PRIOR
+                    ).classification,
+                    PARTIAL_CHANGED,
+                )
+
+    def test_an_integer_original_matches_its_float_rendering(self):
+        intervals = [
+            epoch_interval(500, PARTIAL_IV1_START, PARTIAL_IV1_END),
+            epoch_interval(6000, PARTIAL_IV2_START, PARTIAL_END),
+        ]
+        decision = classify_epoch_partial(partial_session(6000, intervals), 6000, 600)
+        self.assertEqual(decision.classification, PARTIAL_WRITE)
+        self.assertEqual(decision.proposed_wh, 6600.0)
+
+
+class EpochPartialShapeRefusals(unittest.TestCase):
+    """Everything that is not the evidenced boot-truncated shape."""
+
+    def assert_not_epoch_partial(
+        self, document, original=PARTIAL_ORIGINAL, prior=PARTIAL_PRIOR
+    ):
+        decision = classify_epoch_partial(document, original, prior)
+        self.assertEqual(decision.classification, PARTIAL_NOT_SHAPE)
+        self.assertIsNone(decision.proposed_wh)
+
+    def test_the_epoch_only_shape_is_refused_and_that_mode_writes_it(self):
+        # The earlier intervals sum to PRIOR: the document is the #242 shape,
+        # whose exact interval sum --epoch-only already writes. This mode must
+        # not duplicate it.
+        intervals = [
+            epoch_interval(PARTIAL_PRIOR, PARTIAL_IV1_START, PARTIAL_IV1_END),
+            epoch_interval(PARTIAL_LATER, PARTIAL_IV2_START, PARTIAL_END),
+        ]
+        document = partial_session(intervals=intervals)
+        self.assert_not_epoch_partial(document)
+        self.assertEqual(
+            classify_epoch_only(document, PARTIAL_ORIGINAL, PARTIAL_PRIOR).classification,
+            EPOCH_WRITE,
+        )
+
+    def test_earlier_intervals_above_the_prior_are_refused(self):
+        intervals = [
+            epoch_interval(6000.0, PARTIAL_IV1_START, PARTIAL_IV1_END),
+            epoch_interval(PARTIAL_LATER, PARTIAL_IV2_START, PARTIAL_END),
+        ]
+        self.assert_not_epoch_partial(partial_session(intervals=intervals))
+
+    def test_the_stored_figure_sets_the_band(self):
+        # One 200 Wh earlier list with a 12500 Wh later interval: target
+        # 12750. Stored 12499.96 and 12500.04 both render as the journal's
+        # 12500, but the excess is 250.04 against the first band (max(250,
+        # 2%·stored) = 250) and 249.96 against the second (250.0008) — outside
+        # then inside, so one writes and one is refused. The journal-rounded
+        # ORIGINAL would admit both.
+        intervals = [
+            epoch_interval(200.0, PARTIAL_IV1_START, PARTIAL_IV1_END),
+            epoch_interval(12500.0, PARTIAL_IV2_START, PARTIAL_END),
+        ]
+        permitted = classify_epoch_partial(
+            partial_session(12499.96, intervals), 12500.0, 250.0
+        )
+        refused = classify_epoch_partial(
+            partial_session(12500.04, intervals), 12500.0, 250.0
+        )
+        self.assertEqual(permitted.classification, PARTIAL_WRITE)
+        self.assertEqual(refused.classification, PARTIAL_NOT_SHAPE)
+
+    def test_one_interval_is_refused(self):
+        document = partial_session()
+        document["intervals"] = [epoch_interval(PARTIAL_LATER, PARTIAL_START, PARTIAL_END)]
+        self.assert_not_epoch_partial(document)
+
+    def test_no_intervals_is_refused(self):
+        for intervals in (None, [], "many"):
+            with self.subTest(intervals=intervals):
+                document = partial_session()
+                document["intervals"] = intervals
+                self.assert_not_epoch_partial(document)
+
+    def test_an_unusable_entry_is_refused(self):
+        intervals = partial_intervals()
+        intervals[0]["wh"] = 0
+        self.assert_not_epoch_partial(partial_session(intervals=intervals))
+
+    def test_overlapping_intervals_are_refused(self):
+        intervals = partial_intervals()
+        intervals[1]["started_at"] = PARTIAL_IV1_END - timedelta(minutes=1)
+        self.assert_not_epoch_partial(partial_session(intervals=intervals))
+
+    def test_a_last_interval_that_is_not_the_original_is_refused(self):
+        intervals = partial_intervals()
+        intervals[-1]["wh"] = 16000.0
+        self.assert_not_epoch_partial(partial_session(intervals=intervals))
+
+    def test_the_shape_is_judged_before_a_changed_stored_figure(self):
+        document = partial_session(
+            wh=15000.0,
+            intervals=[epoch_interval(PARTIAL_ORIGINAL, PARTIAL_START, PARTIAL_END)],
+        )
+        self.assert_not_epoch_partial(document)
+
+
+class EpochPartialCrossMode(unittest.TestCase):
+    """The existing evidence tests are not widened for the new shape."""
+
+    def test_the_epoch_only_classifier_still_refuses_the_partial_shape(self):
+        # The refusal #254 records, reproduced as a test: the list sums to
+        # less than PRIOR, so the earlier intervals cannot match it.
+        decision = classify_epoch_only(
+            partial_session(), PARTIAL_ORIGINAL, PARTIAL_PRIOR
+        )
+        self.assertEqual(decision.classification, EPOCH_NOT_EPOCH_ONLY)
+        self.assertIsNone(decision.proposed_wh)
+
+    def test_the_suffix_classifier_refuses_the_partial_shape(self):
+        decision = classify_epoch_suffix(
+            partial_session(), PARTIAL_ORIGINAL, PARTIAL_PRIOR
+        )
+        self.assertEqual(decision.classification, SUFFIX_NOT_SHAPE)
+        self.assertIsNone(decision.proposed_wh)
+
+    def test_the_owner_scan_already_selects_this_shape(self):
+        # No new predicate: the stored figure equals the last interval, so the
+        # epoch-only discovery query already returns the record. The triage is
+        # the dry run's refusal above.
+        self.assertTrue(epoch_candidate(partial_session()))
 
 
 class EpochTargetParsing(unittest.TestCase):
