@@ -986,9 +986,10 @@ class EpochScanCandidate(unittest.TestCase):
 # The live #255 record: sessions/1795978254, closed 2026-11-30T23:59:59Z. A
 # counter cleared in the 29 Nov idle gap and its post-clear epoch then continued
 # across a pause on the *carried* counter, so it was observed as two blocks
-# (iv2 9210.577, iv3 0.54) that close once at the journal's 9211.12. The
-# earlier epoch is iv1 alone and closed at the journal's 3951.91, so the
-# boundary is iv1 │ iv2 and the record's own energy is the whole list's sum.
+# (iv2 9210.577, iv3 0.54) that each closed on the carried cumulative — the
+# journal's 9210.58, then 9211.12. The earlier epoch is iv1 alone and closed at
+# the journal's 3951.91, so the boundary is iv1 │ iv2 and the record's own
+# energy is the whole list's sum.
 SUFFIX_START = datetime(2026, 11, 29, 18, 50, 54, 675000, tzinfo=timezone.utc)
 SUFFIX_FIRST_START = datetime(2026, 11, 29, 18, 50, 51, tzinfo=timezone.utc)
 SUFFIX_FIRST_END = datetime(2026, 11, 29, 20, 59, 16, tzinfo=timezone.utc)
@@ -1026,11 +1027,12 @@ class EpochSuffixRepair(unittest.TestCase):
 
     The counter cleared in the idle gap and the post-clear epoch then continued
     across a pause on the *carried* counter, so it was observed as two blocks
-    (the tail) that close once: 9210.577 then 0.54, summing to the journal's
-    9211.12. The earlier epoch closed at the journal's 3951.91 and is the
-    document's iv1 alone, so the boundary is iv1 │ iv2. The stored ``wh`` is the
-    post-clear epoch's closing cumulative, exactly the tail's sum; the record's
-    own energy is the whole list's exact sum.
+    (the tail), 9210.577 then 0.54, that closed once per block on the carried
+    cumulative and sum to the journal's 9211.12. The earlier epoch closed at
+    the journal's 3951.91 and is the document's iv1 alone, so the boundary is
+    iv1 │ iv2. The stored ``wh`` is the post-clear epoch's closing cumulative,
+    exactly the tail's sum; the record's own energy is the whole list's exact
+    sum.
     """
 
     def test_the_live_255_document_proposes_its_interval_sum(self):

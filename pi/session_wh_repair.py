@@ -53,12 +53,14 @@ no-op.
 ``classify_epoch_suffix`` — the split post-clear epoch (issue #255). A counter
 cleared in an idle gap and the post-clear epoch then continued across a pause
 on the *carried* counter: the epoch was observed as a trailing run of two or
-more intervals that close once, so the stored ``wh`` is that closing
-cumulative — the run's sum — and the earlier epoch sits in the intervals
-before it. The journal fixes the boundary the way it fixes every figure: the
-run's sum (ORIGINAL) and the earlier intervals' sum (PRIOR) must both match at
-journal precision, and exactly one split may. The repair proposes the whole
-list's exact sum. Three refusals are named: no split matches
+more intervals, each block closing on the carried cumulative, so the stored
+``wh`` is the last block's closing figure — the run's sum — and the earlier
+epoch sits in the intervals before it. Only the last block's ``session
+recorded`` line is ORIGINAL; earlier blocks' lines are intra-epoch
+corroboration, not PRIOR. The journal fixes the boundary the way it fixes
+every figure: the run's sum (ORIGINAL) and the earlier intervals' sum (PRIOR)
+must both match at journal precision, and exactly one split may. The repair
+proposes the whole list's exact sum. Three refusals are named: no split matches
 (``not-epoch-suffix``), more than one does (``ambiguous-boundary``, real only
 for sub-granularity intervals), and a list already inside the web band of its
 stored figure (the web prices it; no write is owed). A one-interval tail is the
