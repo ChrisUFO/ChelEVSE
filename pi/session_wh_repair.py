@@ -1,4 +1,4 @@
-"""Repair decisions for stored session ``wh`` (issues #195, #229, #242).
+"""Repair decisions for stored session ``wh`` (issues #195, #229, #242, #254, #255).
 
 Pure logic, no I/O: given a session document as a plain dict (the shape
 ``.to_dict()`` returns), decide what to write, if anything.
@@ -66,6 +66,21 @@ for sub-granularity intervals), and a list already inside the web band of its
 stored figure (the web prices it; no write is owed). A one-interval tail is the
 epoch-only shape and stays outside this mode. Everything else is reported,
 never written, so a rerun is a no-op.
+
+``classify_epoch_partial`` — the boot-truncated earlier epoch (issue #254).
+The stored ``wh`` is the later epoch's own energy — the last interval — while
+the earlier epoch's interval list holds only the part measured after the last
+of two mid-charge boots. The journal recorded the earlier epoch's full
+cumulative at its close (PRIOR) and both epochs' cleared openings, so the
+record's own energy is PRIOR plus the later epoch's exact energy. The shape is
+the mirror image of ``classify_epoch_only``: the earlier intervals sum
+*strictly below* PRIOR — which is exactly why that mode refuses the record —
+and a sum equal to or above PRIOR is refused here. The target is not derivable
+from the document (the earlier intervals are short by the unobserved
+remainder), and the write leaves the list short by that remainder: the
+boot-mid-block shape the README already lists among the accepted limits (the
+total exact, the cost and the within-day attribution pro-rated). Everything
+else is reported, never written, so a rerun is a no-op.
 """
 
 import math
@@ -123,6 +138,19 @@ SUFFIX_CHANGED = CARRIED_CHANGED
 SUFFIX_MISSING = CARRIED_MISSING
 SUFFIX_NOT_SHAPE = "not-epoch-suffix"
 SUFFIX_AMBIGUOUS = "ambiguous-boundary"
+
+# The epoch-partial mode's verdicts (#254). The stored wh is the later
+# epoch's own energy while the earlier epoch was boot-truncated: the journal
+# holds its full cumulative at its close, the interval list only the part
+# observed after the last boot. ``not-epoch-partial`` is the shape refusal —
+# a list whose earlier intervals match or exceed the journal's earlier epoch
+# is either the epoch-only shape or a different anomaly, and no write here
+# could repair it.
+PARTIAL_WRITE = CARRIED_WRITE
+PARTIAL_CORRECTED = CARRIED_CORRECTED
+PARTIAL_CHANGED = CARRIED_CHANGED
+PARTIAL_MISSING = CARRIED_MISSING
+PARTIAL_NOT_SHAPE = "not-epoch-partial"
 
 
 def energy_tolerance(wh):
@@ -803,3 +831,141 @@ def suffix_candidate(document):
     ):
         return False
     return _exceeds_web_band(stored, sum(figures))
+
+
+# The epoch-partial repair (#254).
+
+
+def partial_candidate(document):
+    """True when a document's shape *could* be the boot-truncated earlier epoch.
+
+    The owner scan's discovery predicate, not proof, and it reads no journal
+    figure: at least two intervals with finite non-negative figures, and a
+    finite non-negative stored ``wh`` equal to the **last** interval's energy
+    at journal precision. There is deliberately **no band test**: the
+    unmeasured energy is in no interval, so the list's excess over ``wh`` is
+    only the measured remainder — which a boot-truncated record can leave
+    inside the web band that ``epoch_candidate`` tests. Completeness: a
+    ``write`` requires every entry usable, the last interval equal to ORIGINAL
+    and the stored figure equal to ORIGINAL, hence the last interval equals
+    the stored figure, so the predicate cannot omit a record the mode would
+    write. A positive hit still needs the record's own ORIGINAL/PRIOR from the
+    journal and a dry run; the scan deliberately skips the classifier's
+    usability and ordering checks, so a hit may still be refused there.
+    """
+    if not isinstance(document, dict):
+        return False
+    intervals = document.get("intervals")
+    stored = document.get("wh")
+    if not isinstance(intervals, (list, tuple)) or len(intervals) < 2:
+        return False
+    if not _is_number(stored) or stored < 0:
+        return False
+    figures = [
+        entry.get("wh") if isinstance(entry, dict) else None for entry in intervals
+    ]
+    if not all(_is_number(figure) and figure >= 0 for figure in figures):
+        return False
+    return same_at_journal_precision(figures[-1], stored)
+
+
+class PartialDecision(NamedTuple):
+    """One named record's verdict and the figures the report prints."""
+
+    classification: str
+    stored_wh: object
+    interval_sum: Optional[float]
+    prior: float
+    original: float
+    proposed_wh: Optional[float]
+
+
+def _partial_last_wh(document):
+    """The last interval's usable energy, or None when it is not usable."""
+    intervals = document.get("intervals")
+    if not isinstance(intervals, (list, tuple)) or not intervals:
+        return None
+    if not usable_interval(intervals[-1]):
+        return None
+    return float(intervals[-1]["wh"])
+
+
+def _is_partial_shape(document, original, prior):
+    """True when every interval-list fact of the #254 shape holds.
+
+    The evidence, all at journal precision: at least two usable, non-
+    overlapping intervals in start order, the last interval's energy equal to
+    the record's stored figure (ORIGINAL — the later epoch's own energy), and
+    the earlier intervals summing *strictly below* the earlier epoch's
+    recorded figure (PRIOR). A sum equal to PRIOR is the epoch-only shape,
+    which that mode repairs; a sum above it means the list carries more than
+    the journal recorded, a different anomaly this repair cannot name. The
+    strictly-below check is what makes the target non-derivable from the
+    document: the shortfall is exactly the energy the boots left unmeasured.
+    """
+    intervals = document.get("intervals")
+    if not isinstance(intervals, (list, tuple)) or len(intervals) < 2:
+        return False
+    if not all(usable_interval(entry) for entry in intervals):
+        return False
+    previous_end = None
+    for entry in intervals:
+        started_at = _endpoint_ms(entry["started_at"])
+        if previous_end is not None and started_at < previous_end:
+            return False
+        previous_end = _endpoint_ms(entry["ended_at"])
+    if not same_at_journal_precision(intervals[-1]["wh"], original):
+        return False
+    earlier = float(sum(float(entry["wh"]) for entry in intervals[:-1]))
+    if same_at_journal_precision(earlier, prior) or earlier > prior:
+        return False
+    return True
+
+
+def classify_epoch_partial(document, original, prior):
+    """Verdict for one boot-truncated earlier epoch: write, corrected, etc.
+
+    Precedence, most specific state first: a missing document is
+    PARTIAL_MISSING; a document already carrying PRIOR plus the last
+    interval's energy — at the journal's precision — is PARTIAL_CORRECTED; a
+    document that is not the evidenced interval shape is PARTIAL_NOT_SHAPE; a
+    stored figure that no longer equals ``original`` is PARTIAL_CHANGED; a
+    document whose proposed figure sits inside the web guard's band of its
+    stored figure is PARTIAL_NOT_SHAPE (the correction is not owed); only then
+    is the write proposed, with ``proposed_wh`` PRIOR plus the later epoch's
+    exact energy.
+
+    The idempotency check comes first so the corrected figure is never mistaken
+    for a shape refusal, and the shape is judged before the stored figure so a
+    document that is not the evidenced shape is reported as such even when its
+    ``wh`` has also moved. Nothing outside the write state is ever written.
+    """
+    original = float(original)
+    prior = float(prior)
+    if document is None:
+        return PartialDecision(PARTIAL_MISSING, None, None, prior, original, None)
+    if not isinstance(document, dict):
+        return PartialDecision(PARTIAL_CHANGED, None, None, prior, original, None)
+    stored = document.get("wh")
+    interval_sum = _interval_sum(document.get("intervals"))
+    last_wh = _partial_last_wh(document)
+    if last_wh is not None and same_at_journal_precision(stored, prior + last_wh):
+        return PartialDecision(
+            PARTIAL_CORRECTED, stored, interval_sum, prior, original, None
+        )
+    if not _is_partial_shape(document, original, prior):
+        return PartialDecision(
+            PARTIAL_NOT_SHAPE, stored, interval_sum, prior, original, None
+        )
+    if not same_at_journal_precision(stored, original):
+        return PartialDecision(
+            PARTIAL_CHANGED, stored, interval_sum, prior, original, None
+        )
+    proposed = prior + last_wh
+    if not _exceeds_web_band(stored, proposed):
+        return PartialDecision(
+            PARTIAL_NOT_SHAPE, stored, interval_sum, prior, original, None
+        )
+    return PartialDecision(
+        PARTIAL_WRITE, stored, interval_sum, prior, original, proposed
+    )

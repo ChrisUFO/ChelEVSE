@@ -1,4 +1,4 @@
-"""CLI write-contract tests for ``repair_session_wh.py`` (#195, #229, #242).
+"""CLI write-contract tests for ``repair_session_wh.py`` (#195, #229, #242, #254).
 
 The out-of-repo fake-Firestore smoke, ported in-repo against
 ``pi/tests/fakes.py``: this is a production-write tool, so its write
@@ -15,7 +15,10 @@ is updated to the interval sum, a changed or non-shape document is reported
 and never written, and the rerun is ``already-corrected`` with ``0 to write``.
 The epoch-suffix mode (``--epoch-suffix``, #255) is the same contract for the
 split post-clear epoch, plus the tail column that names the matched trailing
-run and its ``ambiguous-boundary`` refusal.
+run and its ``ambiguous-boundary`` refusal. The epoch-partial mode
+(``--epoch-partial``, #254) carries it to the boot-truncated earlier epoch:
+PRIOR plus the later epoch's exact energy, written only while the earlier
+intervals sum below PRIOR.
 """
 
 import io
@@ -239,6 +242,51 @@ def suffix_doc(wh=9211.117, intervals=None):
 
 def suffix_db(wh=9211.117):
     return RepairDB({"sessions": {"1795978254": suffix_doc(wh)}})
+
+
+# The live #254 record: sessions/1795224371 closed 21 Nov 2026 13:40:51.531Z.
+# The counter opened cleared at 01:26:07Z and epoch 1 closed at its full
+# cumulative 5211.95 Wh, but two mid-charge boots (baselines 485, then 4405)
+# left only the post-boot 828.364 Wh in the interval list. Epoch 2 opened
+# cleared at 04:48:43Z with no ``vehicle gone`` between, and the pre-#245
+# merge fused it into the same id with ``max(wh)``: the stored ``wh`` is epoch
+# 2's own energy and epoch 1's recorded figure survives only in the journal.
+PARTIAL_START = datetime(2026, 11, 21, 1, 26, 11, 680000, tzinfo=UTC)
+PARTIAL_IV1_START = datetime(2026, 11, 21, 3, 49, 11, tzinfo=UTC)
+PARTIAL_IV1_END = datetime(2026, 11, 21, 4, 15, 28, tzinfo=UTC)
+PARTIAL_IV2_START = datetime(2026, 11, 21, 4, 48, 43, tzinfo=UTC)
+PARTIAL_END = datetime(2026, 11, 21, 13, 40, 51, 531000, tzinfo=UTC)
+PARTIAL_TARGET = "1795224371=16368.6/5211.95"
+PARTIAL_LATER = 16368.62
+PARTIAL_SUM = 828.364 + PARTIAL_LATER
+PARTIAL_TARGET_WH = 5211.95 + PARTIAL_LATER
+
+
+def partial_doc(wh=PARTIAL_LATER):
+    """The live #254 document: ``wh`` is epoch 2's own energy."""
+    return {
+        "started_at": PARTIAL_START,
+        "ended_at": PARTIAL_END,
+        "wh": wh,
+        "elapsed": 31926,
+        "counter_close_wh": None,
+        "intervals": [
+            {
+                "started_at": PARTIAL_IV1_START,
+                "ended_at": PARTIAL_IV1_END,
+                "wh": 828.364,
+            },
+            {
+                "started_at": PARTIAL_IV2_START,
+                "ended_at": PARTIAL_END,
+                "wh": PARTIAL_LATER,
+            },
+        ],
+    }
+
+
+def partial_db(wh=PARTIAL_LATER):
+    return RepairDB({"sessions": {"1795224371": partial_doc(wh)}})
 
 
 class RejectedDocument:
@@ -1003,6 +1051,196 @@ class EpochSuffixWriteContract(unittest.TestCase):
                 self.assertAlmostEqual(data["wh"], SUFFIX_SUM, places=6)
                 self.assertNotIn("era bound:", out)
                 self.assertIn("--before does not apply", out)
+
+
+class EpochPartialWriteContract(unittest.TestCase):
+    """--epoch-partial (#254): dry run writes nothing, --apply writes only wh.
+
+    The boot-truncated earlier epoch: the stored ``wh`` must still equal the
+    last interval (ORIGINAL) and the earlier intervals must sum *below* the
+    journal's PRIOR, so the write replaces the later epoch's energy with PRIOR
+    plus that energy and a second run proposes nothing.
+    """
+
+    def setUp(self):
+        self.db = partial_db()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.key = write_key(tmp.name)
+
+    def test_the_dry_run_writes_nothing_and_prints_the_figures(self):
+        code, out = run_cli(["--epoch-partial", PARTIAL_TARGET], self.db, self.key)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertIn("DRY RUN", out)
+        self.assertIn("epoch-partial mode: 1 named session(s)", out)
+        self.assertIn("--before does not apply", out)
+        # Session, verdict, stored wh, interval sum, prior, original, proposed.
+        self.assertIn(
+            f"{'1795224371':<20} {'write':<18} {'16368.62':>12} "
+            f"{'17196.98':>12} {'5211.95':>10} {'16368.60':>10} {'21580.57':>12}",
+            out,
+        )
+        self.assertIn("1 to write", out)
+
+    def test_apply_writes_only_wh_of_the_named_id(self):
+        before = partial_doc()
+        code, out = run_cli(
+            ["--apply", "--epoch-partial", PARTIAL_TARGET], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual([write[2] for write in self.db.writes], ["1795224371"])
+        kind, collection, _doc_id, data, _merge = self.db.writes[0]
+        self.assertEqual(kind, "update", f"a {kind}() was issued")
+        self.assertEqual(collection, "sessions")
+        self.assertEqual(set(data), {"wh"})
+        self.assertAlmostEqual(data["wh"], PARTIAL_TARGET_WH, places=6)
+        stored = self.db.data["sessions"]["1795224371"]
+        self.assertAlmostEqual(stored["wh"], PARTIAL_TARGET_WH, places=6)
+        # Every other field is untouched — intervals, elapsed, the span, the
+        # counter provenance.
+        for field in (
+            "started_at",
+            "ended_at",
+            "elapsed",
+            "intervals",
+            "counter_close_wh",
+        ):
+            with self.subTest(field=field):
+                self.assertEqual(stored[field], before[field])
+        self.assertIn("applied sessions/1795224371: wh 16368.62 -> 21580.57", out)
+
+    def test_a_second_run_proposes_nothing(self):
+        run_cli(["--apply", "--epoch-partial", PARTIAL_TARGET], self.db, self.key)
+        first_run = list(self.db.writes)
+        code, out = run_cli(
+            ["--apply", "--epoch-partial", PARTIAL_TARGET], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, first_run)
+        self.assertIn(
+            "summary: 0 applied, 0 failed, 1 skipped "
+            "(1 already-corrected, 0 changed, 0 missing, 0 not-epoch-partial)",
+            out,
+        )
+        code, out = run_cli(["--epoch-partial", PARTIAL_TARGET], self.db, self.key)
+        self.assertEqual(code, 0)
+        self.assertIn("already-corrected", out)
+        self.assertIn("0 to write", out)
+
+    def test_a_changed_document_is_reported_and_not_written(self):
+        self.db.data["sessions"]["1795224371"]["wh"] = 15000.0
+        code, out = run_cli(
+            ["--apply", "--epoch-partial", PARTIAL_TARGET], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertEqual(self.db.data["sessions"]["1795224371"]["wh"], 15000.0)
+        self.assertIn("changed", out)
+
+    def test_a_named_absent_document_is_reported_not_written(self):
+        code, out = run_cli(
+            ["--apply", "--epoch-partial", "1790000000=100.0/90.0"],
+            self.db,
+            self.key,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertIn(f"{'1790000000':<20} {'missing':<18} {'n/a':>12}", out)
+
+    def test_a_document_changed_after_classification_is_not_overwritten(self):
+        # The partial mode writes through the shared conditioned update: the
+        # classified snapshot's update_time is the compare-and-set token, so a
+        # bridge close or merge in between fails the write instead of
+        # installing the old figure.
+        real_collect = cli.collect_partial
+        retained = []
+
+        def collect_then_replace(target_db, targets):
+            rows, preconditions = real_collect(target_db, targets)
+            retained.append(preconditions)
+            target_db.collection("sessions").document("1795224371").set(
+                {"wh": 17000.0, "counter_close_wh": 17000.0}, merge=True
+            )
+            return rows, preconditions
+
+        with mock.patch.object(cli, "collect_partial", side_effect=collect_then_replace):
+            code, out = run_cli(
+                ["--apply", "--epoch-partial", PARTIAL_TARGET], self.db, self.key
+            )
+        self.assertEqual(set(retained[0]), {"1795224371"})
+        self.assertIn(
+            "FAILED sessions/1795224371: Failed precondition: "
+            "the document changed since it was read",
+            out,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("0 applied, 1 failed", out)
+        self.assertEqual([write for write in self.db.writes if write[0] == "update"], [])
+        stored = self.db.data["sessions"]["1795224371"]
+        self.assertEqual(stored["wh"], 17000.0)
+        self.assertEqual(stored["counter_close_wh"], 17000.0)
+
+    def test_epoch_partial_bypasses_the_before_bound(self):
+        for bound in ("2020-01-01T00:00:00Z", "2026-12-01T00:00:00Z"):
+            with self.subTest(bound=bound):
+                db = partial_db()
+                code, out = run_cli(
+                    ["--apply", "--before", bound, "--epoch-partial", PARTIAL_TARGET],
+                    db,
+                    self.key,
+                )
+                self.assertEqual(code, 0)
+                self.assertEqual([write[2] for write in db.writes], ["1795224371"])
+                self.assertNotIn("era bound:", out)
+                self.assertIn("--before does not apply", out)
+
+
+class EpochPartialArgumentContract(unittest.TestCase):
+    """argparse: the epoch-partial mode's exit-2 refusals."""
+
+    def test_an_epoch_partial_target_parses_into_the_args(self):
+        args = cli.parse_args(["--epoch-partial", PARTIAL_TARGET])
+        self.assertEqual(
+            [(t.session_id, t.original, t.prior) for t in args.epoch_partial],
+            [("1795224371", 16368.6, 5211.95)],
+        )
+        self.assertEqual(args.carried, [])
+        self.assertEqual(args.epoch_only, [])
+        self.assertEqual(args.epoch_suffix, [])
+
+    def test_epoch_partial_is_mutually_exclusive_with_each_other_named_mode(self):
+        for argv in (
+            ["--epoch-partial", PARTIAL_TARGET, "--epoch-only", EPOCH_TARGET],
+            ["--epoch-partial", PARTIAL_TARGET, "--epoch-suffix", SUFFIX_TARGET],
+            ["--carried", "1795512899=11390.1/11143.5", "--epoch-partial", PARTIAL_TARGET],
+        ):
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with self.assertRaises(SystemExit) as raised, redirect_stderr(err):
+                    cli.parse_args(argv)
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("not allowed with argument", err.getvalue())
+
+    def test_a_malformed_epoch_partial_target_exits_2_with_the_item_named(self):
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as raised, redirect_stderr(err):
+            cli.parse_args(["--epoch-partial", "1795224371=16368.6"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("expected ID=ORIGINAL/PRIOR", err.getvalue())
+        self.assertIn("1795224371=16368.6", err.getvalue())
+
+    def test_an_empty_epoch_partial_item_names_the_partial_flag(self):
+        for value in ("", "   ", ",", f"{PARTIAL_TARGET},"):
+            with self.subTest(value=value):
+                err = io.StringIO()
+                with self.assertRaises(SystemExit) as raised, redirect_stderr(err):
+                    cli.parse_args(["--epoch-partial", value])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("error: empty target in --epoch-partial", err.getvalue())
+
+    def test_no_epoch_partial_targets_leaves_the_legacy_mode(self):
+        self.assertEqual(cli.parse_args([]).epoch_partial, [])
 
 
 class EpochSuffixArgumentContract(unittest.TestCase):
