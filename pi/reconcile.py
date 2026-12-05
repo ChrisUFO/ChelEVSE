@@ -666,7 +666,7 @@ class MonthReconciler(DayReconciler):
         counter that stopped resetting across local midnight disproves
         the shared period/time-zone alignment for *both* periods (the
         counters ride the same clock), so the loop hands the day's
-        non-reset stamps here beside the day reconciler's own judgement.
+        non-reset stamps here beside the day reconciler's own judgment.
         A grant one contradicts falls: comparisons are informational
         again until the next clean day comparison.
         """
