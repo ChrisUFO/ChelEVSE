@@ -2275,6 +2275,16 @@ for a `--epoch-partial` dry run. The live record is an `epoch_candidate` hit as
 well, because its 828.364 Wh remainder is past the band; the predicate covers
 the records that test cannot see.
 
+A `not-epoch-partial` refusal because the earlier intervals already sum to
+PRIOR is the epoch-only shape inside the web band: the partial shape needs that
+sum strictly below PRIOR, so an equal sum fails its shape test, while the stored
+`wh` sits below the interval sum by an amount the band covers, so
+`--epoch-only` refuses it too (`not-epoch-only`) at its band gate. Both modes
+refuse it by design and nothing is owed: the live example is
+`sessions/1794428618`, 25.05 Wh short — stored `wh` 17999.42 against an interval
+sum of 18024.47 — inside `max(250 Wh, 2%·stored wh)` = 359.99 Wh, and
+`0 to write` in both dry runs.
+
 The invariant that makes the net trustworthy: a `write` under any of the three
 modes satisfies the matching predicate — the stored-to-ORIGINAL match every
 write requires is the partial predicate's own test, and the suffix write's run
