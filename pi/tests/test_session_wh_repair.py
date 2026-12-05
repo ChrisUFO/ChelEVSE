@@ -1129,6 +1129,8 @@ class EpochSuffixRepair(unittest.TestCase):
                 self.assertAlmostEqual(decision.proposed_wh, SUFFIX_SUM, places=6)
                 self.assertEqual(decision.tail, tail)
                 self.assertEqual(decision.tail_from, SUFFIX_SECOND_START)
+                # Every write is discoverable by the owner scan's predicate.
+                self.assertTrue(suffix_candidate(suffix_session(intervals=intervals)))
 
     def test_integer_figures_match_their_float_rendering(self):
         intervals = [
@@ -1141,6 +1143,8 @@ class EpochSuffixRepair(unittest.TestCase):
         )
         self.assertEqual(decision.classification, SUFFIX_WRITE)
         self.assertAlmostEqual(decision.proposed_wh, 13163.12, places=6)
+        # Integer figures reach the same discovery as their float rendering.
+        self.assertTrue(suffix_candidate(suffix_session(9211.12, intervals)))
 
 
 class EpochSuffixShapeRefusals(unittest.TestCase):
@@ -1185,32 +1189,29 @@ class EpochSuffixShapeRefusals(unittest.TestCase):
         # max(250 Wh, 2%) cutoff at 12500 Wh: stored 12500 leaves a 251 Wh
         # excess outside its 250 Wh band (write); stored 12600 leaves the same
         # excess inside its 252 Wh band (refused).
-        permitted = classify_epoch_suffix(
-            suffix_session(
-                wh=12500.0,
-                intervals=[
-                    epoch_interval(251.0, SUFFIX_FIRST_START, SUFFIX_FIRST_END),
-                    epoch_interval(6000.0, SUFFIX_SECOND_START, SUFFIX_SECOND_END),
-                    epoch_interval(6500.0, SUFFIX_TAIL_START, SUFFIX_END),
-                ],
-            ),
-            12500.0,
-            251.0,
+        permitted_doc = suffix_session(
+            wh=12500.0,
+            intervals=[
+                epoch_interval(251.0, SUFFIX_FIRST_START, SUFFIX_FIRST_END),
+                epoch_interval(6000.0, SUFFIX_SECOND_START, SUFFIX_SECOND_END),
+                epoch_interval(6500.0, SUFFIX_TAIL_START, SUFFIX_END),
+            ],
         )
-        refused = classify_epoch_suffix(
-            suffix_session(
-                wh=12600.0,
-                intervals=[
-                    epoch_interval(251.0, SUFFIX_FIRST_START, SUFFIX_FIRST_END),
-                    epoch_interval(6100.0, SUFFIX_SECOND_START, SUFFIX_SECOND_END),
-                    epoch_interval(6500.0, SUFFIX_TAIL_START, SUFFIX_END),
-                ],
-            ),
-            12600.0,
-            251.0,
+        refused_doc = suffix_session(
+            wh=12600.0,
+            intervals=[
+                epoch_interval(251.0, SUFFIX_FIRST_START, SUFFIX_FIRST_END),
+                epoch_interval(6100.0, SUFFIX_SECOND_START, SUFFIX_SECOND_END),
+                epoch_interval(6500.0, SUFFIX_TAIL_START, SUFFIX_END),
+            ],
         )
+        permitted = classify_epoch_suffix(permitted_doc, 12500.0, 251.0)
+        refused = classify_epoch_suffix(refused_doc, 12600.0, 251.0)
         self.assertEqual(permitted.classification, SUFFIX_WRITE)
         self.assertEqual(refused.classification, SUFFIX_NOT_SHAPE)
+        # The discovery predicate cuts on the same band as the verdict.
+        self.assertTrue(suffix_candidate(permitted_doc))
+        self.assertFalse(suffix_candidate(refused_doc))
 
     def test_a_trailing_interval_outside_the_matched_run_is_refused(self):
         intervals = suffix_intervals()
