@@ -131,6 +131,20 @@ class StatusTracker:
         # stored document already holds (the base a reset-seen accumulation is
         # measured on top of) and ``close`` its raw counter baseline.
         self.resume = None
+        # Session documents this process knows carry the ``open`` marker and
+        # may still have to drop it: the boot lookup's checkpoint and the one
+        # this process's own checkpoint writes. A write that lands in the same
+        # document replaces the marker itself (a close) or rewrites it (a
+        # checkpoint), so only the ids a write would *orphan* need clearing --
+        # a close or checkpoint that lands in another document because the
+        # counter was cleared (the split), and a document no resume ever
+        # adopted. Recorded independently of ``resume`` because a start whose
+        # resume was never evaluated (a failed ``status/current`` seed, or a
+        # failed boot lookup -- the documented fall-back to the status seed)
+        # still has to clear the marker when the plug-in it describes closes:
+        # no later process revisits an older document, and the repair tool
+        # refuses ``open`` in every mode, so a marker left behind is permanent.
+        self.open_session_ids = set()
         # The latest observation, kept whole so the shutdown checkpoint can
         # write the open block as the last tick saw it.
         self.last_observation = None
@@ -377,6 +391,12 @@ class StatusTracker:
         if not latest or not latest.get(OPEN_FIELD):
             return
         session_id = latest.get("_id")
+        if session_id is not None:
+            # Remember the checkpoint even when this start cannot continue it:
+            # a failed clear is retried by the next write, and a block that
+            # later closes into another document (the split) must not leave it
+            # open.
+            self.open_session_ids.add(session_id)
         close = _usable_counter_close(latest.get("counter_close_wh"))
         stored_wh = _usable_reading(latest.get("wh"))
         if state == 3 and close is not None and stored_wh is not None and stored_wh > 0:
@@ -392,7 +412,8 @@ class StatusTracker:
                 f"(close {close:g} Wh)"
             )
             return
-        self._close_open_document(session_id)
+        if self._close_open_document(session_id):
+            self.open_session_ids.discard(session_id)
 
     def maybe_seed(self):
         """Retry a failed seed on later ticks, at most once per interval."""
@@ -1062,12 +1083,22 @@ class StatusTracker:
             # counters still hold the previous session's energy, so there is
             # no figure this record could own. Writing the cumulative would
             # be a phantom carrying it into a second document.
-            if not checkpoint:
+            if checkpoint:
+                # H.27 diagnoses a clean stop from the ``session checkpoint``
+                # lines: a skipped one must say so, or it reads as "no open
+                # block" in the journal.
+                log(
+                    "session checkpoint skipped: the carried plug-in recorded "
+                    "no growth"
+                )
+            else:
                 self.last_charging_energy = None
                 self.last_charging_elapsed = None
             return
         if energy is None and accumulated is None:
-            if not checkpoint:
+            if checkpoint:
+                log("session checkpoint skipped: no usable energy for the block")
+            else:
                 self.last_charging_energy = None
                 self.last_charging_elapsed = None
             return
@@ -1114,6 +1145,17 @@ class StatusTracker:
                 return
         else:
             candidate = self._latest_session()
+        if (
+            isinstance(candidate, dict)
+            and candidate.get(OPEN_FIELD) is True
+            and candidate.get("_id") is not None
+        ):
+            # The document this write merges with is a checkpoint's. Recorded
+            # even when the merge lands in it (the write replaces the marker),
+            # because a split below writes another document and would leave
+            # this one ``open`` with nothing pointing at it -- the shape a
+            # start whose resume was never evaluated produces.
+            self.open_session_ids.add(candidate["_id"])
         try:
             merged = _merge_session(
                 candidate,
@@ -1143,10 +1185,12 @@ class StatusTracker:
             session_id = str(int(merged["started_at"].timestamp()))
         if self.resume is not None and session_id != self.resume.get("id"):
             # The resumed record landed in another document (a cleared epoch's
-            # split): the open document must not stay resumable, and the base
-            # belongs to no later accumulation of this process.
-            self._close_open_document(self.resume.get("id"))
+            # split): the base belongs to no later accumulation of this
+            # process. The document's ``open`` marker is cleared with every
+            # other id this write orphans (below), so one close never leaves a
+            # resumable document behind.
             self.resume = None
+        self._close_orphaned_open_documents(session_id)
         if checkpoint:
             merged[OPEN_FIELD] = True
         else:
@@ -1164,7 +1208,12 @@ class StatusTracker:
             # evidence the eventual close is compared with.
             self.live_consecutive_wh = None
             self.live_reading_wh = None
-        self._write_session(session_id, merged, checkpoint=checkpoint)
+        wrote = self._write_session(session_id, merged, checkpoint=checkpoint)
+        if checkpoint and wrote:
+            # The one open document this process stands behind. A failed
+            # checkpoint leaves any earlier one (a resumed document, or a
+            # recorded orphan) in place for the next write to close.
+            self.open_session_ids.add(session_id)
 
     def _write_session(self, session_id, record, checkpoint=False):
         """Upsert one session; on a close, keep a failure for the next tick.
@@ -1188,22 +1237,28 @@ class StatusTracker:
                     f"session checkpoint failed "
                     f"({exc.__class__.__name__}: {exc})"
                 )
-                return
+                return False
             self.pending_session = {**payload, "_id": session_id}
             log(f"session write failed ({exc.__class__.__name__}: {exc}); will retry")
+            return False
+        self.counter.record("session")
+        if checkpoint:
+            log(f"session checkpoint: {session_id} ({payload['wh']:g} Wh)")
         else:
-            self.counter.record("session")
-            if checkpoint:
-                log(f"session checkpoint: {session_id} ({payload['wh']:g} Wh)")
-            else:
-                self.pending_session = None
-                log(f"session recorded: {session_id} ({payload['wh']:g} Wh)")
+            self.pending_session = None
+            # A close payload carries no marker, and the write replaces the
+            # document, so this id -- a pending retry's included -- is done.
+            self.open_session_ids.discard(session_id)
+            log(f"session recorded: {session_id} ({payload['wh']:g} Wh)")
+        return True
 
     def _close_open_document(self, session_id):
         """Remove the ``open`` marker from a document that cannot be resumed.
 
         A field-path merge: only the marker is touched, so the recorded figures
         stand exactly as the checkpoint left them. Counted as a session write.
+        Returns whether the clear landed, so the caller can keep a failed id
+        for the next write to retry.
         """
         try:
             self.db.collection("sessions").document(session_id).set(
@@ -1215,8 +1270,30 @@ class StatusTracker:
                 f"session open marker clear failed on {session_id} "
                 f"({exc.__class__.__name__}: {exc})"
             )
-        else:
-            self.counter.record("session")
+            return False
+        self.counter.record("session")
+        return True
+
+    def _close_orphaned_open_documents(self, session_id):
+        """Clear the marker from every other recorded checkpoint document.
+
+        Called by each session write before it lands: ``session_id`` is the
+        one document this write stands behind (a close replaces it without the
+        marker, a checkpoint keeps it open), and every other recorded id
+        describes a plug-in or counter epoch that has closed. Clearing them
+        here is what bounds the damage of a start whose resume was never
+        established -- a failed ``status/current`` seed or a failed boot lookup
+        means ``_resume_open_session`` never ran, but the close's merge
+        candidate still names the checkpointed document, and a split would
+        otherwise leave it ``open: true`` permanently (no later boot revisits
+        an older document, and the repair tool refuses ``open`` in every
+        mode). A failed clear stays recorded for the next write to retry.
+        """
+        for doc_id in tuple(self.open_session_ids):
+            if doc_id == session_id:
+                continue
+            if self._close_open_document(doc_id):
+                self.open_session_ids.discard(doc_id)
 
     def _flush_pending_session(self):
         """Retry a session write that failed on an earlier tick."""
