@@ -1,4 +1,5 @@
-"""CLI write-contract tests for ``repair_session_wh.py`` (#195, #229, #242, #254, #264).
+"""CLI write-contract tests for ``repair_session_wh.py`` (#195, #229, #242,
+#254, #264, #266).
 
 The out-of-repo fake-Firestore smoke, ported in-repo against
 ``pi/tests/fakes.py``: this is a production-write tool, so its write
@@ -19,8 +20,12 @@ run and its ``ambiguous-boundary`` refusal. The epoch-partial mode
 (``--epoch-partial``, #254) carries it to the boot-truncated earlier epoch:
 PRIOR plus the later epoch's exact energy, written only while the earlier
 intervals sum below PRIOR. The restart-dropped mode (``--restart-dropped``,
-#264) is the one mode that also writes ``intervals``: each journal-named
-block is inserted in start order and ``wh`` becomes the merged list's sum.
+#264) writes ``intervals`` as well as ``wh``: each journal-named block is
+inserted in start order and ``wh`` becomes the merged list's sum. The two
+#266 modes split that difference: stale-restore writes the exact interval sum
+to ``wh`` alone, and outage-unticked writes ``wh`` and the one interval the
+journalled outage step belongs to — both conditioned on the classified
+snapshot's version and both refusing a document carrying ``open: true``.
 """
 
 import io
@@ -2330,7 +2335,8 @@ class StaleRestoreWriteContract(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(self.db.writes, [])
         self.assertIn("open", out)
-        self.assertIn("0 to write", out)
+        self.assertIn("0 applied, 0 failed", out)
+        self.assertIn("1 skipped", out)
 
     def test_a_document_changed_after_classification_is_not_overwritten(self):
         real_collect = cli.collect_stale
@@ -2530,7 +2536,8 @@ class OutageUntickedWriteContract(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(self.db.writes, [])
         self.assertIn("open", out)
-        self.assertIn("0 to write", out)
+        self.assertIn("0 applied, 0 failed", out)
+        self.assertIn("1 skipped", out)
 
     def test_a_document_changed_after_classification_is_not_overwritten(self):
         real_collect = cli.collect_outage

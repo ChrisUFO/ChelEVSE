@@ -1,4 +1,5 @@
-"""Repair decisions for stored session ``wh`` (issues #195, #229, #242, #254, #255).
+"""Repair decisions for stored session ``wh`` (#195, #229, #242, #254, #255,
+#264, #266).
 
 Pure logic, no I/O: given a session document as a plain dict (the shape
 ``.to_dict()`` returns), decide what to write, if anything.
@@ -97,6 +98,35 @@ still that reconciling shape and no block overlaps a stored interval, inserts
 each block at its start-order position and writes the merged list and its sum.
 This is the one mode that writes ``intervals`` as well as ``wh``; everything
 else is reported, never written, so a rerun is a no-op.
+
+``classify_stale_restore`` — the over-count a stale counter restore left (issue
+#266 § 1). The inverse of the legacy undercount: the stored ``wh`` sits *above*
+an energy-complete interval list, past the web band, because a watchdog
+gateway restart made the charger restore all its counters from a stale
+checkpoint. The 6.9 kWh the record carries above its intervals is not energy —
+it is a figure the counter had already carried before the restore — so the
+record's own energy is the exact interval sum. The document cannot prove that
+alone, so the repair names the journal's figure (ORIGINAL, the stored ``wh``)
+and writes the interval sum only while the stored figure still equals it and
+the list is usable, start-ordered and below the stored figure past the band.
+Everything else is reported, never written, so a rerun is a no-op.
+
+``classify_outage_unticked`` — the energy a gateway outage left unticked
+(issue #266 § 2). The record *reconciles* — its stored ``wh`` equals its
+interval sum — and is still short, because history booked the counter's step
+across the outage while the session path measured only charging-to-charging
+steps. The target names the record (ORIGINAL), the interval that carries the
+energy (INTERVAL, at the journal's precision) and the journalled step across
+the gap (ADD); the write adds ADD to that interval and to the figure, so the
+list and the aggregate stay reconciled. ``not-outage-unticked`` refuses a list
+that does not reconcile or has no interval at INTERVAL, and
+``ambiguous-interval`` refuses more than one interval at that figure.
+Everything else is reported, never written, so a rerun is a no-op.
+
+Both classifiers refuse a document carrying the open charging-block checkpoint
+(``open: true``, #268): an open record is not a completed plug-in's figure, so
+no repair may rewrite it. ``_is_open`` keeps that check local until the shared
+predicate lands.
 """
 
 import math
@@ -189,6 +219,45 @@ RESTART_BLOCKS_UNORDERED = "blocks-unordered"
 # machine rebooted mid-charge) has no journalled open instant, so the record's
 # own start is its evidence.
 RECORD_START = "started_at"
+
+# The stale-restore mode's verdicts (#266 § 1). The inverse of the legacy
+# under-count: the stored ``wh`` sits ABOVE an energy-complete interval list,
+# past the web band, because the charger restored its counters from a stale
+# checkpoint. ``not-stale-restore`` is the shape refusal — a list that is not
+# usable and start-ordered, or whose sum is not below the stored figure past
+# the band, is not this defect and no write here could repair it.
+STALE_WRITE = CARRIED_WRITE
+STALE_CORRECTED = CARRIED_CORRECTED
+STALE_CHANGED = CARRIED_CHANGED
+STALE_MISSING = CARRIED_MISSING
+STALE_NOT_SHAPE = "not-stale-restore"
+
+# The outage-unticked mode's verdicts (#266 § 2). The record reconciles and is
+# still short: the energy drawn during a gateway outage was booked by history
+# and never credited to the session. ``not-outage-unticked`` is the shape
+# refusal; ``ambiguous-interval`` names the one shape the journal's %g
+# precision cannot resolve — more than one interval at the evidenced energy.
+OUTAGE_WRITE = CARRIED_WRITE
+OUTAGE_CORRECTED = CARRIED_CORRECTED
+OUTAGE_CHANGED = CARRIED_CHANGED
+OUTAGE_MISSING = CARRIED_MISSING
+OUTAGE_NOT_SHAPE = "not-outage-unticked"
+OUTAGE_AMBIGUOUS = "ambiguous-interval"
+
+# The repair tool's open charging-block checkpoint (#268): a document carrying
+# ``open: true`` describes a plug-in that has not closed, so no repair mode may
+# rewrite it. PR #268 lands the shared predicate; this module keeps the check
+# local until then.
+OPEN = "open"
+
+
+def _is_open(document):
+    """True when the document carries the open charging-block checkpoint.
+
+    The field is a stored boolean (``open: true``), so only the literal true
+    counts: a truthy leftover of another type is not the checkpoint.
+    """
+    return isinstance(document, dict) and document.get("open") is True
 
 
 def energy_tolerance(wh):
@@ -1365,4 +1434,418 @@ def classify_restart_dropped(document, blocks):
     total = float(sum(float(entry["wh"]) for entry in intervals))
     return RestartDecision(
         RESTART_WRITE, stored, interval_sum, total, intervals, blocks, present
+    )
+
+
+# The stale-restore over-count (#266 § 1).
+
+
+class StaleTarget(NamedTuple):
+    """One named stale-restore repair.
+
+    ``session_id`` is the record's id and ``original`` the ``wh`` the journal
+    recorded for it — the figure the stale counter restore left, and the only
+    evidence the repair has.
+    """
+
+    session_id: str
+    original: float
+
+
+class StaleDecision(NamedTuple):
+    """One named record's verdict and the figures the report prints."""
+
+    classification: str
+    stored_wh: object
+    interval_sum: Optional[float]
+    original: float
+    proposed_wh: Optional[float]
+
+
+def _stale_target(item):
+    """One ``ID=ORIGINAL`` item as a target; ValueError if malformed.
+
+    The grammar is the carried mode's with one figure: the two parts are
+    stripped, an id still carrying whitespace or ``/`` inside it is rejected
+    rather than compared literally, and the figure must be finite and
+    positive.
+    """
+    session_id, sep, original = item.partition("=")
+    session_id = session_id.strip()
+    original = original.strip()
+    if not sep or not session_id or not original or "/" in original:
+        raise ValueError(f"expected ID=ORIGINAL, got {item!r}")
+    if "/" in session_id or any(character.isspace() for character in session_id):
+        raise ValueError(f"session id must not contain whitespace or '/', got {item!r}")
+    try:
+        original_value = float(original)
+    except ValueError:
+        raise ValueError(f"original must be a number, got {item!r}") from None
+    if not math.isfinite(original_value):
+        raise ValueError(f"original must be finite, got {item!r}")
+    if not 0 < original_value:
+        raise ValueError(f"original must be positive, got {item!r}")
+    return StaleTarget(session_id, original_value)
+
+
+def parse_stale_targets(values):
+    """Expand the ``--stale-restore`` arguments into targets.
+
+    Each argument is ``ID=ORIGINAL``; one argument may list several
+    comma-separated targets and the flag repeats, so a paste of the evidenced
+    table works as-is. Order is the operator's. Each part is stripped of
+    surrounding whitespace. Raises ValueError naming the offending item: a
+    malformed target, an id with whitespace or ``/`` inside it, a non-number,
+    a figure that is not finite and positive, or the same session named twice
+    (which of the two would win?).
+    """
+    targets = []
+    seen = set()
+    for value in values:
+        for item in value.split(","):
+            item = item.strip()
+            if not item:
+                raise ValueError("empty target in --stale-restore")
+            target = _stale_target(item)
+            if target.session_id in seen:
+                raise ValueError(f"duplicate target for session {target.session_id}")
+            seen.add(target.session_id)
+            targets.append(target)
+    return targets
+
+
+def _ordered_usable_intervals(document):
+    """The stored interval list when every entry is usable and in start order.
+
+    The same pairwise test every epoch mode applies: a non-empty list whose
+    entries are usable (finite positive energy over a real span) and whose
+    starts do not move backwards. Returns None for any other shape.
+    """
+    intervals = document.get("intervals")
+    if not isinstance(intervals, (list, tuple)) or not intervals:
+        return None
+    if not all(usable_interval(entry) for entry in intervals):
+        return None
+    previous_end = None
+    for entry in intervals:
+        started_at = _endpoint_ms(entry["started_at"])
+        if previous_end is not None and started_at < previous_end:
+            return None
+        previous_end = _endpoint_ms(entry["ended_at"])
+    return intervals
+
+
+def classify_stale_restore(document, original):
+    """Verdict for one stale-restore over-count: write, corrected, changed…
+
+    Precedence, most specific state first: a missing document is
+    STALE_MISSING; a document carrying the open charging-block checkpoint is
+    OPEN; a stored ``wh`` already equal to the interval sum at journal
+    precision is STALE_CORRECTED (the rerun state); a document that is not the
+    evidenced interval shape is STALE_NOT_SHAPE; a stored figure that no longer
+    equals ``original`` is STALE_CHANGED; only then is the write proposed, with
+    ``proposed_wh`` the exact interval sum.
+
+    The shape is the inverse of the legacy predicate: an empty, unusable or
+    unordered interval list, or one whose sum is *not below* the stored figure
+    by more than the web guard's band, is refused. The band is computed from
+    the stored figure — the figure the web prices — exactly as
+    ``web/js/cost.js`` computes it. A corrected record's stored figure is the
+    sum, which reconciles, so the idempotency check has to come first or that
+    shape would be refused as not below itself. Nothing outside the write
+    state is ever written.
+    """
+    original = float(original)
+    if document is None:
+        return StaleDecision(STALE_MISSING, None, None, original, None)
+    if not isinstance(document, dict):
+        return StaleDecision(STALE_CHANGED, None, None, original, None)
+    stored = document.get("wh")
+    interval_sum = _interval_sum(document.get("intervals"))
+    if _is_open(document):
+        return StaleDecision(OPEN, stored, interval_sum, original, None)
+    if interval_sum is not None and same_at_journal_precision(stored, interval_sum):
+        return StaleDecision(STALE_CORRECTED, stored, interval_sum, original, None)
+    if (
+        _ordered_usable_intervals(document) is None
+        or not _is_number(stored)
+        or stored < 0
+        or not float(stored) - interval_sum > energy_tolerance(float(stored))
+    ):
+        return StaleDecision(STALE_NOT_SHAPE, stored, interval_sum, original, None)
+    if not same_at_journal_precision(stored, original):
+        return StaleDecision(STALE_CHANGED, stored, interval_sum, original, None)
+    return StaleDecision(STALE_WRITE, stored, interval_sum, original, interval_sum)
+
+
+# The outage-unticked shortfall (#266 § 2).
+
+
+class OutageTarget(NamedTuple):
+    """One named outage-unticked repair.
+
+    ``original`` is the ``wh`` the journal recorded for the record,
+    ``interval_wh`` the energy the journalled interval carries, and ``add`` the
+    step the counter took across the outage — the energy history booked and the
+    session path never credited.
+    """
+
+    session_id: str
+    original: float
+    interval_wh: float
+    add: float
+
+
+class OutageDecision(NamedTuple):
+    """One named record's verdict, its figures and the updated interval list.
+
+    ``intervals`` is the list the write installs — the stored entries with the
+    matched interval's energy raised by ADD — and is set only for
+    OUTAGE_WRITE. ``matched`` is that interval's index (None when the shape did
+    not hold), and the four matched fields name it for the report and the
+    apply log.
+    """
+
+    classification: str
+    stored_wh: object
+    interval_sum: Optional[float]
+    original: float
+    interval_wh: float
+    add: float
+    proposed_wh: Optional[float]
+    proposed_intervals: Optional[tuple]
+    matched: Optional[int] = None
+    matched_started_at: object = None
+    matched_ended_at: object = None
+    matched_wh: Optional[float] = None
+    proposed_interval_wh: Optional[float] = None
+
+
+def _outage_target(item):
+    """One ``ID=ORIGINAL/INTERVAL/ADD`` item; ValueError if malformed.
+
+    The parts are stripped, an id still carrying whitespace or ``/`` inside it
+    is rejected rather than compared literally, and all three figures must be
+    finite and positive — ADD is the energy to add, so zero adds nothing.
+    """
+    session_id, sep, figures = item.partition("=")
+    original, slash_one, rest = figures.partition("/")
+    interval_wh, slash_two, add = rest.partition("/")
+    session_id = session_id.strip()
+    original = original.strip()
+    interval_wh = interval_wh.strip()
+    add = add.strip()
+    if not sep or not session_id or not slash_one or not slash_two or "/" in add:
+        raise ValueError(f"expected ID=ORIGINAL/INTERVAL/ADD, got {item!r}")
+    if "/" in session_id or any(character.isspace() for character in session_id):
+        raise ValueError(f"session id must not contain whitespace or '/', got {item!r}")
+    try:
+        original_value = float(original)
+        interval_value = float(interval_wh)
+        add_value = float(add)
+    except ValueError:
+        raise ValueError(
+            f"original, interval and add must be numbers, got {item!r}"
+        ) from None
+    if not all(
+        math.isfinite(value) for value in (original_value, interval_value, add_value)
+    ):
+        raise ValueError(
+            f"original, interval and add must be finite, got {item!r}"
+        )
+    if not 0 < original_value:
+        raise ValueError(f"original must be positive, got {item!r}")
+    if not 0 < interval_value:
+        raise ValueError(f"interval must be positive, got {item!r}")
+    if not 0 < add_value:
+        raise ValueError(f"add must be positive, got {item!r}")
+    return OutageTarget(session_id, original_value, interval_value, add_value)
+
+
+def parse_outage_targets(values):
+    """Expand the ``--outage-unticked`` arguments into targets.
+
+    Each argument is ``ID=ORIGINAL/INTERVAL/ADD``; one argument may list
+    several comma-separated targets and the flag repeats, so a paste of the
+    evidenced table works as-is. Order is the operator's. Each part is stripped
+    of surrounding whitespace. Raises ValueError naming the offending item: a
+    malformed target, an id with whitespace or ``/`` inside it, a non-number,
+    a figure that is not finite and positive (ADD included — zero adds
+    nothing), or the same session named twice.
+    """
+    targets = []
+    seen = set()
+    for value in values:
+        for item in value.split(","):
+            item = item.strip()
+            if not item:
+                raise ValueError("empty target in --outage-unticked")
+            target = _outage_target(item)
+            if target.session_id in seen:
+                raise ValueError(f"duplicate target for session {target.session_id}")
+            seen.add(target.session_id)
+            targets.append(target)
+    return targets
+
+
+def _reconciles(stored, total):
+    """True when a stored figure equals an interval total at journal precision.
+
+    The module's ``%g`` comparison, widened by one part in 10^12 for the two
+    additions' binary noise: the bridge accumulates ``wh`` tick by tick while
+    this sums the stored list, so the tool's own write can land on the other
+    side of a sixth-significant-digit midpoint. A difference that small is
+    never a different figure.
+    """
+    if not _is_number(stored) or total is None:
+        return False
+    return same_at_journal_precision(stored, total) or math.isclose(
+        float(stored), float(total), rel_tol=1e-12
+    )
+
+
+def _outage_interval_matches(intervals, figure):
+    """The indices of the intervals whose energy matches ``figure`` at ``%g``."""
+    return [
+        index
+        for index, entry in enumerate(intervals)
+        if same_at_journal_precision(entry["wh"], figure)
+    ]
+
+
+def classify_outage_unticked(document, original, interval_wh, add):
+    """Verdict for one outage-unticked shortfall: write, corrected, changed…
+
+    Precedence, most specific state first: a missing document is
+    OUTAGE_MISSING; a document carrying the open charging-block checkpoint is
+    OPEN; a document already at ``original + add`` with its list reconciled is
+    OUTAGE_CORRECTED (the rerun state); a document whose list is unusable,
+    unordered or not reconciled with the stored figure is OUTAGE_NOT_SHAPE; a
+    list with no interval at ``interval_wh`` is OUTAGE_NOT_SHAPE, and more than
+    one is OUTAGE_AMBIGUOUS; a stored figure that no longer equals ``original``
+    is OUTAGE_CHANGED; only then is the write proposed, adding ``add`` to the
+    matched interval's energy and to the stored figure.
+
+    The idempotency check comes first so the corrected figure — which no
+    longer carries the evidenced interval energy — is never mistaken for a
+    shape refusal. The shape is judged before the stored figure so a document
+    that is not the evidenced shape is reported as such even when its ``wh``
+    has also moved. Nothing outside the write state is ever written.
+    """
+    original = float(original)
+    interval_wh = float(interval_wh)
+    add = float(add)
+    if document is None:
+        return OutageDecision(
+            OUTAGE_MISSING, None, None, original, interval_wh, add, None, None
+        )
+    if not isinstance(document, dict):
+        return OutageDecision(
+            OUTAGE_CHANGED, None, None, original, interval_wh, add, None, None
+        )
+    stored = document.get("wh")
+    interval_sum = _interval_sum(document.get("intervals"))
+    if _is_open(document):
+        return OutageDecision(
+            OPEN, stored, interval_sum, original, interval_wh, add, None, None
+        )
+    if _reconciles(stored, interval_sum) and same_at_journal_precision(
+        stored, original + add
+    ):
+        return OutageDecision(
+            OUTAGE_CORRECTED,
+            stored,
+            interval_sum,
+            original,
+            interval_wh,
+            add,
+            None,
+            None,
+        )
+    intervals = _ordered_usable_intervals(document)
+    if intervals is None or not _is_number(stored) or stored < 0:
+        return OutageDecision(
+            OUTAGE_NOT_SHAPE,
+            stored,
+            interval_sum,
+            original,
+            interval_wh,
+            add,
+            None,
+            None,
+        )
+    total = float(sum(float(entry["wh"]) for entry in intervals))
+    if not _reconciles(stored, total):
+        return OutageDecision(
+            OUTAGE_NOT_SHAPE,
+            stored,
+            interval_sum,
+            original,
+            interval_wh,
+            add,
+            None,
+            None,
+        )
+    matches = _outage_interval_matches(intervals, interval_wh)
+    if not matches:
+        return OutageDecision(
+            OUTAGE_NOT_SHAPE,
+            stored,
+            interval_sum,
+            original,
+            interval_wh,
+            add,
+            None,
+            None,
+        )
+    if len(matches) > 1:
+        return OutageDecision(
+            OUTAGE_AMBIGUOUS,
+            stored,
+            interval_sum,
+            original,
+            interval_wh,
+            add,
+            None,
+            None,
+        )
+    matched = matches[0]
+    matched_entry = intervals[matched]
+    matched_wh = float(matched_entry["wh"])
+    matched_started_at = matched_entry["started_at"]
+    matched_ended_at = matched_entry["ended_at"]
+    if not same_at_journal_precision(stored, original):
+        return OutageDecision(
+            OUTAGE_CHANGED,
+            stored,
+            interval_sum,
+            original,
+            interval_wh,
+            add,
+            None,
+            None,
+            matched,
+            matched_started_at,
+            matched_ended_at,
+            matched_wh,
+        )
+    proposed_interval_wh = matched_wh + add
+    proposed_intervals = tuple(
+        dict(entry, wh=proposed_interval_wh) if index == matched else entry
+        for index, entry in enumerate(intervals)
+    )
+    return OutageDecision(
+        OUTAGE_WRITE,
+        stored,
+        interval_sum,
+        original,
+        interval_wh,
+        add,
+        float(stored) + add,
+        proposed_intervals,
+        matched,
+        matched_started_at,
+        matched_ended_at,
+        matched_wh,
+        proposed_interval_wh,
     )

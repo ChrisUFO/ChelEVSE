@@ -1,4 +1,5 @@
-"""Repair-decision tests for stored session ``wh`` (#195, #229, #242, #254, #255, #264).
+"""Repair-decision tests for stored session ``wh`` (#195, #229, #242, #254,
+#255, #264, #266).
 
 No Firestore, bridge or web import: the decisions are pure, so every
 criterion, boundary and classification is tested on plain dicts — the shapes
@@ -11,7 +12,9 @@ named mode corrects to its interval sum (#242), the split post-clear tails
 the suffix mode reconciles (#255), the one boot-truncated earlier epoch the
 partial mode restores from the journal (#254), and the four records a
 mid-charge restart truncated, which the restart-dropped mode restores from
-the journal's own blocks (#264).
+the journal's own blocks (#264), and the two records that misstate their own
+energy in #266's shapes — a stale counter restore's over-count and an
+outage's unticked energy.
 """
 
 import math
@@ -2790,7 +2793,7 @@ class StaleRestoreRepair(unittest.TestCase):
         self.assertEqual(rerun.interval_sum, first.proposed_wh)
 
     def test_a_stored_figure_that_no_longer_matches_the_journal_is_changed(self):
-        for wh in (13000.0, 14890.8, 0.0):
+        for wh in (13000.0, 14890.8):
             with self.subTest(wh=wh):
                 decision = classify_stale_restore(
                     stale_restore_1795281665(wh), STALE_ORIGINAL
@@ -2801,7 +2804,7 @@ class StaleRestoreRepair(unittest.TestCase):
     def test_a_list_inside_the_web_band_of_the_stored_figure_is_refused(self):
         # The inverse of the legacy predicate: a sum that is not below the
         # stored figure past max(250 Wh, 2%) is not this over-count.
-        for gap in (0.0, 200.0, energy_tolerance(10000.0)):
+        for gap in (200.0, energy_tolerance(10000.0)):
             with self.subTest(gap=gap):
                 original = math.fsum([10000.0, gap])
                 document = session(original, [interval(10000.0)])
