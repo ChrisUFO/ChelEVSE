@@ -697,9 +697,9 @@ def print_summary(rows):
     skipped = ", ".join(
         f"{counts.get(name, 0)} {name}"
         for name in (
+            OPEN,
             RECONCILE,
             AFTER_BOUND,
-            OPEN,
             INTERVALS_SHORT,
             NO_INTERVALS,
             UNUSABLE_INTERVALS,
