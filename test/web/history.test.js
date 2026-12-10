@@ -2132,7 +2132,7 @@ test('the live counter-reset week discloses the energy its $ prices', () => {
   }
 });
 
-test('a covered period discloses nothing; one missing Wh discloses (#211)', () => {
+test('a covered period discloses nothing; a shortfall the caption can show does (#211, #271)', () => {
   // The week's sessions account for its days: no suffix, exactly as before —
   // an exactly covered period stays silent at any size.
   const today = new Date(2026, 9, 18, 12);
@@ -2169,8 +2169,9 @@ test('a covered period discloses nothing; one missing Wh discloses (#211)', () =
   assert.equal(coverageDisclosure(oneWh), null);
   // The compare happens at whole-Wh resolution — the charger counter's own
   // 0.001 kWh quantum — so quantization and attribution float noise cannot
-  // flicker the caption. Exactly zero at Wh resolution is the only silent
-  // gap: 0.4 Wh of noise under the quantum rounds away…
+  // flicker the caption. A gap that rounds to nothing there is silent, as is
+  // one whose two-decimal figures render alike; 0.4 Wh of noise under the
+  // quantum rounds away…
   const noise = windowCostSummary(
     spansOf({
       wh: 2999.6,

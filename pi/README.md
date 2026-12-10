@@ -1877,9 +1877,13 @@ counter restore, and that mode writes **5335.279** instead.
    is not the charger's own day counter, which read about 2.25 kWh and which
    the archive never matched. Day verdicts do not move — they use the
    per-tick basis (`gap_wh`), which never saw the over-count — so only the
-   session-attributed figures change: 24 Nov's History summary also carries a
-   coverage caption, because its sessions now attribute less energy than the
-   day document holds.
+   session-attributed figures change. Whether 24 Nov's History summary voices
+   a coverage caption follows the usual rule (#271): a settled window lets the
+   day verdicts choose the wording, a ≥10 Wh positive `gap_wh` rendering the
+   `priced X of Y kWh` sentence with X the pricing pass's own coverage, while
+   any window holding a day they cannot vouch for falls back to the H.3a
+   compare — where the shortfall now fires, because the sessions attribute
+   less energy than the day document holds.
 
 **The epoch-only under-count (#242) — `--epoch-only`.** The inverse defect:
 the stored `wh` holds only the **later** counter epoch's cumulative while the

@@ -201,9 +201,11 @@ live session and the whole history immediately.
   midnight is still running: its live estimate shows only in periods that include today, until the
   session is recorded. Under One rate the kWh totals stay the day documents' own. A bucket no
   session covers hides its figure rather than pricing itself free,
-  and when the summary's $ prices only part of the period's kWh — any missing Wh at all, with no
-  tolerance floor and nothing that scales with the period's size (#211) — a small muted caption
-  under the figure discloses it, `priced 13.7 of 48.1 kWh` (#194). When part
+  and when the summary's $ prices only part of the period's kWh — any gap the caption can show,
+  measured at whole Wh with no tolerance floor and nothing that scales with the period's size
+  (#211) — a small muted caption under the figure discloses it, `priced 13.7 of 48.1 kWh` (#194);
+  a gap that rounds to nothing at whole Wh, or one whose two-decimal figures would read alike
+  (`priced 3.00 of 3.00 kWh`), states nothing (#271). When part
   of the _viewed_ window itself falls outside every row — a season that expired
   mid-month — a subdued line under the summary says so, `Part of this month prices at your flat
 rate USD 0.12.` (or `Part of this month has no price and is shown at 0.00.` when no finite flat

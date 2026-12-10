@@ -52,14 +52,18 @@
 // (`recordedWh` on the summary), so an archive that lost a record — or a
 // counter-reset session whose aggregate prices a fraction of the days'
 // energy — is disclosed on a small muted caption under the figure ("priced
-// 13.7 of 48.1 kWh", coverageDisclosure below) whenever the sessions miss any
-// of that energy, at whole-Wh resolution with no tolerance floor and nothing
-// that scales with the period's size. Because headline and priced share one
-// pass, the tolerance-swallowing class #211 retired cannot recur: there is no
-// second aggregation for a tolerance to disagree with. The max(250 Wh, 2%)
-// band now belongs only to the interval reconciliation and the buckets' own
-// per-bucket $-hiding; the caption no longer shares it. Fully covered periods,
-// hidden figures and every kWh total are untouched.
+// 13.7 of 48.1 kWh", coverageDisclosure below) whenever the gap is legible at
+// the caption's own resolution: the compare runs at whole-Wh (the counter's
+// own 0.001 kWh quantum) with no tolerance floor and nothing that scales with
+// the period's size, and the line stays silent only where it could not state
+// the gap it measured — a difference that rounds to nothing there, or one
+// whose two-decimal figures render alike (`priced 3.00 of 3.00 kWh`, #271).
+// Because headline and priced share one pass, the tolerance-swallowing class
+// #211 retired cannot recur: there is no second aggregation for a tolerance
+// to disagree with. The max(250 Wh, 2%) band now belongs only to the interval
+// reconciliation and the buckets' own per-bucket $-hiding; the caption no
+// longer shares it. Fully covered periods, hidden figures and every kWh total
+// are untouched.
 //
 // #212 lets the bridge's per-day seam-B verdicts (`gap_wh`) choose the
 // caption's wording when every day of the window is settled — one logic for
@@ -823,7 +827,7 @@ export function windowCostSummary(spans, window, recordedKwh, settings) {
 // The period summary's coverage disclosure (#194, #211): the kWh the figure
 // prices, painted beneath it as a small muted caption while the kWh total the
 // summary already shows stays the day documents' own, whenever the stored
-// sessions cover only part of the recorded energy — any missing Wh at all
+// sessions cover only part of the recorded energy by a gap the line can show
 // (#211): no tolerance floor and nothing that scales with the period's size,
 // so a month can no longer absorb a gap a week would disclose. Both energies
 // are compared at whole-Wh resolution — the charger counter's own 0.001 kWh
