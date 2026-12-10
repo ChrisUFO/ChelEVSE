@@ -2028,7 +2028,7 @@ class RestartDroppedWriteContract(unittest.TestCase):
         )
 
     def test_an_open_named_document_is_reported_and_never_written(self):
-        # The one mode that writes intervals must refuse a clean stop's
+        # The restart-dropped mode writes intervals and must refuse a clean stop's
         # checkpoint: that document reconciles exactly like a dropped-block
         # record, and its list is still growing (#263).
         self.db.data["sessions"]["1796411787"]["open"] = True

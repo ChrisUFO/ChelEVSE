@@ -2072,7 +2072,7 @@ class RestartDroppedRepair(unittest.TestCase):
     def test_an_open_record_is_refused_before_its_shape_is_judged(self):
         # A clean stop's checkpoint reconciles exactly like a dropped-block
         # record (``wh`` = the interval sum), so this pre-shape check is the
-        # only thing keeping the one mode that writes ``intervals`` off a live
+        # only thing keeping the modes that write ``intervals`` off a live
         # block whose list is still growing (#263).
         document = restart_1796411787()
         document["open"] = True

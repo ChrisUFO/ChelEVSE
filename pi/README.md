@@ -1348,7 +1348,7 @@ growth` — a plug-in opened on a counter the charger did not clear (#229). The
   withdraws the carried reading and leaves the plug-in on the cumulative path it
   had before the fix, so a phantom's lack of growth cannot swallow its record.
 
-Four lines name a clean stop's checkpoint and its resume (#263 PR-A):
+Five lines name a clean stop's checkpoint and its resume (#263 PR-A):
 
 - `session checkpoint: <id> (<wh:g> Wh)` — the shutdown drain wrote the open
   charging block into its session document with `open: true`. One write, on a
@@ -1358,7 +1358,12 @@ Four lines name a clean stop's checkpoint and its resume (#263 PR-A):
 - `session checkpoint skipped: <reason>` — the drain found a block but wrote
   nothing it could own (a carried plug-in that never grew, or no usable energy
   at all), so the journal does not let a skipped checkpoint read as "no open
-  block".
+  block". A checkpoint whose merge candidate cannot be read skips the same way
+  and names the error: `session checkpoint skipped (<error>)`.
+- `session open marker clear failed on <id> (<error>)` — a field-path clear of
+  an earlier checkpoint's `open` marker failed. The id stays recorded and the
+  next session write, or the shutdown drain, retries it; a failure no later
+  write or drain retries leaves the marker behind (the accepted limit below).
 - `session resumed: <id> left open at <wh> Wh (close <close> Wh)` — the start
   read an `open` document whose stored close is usable and whose stored
   `status/current` seed still says charging (`state 3`), so the next step is
@@ -1434,8 +1439,12 @@ figures stand as checkpointed, and the next plug-in writes its own record. A
 start that could not evaluate the checkpoint — a failed
 `status/current` seed, or a failed session lookup at boot — still clears the
 checkpointed document's marker when its record lands in another document (the
-cleared-counter split), so an `open` document cannot outlive the plug-in it
-describes. A periodic 300 s checkpoint that bounds a crash to one interval is
+cleared-counter split), so an `open` document does not outlive the plug-in it
+describes — except when a marker clear itself fails and the process then ends
+before any later session write or the drain, or the drain cannot attempt its
+checkpoint at all (a failed candidate read or write): those documents keep
+`open: true` and every repair mode refuses them until the field is cleared by
+hand (the accepted limit below). A periodic 300 s checkpoint that bounds a crash to one interval is
 PR-B of #263 and is not implemented here.
 
 On every `state 3 → non-3` edge the bridge looks up the most recent session. It
@@ -1684,6 +1693,30 @@ and the clean-stop resume adds the over-attribution below (#263 PR-A):
   unclean stop leaves the block's energy out of the archive (its `wh` may reach
   the record only through the charger's cumulative if the counter survives).
   The periodic 300 s checkpoint (#263 PR-B) is what bounds this to one interval;
+- a **stranded `open` marker** can outlive the block it describes when two
+  writes fail: the marker clear fails (the id stays recorded for the next write
+  to retry) and the process then ends before any later session write or the
+  shutdown drain retries it, or the drain's own checkpoint cannot be attempted
+  (a failed candidate read or write). No later boot revisits an older document
+  and every repair mode refuses `open`, so the document keeps `open: true`
+  until the field is cleared by hand. Both failures are logged (`session open
+marker clear failed on <id>`, `session checkpoint skipped (<error>)`), and the
+  drain does not clear a recorded id when its own checkpoint wrote nothing —
+  the live block's document may be one of them;
+- a **repair write racing a checkpoint** can replace `wh` on a document that
+  turned `open: true` between the repair's read and its write: the legacy scan
+  and `--carried` update unconditionally, exactly as before #263, while the six
+  modes that keep a snapshot version (`--epoch-only`, `--epoch-suffix`,
+  `--epoch-partial`, `--restart-dropped`, `--stale-restore`, `--outage-unticked`)
+  are compare-and-set and fail the write instead. The default `--before` bound
+  keeps the legacy scan off a live checkpoint (a checkpoint's `ended_at` is the
+  stop instant, after the bound) and carried targets are operator-named
+  historic ids, so the window is one live write; the summary can then report
+  `0 open` while that one document was rewritten. Making those two writes a
+  compare-and-set on the snapshot version, as the six modes already are, is the
+  tighter contract and is not implemented: it would reverse their documented
+  unconditional behaviour (`pi/repair_session_wh.py` keeps the pre-#263
+  semantics), and no production case has been observed;
 - a **counter restored above the stored close** across a restart is credited as
   continuation energy, not guarded: a resume measures the block from the
   checkpointed document's stored close (#263 PR-A), so a counter that comes back

@@ -3,8 +3,22 @@
 
 Every classifier refuses a document carrying ``open: true`` first (#263): a
 clean stop's checkpoint is a live block's as-of-now figures whose interval
-list still grows in place, and no write mode may touch it, so ``OPEN``
-precedes every mode's own verdict, the era bound included.
+list still grows in place, and no mode ever proposes a write for it, so
+``OPEN`` precedes every mode's own verdict, the era bound included.
+
+That verdict is read from a snapshot, and the write is a separate step. The
+six modes that retain the snapshot's ``update_time`` — ``--epoch-only``,
+``--epoch-suffix``, ``--epoch-partial``, ``--restart-dropped``,
+``--stale-restore`` and ``--outage-unticked`` — condition their update on it,
+so a document that gains ``open: true`` between the read and the write fails to
+write instead of being rewritten. The two modes that keep no snapshot version —
+the legacy scan and ``--carried`` — update unconditionally (documented,
+unchanged from the pre-#263 tool): a bridge checkpoint landing on such a target
+in that window is overwritten while the summary still reads ``0 open``. The
+default era bound keeps the legacy scan off a live checkpoint (its
+``ended_at`` is the stop instant, after the bound), and carried targets are
+operator-named historic ids, so the window is a single live write;
+``pi/README.md``'s accepted limits record it.
 
 Pure logic, no I/O: given a session document as a plain dict (the shape
 ``.to_dict()`` returns), decide what to write, if anything.
@@ -132,9 +146,10 @@ that does not reconcile or has no interval at INTERVAL, and
 ``ambiguous-interval`` refuses more than one interval at that figure.
 Everything else is reported, never written, so a rerun is a no-op.
 
-Both classifiers refuse a document carrying the open charging-block checkpoint
-(``open: true``, #268): an open record is not a completed plug-in's figure, so
-no repair may rewrite it. ``_is_open`` is the shared predicate every mode asks.
+The #266 classifiers refuse a document carrying the open charging-block
+checkpoint too (``open: true``, #268), as every mode does by the header's rule:
+an open record is not a completed plug-in's figure, so no repair may rewrite
+it. ``_is_open`` is the shared predicate every mode asks.
 """
 
 import math
@@ -1417,8 +1432,8 @@ def classify_restart_dropped(document, blocks):
     Precedence, most specific state first: a missing document is
     RESTART_MISSING; a document still carrying ``open: true`` (#263) is OPEN,
     checked before the shape so a live block is never read as a completed
-    record whatever its figures say (its list grows in place, so the one mode
-    that writes intervals must not touch it); a document that already carries
+    record whatever its figures say (its list grows in place, so the two modes
+    that write intervals must not touch it); a document that already carries
     every named block and whose ``wh`` equals the stored list's sum is
     RESTART_CORRECTED (the rerun state); a document that does not reconcile —
     unusable or unordered

@@ -427,7 +427,7 @@ def parse_args(argv):
             "interval sum (stale-restore) or the corrected figure and "
             "interval (outage-unticked), and are skipped on rerun. A record "
             "carrying the open charging-block checkpoint (open: true) is "
-            "refused by both new modes."
+            "refused by every mode."
         ),
         allow_abbrev=False,
     )
