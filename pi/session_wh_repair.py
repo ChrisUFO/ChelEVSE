@@ -105,6 +105,10 @@ BAD_WH = "bad-wh"
 # The era bound's skip: ended_at is not strictly before the bound — absent,
 # unparseable, or at/after it. Never a repair, whatever the list says.
 AFTER_BOUND = "after-bound"
+# A checkpointed, still-open block (#263). Its figures are a clean stop's own
+# as-of-now state and its interval list grows in place, so no repair mode may
+# read it as a completed record and rewrite its wh.
+OPEN = "open"
 
 # The carried-counter mode's verdicts (#229). A different charter from the
 # classifications above: the evidence is the journal's recorded figure, not
@@ -257,10 +261,16 @@ def classify_session(document, before=None):
     tool off the post-#195 "reset-to-exactly-0" resume corner
     (ARCHITECTURE §4), where the interval list legitimately exceeds ``wh``
     and ``wh`` is the better figure; ``None`` leaves the decision unbounded
-    for direct callers.
+    for direct callers. A document carrying ``open: true`` (#263) is OPEN and
+    never repaired in any mode: its figures are a checkpoint's as-of-now
+    state and its list grows in place.
     """
     if not isinstance(document, dict):
         return RepairDecision(NO_INTERVALS, None, None, None)
+    if document.get("open") is True:
+        return RepairDecision(
+            OPEN, None, _aggregate_wh(document), _interval_sum(document.get("intervals"))
+        )
     if before is not None and not _ended_before(document.get("ended_at"), before):
         return RepairDecision(AFTER_BOUND, None, _aggregate_wh(document), None)
     intervals = document.get("intervals")
@@ -436,6 +446,15 @@ def classify_carried(document, original, baseline):
         return CarriedDecision(CARRIED_MISSING, None, None, baseline, original, None)
     if not isinstance(document, dict):
         return CarriedDecision(CARRIED_CHANGED, None, None, baseline, original, None)
+    if document.get("open") is True:
+        return CarriedDecision(
+            OPEN,
+            document.get("wh"),
+            _interval_sum(document.get("intervals")),
+            baseline,
+            original,
+            None,
+        )
     stored = document.get("wh")
     interval_sum = _interval_sum(document.get("intervals"))
     if same_at_journal_precision(stored, original):
@@ -647,6 +666,8 @@ def classify_epoch_only(document, original, prior):
         return EpochDecision(EPOCH_CHANGED, None, None, prior, original, None)
     stored = document.get("wh")
     interval_sum = _interval_sum(document.get("intervals"))
+    if document.get("open") is True:
+        return EpochDecision(OPEN, stored, interval_sum, prior, original, None)
     if interval_sum is not None and same_at_journal_precision(stored, interval_sum):
         return EpochDecision(
             EPOCH_CORRECTED, stored, interval_sum, prior, original, None
@@ -751,6 +772,10 @@ def classify_epoch_suffix(document, original, prior):
         )
     stored = document.get("wh")
     interval_sum = _interval_sum(document.get("intervals"))
+    if document.get("open") is True:
+        return EpochSuffixDecision(
+            OPEN, stored, interval_sum, prior, original, None, 0, None
+        )
     if interval_sum is not None and same_at_journal_precision(stored, interval_sum):
         return EpochSuffixDecision(
             SUFFIX_CORRECTED, stored, interval_sum, prior, original, None, 0, None
@@ -948,6 +973,8 @@ def classify_epoch_partial(document, original, prior):
         return PartialDecision(PARTIAL_CHANGED, None, None, prior, original, None)
     stored = document.get("wh")
     interval_sum = _interval_sum(document.get("intervals"))
+    if document.get("open") is True:
+        return PartialDecision(OPEN, stored, interval_sum, prior, original, None)
     last_wh = _partial_last_wh(document)
     if last_wh is not None and same_at_journal_precision(stored, prior + last_wh):
         return PartialDecision(

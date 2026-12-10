@@ -433,6 +433,20 @@ class WriteContract(unittest.TestCase):
         self.assertIn("era bound: sessions ended strictly before", out)
         self.assertIn("2026-11-20T18:41:52", out)
 
+    def test_an_open_document_is_reported_and_never_written(self):
+        # A checkpointed, still-open block (#263) must never be repaired, even
+        # though its shape is the legacy undercount.
+        db = seeded_db()
+        db.data["sessions"]["s_legacy"]["open"] = True
+        for argv in ([], ["--apply"]):
+            with self.subTest(mode=argv or "dry-run"):
+                code, out = run_cli(argv, db, self.key)
+                self.assertEqual(code, 0)
+                self.assertEqual(db.writes, [])
+                self.assertIn(f"{'s_legacy':<20} {'open':<20}", out)
+                self.assertIn("1 open", out)
+                self.assertEqual(db.data["sessions"]["s_legacy"]["wh"], 15956)
+
     def test_the_report_shows_each_rows_ended_era(self):
         # The dry-run table is the approval gate: every row carries the
         # ended_at era the bound judged it by, n/a when the document has
@@ -517,6 +531,16 @@ class CarriedWriteContract(unittest.TestCase):
             self.db.data["sessions"]["1795281665"]["intervals"],
             carried_doc(14890.8)["intervals"],
         )
+
+    def test_an_open_named_document_is_reported_and_never_written(self):
+        self.db.data["sessions"]["1795281665"]["open"] = True
+        code, out = run_cli(
+            ["--carried", "1795281665=14890.8/2629.64"], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertIn(f"{'1795281665':<20} {'open':<18}", out)
+        self.assertIn("0 to write", out)
 
     def test_a_corrected_document_is_reported_and_not_rewritten(self):
         self.db.data["sessions"]["1795281665"]["wh"] = 14890.8 - 2629.64
@@ -723,7 +747,7 @@ class EpochOnlyWriteContract(unittest.TestCase):
         self.assertEqual(self.db.writes, first_run)
         self.assertIn(
             "summary: 0 applied, 0 failed, 1 skipped "
-            "(1 already-corrected, 0 changed, 0 missing, 0 not-epoch-only)",
+            "(0 open, 1 already-corrected, 0 changed, 0 missing, 0 not-epoch-only)",
             out,
         )
         code, out = run_cli(["--epoch-only", EPOCH_TARGET], self.db, self.key)
@@ -925,7 +949,7 @@ class EpochSuffixWriteContract(unittest.TestCase):
         self.assertEqual(self.db.writes, first_run)
         self.assertIn(
             "summary: 0 applied, 0 failed, 1 skipped "
-            "(1 already-corrected, 0 changed, 0 missing, 0 not-epoch-suffix, "
+            "(0 open, 1 already-corrected, 0 changed, 0 missing, 0 not-epoch-suffix, "
             "0 ambiguous-boundary)",
             out,
         )
@@ -1120,7 +1144,7 @@ class EpochPartialWriteContract(unittest.TestCase):
         self.assertEqual(self.db.writes, first_run)
         self.assertIn(
             "summary: 0 applied, 0 failed, 1 skipped "
-            "(1 already-corrected, 0 changed, 0 missing, 0 not-epoch-partial)",
+            "(0 open, 1 already-corrected, 0 changed, 0 missing, 0 not-epoch-partial)",
             out,
         )
         code, out = run_cli(["--epoch-partial", PARTIAL_TARGET], self.db, self.key)

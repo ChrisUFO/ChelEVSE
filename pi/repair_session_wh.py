@@ -164,6 +164,7 @@ from session_wh_repair import (  # noqa: E402
     EPOCH_WRITE,
     INTERVALS_SHORT,
     NO_INTERVALS,
+    OPEN,
     PARTIAL_CHANGED,
     PARTIAL_CORRECTED,
     PARTIAL_MISSING,
@@ -204,12 +205,14 @@ DEFAULT_BEFORE = "2026-11-20T18:41:52Z"
 
 # The named modes' skip breakdowns, in the report's verdict order.
 EPOCH_REFUSALS = (
+    OPEN,
     EPOCH_CORRECTED,
     EPOCH_CHANGED,
     EPOCH_MISSING,
     EPOCH_NOT_EPOCH_ONLY,
 )
 SUFFIX_REFUSALS = (
+    OPEN,
     SUFFIX_CORRECTED,
     SUFFIX_CHANGED,
     SUFFIX_MISSING,
@@ -217,6 +220,7 @@ SUFFIX_REFUSALS = (
     SUFFIX_AMBIGUOUS,
 )
 PARTIAL_REFUSALS = (
+    OPEN,
     PARTIAL_CORRECTED,
     PARTIAL_CHANGED,
     PARTIAL_MISSING,
@@ -604,6 +608,7 @@ def print_summary(rows):
         for name in (
             RECONCILE,
             AFTER_BOUND,
+            OPEN,
             INTERVALS_SHORT,
             NO_INTERVALS,
             UNUSABLE_INTERVALS,
