@@ -1353,9 +1353,11 @@ Four lines name a clean stop's checkpoint and its resume (#263 PR-A):
   at all), so the journal does not let a skipped checkpoint read as "no open
   block".
 - `session resumed: <id> left open at <wh> Wh (close <close> Wh)` — the start
-  read an `open` document whose stored close is usable and the charger reports
-  charging, so the next step is measured from that stored close instead of
-  `status/current`.
+  read an `open` document whose stored close is usable and whose stored
+  `status/current` seed still says charging (`state 3`), so the next step is
+  measured from that stored close instead of `status/current`. The gate is the
+  stored seed, not a live reading: a stop taken mid-charge resumes even when the
+  vehicle left during the downtime.
 - `session <label>: resumed accumulation stands on <wh> Wh; wh <a> + <wh> ->
 <total>` — after a resume, a block closed on the accumulated basis (a counter
   reset, or a carried plug-in): the resumed document's own `wh` is the base the
@@ -1414,10 +1416,15 @@ pre-stop block and the continuation — that sum to `wh` (H.27). If charging
 resumes and the charger later resets its counter between blocks, the
 continuation's merge adds the resumed document's own `wh` back as the base
 (`resumed accumulation stands on <wh> Wh`), so `wh` stays the stored close's
-figure plus everything since. An `open` document is **not** resumed when the
-charger is not charging at start (the vehicle left during downtime): the marker
-is removed, the figures stand as checkpointed, and the next plug-in writes its
-own record. A start that could not evaluate the checkpoint — a failed
+figure plus everything since. The resume gate is the **stored** status seed,
+not a live reading of the charger: a clean stop taken mid-charge leaves
+`status/current` at `state 3`, so the next start resumes even when the vehicle
+left during the downtime, and the first live tick's replay then finalises the
+record — one full write with `ended_at` at that restart tick, which drops the
+marker. An `open` document is **not** resumed when the stored status was not
+charging (the bridge was idle at its own stop): the marker is removed, the
+figures stand as checkpointed, and the next plug-in writes its own record. A
+start that could not evaluate the checkpoint — a failed
 `status/current` seed, or a failed session lookup at boot — still clears the
 checkpointed document's marker when its record lands in another document (the
 cleared-counter split), so an `open` document cannot outlive the plug-in it
