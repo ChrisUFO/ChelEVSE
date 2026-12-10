@@ -481,7 +481,16 @@ class StatusTracker:
             # A seeded state lets the first tick after a restart close a
             # session that ended while the bridge was down; with no seed the
             # first tick only establishes state.
-            self._finalize_session(data)
+            #
+            # A tick that raced the shutdown drain's sink lock must not close
+            # either: the drain already checkpointed this block as an ``open``
+            # document, and a close now would merge against that checkpoint,
+            # read its live figures as a cleared counter and fuse them in
+            # again (#263). The block stays exactly as the drain wrote it and
+            # the next boot finalises it from the stored record. ``drained`` is
+            # set once, by the drain, as the process ends.
+            if not self.drained:
+                self._finalize_session(data)
             # The session edge is a history flush point (issue #94): the
             # energy observed during the session lands before the tracker
             # goes quiet. An empty accumulator is a no-op, so an interval
@@ -1355,9 +1364,13 @@ class StatusTracker:
         document this drain just checkpointed, and a drain whose checkpoint
         wrote nothing (no usable figure, a failed read, or a failed write)
         leaves every marker alone: the live block's own document may be one of
-        them. ``drained`` then stops a tick that raced the sink lock from
-        re-flushing a pending payload over the ``open`` document this drain
-        just checkpointed.
+        them. A block this process resumed but never ticked has no open
+        interval to checkpoint at all, so its own resumed document is the one
+        id the sweep must keep: clearing it would strand a live block the next
+        start could have continued, losing the interval basis the checkpoint
+        exists to carry. ``drained`` then stops a tick that raced the sink lock
+        from re-flushing a pending payload over -- or closing -- the ``open``
+        document this drain just checkpointed.
         """
         self._flush_pending_session()
         checkpoint_id = None
@@ -1377,7 +1390,18 @@ class StatusTracker:
                 # now and so does its marker: no clear is safe here.
                 self.drained = True
                 return
-        self._close_orphaned_open_documents(checkpoint_id)
+        # The one id this drain stands behind: the document it just
+        # checkpointed, or -- when the block has no open interval to
+        # checkpoint -- the document it resumed and has not written since, so
+        # the sweep retries every other recorded clear and keeps that one
+        # (#263). Without it a second clean stop before the first charging
+        # tick strips a live block's marker.
+        keep = (
+            checkpoint_id
+            if checkpoint_id is not None
+            else (self.resume or {}).get("id")
+        )
+        self._close_orphaned_open_documents(keep)
         self.drained = True
 
     def record_history(self, total):
