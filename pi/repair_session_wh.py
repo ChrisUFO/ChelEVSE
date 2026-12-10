@@ -204,6 +204,12 @@ SESSIONS = "sessions"
 DEFAULT_BEFORE = "2026-11-20T18:41:52Z"
 
 # The named modes' skip breakdowns, in the report's verdict order.
+CARRIED_REFUSALS = (
+    OPEN,
+    CARRIED_CORRECTED,
+    CARRIED_CHANGED,
+    CARRIED_MISSING,
+)
 EPOCH_REFUSALS = (
     OPEN,
     EPOCH_CORRECTED,
@@ -731,8 +737,7 @@ def print_carried_summary(rows):
     for _, decision in rows:
         counts[decision.classification] = counts.get(decision.classification, 0) + 1
     skipped = ", ".join(
-        f"{counts.get(name, 0)} {name}"
-        for name in (CARRIED_CORRECTED, CARRIED_CHANGED, CARRIED_MISSING)
+        f"{counts.get(name, 0)} {name}" for name in CARRIED_REFUSALS
     )
     print(
         f"summary: {counts.get(CARRIED_WRITE, 0)} to write, "
@@ -809,8 +814,7 @@ def print_carried_outcome(rows, applied, failed):
     for _, decision in rows:
         counts[decision.classification] = counts.get(decision.classification, 0) + 1
     skipped = ", ".join(
-        f"{counts.get(name, 0)} {name}"
-        for name in (CARRIED_CORRECTED, CARRIED_CHANGED, CARRIED_MISSING)
+        f"{counts.get(name, 0)} {name}" for name in CARRIED_REFUSALS
     )
     print(
         f"summary: {applied} applied, {failed} failed, "

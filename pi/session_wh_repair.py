@@ -203,6 +203,16 @@ def _is_number(value):
     return math.isfinite(value)
 
 
+def _is_open(document):
+    """True when the document is a checkpointed, still-open block (#263).
+
+    One predicate for every mode's refusal, so a new mode cannot drift from
+    the others on what an ``open`` document is. Its sole writer stores the
+    boolean ``True``; a hand-edited truthy value is not that marker.
+    """
+    return document.get(OPEN) is True
+
+
 def _endpoint_ms(value):
     """Milliseconds since epoch for a parseable interval endpoint, else None.
 
@@ -267,7 +277,7 @@ def classify_session(document, before=None):
     """
     if not isinstance(document, dict):
         return RepairDecision(NO_INTERVALS, None, None, None)
-    if document.get("open") is True:
+    if _is_open(document):
         return RepairDecision(
             OPEN, None, _aggregate_wh(document), _interval_sum(document.get("intervals"))
         )
@@ -446,7 +456,7 @@ def classify_carried(document, original, baseline):
         return CarriedDecision(CARRIED_MISSING, None, None, baseline, original, None)
     if not isinstance(document, dict):
         return CarriedDecision(CARRIED_CHANGED, None, None, baseline, original, None)
-    if document.get("open") is True:
+    if _is_open(document):
         return CarriedDecision(
             OPEN,
             document.get("wh"),
@@ -666,7 +676,7 @@ def classify_epoch_only(document, original, prior):
         return EpochDecision(EPOCH_CHANGED, None, None, prior, original, None)
     stored = document.get("wh")
     interval_sum = _interval_sum(document.get("intervals"))
-    if document.get("open") is True:
+    if _is_open(document):
         return EpochDecision(OPEN, stored, interval_sum, prior, original, None)
     if interval_sum is not None and same_at_journal_precision(stored, interval_sum):
         return EpochDecision(
@@ -772,7 +782,7 @@ def classify_epoch_suffix(document, original, prior):
         )
     stored = document.get("wh")
     interval_sum = _interval_sum(document.get("intervals"))
-    if document.get("open") is True:
+    if _is_open(document):
         return EpochSuffixDecision(
             OPEN, stored, interval_sum, prior, original, None, 0, None
         )
@@ -973,7 +983,7 @@ def classify_epoch_partial(document, original, prior):
         return PartialDecision(PARTIAL_CHANGED, None, None, prior, original, None)
     stored = document.get("wh")
     interval_sum = _interval_sum(document.get("intervals"))
-    if document.get("open") is True:
+    if _is_open(document):
         return PartialDecision(OPEN, stored, interval_sum, prior, original, None)
     last_wh = _partial_last_wh(document)
     if last_wh is not None and same_at_journal_precision(stored, prior + last_wh):

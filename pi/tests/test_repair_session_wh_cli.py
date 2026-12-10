@@ -534,13 +534,18 @@ class CarriedWriteContract(unittest.TestCase):
 
     def test_an_open_named_document_is_reported_and_never_written(self):
         self.db.data["sessions"]["1795281665"]["open"] = True
-        code, out = run_cli(
-            ["--carried", "1795281665=14890.8/2629.64"], self.db, self.key
-        )
-        self.assertEqual(code, 0)
-        self.assertEqual(self.db.writes, [])
-        self.assertIn(f"{'1795281665':<20} {'open':<18}", out)
-        self.assertIn("0 to write", out)
+        for apply in (False, True):
+            with self.subTest(mode="apply" if apply else "dry-run"):
+                argv = ["--carried", "1795281665=14890.8/2629.64"]
+                if apply:
+                    argv.insert(0, "--apply")
+                code, out = run_cli(argv, self.db, self.key)
+                self.assertEqual(code, 0)
+                self.assertEqual(self.db.writes, [])
+                self.assertIn(f"{'1795281665':<20} {'open':<18}", out)
+                self.assertIn("0 applied" if apply else "0 to write", out)
+                # The refusal is named, like the epoch modes' own breakdown.
+                self.assertIn("1 skipped (1 open, 0 already-corrected", out)
 
     def test_a_corrected_document_is_reported_and_not_rewritten(self):
         self.db.data["sessions"]["1795281665"]["wh"] = 14890.8 - 2629.64
@@ -616,7 +621,7 @@ class CarriedWriteContract(unittest.TestCase):
         self.assertEqual(self.db.writes, first_run)
         self.assertIn(
             "summary: 0 applied, 0 failed, 7 skipped "
-            "(3 already-corrected, 0 changed, 4 missing)",
+            "(0 open, 3 already-corrected, 0 changed, 4 missing)",
             out,
         )
         for doc_id in CARRIED_IN_DB:
