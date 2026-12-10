@@ -205,7 +205,9 @@ live session and the whole history immediately.
   measured at whole Wh with no tolerance floor and nothing that scales with the period's size
   (#211) — a small muted caption under the figure discloses it, `priced 13.7 of 48.1 kWh` (#194);
   a gap that rounds to nothing at whole Wh, or one whose two-decimal figures would read alike
-  (`priced 3.00 of 3.00 kWh`), states nothing (#271). When part
+  (`priced 3.00 of 3.00 kWh`), states nothing (#271). Where the bridge's archive reconciliation
+  vouches for every day of the window, its day verdicts choose that caption instead, and a clean
+  verdict can leave the line out altogether. When part
   of the _viewed_ window itself falls outside every row — a season that expired
   mid-month — a subdued line under the summary says so, `Part of this month prices at your flat
 rate USD 0.12.` (or `Part of this month has no price and is shown at 0.00.` when no finite flat
