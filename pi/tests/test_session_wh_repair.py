@@ -1,4 +1,4 @@
-"""Repair-decision tests for stored session ``wh`` (#195, #229, #242, #254, #255).
+"""Repair-decision tests for stored session ``wh`` (#195, #229, #242, #254, #255, #264).
 
 No Firestore, bridge or web import: the decisions are pure, so every
 criterion, boundary and classification is tested on plain dicts — the shapes
@@ -8,8 +8,10 @@ exact production cases stay pinned: the eight undercounts the legacy mode
 repairs (#195), the seven over-counted records the carried mode corrects
 (#229) with their evidencing figures, the one epoch-only under-count the
 named mode corrects to its interval sum (#242), the split post-clear tails
-the suffix mode reconciles (#255), and the one boot-truncated earlier epoch
-the partial mode restores from the journal (#254).
+the suffix mode reconciles (#255), the one boot-truncated earlier epoch the
+partial mode restores from the journal (#254), and the four records a
+mid-charge restart truncated, which the restart-dropped mode restores from
+the journal's own blocks (#264).
 """
 
 import math
@@ -41,6 +43,15 @@ from session_wh_repair import (  # noqa: E402
     PARTIAL_WRITE,
     RECONCILE,
     REPAIR,
+    RESTART_BLOCKS_UNORDERED,
+    RESTART_BLOCK_OUTSIDE,
+    RESTART_BLOCK_OVERLAPS,
+    RESTART_CHANGED,
+    RESTART_CORRECTED,
+    RESTART_MISSING,
+    RESTART_WRITE,
+    RestartBlock,
+    RestartTarget,
     SUFFIX_AMBIGUOUS,
     SUFFIX_CHANGED,
     SUFFIX_CORRECTED,
@@ -52,12 +63,14 @@ from session_wh_repair import (  # noqa: E402
     classify_epoch_only,
     classify_epoch_partial,
     classify_epoch_suffix,
+    classify_restart_dropped,
     classify_session,
     energy_tolerance,
     epoch_candidate,
     parse_before,
     parse_carried_targets,
     parse_epoch_targets,
+    parse_restart_targets,
     partial_candidate,
     repair_wh,
     same_at_journal_precision,
@@ -1754,6 +1767,872 @@ class EpochTargetParsing(unittest.TestCase):
         # shape checks refuse a document that does not match it.
         (target,) = parse_epoch_targets(["5=100/200"])
         self.assertEqual((target.original, target.prior), (100.0, 200.0))
+
+
+# The four records a mid-charge bridge restart truncated (issue #264). The open
+# charging block lived only in memory, so each restart dropped it from the
+# record while the charger's `session_energy` counter kept its energy: the first
+# tick after the restart journals `interval opened: baseline <N> Wh` with N the
+# counter's figure, which the next reopen baseline makes the block's exact
+# energy. Every record reconciles today — its stored `wh` equals the sum of the
+# intervals the post-restart process wrote — which is the opposite of every
+# other mode's predicate, so nothing else in the tool selects them.
+RESTART_1796411787 = "1796411787"
+RESTART_1796172049 = "1796172049"
+RESTART_1794770213 = "1794770213"
+RESTART_1792959192 = "1792959192"
+RESTART_1796411787_WH = 25357.210000001603
+RESTART_1796172049_WH = 17208.177999999985
+RESTART_1794770213_WH = 48037.966995
+RESTART_1792959192_WH = 46436.672999999995
+
+
+def restart_document(started_at, ended_at, wh, intervals):
+    """One stored session record: the shape the restart mode repairs."""
+    return {
+        "started_at": started_at,
+        "ended_at": ended_at,
+        "wh": wh,
+        "elapsed": 0,
+        "counter_close_wh": None,
+        "intervals": intervals,
+    }
+
+
+def restart_1796411787(wh=RESTART_1796411787_WH):
+    """The 4 Dec record: its opening block ended at the 00:52:51Z restart."""
+    return restart_document(
+        datetime(2026, 12, 4, 19, 16, 27, 135019, tzinfo=timezone.utc),
+        datetime(2026, 12, 5, 16, 42, 31, 670465, tzinfo=timezone.utc),
+        wh,
+        [
+            epoch_interval(
+                6693.08,
+                datetime(2026, 12, 5, 0, 52, 52, 506681, tzinfo=timezone.utc),
+                datetime(2026, 12, 5, 4, 28, 19, 135009, tzinfo=timezone.utc),
+            ),
+            epoch_interval(
+                18554.55,
+                datetime(2026, 12, 5, 4, 28, 32, 363677, tzinfo=timezone.utc),
+                datetime(2026, 12, 5, 14, 31, 52, 899201, tzinfo=timezone.utc),
+            ),
+            epoch_interval(
+                109.58000000000175,
+                datetime(2026, 12, 5, 16, 36, 55, 826069, tzinfo=timezone.utc),
+                datetime(2026, 12, 5, 16, 42, 31, 670450, tzinfo=timezone.utc),
+            ),
+        ],
+    )
+
+
+def restart_1796172049(wh=RESTART_1796172049_WH):
+    """The 2 Dec record: its opening block ended at the 01:50:36Z restart."""
+    return restart_document(
+        datetime(2026, 12, 2, 0, 40, 49, 526383, tzinfo=timezone.utc),
+        datetime(2026, 12, 2, 16, 0, 27, 777201, tzinfo=timezone.utc),
+        wh,
+        [
+            epoch_interval(
+                12039.752999999999,
+                datetime(2026, 12, 2, 1, 50, 37, 762672, tzinfo=timezone.utc),
+                datetime(2026, 12, 2, 8, 20, 49, 526368, tzinfo=timezone.utc),
+            ),
+            epoch_interval(
+                5168.425,
+                datetime(2026, 12, 2, 13, 8, 6, 75695, tzinfo=timezone.utc),
+                datetime(2026, 12, 2, 16, 0, 27, 777185, tzinfo=timezone.utc),
+            ),
+        ],
+    )
+
+
+def restart_1794770213(wh=RESTART_1794770213_WH):
+    """The 17 Nov record: the restart dropped the block between its two
+    later charging sessions, so the block is inserted mid-list."""
+    return restart_document(
+        datetime(2026, 11, 15, 19, 16, 53, 171191, tzinfo=timezone.utc),
+        datetime(2026, 11, 19, 4, 34, 36, 349649, tzinfo=timezone.utc),
+        wh,
+        [
+            epoch_interval(
+                3.455995,
+                datetime(2026, 11, 15, 19, 16, 50, 632995, tzinfo=timezone.utc),
+                datetime(2026, 11, 15, 19, 21, 40, 171180, tzinfo=timezone.utc),
+            ),
+            epoch_interval(
+                1917.608,
+                datetime(2026, 11, 16, 0, 10, 1, 366229, tzinfo=timezone.utc),
+                datetime(2026, 11, 16, 1, 13, 8, 764908, tzinfo=timezone.utc),
+            ),
+            epoch_interval(
+                2352.671,
+                datetime(2026, 11, 16, 13, 34, 41, 850174, tzinfo=timezone.utc),
+                datetime(2026, 11, 16, 14, 56, 59, 194856, tzinfo=timezone.utc),
+            ),
+            epoch_interval(
+                2929.679,
+                datetime(2026, 11, 16, 18, 9, 3, 787646, tzinfo=timezone.utc),
+                datetime(2026, 11, 16, 19, 47, 2, 741068, tzinfo=timezone.utc),
+            ),
+            epoch_interval(
+                10736.453,
+                datetime(2026, 11, 17, 2, 23, 34, 238614, tzinfo=timezone.utc),
+                datetime(2026, 11, 17, 8, 12, 16, 447263, tzinfo=timezone.utc),
+            ),
+            epoch_interval(
+                14141.74,
+                datetime(2026, 11, 18, 1, 18, 3, 948135, tzinfo=timezone.utc),
+                datetime(2026, 11, 18, 8, 57, 57, 685770, tzinfo=timezone.utc),
+            ),
+            epoch_interval(
+                15956.36,
+                datetime(2026, 11, 18, 19, 57, 54, 346522, tzinfo=timezone.utc),
+                datetime(2026, 11, 19, 4, 34, 36, 349635, tzinfo=timezone.utc),
+            ),
+        ],
+    )
+
+
+def restart_1792959192(wh=RESTART_1792959192_WH):
+    """The 25-28 Oct record: four restarts dropped four blocks, the first of
+    which opened before the journal's first entry."""
+    return restart_document(
+        datetime(2026, 10, 25, 20, 13, 12, 348617, tzinfo=timezone.utc),
+        datetime(2026, 10, 28, 10, 9, 40, 560929, tzinfo=timezone.utc),
+        wh,
+        [
+            epoch_interval(
+                1788.8369999999995,
+                datetime(2026, 10, 25, 22, 38, 54, 54251, tzinfo=timezone.utc),
+                datetime(2026, 10, 25, 23, 35, 47, 348603, tzinfo=timezone.utc),
+            ),
+            epoch_interval(
+                0.9539999999997235,
+                datetime(2026, 10, 25, 23, 35, 48, 408064, tzinfo=timezone.utc),
+                datetime(2026, 10, 25, 23, 35, 56, 94882, tzinfo=timezone.utc),
+            ),
+            epoch_interval(
+                3629.9259999999995,
+                datetime(2026, 10, 26, 3, 29, 0, 559200, tzinfo=timezone.utc),
+                datetime(2026, 10, 26, 5, 27, 54, 520183, tzinfo=timezone.utc),
+            ),
+            epoch_interval(
+                9469.546,
+                datetime(2026, 10, 26, 18, 44, 31, 87605, tzinfo=timezone.utc),
+                datetime(2026, 10, 26, 23, 51, 5, 572946, tzinfo=timezone.utc),
+            ),
+            epoch_interval(
+                12948.5,
+                datetime(2026, 10, 27, 0, 14, 43, 769291, tzinfo=timezone.utc),
+                datetime(2026, 10, 27, 7, 15, 29, 996414, tzinfo=timezone.utc),
+            ),
+            epoch_interval(
+                18598.91,
+                datetime(2026, 10, 28, 0, 7, 14, 324837, tzinfo=timezone.utc),
+                datetime(2026, 10, 28, 10, 9, 40, 560919, tzinfo=timezone.utc),
+            ),
+        ],
+    )
+
+
+def restart_block(started_at, ended_at, wh):
+    """One named dropped block as a target's block."""
+    return RestartBlock(started_at, ended_at, wh)
+
+
+def restart_target(session_id, *blocks):
+    """One named record and its blocks, without going through the parser."""
+    return RestartTarget(session_id, blocks)
+
+
+def utc(*parts):
+    """A UTC instant for a test block."""
+    return datetime(*parts, tzinfo=timezone.utc)
+
+
+class RestartDroppedRepair(unittest.TestCase):
+    """The blocks a mid-charge restart dropped (#264): all four live records.
+
+    Every stored record reconciles — its ``wh`` is the sum of the intervals the
+    post-restart process wrote — and the journal names each dropped block's
+    open, its close and its exact energy (the reopen baseline is the counter's
+    figure at the block's end, so the block's energy is that baseline less the
+    previous one). The repair inserts each block in start order and writes the
+    merged list's sum.
+    """
+
+    def test_the_live_1796411787_record_restores_its_opening_block(self):
+        decision = classify_restart_dropped(
+            restart_1796411787(),
+            [
+                restart_block(
+                    utc(2026, 12, 4, 19, 16, 22),
+                    utc(2026, 12, 5, 0, 52, 51),
+                    10461,
+                )
+            ],
+        )
+        self.assertEqual(decision.classification, RESTART_WRITE)
+        self.assertEqual(decision.stored_wh, RESTART_1796411787_WH)
+        self.assertAlmostEqual(decision.interval_sum, 25357.21, places=6)
+        self.assertAlmostEqual(decision.proposed_wh, 35818.21, places=6)
+        self.assertEqual(decision.intervals[0]["started_at"], utc(2026, 12, 4, 19, 16, 22))
+        self.assertEqual(decision.intervals[0]["ended_at"], utc(2026, 12, 5, 0, 52, 51))
+        self.assertEqual(decision.intervals[0]["wh"], 10461.0)
+        self.assertEqual(len(decision.intervals), 4)
+
+    def test_the_live_1796172049_record_restores_its_opening_block(self):
+        decision = classify_restart_dropped(
+            restart_1796172049(),
+            [
+                restart_block(
+                    utc(2026, 12, 2, 0, 40, 45),
+                    utc(2026, 12, 2, 1, 50, 36),
+                    2128,
+                )
+            ],
+        )
+        self.assertEqual(decision.classification, RESTART_WRITE)
+        self.assertAlmostEqual(decision.interval_sum, 17208.178, places=6)
+        self.assertAlmostEqual(decision.proposed_wh, 19336.178, places=6)
+        self.assertEqual(decision.intervals[0]["wh"], 2128.0)
+        self.assertEqual(len(decision.intervals), 3)
+
+    def test_the_live_1794770213_record_inserts_its_block_in_start_order(self):
+        # A restart drops the block that was open when it happened, which is
+        # mid-record whenever the plug-in continued afterwards. This record's
+        # later sessions start 02:23:34Z, so the block belongs between iv3 and
+        # iv4 — not ahead of the whole list.
+        decision = classify_restart_dropped(
+            restart_1794770213(),
+            [
+                restart_block(
+                    utc(2026, 11, 17, 1, 19, 37),
+                    utc(2026, 11, 17, 2, 23, 32),
+                    1963,
+                )
+            ],
+        )
+        self.assertEqual(decision.classification, RESTART_WRITE)
+        self.assertEqual(decision.proposed_wh, 50000.966995)
+        starts = [entry["started_at"] for entry in decision.intervals]
+        self.assertEqual(starts[4], utc(2026, 11, 17, 1, 19, 37))
+        self.assertEqual(starts[5], utc(2026, 11, 17, 2, 23, 34, 238614))
+        self.assertEqual(decision.intervals[4]["wh"], 1963.0)
+        self.assertEqual(len(decision.intervals), 8)
+
+    def test_the_live_1792959192_record_restores_every_named_block(self):
+        document = restart_1792959192()
+        target = parse_restart_targets(
+            [
+                "1792959192=started_at..2026-10-25T22:38:39Z/4475"
+                "+2026-10-26T00:27:19Z..2026-10-26T01:55:17Z/2676"
+                "+2026-10-26T01:55:19Z..2026-10-26T02:37:39Z/1288"
+                "+2026-10-26T02:37:40Z..2026-10-26T03:28:58Z/1560"
+            ]
+        )[0]
+        decision = classify_restart_dropped(document, target.blocks)
+        self.assertEqual(decision.classification, RESTART_WRITE)
+        self.assertAlmostEqual(decision.proposed_wh, 56435.673, places=6)
+        starts = [entry["started_at"] for entry in decision.intervals]
+        self.assertEqual(
+            starts[:7],
+            [
+                document["started_at"],
+                utc(2026, 10, 25, 22, 38, 54, 54251),
+                utc(2026, 10, 25, 23, 35, 48, 408064),
+                utc(2026, 10, 26, 0, 27, 19),
+                utc(2026, 10, 26, 1, 55, 19),
+                utc(2026, 10, 26, 2, 37, 40),
+                utc(2026, 10, 26, 3, 29, 0, 559200),
+            ],
+        )
+        self.assertEqual(
+            [entry["wh"] for entry in decision.intervals[:6]],
+            [4475.0, 1788.8369999999995, 0.9539999999997235, 2676.0, 1288.0, 1560.0],
+        )
+        self.assertEqual(len(decision.intervals), 10)
+
+    def test_the_named_started_at_token_resolves_to_the_stored_start(self):
+        document = restart_1792959192()
+        target = parse_restart_targets(
+            ["1792959192=started_at..2026-10-25T22:38:39Z/4475"]
+        )[0]
+        decision = classify_restart_dropped(document, target.blocks)
+        self.assertEqual(decision.classification, RESTART_WRITE)
+        self.assertIs(decision.intervals[0]["started_at"], document["started_at"])
+
+    def test_the_proposed_figure_is_the_merged_lists_sum(self):
+        cases = [
+            (
+                restart_1796411787(),
+                [
+                    restart_block(
+                        utc(2026, 12, 4, 19, 16, 22), utc(2026, 12, 5, 0, 52, 51), 10461
+                    )
+                ],
+            ),
+            (
+                restart_1796172049(),
+                [
+                    restart_block(
+                        utc(2026, 12, 2, 0, 40, 45), utc(2026, 12, 2, 1, 50, 36), 2128
+                    )
+                ],
+            ),
+            (
+                restart_1794770213(),
+                [
+                    restart_block(
+                        utc(2026, 11, 17, 1, 19, 37),
+                        utc(2026, 11, 17, 2, 23, 32),
+                        1963,
+                    )
+                ],
+            ),
+            (
+                restart_1792959192(),
+                [
+                    restart_block(
+                        "started_at", utc(2026, 10, 25, 22, 38, 39), 4475
+                    ),
+                    restart_block(
+                        utc(2026, 10, 26, 0, 27, 19),
+                        utc(2026, 10, 26, 1, 55, 17),
+                        2676,
+                    ),
+                    restart_block(
+                        utc(2026, 10, 26, 1, 55, 19),
+                        utc(2026, 10, 26, 2, 37, 39),
+                        1288,
+                    ),
+                    restart_block(
+                        utc(2026, 10, 26, 2, 37, 40),
+                        utc(2026, 10, 26, 3, 28, 58),
+                        1560,
+                    ),
+                ],
+            ),
+        ]
+        for document, blocks in cases:
+            with self.subTest(session=document["started_at"]):
+                decision = classify_restart_dropped(document, blocks)
+                # An exactly rounded sum, computed independently of the
+                # production loop: a replay of that loop cannot catch an
+                # addition-order difference, and the shape test reads the
+                # stored figure back with `sum()`.
+                self.assertEqual(
+                    decision.proposed_wh,
+                    math.fsum(float(entry["wh"]) for entry in decision.intervals),
+                )
+
+    def test_a_midpoint_block_energy_reruns_as_already_corrected(self):
+        # 35757.35 sits on a sixth-significant-digit midpoint: summed one way
+        # it renders 35757.3, the other 35757.4. The proposal must therefore be
+        # the same float the shape test reads back, or the run's own write
+        # would classify as changed on the rerun.
+        blocks = [
+            restart_block(
+                utc(2026, 12, 4, 19, 16, 22), utc(2026, 12, 5, 0, 52, 51), 10400.14
+            )
+        ]
+        decision = classify_restart_dropped(restart_1796411787(), blocks)
+        self.assertEqual(decision.classification, RESTART_WRITE)
+        corrected = restart_1796411787(decision.proposed_wh)
+        corrected["intervals"] = list(decision.intervals)
+        rerun = classify_restart_dropped(corrected, blocks)
+        self.assertEqual(rerun.classification, RESTART_CORRECTED)
+        self.assertIsNone(rerun.proposed_wh)
+
+    def test_a_bridge_accumulated_midpoint_rerun_is_already_corrected(self):
+        # The bridge accumulates wh tick by tick (``self.session_wh += delta``),
+        # so the same total can land on the other side of a sixth-significant-
+        # digit midpoint than this module's compensated sum. That is binary
+        # noise, not a moved figure, so the rerun must still read corrected.
+        blocks = [
+            restart_block(
+                utc(2026, 12, 4, 19, 16, 22), utc(2026, 12, 5, 0, 52, 51), 10400.14
+            )
+        ]
+        decision = classify_restart_dropped(restart_1796411787(), blocks)
+        accumulated = 0.0
+        for entry in decision.intervals:
+            accumulated += float(entry["wh"])
+        self.assertNotEqual("%g" % accumulated, "%g" % decision.proposed_wh)
+        stored = restart_1796411787(accumulated)
+        stored["intervals"] = list(decision.intervals)
+        self.assertEqual(
+            classify_restart_dropped(stored, blocks).classification, RESTART_CORRECTED
+        )
+
+    def test_a_bridge_accumulated_midpoint_record_still_repairs(self):
+        # The mirror: a record the bridge wrote (its wh the naive accumulation
+        # of its own list, on a rounding midpoint) is still the mode's
+        # candidate, so a missing block beside that noise is written rather
+        # than skipped as changed.
+        document = restart_document(
+            utc(2026, 12, 1, 0, 0, 0),
+            utc(2026, 12, 1, 12, 0, 0),
+            45581.850000000006,
+            [
+                epoch_interval(
+                    7028.35, utc(2026, 12, 1, 0, 5, 0), utc(2026, 12, 1, 3, 0, 0)
+                ),
+                epoch_interval(
+                    24622.48, utc(2026, 12, 1, 3, 0, 0), utc(2026, 12, 1, 8, 0, 0)
+                ),
+                epoch_interval(
+                    13931.02, utc(2026, 12, 1, 8, 0, 0), utc(2026, 12, 1, 11, 0, 0)
+                ),
+            ],
+        )
+        self.assertNotEqual(
+            "%g" % document["wh"],
+            "%g" % float(sum(entry["wh"] for entry in document["intervals"])),
+        )
+        decision = classify_restart_dropped(
+            document,
+            [restart_block(utc(2026, 12, 1, 11, 0, 5), utc(2026, 12, 1, 11, 55, 0), 500)],
+        )
+        self.assertEqual(decision.classification, RESTART_WRITE)
+
+    def test_a_rerun_on_the_corrected_document_proposes_nothing(self):
+        blocks = [
+            restart_block(
+                utc(2026, 12, 4, 19, 16, 22), utc(2026, 12, 5, 0, 52, 51), 10461
+            )
+        ]
+        decision = classify_restart_dropped(restart_1796411787(), blocks)
+        corrected = restart_1796411787(decision.proposed_wh)
+        corrected["intervals"] = list(decision.intervals)
+        rerun = classify_restart_dropped(corrected, blocks)
+        self.assertEqual(rerun.classification, RESTART_CORRECTED)
+        self.assertIsNone(rerun.proposed_wh)
+
+    def test_a_target_naming_a_restored_block_beside_missing_ones_writes(self):
+        # Blocks can be named in two runs, or a newly found block named beside
+        # one a previous run restored: a stored block is dropped from the
+        # insert rather than refused for overlapping itself.
+        target = parse_restart_targets(
+            [
+                "1792959192=started_at..2026-10-25T22:38:39Z/4475"
+                "+2026-10-26T00:27:19Z..2026-10-26T01:55:17Z/2676"
+                "+2026-10-26T01:55:19Z..2026-10-26T02:37:39Z/1288"
+                "+2026-10-26T02:37:40Z..2026-10-26T03:28:58Z/1560"
+            ]
+        )[0]
+        first = classify_restart_dropped(restart_1792959192(), target.blocks[:1])
+        stored = restart_1792959192(first.proposed_wh)
+        stored["intervals"] = list(first.intervals)
+        decision = classify_restart_dropped(stored, target.blocks)
+        self.assertEqual(decision.classification, RESTART_WRITE)
+        self.assertEqual(decision.present, target.blocks[:1])
+        self.assertEqual(decision.blocks, target.blocks)
+        # The split run converges on the record one run would have written.
+        single = classify_restart_dropped(restart_1792959192(), target.blocks)
+        self.assertEqual(decision.intervals, single.intervals)
+        self.assertEqual(decision.proposed_wh, single.proposed_wh)
+
+    def test_the_stored_wh_that_no_longer_reconciles_is_changed(self):
+        for wh in (25000.0, 35818.21, 0.0):
+            with self.subTest(wh=wh):
+                decision = classify_restart_dropped(
+                    restart_1796411787(wh),
+                    [
+                        restart_block(
+                            utc(2026, 12, 4, 19, 16, 22),
+                            utc(2026, 12, 5, 0, 52, 51),
+                            10461,
+                        )
+                    ],
+                )
+                self.assertEqual(decision.classification, RESTART_CHANGED)
+                self.assertIsNone(decision.proposed_wh)
+                self.assertIsNone(decision.intervals)
+
+    def test_an_unusable_aggregate_is_changed(self):
+        for wh in (None, "25357.21", math.inf, math.nan, True, -1):
+            with self.subTest(wh=wh):
+                decision = classify_restart_dropped(
+                    restart_1796411787(wh),
+                    [
+                        restart_block(
+                            utc(2026, 12, 4, 19, 16, 22),
+                            utc(2026, 12, 5, 0, 52, 51),
+                            10461,
+                        )
+                    ],
+                )
+                self.assertEqual(decision.classification, RESTART_CHANGED)
+
+    def test_an_unusable_or_unordered_interval_list_is_changed(self):
+        cases = {}
+        document = restart_1796411787()
+        document["intervals"] = None
+        cases["none"] = document
+        document = restart_1796411787()
+        document["intervals"] = []
+        cases["empty"] = document
+        document = restart_1796411787()
+        document["intervals"][1]["wh"] = 0
+        cases["zero"] = document
+        document = restart_1796411787()
+        document["intervals"][1]["started_at"] = document["intervals"][0][
+            "ended_at"
+        ] - timedelta(minutes=1)
+        cases["overlap"] = document
+        for name, document in cases.items():
+            with self.subTest(case=name):
+                decision = classify_restart_dropped(
+                    document,
+                    [
+                        restart_block(
+                            utc(2026, 12, 4, 19, 16, 22),
+                            utc(2026, 12, 5, 0, 52, 51),
+                            10461,
+                        )
+                    ],
+                )
+                self.assertEqual(decision.classification, RESTART_CHANGED)
+                self.assertIsNone(decision.proposed_wh)
+
+    def test_a_missing_document_is_missing(self):
+        decision = classify_restart_dropped(
+            None,
+            [
+                restart_block(
+                    utc(2026, 12, 4, 19, 16, 22), utc(2026, 12, 5, 0, 52, 51), 10461
+                )
+            ],
+        )
+        self.assertEqual(decision.classification, RESTART_MISSING)
+        self.assertIsNone(decision.stored_wh)
+        self.assertIsNone(decision.proposed_wh)
+        self.assertIsNone(decision.intervals)
+
+    def test_a_non_dict_document_is_changed(self):
+        for document in ("sessions/1796411787", [1], 7):
+            with self.subTest(document=document):
+                decision = classify_restart_dropped(
+                    document,
+                    [
+                        restart_block(
+                            utc(2026, 12, 4, 19, 16, 22),
+                            utc(2026, 12, 5, 0, 52, 51),
+                            10461,
+                        )
+                    ],
+                )
+                self.assertEqual(decision.classification, RESTART_CHANGED)
+
+    def test_the_stored_figures_reconcile_at_journal_precision(self):
+        # Both figures are the sum the bridge wrote; the float noise
+        # (25357.210000001603) is why the match is the module's journal-precision
+        # comparison and not bit equality.
+        for document in (restart_1796411787(), restart_1796172049()):
+            with self.subTest(session=document["started_at"]):
+                total = 0.0
+                for entry in document["intervals"]:
+                    total += float(entry["wh"])
+                self.assertNotEqual(document["wh"], total)
+                self.assertTrue(same_at_journal_precision(document["wh"], total))
+
+
+class RestartBlockRefusals(unittest.TestCase):
+    """Every target whose blocks do not fit the record's unrecorded gaps."""
+
+    def assert_refused(self, document, blocks, verdict):
+        decision = classify_restart_dropped(document, blocks)
+        self.assertEqual(decision.classification, verdict)
+        self.assertIsNone(decision.proposed_wh)
+        self.assertIsNone(decision.intervals)
+
+    def test_a_block_ending_after_the_record_is_outside_its_span(self):
+        self.assert_refused(
+            restart_1796411787(),
+            [
+                restart_block(
+                    utc(2026, 12, 4, 19, 16, 22),
+                    utc(2026, 12, 5, 20, 0, 0),
+                    10461,
+                )
+            ],
+            RESTART_BLOCK_OUTSIDE,
+        )
+
+    def test_a_block_ending_before_the_record_is_outside_its_span(self):
+        self.assert_refused(
+            restart_1796411787(),
+            [
+                restart_block(
+                    utc(2026, 12, 4, 18, 0, 0),
+                    utc(2026, 12, 4, 19, 0, 0),
+                    900,
+                )
+            ],
+            RESTART_BLOCK_OUTSIDE,
+        )
+
+    def test_a_record_whose_own_span_is_unreadable_refuses_its_blocks(self):
+        for field in ("started_at", "ended_at"):
+            with self.subTest(field=field):
+                document = restart_1796411787()
+                document[field] = None
+                self.assert_refused(
+                    document,
+                    [
+                        restart_block(
+                            utc(2026, 12, 4, 19, 16, 22),
+                            utc(2026, 12, 5, 0, 52, 51),
+                            10461,
+                        )
+                    ],
+                    RESTART_BLOCK_OUTSIDE,
+                )
+
+    def test_a_block_overlapping_a_stored_interval_is_refused(self):
+        document = restart_1796411787()
+        self.assert_refused(
+            document,
+            [
+                restart_block(
+                    utc(2026, 12, 5, 0, 52, 51),
+                    utc(2026, 12, 5, 1, 30, 0),
+                    400,
+                )
+            ],
+            RESTART_BLOCK_OVERLAPS,
+        )
+
+    def test_named_blocks_out_of_order_are_refused(self):
+        self.assert_refused(
+            restart_1796411787(),
+            [
+                restart_block(
+                    utc(2026, 12, 4, 21, 0, 0),
+                    utc(2026, 12, 4, 22, 0, 0),
+                    500,
+                ),
+                restart_block(
+                    utc(2026, 12, 4, 19, 20, 0),
+                    utc(2026, 12, 4, 20, 0, 0),
+                    400,
+                ),
+            ],
+            RESTART_BLOCKS_UNORDERED,
+        )
+
+    def test_named_blocks_that_overlap_each_other_are_refused(self):
+        self.assert_refused(
+            restart_1796411787(),
+            [
+                restart_block(
+                    utc(2026, 12, 4, 19, 20, 0),
+                    utc(2026, 12, 4, 20, 30, 0),
+                    500,
+                ),
+                restart_block(
+                    utc(2026, 12, 4, 20, 0, 0),
+                    utc(2026, 12, 4, 21, 0, 0),
+                    400,
+                ),
+            ],
+            RESTART_BLOCKS_UNORDERED,
+        )
+
+    def test_a_mixed_violation_reports_the_sequence_refusal_first(self):
+        # The README lists the refusals in the classifier's precedence: an
+        # unordered pair is blocks-unordered even when a block also ends
+        # outside the span.
+        self.assert_refused(
+            restart_1792959192(),
+            [
+                restart_block(
+                    utc(2026, 10, 25, 20, 13, 12),
+                    utc(2026, 10, 25, 22, 38, 39),
+                    4475,
+                ),
+                restart_block(
+                    utc(2026, 10, 25, 19, 0, 0),
+                    utc(2026, 10, 25, 20, 0, 0),
+                    100,
+                ),
+            ],
+            RESTART_BLOCKS_UNORDERED,
+        )
+
+
+class RestartCrossMode(unittest.TestCase):
+    """The other modes cannot select or write a reconciled restart record."""
+
+    def test_the_live_records_are_reconcile_for_the_legacy_mode(self):
+        for document in (
+            restart_1796411787(),
+            restart_1796172049(),
+            restart_1794770213(),
+            restart_1792959192(),
+        ):
+            with self.subTest(session=document["started_at"]):
+                decision = classify_session(document)
+                self.assertEqual(decision.classification, RECONCILE)
+                self.assertIsNone(decision.repaired_wh)
+
+    def test_the_document_scans_do_not_select_the_live_records(self):
+        for document in (
+            restart_1796411787(),
+            restart_1796172049(),
+            restart_1794770213(),
+            restart_1792959192(),
+        ):
+            with self.subTest(session=document["started_at"]):
+                self.assertFalse(epoch_candidate(document))
+                self.assertFalse(suffix_candidate(document))
+                self.assertFalse(partial_candidate(document))
+
+
+class RestartTargetParsing(unittest.TestCase):
+    """``--restart-dropped ID=START..END/WH[+…]``: one target, comma lists."""
+
+    def test_one_target_parses_its_block(self):
+        (target,) = parse_restart_targets(
+            ["1796411787=2026-12-04T19:16:22Z..2026-12-05T00:52:51Z/10461"]
+        )
+        self.assertEqual(target.session_id, "1796411787")
+        (block,) = target.blocks
+        self.assertEqual(block.started_at, utc(2026, 12, 4, 19, 16, 22))
+        self.assertEqual(block.ended_at, utc(2026, 12, 5, 0, 52, 51))
+        self.assertEqual(block.wh, 10461.0)
+
+    def test_the_documented_invocation_parses_to_the_four_targets(self):
+        targets = parse_restart_targets(
+            [
+                "1796411787=2026-12-04T19:16:22Z..2026-12-05T00:52:51Z/10461,"
+                "1796172049=2026-12-02T00:40:45Z..2026-12-02T01:50:36Z/2128,"
+                "1794770213=2026-11-17T01:19:37Z..2026-11-17T02:23:32Z/1963,"
+                "1792959192=started_at..2026-10-25T22:38:39Z/4475"
+                "+2026-10-26T00:27:19Z..2026-10-26T01:55:17Z/2676"
+                "+2026-10-26T01:55:19Z..2026-10-26T02:37:39Z/1288"
+                "+2026-10-26T02:37:40Z..2026-10-26T03:28:58Z/1560"
+            ]
+        )
+        self.assertEqual(
+            [target.session_id for target in targets],
+            [
+                "1796411787",
+                "1796172049",
+                "1794770213",
+                "1792959192",
+            ],
+        )
+        self.assertEqual(
+            [len(target.blocks) for target in targets], [1, 1, 1, 4]
+        )
+        self.assertEqual(targets[-1].blocks[0].started_at, "started_at")
+        self.assertEqual(
+            [block.wh for block in targets[-1].blocks], [4475.0, 2676.0, 1288.0, 1560.0]
+        )
+
+    def test_a_comma_list_and_repeated_flags_both_work(self):
+        targets = parse_restart_targets(
+            [
+                "1=2026-12-04T19:16:22Z..2026-12-04T20:00:00Z/10,"
+                "2=2026-12-04T19:16:22Z..2026-12-04T20:00:00Z/20",
+                "3=2026-12-04T19:16:22Z..2026-12-04T20:00:00Z/30",
+            ]
+        )
+        self.assertEqual([target.session_id for target in targets], ["1", "2", "3"])
+
+    def test_surrounding_whitespace_is_stripped_from_every_part(self):
+        (target,) = parse_restart_targets(
+            [" 1796411787 = 2026-12-04T19:16:22Z .. 2026-12-05T00:52:51Z / 10461 "]
+        )
+        self.assertEqual(target.session_id, "1796411787")
+        self.assertEqual(target.blocks[0].wh, 10461.0)
+
+    def test_a_numeric_offset_parses_and_normalizes_to_utc(self):
+        # A '+' also opens an offset, so the block splitter must not read
+        # "+00:00" as a block separator.
+        (target,) = parse_restart_targets(
+            [
+                "5=2026-12-04T19:16:22+00:00..2026-12-05T00:52:51+00:00/10"
+                "+2026-12-05T01:10:00-07:00..2026-12-05T01:20:00-07:00/5"
+            ]
+        )
+        self.assertEqual(len(target.blocks), 2)
+        self.assertEqual(target.blocks[1].started_at, utc(2026, 12, 5, 8, 10, 0))
+
+    def test_an_id_with_inner_whitespace_or_a_slash_is_rejected(self):
+        for item in (
+            "1796 411787=2026-12-04T19:16:22Z..2026-12-04T20:00:00Z/10",
+            "a/b=2026-12-04T19:16:22Z..2026-12-04T20:00:00Z/10",
+        ):
+            with self.subTest(item=item):
+                with self.assertRaises(ValueError) as raised:
+                    parse_restart_targets([item])
+                self.assertIn("session id must not contain", str(raised.exception))
+                self.assertIn(item, str(raised.exception))
+
+    def test_spaced_spellings_of_one_id_are_still_a_duplicate(self):
+        with self.assertRaises(ValueError) as raised:
+            parse_restart_targets(
+                [
+                    "5=2026-12-04T19:16:22Z..2026-12-04T20:00:00Z/10",
+                    " 5 =2026-12-04T19:16:22Z..2026-12-04T20:00:00Z/20",
+                ]
+            )
+        self.assertIn("duplicate target for session 5", str(raised.exception))
+
+    def test_no_targets_is_an_empty_list(self):
+        self.assertEqual(parse_restart_targets([]), [])
+
+    def test_malformed_targets_are_rejected_with_the_item_named(self):
+        cases = {
+            "1796411787": "expected ID=START..END/WH",
+            "1796411787=": "expected ID=START..END/WH",
+            "=2026-12-04T19:16:22Z..2026-12-04T20:00:00Z/10": "expected ID=START..END/WH",
+            "1796411787=2026-12-04T19:16:22Z/10": "expected START..END/WH",
+            "1796411787=2026-12-04T19:16:22Z..2026-12-04T20:00:00Z": "expected START..END/WH",
+            "1796411787=2026-12-04T19:16:22Z..2026-12-04T20:00:00Z/10/2": (
+                "expected START..END/WH"
+            ),
+            "1796411787=nope..2026-12-04T20:00:00Z/10": "must be ISO-8601",
+            "1796411787=0001-01-01T00:00:00+14:00..0001-01-02T00:00:00+14:00/5": (
+                "must be ISO-8601"
+            ),
+            "1796411787=2026-12-04T19:16:22..2026-12-04T20:00:00Z/10": "explicit offset",
+            "1796411787=2026-12-04T19:16:22Z..2026-12-04T20:00:00Z/abc": "must be a number",
+            "1796411787=2026-12-04T19:16:22Z..2026-12-04T20:00:00Z/inf": "must be finite",
+            "1796411787=2026-12-04T19:16:22Z..2026-12-04T20:00:00Z/nan": "must be finite",
+            "1796411787=2026-12-04T19:16:22Z..2026-12-04T20:00:00Z/0": "must be positive",
+            "1796411787=2026-12-04T19:16:22Z..2026-12-04T20:00:00Z/-1": "must be positive",
+            "1796411787=2026-12-04T20:00:00Z..2026-12-04T19:16:22Z/10": (
+                "strictly before its end"
+            ),
+            "1796411787=2026-12-04T19:16:22Z..2026-12-04T19:16:22Z/10": (
+                "strictly before its end"
+            ),
+        }
+        for item, message in cases.items():
+            with self.subTest(item=item):
+                with self.assertRaises(ValueError) as raised:
+                    parse_restart_targets([item])
+                self.assertIn(message, str(raised.exception))
+                self.assertIn(item, str(raised.exception))
+
+    def test_the_started_at_token_is_rejected_as_a_block_end(self):
+        with self.assertRaises(ValueError) as raised:
+            parse_restart_targets(
+                ["1796411787=2026-12-04T19:16:22Z..started_at/10"]
+            )
+        self.assertIn("must be ISO-8601", str(raised.exception))
+
+    def test_an_empty_item_is_rejected(self):
+        valid = "1796411787=2026-12-04T19:16:22Z..2026-12-04T20:00:00Z/10"
+        for value in ("", " ", f"{valid},", f",{valid}"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError) as raised:
+                    parse_restart_targets([value])
+                self.assertIn("empty target", str(raised.exception))
 
 
 if __name__ == "__main__":

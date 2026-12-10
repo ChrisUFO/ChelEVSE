@@ -1704,10 +1704,12 @@ temperatures no longer reach it (#159): they are parsed from the live
 
 ### Maintenance: repairing legacy session energy
 
-`pi/repair_session_wh.py` is the owner-run repair for the five ways a stored
-session `wh` can misstate a record's own energy. All five modes are dry-run by
+`pi/repair_session_wh.py` is the owner-run repair for the six ways a stored
+session `wh` can misstate a record's own energy. All six modes are dry-run by
 default, `--apply` is the only write mode, and each writes only the `wh`
-field of the documents it selects.
+field of the documents it selects — except `--restart-dropped`, which also
+writes `intervals`, because the energy it restores is anchored to journalled
+instants.
 
 **The legacy undercount (#195).** Sessions whose `wh` carries only the last
 counter epoch's cumulative while their interval list is energy-complete (live
@@ -2243,6 +2245,155 @@ construction.
    measured; the record's energy total is exact, and its cost is the pro-rated
    figure for that total.
 
+**A mid-charge restart's dropped blocks (#264) — `--restart-dropped`.** The
+inverse defect of every mode above: these records **reconcile** — their `wh`
+is the sum of the intervals the post-restart process wrote — and are missing
+whole charging blocks whose energy the journal names exactly. The open block
+lived only in memory, so a bridge restart mid-charge dropped it from the
+record; the charger's `session_energy` counter kept its energy, and the first
+tick after the restart journals `interval opened: baseline <N> Wh` with N
+that counter's figure. The next reopen's baseline makes each block's energy
+the difference, the block's open is the journalled `interval opened` instant
+and its end is the previous process's systemd stop. Four records (issues
+#263, #264):
+
+| record id    | dropped block(s), UTC                                                                            | energy                       | stored `wh` | written `wh` |
+| ------------ | ------------------------------------------------------------------------------------------------ | ---------------------------- | ----------- | ------------ |
+| `1796411787` | 4 Dec 19:16:22 → 5 Dec 00:52:51                                                                  | 10461 Wh                     | 25357.21    | 35818.21     |
+| `1796172049` | 2 Dec 00:40:45 → 01:50:36                                                                        | 2128 Wh                      | 17208.178   | 19336.178    |
+| `1794770213` | 17 Nov 01:19:37 → 02:23:32                                                                       | 1963 Wh                      | 48037.967   | 50000.967    |
+| `1792959192` | 25 Oct 20:13:12 → 22:38:39; 26 Oct 00:27:19 → 01:55:17; 01:55:19 → 02:37:39; 02:37:40 → 03:28:58 | 4475 + 2676 + 1288 + 1560 Wh | 46436.673   | 56435.673    |
+
+`1792959192`'s first block opened before the journal's first entry (the
+machine rebooted mid-charge at 22:38:39Z), so its start is the record's own
+stored `started_at` — the target names it with the literal token
+`started_at`. Its later blocks are the four restarts' chain: each reopen
+baseline less the previous one (2676 − 0, 3964 − 2676, 5524 − 3964) is that
+block's energy, and `session recorded: 1792959192 (9139.08 Wh)` at 05:27:54Z
+is the charger's cumulative for the 00:27:19Z epoch — the three dropped
+blocks' 5524 Wh plus the roughly 3.6 kWh drawn after the last restart (the
+stored 03:29:00 → 05:27:54Z interval itself carries 3629.926 Wh) — not the
+post-restart energy alone.
+
+```bash
+RESTART="1796411787=2026-12-04T19:16:22Z..2026-12-05T00:52:51Z/10461,\
+1796172049=2026-12-02T00:40:45Z..2026-12-02T01:50:36Z/2128,\
+1794770213=2026-11-17T01:19:37Z..2026-11-17T02:23:32Z/1963,\
+1792959192=started_at..2026-10-25T22:38:39Z/4475\
++2026-10-26T00:27:19Z..2026-10-26T01:55:17Z/2676\
++2026-10-26T01:55:19Z..2026-10-26T02:37:39Z/1288\
++2026-10-26T02:37:40Z..2026-10-26T03:28:58Z/1560"
+
+# Always dry-run first (the default) and compare every row with the table below.
+GOOGLE_APPLICATION_CREDENTIALS=private/service-account.json \
+  pi/.venv/bin/python pi/repair_session_wh.py --restart-dropped "$RESTART"
+# Then write — wh and intervals of the rows whose verdict is "write".
+GOOGLE_APPLICATION_CREDENTIALS=private/service-account.json \
+  pi/.venv/bin/python pi/repair_session_wh.py --apply --restart-dropped "$RESTART"
+```
+
+Each target is `ID=START..END/WH`, and one id may name several blocks joined
+with `+`. The instants are ISO-8601 with an explicit offset (`Z`); the
+energy is positive and finite. A comma may separate targets and the flag may
+repeat, so the four-record invocation is one paste. A malformed target, an
+instant without an offset, a non-number, a non-positive energy, or a start
+not strictly before its end is a usage error (exit 2, before anything is
+read); the same session named twice is one too. The mode is **mutually
+exclusive with the other four named modes**: one invocation repairs one kind
+of defect.
+
+- The record must still be the evidenced shape: `wh` a finite number ≥ 0,
+  a non-empty list of usable, non-overlapping intervals in start order, and
+  `wh` equal to that list's sum — at the journal's six-significant-digit
+  precision, which is how the two records whose `wh` carries float noise
+  (`25357.210000001603` against a list summing `25357.21`) reconcile; a
+  difference that is only the two additions' rounding (the bridge accumulates
+  `wh` tick by tick, this tool sums the list) is that same noise.
+- Every named block must end inside the record's stored span and may not
+  overlap a stored interval. Its open may precede the record's `started_at`:
+  that field is the charger's charging-timer start, derived at close as
+  `ended_at − elapsed`, so `1796411787`'s block opened at 19:16:22Z and the
+  record starts at 19:16:27.135019Z.
+- A restart drops whichever block was open, so a record that kept charging
+  after it reopens writes later intervals too: `1794770213`'s block belongs
+  between its 16 Nov and 17 Nov sessions, and `1792959192`'s last three
+  between its 25 Oct and 26 Oct ones. The write inserts every block at its
+  start-order position — it is **additive**, never a rewrite of a stored
+  interval — and sets `wh` to the merged list's exact sum. This is the one
+  mode that writes `intervals`; `started_at`, `ended_at`, `elapsed`,
+  `counter_close_wh` and every other field stay exactly as they were.
+- A block the stored list already carries is left in place rather than
+  inserted again, so a record repaired in two runs (or one that gained a
+  newly found block after a repair) can take the rest without hand-pruning
+  the target; the row's block count then reads `N of M`, N the named blocks
+  the record does not already store (the same count on a refused row, where
+  no write happens).
+
+**Evidence-tied and idempotent.** The verdicts, in precedence order: `missing`
+(no such document); `already-corrected` (the stored list already carries every
+named block and `wh` equals its sum — the rerun state); `changed` (the record
+no longer reconciles, or its list is unusable or unordered); `blocks-unordered`
+(the named blocks are not in start order or overlap each other);
+`block-outside-span` (a block's end falls outside the stored span);
+`block-overlaps` (a block overlaps a stored interval); and only then `write`.
+Nothing outside `write` is ever written, so a second run proposes nothing.
+
+The dry run prints, per named record: the stored `wh` (raw, as Firestore
+returned it), the stored interval sum, the block count, the proposed merged
+sum and the verdict — then every named block with its start, end and energy.
+For the four records:
+
+```
+session              verdict               stored wh     int. sum blocks  proposed wh
+-------------------------------------------------------------------------------------
+1796411787           write              25357.210000001603     25357.21      1     35818.21
+1796172049           write              17208.177999999985     17208.18      1     19336.18
+1794770213           write              48037.966995     48037.97      1     50000.97
+1792959192           write              46436.672999999995     46436.67      4     56435.67
+
+named blocks:
+session              start                 end                           wh
+---------------------------------------------------------------------------
+1796411787           2026-12-04T19:16:22Z  2026-12-05T00:52:51Z    10461.00
+1796172049           2026-12-02T00:40:45Z  2026-12-02T01:50:36Z     2128.00
+1794770213           2026-11-17T01:19:37Z  2026-11-17T02:23:32Z     1963.00
+1792959192           started_at            2026-10-25T22:38:39Z     4475.00
+1792959192           2026-10-26T00:27:19Z  2026-10-26T01:55:17Z     2676.00
+1792959192           2026-10-26T01:55:19Z  2026-10-26T02:37:39Z     1288.00
+1792959192           2026-10-26T02:37:40Z  2026-10-26T03:28:58Z     1560.00
+
+summary: 4 to write, 0 skipped (0 already-corrected, 0 changed, 0 missing, 0 block-outside-span, 0 block-overlaps, 0 blocks-unordered)
+```
+
+`--before` does not apply to these records: they closed long after that bound.
+
+**Procedure** (on the Pi, as the owner):
+
+1. Dry run the four-record invocation above and compare every row with the
+   table. Every row must read `write`; anything else means the stored document
+   is not the evidenced one — investigate before writing.
+2. Run the same invocation with `--apply`. Each named record's `intervals`
+   gains its block(s) at their start-order positions and `wh` becomes the
+   merged sum; every other field stays exactly as it was. The update is
+   conditioned on the document version the run classified, so a bridge close
+   or merge in between makes it fail rather than overwrite newer evidence. A
+   rejected or precondition-failed write prints `FAILED sessions/<id>` and
+   exits 1; re-run the dry run to re-classify before retrying.
+3. Re-run the dry run: every row must read `already-corrected` and the summary
+   `0 to write`. That is the idempotency check.
+4. Check History: these records already priced per interval — their lists
+   reconcile — but without the dropped blocks; each affected day now
+   attributes those restored blocks too, so its residual (recorded kWh −
+   session-attributed kWh) falls from the dropped energy to the normal
+   one-poll shortfall:
+
+| Day    | Recorded kWh | Attributed before | Residual before | Residual after |
+| ------ | ------------ | ----------------- | --------------- | -------------- |
+| 25 Oct | 35.849       | 25.818            | +10.031         | +0.032         |
+| 16 Nov | 15.755       | 13.794            | +1.962          | −0.002         |
+| 1 Dec  | 17.862       | 15.710            | +2.152          | +0.024         |
+| 4 Dec  | 27.028       | 16.558            | +10.470         | +0.009         |
+
 **Is it the only one?** The read-only scan PR #246 wrote for this unit answers
 issue #242's open question, and it stays owner-run: the local attempt found no
 service-account key and exited 1 having read nothing. It streams `sessions`
@@ -2348,7 +2499,7 @@ print(f"{counts['epoch-only']} epoch-only, {counts['epoch-suffix']} epoch-suffix
 PY
 ```
 
-The credential rules are the same for all five modes. The tool refuses `--apply`
+The credential rules are the same for all six modes. The tool refuses `--apply`
 without a service-account key, printing the expected
 paths (`GOOGLE_APPLICATION_CREDENTIALS`, `FIREBASE_SERVICE_ACCOUNT` from
 `private/bridge.env`, or `private/service-account.json`). It also refuses

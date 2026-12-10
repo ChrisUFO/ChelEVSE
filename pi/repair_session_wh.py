@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Owner-run repair for stored session ``wh`` (#195, #229, #242, #254, #255).
+"""Owner-run repair for stored session ``wh`` (#195, #229, #242, #254, #255, #264).
 
-Five modes, all dry-run by default with ``--apply`` as the only write mode;
-each writes only the ``wh`` field of the documents it selects and nothing
-else.
+Six modes, all dry-run by default with ``--apply`` as the only write mode.
+Five of them write only the ``wh`` field of the documents they select and
+nothing else; the restart-dropped mode writes ``wh`` and ``intervals``,
+because the energy it restores has known instants.
 
 **The legacy mode (the default) — issue #195.** Sessions written before the
 bridge accumulated every counter epoch's per-tick deltas into ``wh`` can carry
@@ -116,6 +117,33 @@ is a correction already inside the band. A corrected document reads
 ever written, so a rerun is a no-op. The write is conditioned on the
 classified snapshot's `update_time`, exactly as the epoch modes' is.
 
+**The restart-dropped mode — `--restart-dropped ID=START..END/WH[+…]`
+(#264).** The inverse defect: the open charging block lived only in memory, so
+a bridge restart mid-charge dropped it from the record while the charger's
+`session_energy` counter kept its energy. The first tick after each restart
+journals `interval opened: baseline <N> Wh`, and the next reopen's baseline
+makes the block's energy the difference — so the journal names every dropped
+block's open, its end (the previous process's systemd stop) and its exact
+energy. Each record therefore *reconciles*: its stored `wh` is the sum of the
+intervals the post-restart process wrote, the opposite of every other mode's
+predicate, so nothing else in the tool selects these records. Each target
+names the record and its blocks; a block whose start opened before the
+journal's first entry may name the record's own stored `started_at` with the
+literal token `started_at`. A write is proposed only while the document is
+still that reconciling shape (a usable, start-ordered interval list whose sum
+equals the stored `wh` at journal precision), every block ends inside the
+stored span, and no block overlaps a stored interval. The write inserts each
+block at its start-order position — a restart drops whichever block was open,
+which a record that kept charging after it records no interval for — and sets
+`wh` to the merged list's exact sum. A block outside the span reads
+`block-outside-span`, one overlapping a stored interval `block-overlaps`, a
+named sequence that is not start-ordered or overlaps itself
+`blocks-unordered`, and a record that has moved `changed` or `missing`; none of
+those is ever written, so a rerun reports `already-corrected`. This is the one
+mode that also writes `intervals`; every other field stays as it was, and the
+write is conditioned on the classified snapshot's `update_time` exactly as the
+epoch modes' is.
+
 Credentials resolve the way the bridge's tooling does —
 `GOOGLE_APPLICATION_CREDENTIALS` (the deploy guard's variable), else
 `FIREBASE_SERVICE_ACCOUNT` from the environment or `private/bridge.env`
@@ -139,6 +167,8 @@ Run on the Pi with the venv that has google-cloud-firestore:
         --epoch-suffix 1795978254=9211.12/3951.91        # the #255 record
     pi/.venv/bin/python pi/repair_session_wh.py \\
         --epoch-partial 1795224371=16368.6/5211.95       # the #254 record
+    pi/.venv/bin/python pi/repair_session_wh.py \\
+        --restart-dropped 1796411787=2026-12-04T19:16:22Z..2026-12-05T00:52:51Z/10461
 """
 
 import argparse
@@ -171,6 +201,13 @@ from session_wh_repair import (  # noqa: E402
     PARTIAL_WRITE,
     RECONCILE,
     REPAIR,
+    RESTART_BLOCKS_UNORDERED,
+    RESTART_BLOCK_OUTSIDE,
+    RESTART_BLOCK_OVERLAPS,
+    RESTART_CHANGED,
+    RESTART_CORRECTED,
+    RESTART_MISSING,
+    RESTART_WRITE,
     SUFFIX_AMBIGUOUS,
     SUFFIX_CHANGED,
     SUFFIX_CORRECTED,
@@ -183,10 +220,12 @@ from session_wh_repair import (  # noqa: E402
     classify_epoch_only,
     classify_epoch_partial,
     classify_epoch_suffix,
+    classify_restart_dropped,
     classify_session,
     parse_before,
     parse_carried_targets,
     parse_epoch_targets,
+    parse_restart_targets,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -222,6 +261,14 @@ PARTIAL_REFUSALS = (
     PARTIAL_MISSING,
     PARTIAL_NOT_SHAPE,
 )
+RESTART_REFUSALS = (
+    RESTART_CORRECTED,
+    RESTART_CHANGED,
+    RESTART_MISSING,
+    RESTART_BLOCK_OUTSIDE,
+    RESTART_BLOCK_OVERLAPS,
+    RESTART_BLOCKS_UNORDERED,
+)
 
 EXPECTED_KEY_PATHS = (
     "  1. $GOOGLE_APPLICATION_CREDENTIALS (absolute, or relative to the "
@@ -246,7 +293,7 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(
         prog="repair_session_wh.py",
         description=(
-            "Owner-run repair of stored session wh, in five modes. Legacy "
+            "Owner-run repair of stored session wh, in six modes. Legacy "
             "mode (#195): sets wh to the interval sum when the sum exceeds "
             "wh by more than max(250 Wh, 2%), era-bounded by --before. "
             "Carried mode (#229): for each --carried target, sets wh to "
@@ -259,15 +306,20 @@ def parse_args(argv):
             "figures. Epoch-partial mode (#254): for each --epoch-partial "
             "target, sets wh to the journal's earlier-epoch figure plus the "
             "later epoch's exact energy while the earlier "
-            "intervals sum below that figure. Dry-run by default; --apply "
-            "writes only the wh field of the selected documents."
+            "intervals sum below that figure. Restart-dropped mode (#264): "
+            "for each --restart-dropped target, inserts the journal's dropped "
+            "charging blocks in start order and sets wh to the merged list's "
+            "sum. Dry-run by default; --apply writes only the wh field of the "
+            "selected documents, except in restart-dropped mode, which writes "
+            "wh and intervals."
         ),
         epilog=(
             "Idempotent in every mode: repaired documents reconcile (legacy), "
             "carry the corrected figure (carried), the interval sum "
-            "(epoch-only), the whole list's sum (epoch-suffix) or the "
+            "(epoch-only), the whole list's sum (epoch-suffix), the "
             "journal's earlier epoch plus the later epoch's energy "
-            "(epoch-partial), and are skipped on rerun."
+            "(epoch-partial) or the merged interval list (restart-dropped), "
+            "and are skipped on rerun."
         ),
         allow_abbrev=False,
     )
@@ -282,7 +334,10 @@ def parse_args(argv):
         "--apply",
         action="store_true",
         default=False,
-        help="write the repaired wh field (and nothing else) to Firestore",
+        help=(
+            "write the repaired wh field - plus intervals in restart-dropped "
+            "mode - to Firestore"
+        ),
     )
     parser.add_argument(
         "--before",
@@ -299,7 +354,7 @@ def parse_args(argv):
             "(ARCHITECTURE §4) legitimately exceeds wh, and there wh is the "
             "better figure. Same-day pre-fix closes before the bound stay "
             "eligible. Does not apply to --carried, --epoch-only, "
-            "--epoch-suffix or --epoch-partial targets."
+            "--epoch-suffix, --epoch-partial or --restart-dropped targets."
         ),
     )
     named = parser.add_mutually_exclusive_group()
@@ -353,6 +408,26 @@ def parse_args(argv):
         ),
     )
     named.add_argument(
+        "--restart-dropped",
+        metavar="ID=START..END/WH[+…]",
+        action="append",
+        default=[],
+        help=(
+            "repair a named record that a mid-charge bridge restart truncated: "
+            "the open block lived only in memory, so the record reconciles on "
+            "the intervals the post-restart process wrote while the journal "
+            "names each dropped block's open, end and exact energy (#264). ID "
+            "is the session id; each block is START..END/WH, where the instants "
+            "are ISO-8601 with an explicit offset and START may be the literal "
+            "'started_at' for a block that opened before the journal's first "
+            "entry. A write is proposed only while the record still reconciles "
+            "and no block overlaps a stored interval, and inserts every block "
+            "in start order, setting wh to the merged list's sum — the one "
+            "mode that also writes intervals. Comma lists, repeated flags and "
+            "several '+' blocks per id all work; --before does not apply."
+        ),
+    )
+    named.add_argument(
         "--epoch-only",
         metavar="ID=ORIGINAL/PRIOR",
         action="append",
@@ -375,6 +450,7 @@ def parse_args(argv):
         args.epoch_partial = parse_epoch_targets(
             args.epoch_partial, flag="--epoch-partial"
         )
+        args.restart_dropped = parse_restart_targets(args.restart_dropped)
     except ValueError as error:
         # A usage error, exit 2, before any credential or collection is read.
         parser.error(str(error))
@@ -899,6 +975,30 @@ def collect_partial(db, targets):
     return _collect_named(db, targets, classify_epoch_partial)
 
 
+def collect_restart(db, targets):
+    """The verdict for every named target, in the operator's order.
+
+    The restart-dropped mode's read: one collection snapshot for every named
+    verdict, with the snapshot's ``update_time`` retained as the write's
+    compare-and-set token. A named id that is absent is reported, not guessed.
+    """
+    snapshots = _named_snapshots(db)
+    rows = []
+    preconditions = {}
+    for target in targets:
+        snapshot = snapshots.get(target.session_id)
+        document = snapshot.to_dict() if snapshot is not None else None
+        rows.append(
+            (
+                target.session_id,
+                classify_restart_dropped(document, target.blocks),
+            )
+        )
+        if snapshot is not None:
+            preconditions[target.session_id] = snapshot.update_time
+    return rows, preconditions
+
+
 def print_epoch_report(rows):
     """The epoch-only table: per named record, the stored ``wh``, the interval
     sum (the proposed figure), the prior, the evidenced original, the proposed
@@ -920,6 +1020,59 @@ def print_suffix_report(rows):
 def print_partial_report(rows):
     """The epoch-partial table: the epoch-only columns, no tail column."""
     _print_named_report(rows)
+
+
+def print_restart_report(rows):
+    """The restart-dropped tables: per record, then every named block.
+
+    The record table prints the stored ``wh`` (raw), the stored interval sum,
+    the block count (the repair is additive, so the count is what the record
+    gains — ``N of M`` when the stored list already carries some of the named
+    blocks), the proposed merged sum and the verdict. The block table then
+    names each block the evidence supplied — its start (``started_at`` when the
+    target used the record's own start token), its end and its energy — so
+    every figure can be compared with the issue's table and the journal.
+    """
+    header = (
+        f"{'session':<20} {'verdict':<18} {'stored wh':>12} {'int. sum':>12} "
+        f"{'blocks':>6} {'proposed wh':>12}"
+    )
+    print(header)
+    print("-" * len(header))
+    for doc_id, decision in rows:
+        total = (
+            _energy(decision.interval_sum) if decision.interval_sum is not None else "n/a"
+        )
+        proposed = (
+            _energy(decision.proposed_wh) if decision.proposed_wh is not None else "-"
+        )
+        missing = len(decision.blocks) - len(decision.present)
+        blocks = (
+            f"{missing} of {len(decision.blocks)}"
+            if decision.present
+            else str(missing)
+        )
+        print(
+            f"{doc_id:<20} {decision.classification:<18} "
+            f"{_raw_figure(decision.stored_wh):>12} {total:>12} "
+            f"{blocks:>6} {proposed:>12}"
+        )
+    print()
+    print("named blocks:")
+    header = f"{'session':<20} {'start':<21} {'end':<21} {'wh':>10}"
+    print(header)
+    print("-" * len(header))
+    for doc_id, decision in rows:
+        for block in decision.blocks:
+            start = (
+                block.started_at
+                if isinstance(block.started_at, str)
+                else _format_instant(block.started_at)
+            )
+            print(
+                f"{doc_id:<20} {start:<21} "
+                f"{_format_instant(block.ended_at):<21} {_energy(block.wh):>10}"
+            )
 
 
 def _format_instant(value):
@@ -986,6 +1139,10 @@ def print_partial_summary(rows):
     _print_named_summary(rows, PARTIAL_WRITE, PARTIAL_REFUSALS)
 
 
+def print_restart_summary(rows):
+    _print_named_summary(rows, RESTART_WRITE, RESTART_REFUSALS)
+
+
 def _print_named_summary(rows, verdict, refused):
     counts = {}
     for _, decision in rows:
@@ -1010,6 +1167,11 @@ def print_suffix_outcome(rows, applied, failed):
 def print_partial_outcome(rows, applied, failed):
     """The epoch-partial apply summary: writes landed, failed and skips."""
     _print_named_outcome(rows, applied, failed, PARTIAL_WRITE, PARTIAL_REFUSALS)
+
+
+def print_restart_outcome(rows, applied, failed):
+    """The restart-dropped apply summary: writes landed, failed and skips."""
+    _print_named_outcome(rows, applied, failed, RESTART_WRITE, RESTART_REFUSALS)
 
 
 def _print_named_outcome(rows, applied, failed, verdict, refused):
@@ -1056,16 +1218,73 @@ def apply_partial(db, rows, preconditions):
     return _write_wh_rows(db, rows, PARTIAL_WRITE, preconditions)
 
 
-def run_named(db, key_file, args, label, targets, collect, report, apply_rows, summary, outcome):
+def apply_restart(db, rows, preconditions):
+    """Write wh and intervals of each 'write' row, conditioned on its version.
+
+    The one mode that writes ``intervals``: the classified merged list replaces
+    the stored one and ``wh`` becomes its sum, in one update that touches no
+    other field. Every write is a compare-and-set against the ``update_time``
+    retained by ``collect_restart``, so a document replaced between
+    classification and write fails the precondition and is reported as a write
+    failure instead of installing the old list over newer evidence.
+    """
+    applied = 0
+    failures = 0
+    for doc_id, decision in rows:
+        if decision.classification != RESTART_WRITE:
+            continue
+        precondition = preconditions.get(doc_id)
+        if precondition is None:
+            failures += 1
+            print(
+                f"FAILED sessions/{doc_id}: no snapshot version to condition "
+                "the write on; re-run"
+            )
+            continue
+        try:
+            db.collection(SESSIONS).document(doc_id).update(
+                {"wh": decision.proposed_wh, "intervals": list(decision.intervals)},
+                option=db.write_option(last_update_time=precondition),
+            )
+        except Exception as error:  # noqa: BLE001 — report and keep going
+            failures += 1
+            print(f"FAILED sessions/{doc_id}: {error}")
+            continue
+        applied += 1
+        print(
+            f"applied sessions/{doc_id}: wh {_raw_figure(decision.stored_wh)} -> "
+            f"{_energy(decision.proposed_wh)}, "
+            f"{len(decision.blocks) - len(decision.present)} "
+            "interval(s) restored"
+        )
+    return applied, failures
+
+
+def run_named(
+    db,
+    key_file,
+    args,
+    label,
+    targets,
+    collect,
+    report,
+    apply_rows,
+    summary,
+    outcome,
+    write_fields="the wh field",
+    write_target="the proposed wh",
+):
     """One named-target mode's run: header, report, write or dry-run summary.
 
     The modes differ only in their label, verdict and output callables, so the
     dry-run default, the conditioned apply and the exit code live here once.
-    ``--before`` is never read: these modes repair records long after that
-    bound.
+    ``write_fields``/``write_target`` name what ``--apply`` writes: the modes
+    that write only ``wh`` keep the defaults, and restart-dropped names both
+    fields because it also restores the interval list. ``--before`` is never
+    read: these modes repair records long after that bound.
     """
     mode = (
-        "APPLY - writing only the wh field of 'write' rows"
+        f"APPLY - writing only {write_fields} of 'write' rows"
         if args.apply
         else "DRY RUN - no writes"
     )
@@ -1086,7 +1305,7 @@ def run_named(db, key_file, args, label, targets, collect, report, apply_rows, s
         print()
         outcome(rows, applied, failures)
         return 1 if failures else 0
-    print("dry run: no writes. Re-run with --apply to write the proposed wh.")
+    print(f"dry run: no writes. Re-run with --apply to write {write_target}.")
     print()
     summary(rows)
     return 0
@@ -1140,6 +1359,24 @@ def run_partial(db, key_file, args):
     )
 
 
+def run_restart(db, key_file, args):
+    """The restart-dropped mode's run: its own report and summary, --before unused."""
+    return run_named(
+        db,
+        key_file,
+        args,
+        "restart-dropped",
+        args.restart_dropped,
+        collect_restart,
+        print_restart_report,
+        apply_restart,
+        print_restart_summary,
+        print_restart_outcome,
+        write_fields="the wh and intervals fields",
+        write_target="the proposed wh and intervals",
+    )
+
+
 def main(argv=None):
     args = parse_args(argv)
     mismatch = project_mismatch(dict(os.environ))
@@ -1153,6 +1390,9 @@ def main(argv=None):
     except RuntimeError as error:
         print(f"repair_session_wh: {error}", file=sys.stderr)
         return 1
+
+    if args.restart_dropped:
+        return run_restart(db, key_file, args)
 
     if args.epoch_suffix:
         return run_suffix(db, key_file, args)
