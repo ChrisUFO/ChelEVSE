@@ -2,3 +2,7 @@ private/
 .firebase/
 node_modules/
 package-lock.json
+# Local worktrees (`.slim/` is excluded from git via .git/info/exclude): their
+# copies of tracked files are checkout state, not repo content, and formatting
+# them here would fail `.githooks/pre-push` and the documented gate.
+.slim/
