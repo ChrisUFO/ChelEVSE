@@ -2051,6 +2051,27 @@ class RestartDroppedRepair(unittest.TestCase):
         self.assertEqual(decision.intervals[0]["wh"], 10461.0)
         self.assertEqual(len(decision.intervals), 4)
 
+    def test_an_open_record_is_refused_before_its_shape_is_judged(self):
+        # A clean stop's checkpoint reconciles exactly like a dropped-block
+        # record (``wh`` = the interval sum), so this pre-shape check is the
+        # only thing keeping the one mode that writes ``intervals`` off a live
+        # block whose list is still growing (#263).
+        document = restart_1796411787()
+        document["open"] = True
+        decision = classify_restart_dropped(
+            document,
+            [
+                restart_block(
+                    utc(2026, 12, 4, 19, 16, 22),
+                    utc(2026, 12, 5, 0, 52, 51),
+                    10461,
+                )
+            ],
+        )
+        self.assertEqual(decision.classification, OPEN)
+        self.assertIsNone(decision.proposed_wh)
+        self.assertIsNone(decision.intervals)
+
     def test_the_live_1796172049_record_restores_its_opening_block(self):
         decision = classify_restart_dropped(
             restart_1796172049(),

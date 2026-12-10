@@ -1350,9 +1350,13 @@ def classify_restart_dropped(document, blocks):
     """Verdict for one record and the blocks the journal says it dropped.
 
     Precedence, most specific state first: a missing document is
-    RESTART_MISSING; a document that already carries every named block and
-    whose ``wh`` equals the stored list's sum is RESTART_CORRECTED (the rerun
-    state); a document that does not reconcile — unusable or unordered
+    RESTART_MISSING; a document still carrying ``open: true`` (#263) is OPEN,
+    checked before the shape so a live block is never read as a completed
+    record whatever its figures say (its list grows in place, so the one mode
+    that writes intervals must not touch it); a document that already carries
+    every named block and whose ``wh`` equals the stored list's sum is
+    RESTART_CORRECTED (the rerun state); a document that does not reconcile —
+    unusable or unordered
     intervals, a ``wh`` that is no longer the list's sum — is
     RESTART_CHANGED; a named block whose bounds do not form an ordered,
     non-overlapping sequence, whose end is outside the stored span or which
@@ -1376,6 +1380,8 @@ def classify_restart_dropped(document, blocks):
         return RestartDecision(RESTART_CHANGED, None, None, None, None, blocks)
     stored = document.get("wh")
     interval_sum = _interval_sum(document.get("intervals"))
+    if _is_open(document):
+        return RestartDecision(OPEN, stored, interval_sum, None, None, blocks)
     if not _is_restart_shape(document):
         return RestartDecision(
             RESTART_CHANGED, stored, interval_sum, None, None, blocks

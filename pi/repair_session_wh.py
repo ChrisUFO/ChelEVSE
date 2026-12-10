@@ -26,9 +26,11 @@ standing policy; this is the one-time cleanup of the pre-#195 documents.
 This mode is era-bounded to that charter: only sessions whose `ended_at`
 is strictly before `--before` (default `2026-11-20T18:41:52Z`, the instant
 the Pi restarted onto the #195 bridge) are eligible, and a document with no
-parseable `ended_at` — a live session, or anything the bridge has not
-closed — is skipped with one closed at or after the bound, as `after-bound`,
-never written. The bound is the second fence, not the only one: sessions
+parseable `ended_at` — anything the bridge has not closed — is skipped, with
+one closed at or after the bound, as `after-bound`, never written. A
+document carrying `open: true` (a clean stop's checkpoint, #263) is refused
+as `open` before the bound, so a live block is never filed as `after-bound`.
+The bound is the second fence, not the only one: sessions
 closed by the post-fix bridge reconcile by construction (the first fence),
 but the same-plug-in "reset-to-exactly-0" resume documented in
 ARCHITECTURE §4 legitimately has an interval list that exceeds `wh` — there
@@ -139,7 +141,11 @@ which a record that kept charging after it records no interval for — and sets
 `block-outside-span`, one overlapping a stored interval `block-overlaps`, a
 named sequence that is not start-ordered or overlaps itself
 `blocks-unordered`, and a record that has moved `changed` or `missing`; none of
-those is ever written, so a rerun reports `already-corrected`. This is the one
+those is ever written, so a rerun reports `already-corrected`. A record still
+carrying `open: true` (a clean stop's checkpoint, #263) reads `open`, checked
+before the shape because it reconciles exactly like a dropped-block record
+while its list is still growing — the one mode that writes `intervals` must
+never touch it. This is the one
 mode that also writes `intervals`; every other field stays as it was, and the
 write is conditioned on the classified snapshot's `update_time` exactly as the
 epoch modes' is.
@@ -274,6 +280,7 @@ PARTIAL_REFUSALS = (
     PARTIAL_NOT_SHAPE,
 )
 RESTART_REFUSALS = (
+    OPEN,
     RESTART_CORRECTED,
     RESTART_CHANGED,
     RESTART_MISSING,

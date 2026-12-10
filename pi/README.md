@@ -1797,7 +1797,11 @@ session `wh` can misstate a record's own energy. All six modes are dry-run by
 default, `--apply` is the only write mode, and each writes only the `wh`
 field of the documents it selects — except `--restart-dropped`, which also
 writes `intervals`, because the energy it restores is anchored to journalled
-instants.
+instants. Every mode — the default legacy run, `--carried`, `--epoch-only`,
+`--epoch-suffix`, `--epoch-partial` and `--restart-dropped` — refuses a
+document carrying `open: true` (a clean stop's checkpoint, #263), dry run and
+`--apply` alike: it is reported as `open`, never written, and named in that
+mode's skip breakdown.
 
 **The legacy undercount (#195).** Sessions whose `wh` carries only the last
 counter epoch's cumulative while their interval list is energy-complete (live
@@ -2016,7 +2020,9 @@ repairs one kind of defect.
 - The written `wh` is the **exact interval sum** — 16173.6263 here.
 
 **Evidence-tied and idempotent.** The verdicts, in precedence order: `missing`
-(no such document); `already-corrected` (the stored `wh` already equals the
+(no such document); `open` (a clean stop's checkpoint, #263 — checked before
+the shape, so a live block is never read as a completed record);
+`already-corrected` (the stored `wh` already equals the
 interval sum at journal precision — the rerun state); `not-epoch-only` (the
 interval list or the evidenced figures do not match the shape, so no write
 could repair it); `changed` (the stored `wh` no longer equals ORIGINAL);
@@ -2139,7 +2145,9 @@ anything is read). The mode is **mutually exclusive with `--carried` and
 - The written `wh` is the **exact interval sum** — 13163.027 here.
 
 **Evidence-tied and idempotent.** The verdicts, in precedence order: `missing`
-(no such document); `already-corrected` (the stored `wh` already equals the
+(no such document); `open` (a clean stop's checkpoint, #263 — checked before
+the shape, so a live block is never read as a completed record);
+`already-corrected` (the stored `wh` already equals the
 interval sum at journal precision — the rerun state); `ambiguous-boundary`
 (more than one split matches); `not-epoch-suffix` (the interval list or the
 evidenced figures do not match the shape); `changed` (the stored `wh` no longer
@@ -2275,7 +2283,9 @@ defect.
   here.
 
 **Evidence-tied and idempotent.** The verdicts, in precedence order: `missing`
-(no such document); `already-corrected` (the stored `wh` already equals PRIOR
+(no such document); `open` (a clean stop's checkpoint, #263 — checked before
+the shape, so a live block is never read as a completed record);
+`already-corrected` (the stored `wh` already equals PRIOR
 plus the last interval at journal precision — the rerun state);
 `not-epoch-partial` (the interval list or the evidenced figures do not match
 the shape: earlier sum at or above PRIOR, last interval not ORIGINAL, fewer
@@ -2423,9 +2433,11 @@ of defect.
   no write happens).
 
 **Evidence-tied and idempotent.** The verdicts, in precedence order: `missing`
-(no such document); `already-corrected` (the stored list already carries every
-named block and `wh` equals its sum — the rerun state); `changed` (the record
-no longer reconciles, or its list is unusable or unordered); `blocks-unordered`
+(no such document); `open` (a clean stop's checkpoint, #263 — checked before
+the shape, so a live block whose list is still growing is never read as a
+dropped-block record); `already-corrected` (the stored list already carries
+every named block and `wh` equals its sum — the rerun state); `changed` (the
+record no longer reconciles, or its list is unusable or unordered); `blocks-unordered`
 (the named blocks are not in start order or overlap each other);
 `block-outside-span` (a block's end falls outside the stored span);
 `block-overlaps` (a block overlaps a stored interval); and only then `write`.
@@ -2455,7 +2467,7 @@ session              start                 end                           wh
 1792959192           2026-10-26T01:55:19Z  2026-10-26T02:37:39Z     1288.00
 1792959192           2026-10-26T02:37:40Z  2026-10-26T03:28:58Z     1560.00
 
-summary: 4 to write, 0 skipped (0 already-corrected, 0 changed, 0 missing, 0 block-outside-span, 0 block-overlaps, 0 blocks-unordered)
+summary: 4 to write, 0 skipped (0 open, 0 already-corrected, 0 changed, 0 missing, 0 block-outside-span, 0 block-overlaps, 0 blocks-unordered)
 ```
 
 `--before` does not apply to these records: they closed long after that bound.

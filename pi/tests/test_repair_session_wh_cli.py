@@ -1795,7 +1795,7 @@ class RestartDroppedWriteContract(unittest.TestCase):
             self.assertIn(row, out)
         self.assertIn("4 to write", out)
         self.assertIn(
-            "0 skipped (0 already-corrected, 0 changed, 0 missing, "
+            "0 skipped (0 open, 0 already-corrected, 0 changed, 0 missing, "
             "0 block-outside-span, 0 block-overlaps, 0 blocks-unordered)",
             out,
         )
@@ -1882,7 +1882,7 @@ class RestartDroppedWriteContract(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(self.db.writes, first_run)
         self.assertIn(
-            "summary: 0 applied, 0 failed, 4 skipped (4 already-corrected, "
+            "summary: 0 applied, 0 failed, 4 skipped (0 open, 4 already-corrected, "
             "0 changed, 0 missing, 0 block-outside-span, 0 block-overlaps, "
             "0 blocks-unordered)",
             out,
@@ -1892,7 +1892,7 @@ class RestartDroppedWriteContract(unittest.TestCase):
         self.assertIn("already-corrected", out)
         self.assertIn("0 to write", out)
         self.assertIn(
-            "4 skipped (4 already-corrected, 0 changed, 0 missing, "
+            "4 skipped (0 open, 4 already-corrected, 0 changed, 0 missing, "
             "0 block-outside-span, 0 block-overlaps, 0 blocks-unordered)",
             out,
         )
@@ -1970,6 +1970,34 @@ class RestartDroppedWriteContract(unittest.TestCase):
         self.assertIn(
             restart_row("1790000000", "missing", "n/a", "n/a", 1, "-"), out
         )
+
+    def test_an_open_named_document_is_reported_and_never_written(self):
+        # The one mode that writes intervals must refuse a clean stop's
+        # checkpoint: that document reconciles exactly like a dropped-block
+        # record, and its list is still growing (#263).
+        self.db.data["sessions"]["1796411787"]["open"] = True
+        for apply in (False, True):
+            with self.subTest(mode="apply" if apply else "dry-run"):
+                argv = ["--restart-dropped", RESTART_TARGETS]
+                if apply:
+                    argv.insert(0, "--apply")
+                code, out = run_cli(argv, self.db, self.key)
+                self.assertEqual(code, 0)
+                self.assertNotIn(
+                    "1796411787", [write[2] for write in self.db.writes]
+                )
+                self.assertIn(
+                    restart_row(
+                        "1796411787", "open", "25357.210000001603", "25357.21", 1, "-"
+                    ),
+                    out,
+                )
+                self.assertIn("3 to write" if not apply else "3 applied", out)
+                self.assertIn("1 skipped (1 open, 0 already-corrected", out)
+                # The dry run wrote nothing at all; the apply wrote the other
+                # three and left the open document byte-identical.
+                self.assertEqual(len(self.db.writes), 0 if not apply else 3)
+                self.assertTrue(self.db.data["sessions"]["1796411787"]["open"])
 
     def test_a_block_outside_the_span_is_refused_not_written(self):
         code, out = run_cli(
