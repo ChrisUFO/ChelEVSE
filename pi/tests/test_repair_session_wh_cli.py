@@ -1960,6 +1960,30 @@ class RestartDroppedWriteContract(unittest.TestCase):
             out,
         )
 
+    def test_a_refusal_still_counts_the_block_the_record_already_carries(self):
+        # A first run restores the opening block; naming it beside a block
+        # whose bounds sit inside that restored interval is refused
+        # block-overlaps. The count is what the record would gain, so the
+        # present block is excluded even on the refusal path: "1 of 2".
+        first = "1792959192=started_at..2026-10-25T22:38:39Z/4475"
+        code, _out = run_cli(["--apply", "--restart-dropped", first], self.db, self.key)
+        self.assertEqual(code, 0)
+        target = first + "+2026-10-25T20:13:12.348617Z..2026-10-25T22:00:00Z/2000"
+        code, out = run_cli(["--apply", "--restart-dropped", target], self.db, self.key)
+        self.assertEqual(code, 0)
+        self.assertEqual([write[2] for write in self.db.writes], ["1792959192"])
+        self.assertIn(
+            restart_row(
+                "1792959192",
+                "block-overlaps",
+                "50911.672999999995",
+                "50911.67",
+                "1 of 2",
+                "-",
+            ),
+            out,
+        )
+
     def test_a_document_changed_after_classification_is_not_overwritten(self):
         # The mode writes through the shared conditioned update: the classified
         # snapshot's update_time is the compare-and-set token, so a bridge close

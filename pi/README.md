@@ -2325,8 +2325,9 @@ of defect.
 - A block the stored list already carries is left in place rather than
   inserted again, so a record repaired in two runs (or one that gained a
   newly found block after a repair) can take the rest without hand-pruning
-  the target; the row's block count then reads `N of M`, N the blocks the
-  write restores.
+  the target; the row's block count then reads `N of M`, N the named blocks
+  the record does not already store (the same count on a refused row, where
+  no write happens).
 
 **Evidence-tied and idempotent.** The verdicts, in precedence order: `missing`
 (no such document); `already-corrected` (the stored list already carries every

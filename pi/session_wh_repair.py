@@ -1358,7 +1358,9 @@ def classify_restart_dropped(document, blocks):
         )
     refusal = _restart_block_refusal(document, missing)
     if refusal is not None:
-        return RestartDecision(refusal, stored, interval_sum, None, None, blocks)
+        return RestartDecision(
+            refusal, stored, interval_sum, None, None, blocks, present
+        )
     intervals = _merged_intervals(document, missing)
     total = float(sum(float(entry["wh"]) for entry in intervals))
     return RestartDecision(
