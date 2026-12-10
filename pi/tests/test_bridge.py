@@ -7605,7 +7605,7 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertIsNone(self.tracker.pending_session)
 
     def test_a_skipped_checkpoint_says_so_in_the_journal(self):
-        # H.28 tells the operator to diagnose a clean stop from the
+        # H.29 tells the operator to diagnose a clean stop from the
         # ``session checkpoint`` lines: a block with no usable figure must not
         # read as "no open block at all".
         self.tick(3, 0, 0)
@@ -7648,7 +7648,7 @@ class SessionCheckpointTests(unittest.TestCase):
     def test_a_failed_checkpoint_lookup_skips_the_checkpoint_and_says_so(self):
         # The failed-lookup return: the checkpoint reads the candidate it
         # merges into and must refuse to write blind when that read fails --
-        # and say so, because the journal is how H.28's operator tells a skip
+        # and say so, because the journal is how H.29's operator tells a skip
         # from "no open block at all".
         self.tick(3, 0, 0)
         self.tick(3, 1000, 600)

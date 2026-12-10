@@ -1,4 +1,5 @@
-"""Repair-decision tests for stored session ``wh`` (#195, #229, #242, #254, #255, #264).
+"""Repair-decision tests for stored session ``wh`` (#195, #229, #242, #254,
+#255, #264, #266).
 
 No Firestore, bridge or web import: the decisions are pure, so every
 criterion, boundary and classification is tested on plain dicts — the shapes
@@ -11,7 +12,9 @@ named mode corrects to its interval sum (#242), the split post-clear tails
 the suffix mode reconciles (#255), the one boot-truncated earlier epoch the
 partial mode restores from the journal (#254), and the four records a
 mid-charge restart truncated, which the restart-dropped mode restores from
-the journal's own blocks (#264).
+the journal's own blocks (#264), and the two records that misstate their own
+energy in #266's shapes — a stale counter restore's over-count and an
+outage's unticked energy.
 """
 
 import math
@@ -37,6 +40,12 @@ from session_wh_repair import (  # noqa: E402
     INTERVALS_SHORT,
     NO_INTERVALS,
     OPEN,
+    OUTAGE_AMBIGUOUS,
+    OUTAGE_CHANGED,
+    OUTAGE_CORRECTED,
+    OUTAGE_MISSING,
+    OUTAGE_NOT_SHAPE,
+    OUTAGE_WRITE,
     PARTIAL_CHANGED,
     PARTIAL_CORRECTED,
     PARTIAL_MISSING,
@@ -53,6 +62,11 @@ from session_wh_repair import (  # noqa: E402
     RESTART_WRITE,
     RestartBlock,
     RestartTarget,
+    STALE_CHANGED,
+    STALE_CORRECTED,
+    STALE_MISSING,
+    STALE_NOT_SHAPE,
+    STALE_WRITE,
     SUFFIX_AMBIGUOUS,
     SUFFIX_CHANGED,
     SUFFIX_CORRECTED,
@@ -64,14 +78,18 @@ from session_wh_repair import (  # noqa: E402
     classify_epoch_only,
     classify_epoch_partial,
     classify_epoch_suffix,
+    classify_outage_unticked,
     classify_restart_dropped,
     classify_session,
+    classify_stale_restore,
     energy_tolerance,
     epoch_candidate,
     parse_before,
     parse_carried_targets,
     parse_epoch_targets,
+    parse_outage_targets,
     parse_restart_targets,
+    parse_stale_targets,
     partial_candidate,
     repair_wh,
     same_at_journal_precision,
@@ -2724,6 +2742,598 @@ class RestartTargetParsing(unittest.TestCase):
                 with self.assertRaises(ValueError) as raised:
                     parse_restart_targets([value])
                 self.assertIn("empty target", str(raised.exception))
+
+
+# The two live #266 records. Both misstate their own energy in ways no earlier
+# mode names: 1795281665 stores an over-count whose interval sum is exact
+# (the inverse of the legacy under-count), and 1796698797 stores a figure that
+# reconciles with its intervals while the energy drawn during a gateway outage
+# was never credited to either.
+STALE_1795281665 = "1795281665"
+STALE_ORIGINAL = 12261.16
+STALE_SUM = 1.7289999999998145 + 5333.549999999999
+OUTAGE_1796698797 = "1796698797"
+OUTAGE_ORIGINAL = 2089.64
+OUTAGE_INTERVAL = 2088.68
+OUTAGE_ADD = 723.0
+OUTAGE_FIRST_WH = 2088.6789000000003
+OUTAGE_SECOND_WH = 0.9629999999999654
+OUTAGE_SUM = OUTAGE_FIRST_WH + OUTAGE_SECOND_WH
+
+
+def stale_restore_1795281665(wh=STALE_ORIGINAL):
+    """The live #266 record: a stored 12.26 kWh above a 5.34 kWh interval sum.
+
+    The watchdog restarted the charger gateway on 21 Nov and the charger
+    restored *all* its counters from a ~9.5 h-old checkpoint, so the record was
+    closed at 14890.8 Wh — 9557 Wh of which the counter had already carried —
+    and ``--carried`` subtracted the previous session's 2629.64, leaving
+    12261.16. The two intervals are the energy that was actually delivered.
+    """
+    return {
+        "elapsed": 29061,
+        "started_at": datetime(2026, 11, 21, 15, 1, 53, 941859, tzinfo=timezone.utc),
+        "ended_at": datetime(2026, 11, 21, 23, 6, 14, 941859, tzinfo=timezone.utc),
+        "wh": wh,
+        "intervals": [
+            {
+                "started_at": datetime(
+                    2026, 11, 21, 18, 46, 31, 529446, tzinfo=timezone.utc
+                ),
+                "ended_at": datetime(
+                    2026, 11, 21, 18, 48, 29, 878554, tzinfo=timezone.utc
+                ),
+                "wh": 1.7289999999998145,
+            },
+            {
+                "started_at": datetime(
+                    2026, 11, 21, 20, 12, 37, 818113, tzinfo=timezone.utc
+                ),
+                "ended_at": datetime(
+                    2026, 11, 21, 23, 6, 14, 941844, tzinfo=timezone.utc
+                ),
+                "wh": 5333.549999999999,
+            },
+        ],
+    }
+
+
+def outage_unticked_1796698797(wh=OUTAGE_SUM, first_wh=OUTAGE_FIRST_WH):
+    """The live #266 record: a reconciling 2089.64 Wh that misses 723 Wh.
+
+    The gateway went unreachable while charging and charging ended during the
+    outage. History booked the counter's step across the gap (0.723 kWh); the
+    session path measures charging-to-charging steps and closed the block on
+    the recovering tick without credit, so both the figure and the first
+    interval are 723 Wh short. The second, 0.963 Wh interval proves the block
+    did not end with the outage.
+    """
+    return {
+        "elapsed": 4091,
+        "started_at": datetime(2026, 12, 8, 2, 27, 22, 259350, tzinfo=timezone.utc),
+        "ended_at": datetime(2026, 12, 8, 13, 45, 2, 294324, tzinfo=timezone.utc),
+        "counter_close_wh": 1851.104,
+        "wh": wh,
+        "intervals": [
+            {
+                "started_at": datetime(
+                    2026, 12, 8, 2, 27, 22, 259367, tzinfo=timezone.utc
+                ),
+                "ended_at": datetime(
+                    2026, 12, 8, 4, 8, 8, 509907, tzinfo=timezone.utc
+                ),
+                "wh": first_wh,
+            },
+            {
+                "started_at": datetime(
+                    2026, 12, 8, 13, 43, 54, 725864, tzinfo=timezone.utc
+                ),
+                "ended_at": datetime(
+                    2026, 12, 8, 13, 45, 2, 294315, tzinfo=timezone.utc
+                ),
+                "wh": OUTAGE_SECOND_WH,
+            },
+        ],
+    }
+
+
+class StaleRestoreRepair(unittest.TestCase):
+    """The stale-restore over-count (#266 § 1): the inverse of the legacy mode.
+
+    The stored figure sits *above* an energy-complete interval list, past the
+    web band, because the charger restored its counters from a stale
+    checkpoint. The repair writes the exact interval sum; the aggregate is
+    the phantom, not the list.
+    """
+
+    def test_the_live_1795281665_record_writes_the_interval_sum(self):
+        decision = classify_stale_restore(stale_restore_1795281665(), STALE_ORIGINAL)
+        self.assertEqual(decision.classification, STALE_WRITE)
+        self.assertEqual(decision.stored_wh, STALE_ORIGINAL)
+        self.assertAlmostEqual(decision.interval_sum, 5335.279, places=6)
+        self.assertEqual(decision.original, STALE_ORIGINAL)
+        self.assertEqual(decision.proposed_wh, decision.interval_sum)
+        self.assertEqual(
+            decision.proposed_wh,
+            math.fsum(
+                float(entry["wh"])
+                for entry in stale_restore_1795281665()["intervals"]
+            ),
+        )
+
+    def test_the_interval_sum_is_the_two_delivered_blocks(self):
+        decision = classify_stale_restore(stale_restore_1795281665(), STALE_ORIGINAL)
+        self.assertEqual(
+            decision.interval_sum,
+            math.fsum([1.7289999999998145, 5333.549999999999]),
+        )
+        # The 6.9 kWh phantom is not energy: 5335.279 Wh is past the band the
+        # web computes from the stored figure.
+        self.assertLess(
+            decision.interval_sum,
+            STALE_ORIGINAL - energy_tolerance(STALE_ORIGINAL),
+        )
+
+    def test_a_rerun_on_the_corrected_document_proposes_nothing(self):
+        first = classify_stale_restore(stale_restore_1795281665(), STALE_ORIGINAL)
+        document = stale_restore_1795281665(first.proposed_wh)
+        rerun = classify_stale_restore(document, STALE_ORIGINAL)
+        self.assertEqual(rerun.classification, STALE_CORRECTED)
+        self.assertIsNone(rerun.proposed_wh)
+        self.assertEqual(rerun.interval_sum, first.proposed_wh)
+
+    def test_a_stored_figure_that_no_longer_matches_the_journal_is_changed(self):
+        for wh in (13000.0, 14890.8):
+            with self.subTest(wh=wh):
+                decision = classify_stale_restore(
+                    stale_restore_1795281665(wh), STALE_ORIGINAL
+                )
+                self.assertEqual(decision.classification, STALE_CHANGED)
+                self.assertIsNone(decision.proposed_wh)
+
+    def test_a_list_inside_the_web_band_of_the_stored_figure_is_refused(self):
+        # The inverse of the legacy predicate: a sum that is not below the
+        # stored figure past max(250 Wh, 2%) is not this over-count.
+        for gap in (200.0, energy_tolerance(10000.0)):
+            with self.subTest(gap=gap):
+                original = math.fsum([10000.0, gap])
+                document = session(original, [interval(10000.0)])
+                decision = classify_stale_restore(document, original)
+                self.assertEqual(decision.classification, STALE_NOT_SHAPE)
+                self.assertIsNone(decision.proposed_wh)
+
+    def test_a_sum_above_the_stored_figure_is_refused(self):
+        document = session(1000.0, [interval(5000.0)])
+        decision = classify_stale_restore(document, 1000.0)
+        self.assertEqual(decision.classification, STALE_NOT_SHAPE)
+
+    def test_the_shape_alone_does_not_identify_the_defect(self):
+        """A short list satisfies the shape and reads ``write`` too.
+
+        The shape is necessary, not sufficient. A read-only census of
+        production ``sessions`` found four records with ``wh`` above their
+        interval sum past the band, and all four classify ``write`` with their
+        own stored figure: the target ``1795281665`` and three that must never
+        be named — ``1795224371`` (the #254 epoch-partial repair, 21580.57
+        over 17196.984), ``1794598243`` (13977.85 over 9446.787) and
+        ``1792613313`` (10833.34 over 3134.83). The last three are short
+        lists (#229/#254 classes) whose stored ``wh`` is the better figure,
+        so naming them would discard 4.4–7.7 kWh of valid energy and the
+        rerun would then read ``already-corrected``, hiding the mistake. This
+        pin keeps that class from being re-discovered as a repair: the
+        classifier stays as issue #266 specifies, and the operator's journal
+        evidence is the sufficiency test.
+        """
+        records = (
+            ("1795224371", 21580.57, 17196.984),
+            ("1794598243", 13977.85, 9446.787),
+            ("1792613313", 10833.34, 3134.83),
+        )
+        for session_id, stored_wh, interval_sum in records:
+            with self.subTest(session_id=session_id):
+                document = session(
+                    stored_wh,
+                    [
+                        interval(interval_sum * 0.05),
+                        interval(
+                            interval_sum * 0.95, start=START + timedelta(hours=1)
+                        ),
+                    ],
+                )
+                decision = classify_stale_restore(document, stored_wh)
+                self.assertEqual(decision.classification, STALE_WRITE)
+                self.assertEqual(decision.original, stored_wh)
+                self.assertEqual(decision.proposed_wh, decision.interval_sum)
+
+    def test_an_unusable_or_unordered_interval_list_is_refused(self):
+        cases = {}
+        document = stale_restore_1795281665()
+        document["intervals"] = None
+        cases["none"] = document
+        document = stale_restore_1795281665()
+        document["intervals"] = []
+        cases["empty"] = document
+        document = stale_restore_1795281665()
+        document["intervals"][1]["wh"] = 0
+        cases["zero"] = document
+        document = stale_restore_1795281665()
+        document["intervals"][1]["started_at"] = document["intervals"][0][
+            "ended_at"
+        ] - timedelta(minutes=1)
+        cases["overlap"] = document
+        for name, document in cases.items():
+            with self.subTest(case=name):
+                decision = classify_stale_restore(document, STALE_ORIGINAL)
+                self.assertEqual(decision.classification, STALE_NOT_SHAPE)
+                self.assertIsNone(decision.proposed_wh)
+
+    def test_an_unusable_stored_figure_is_refused(self):
+        for wh in (None, "12261.16", math.inf, math.nan, True, -1):
+            with self.subTest(wh=wh):
+                decision = classify_stale_restore(
+                    stale_restore_1795281665(wh), STALE_ORIGINAL
+                )
+                self.assertEqual(decision.classification, STALE_NOT_SHAPE)
+
+    def test_a_missing_document_is_missing(self):
+        decision = classify_stale_restore(None, STALE_ORIGINAL)
+        self.assertEqual(decision.classification, STALE_MISSING)
+        self.assertIsNone(decision.stored_wh)
+        self.assertIsNone(decision.interval_sum)
+        self.assertIsNone(decision.proposed_wh)
+
+    def test_a_non_dict_document_is_changed(self):
+        for document in ("sessions/1795281665", [1], 7):
+            with self.subTest(document=document):
+                decision = classify_stale_restore(document, STALE_ORIGINAL)
+                self.assertEqual(decision.classification, STALE_CHANGED)
+
+    def test_an_open_charging_block_is_refused(self):
+        document = stale_restore_1795281665()
+        document["open"] = True
+        decision = classify_stale_restore(document, STALE_ORIGINAL)
+        self.assertEqual(decision.classification, OPEN)
+        self.assertIsNone(decision.proposed_wh)
+        # Open wins over already-corrected: an open record is never written.
+        corrected = stale_restore_1795281665(STALE_SUM)
+        corrected["open"] = True
+        self.assertEqual(
+            classify_stale_restore(corrected, STALE_ORIGINAL).classification, OPEN
+        )
+
+
+class StaleRestoreTargetParsing(unittest.TestCase):
+    """``--stale-restore ID=ORIGINAL``: one target, comma lists, refusals."""
+
+    def test_one_target_parses_its_original(self):
+        (target,) = parse_stale_targets(["1795281665=12261.16"])
+        self.assertEqual(target.session_id, "1795281665")
+        self.assertEqual(target.original, 12261.16)
+
+    def test_a_comma_list_and_repeated_flags_both_work(self):
+        targets = parse_stale_targets(
+            ["1=2.5,2=3.5", "3=4.5"]
+        )
+        self.assertEqual([target.session_id for target in targets], ["1", "2", "3"])
+        self.assertEqual([target.original for target in targets], [2.5, 3.5, 4.5])
+
+    def test_surrounding_whitespace_is_stripped_from_every_part(self):
+        (target,) = parse_stale_targets([" 1795281665 = 12261.16 "])
+        self.assertEqual(target.session_id, "1795281665")
+        self.assertEqual(target.original, 12261.16)
+
+    def test_spaced_spellings_of_one_id_are_still_a_duplicate(self):
+        with self.assertRaises(ValueError) as raised:
+            parse_stale_targets(["5=1.5", " 5 =2.5"])
+        self.assertIn("duplicate target for session 5", str(raised.exception))
+
+    def test_no_targets_is_an_empty_list(self):
+        self.assertEqual(parse_stale_targets([]), [])
+
+    def test_malformed_targets_are_rejected_with_the_item_named(self):
+        cases = {
+            "1795281665": "expected ID=ORIGINAL",
+            "1795281665=": "expected ID=ORIGINAL",
+            "=12261.16": "expected ID=ORIGINAL",
+            "1795281665=12261.16/2": "expected ID=ORIGINAL",
+            "1795281665=abc": "must be a number",
+            "1795281665=inf": "must be finite",
+            "1795281665=nan": "must be finite",
+            "1795281665=0": "must be positive",
+            "1795281665=-1": "must be positive",
+        }
+        for item, message in cases.items():
+            with self.subTest(item=item):
+                with self.assertRaises(ValueError) as raised:
+                    parse_stale_targets([item])
+                self.assertIn(message, str(raised.exception))
+                self.assertIn(item, str(raised.exception))
+
+    def test_an_id_with_inner_whitespace_or_a_slash_is_rejected(self):
+        for item in ("17 95281665=1.5", "a/b=1.5"):
+            with self.subTest(item=item):
+                with self.assertRaises(ValueError) as raised:
+                    parse_stale_targets([item])
+                self.assertIn("session id must not contain", str(raised.exception))
+
+    def test_an_empty_item_names_the_stale_flag(self):
+        for value in ("", " ", ",", "1795281665=1.5,"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError) as raised:
+                    parse_stale_targets([value])
+                self.assertIn("empty target in --stale-restore", str(raised.exception))
+
+
+class OutageUntickedRepair(unittest.TestCase):
+    """The outage-unticked shortfall (#266 § 2): a reconciling record short.
+
+    The stored figure equals its interval sum, so every earlier mode prices it
+    and moves on; the energy drawn during the gateway outage is simply absent
+    from both. The repair adds the journalled step to the figure and to the one
+    interval the evidenced figure names.
+    """
+
+    def test_the_live_1796698797_record_writes_the_figure_and_its_interval(self):
+        document = outage_unticked_1796698797()
+        decision = classify_outage_unticked(
+            document, OUTAGE_ORIGINAL, OUTAGE_INTERVAL, OUTAGE_ADD
+        )
+        self.assertEqual(decision.classification, OUTAGE_WRITE)
+        self.assertEqual(decision.stored_wh, OUTAGE_SUM)
+        self.assertAlmostEqual(decision.interval_sum, OUTAGE_SUM, places=6)
+        self.assertEqual(decision.matched, 0)
+        self.assertEqual(decision.matched_wh, OUTAGE_FIRST_WH)
+        self.assertAlmostEqual(decision.proposed_wh, 2812.6419, places=6)
+        self.assertEqual(decision.proposed_wh, OUTAGE_SUM + OUTAGE_ADD)
+        self.assertAlmostEqual(decision.proposed_interval_wh, 2811.6789, places=6)
+        self.assertEqual(decision.proposed_interval_wh, OUTAGE_FIRST_WH + OUTAGE_ADD)
+        self.assertEqual(len(decision.proposed_intervals), 2)
+        self.assertEqual(
+            decision.proposed_intervals[0]["wh"], OUTAGE_FIRST_WH + OUTAGE_ADD
+        )
+        # Every other interval is carried through verbatim.
+        self.assertEqual(decision.proposed_intervals[1], document["intervals"][1])
+        self.assertEqual(
+            decision.proposed_intervals[1]["wh"], OUTAGE_SECOND_WH
+        )
+
+    def test_classification_does_not_mutate_the_stored_document(self):
+        # The stored interval dicts are carried through, so a copy of the
+        # matched entry must be the only interval the decision rewrites.
+        document = outage_unticked_1796698797()
+        classify_outage_unticked(
+            document, OUTAGE_ORIGINAL, OUTAGE_INTERVAL, OUTAGE_ADD
+        )
+        self.assertEqual(document, outage_unticked_1796698797())
+
+    def test_the_interval_match_is_at_journal_precision(self):
+        decision = classify_outage_unticked(
+            outage_unticked_1796698797(), OUTAGE_ORIGINAL, 2088.6789, OUTAGE_ADD
+        )
+        self.assertEqual(decision.classification, OUTAGE_WRITE)
+        self.assertEqual(decision.matched, 0)
+
+    def test_a_rerun_on_the_corrected_document_proposes_nothing(self):
+        document = outage_unticked_1796698797()
+        first = classify_outage_unticked(
+            document, OUTAGE_ORIGINAL, OUTAGE_INTERVAL, OUTAGE_ADD
+        )
+        document["wh"] = first.proposed_wh
+        document["intervals"] = list(first.proposed_intervals)
+        rerun = classify_outage_unticked(
+            document, OUTAGE_ORIGINAL, OUTAGE_INTERVAL, OUTAGE_ADD
+        )
+        self.assertEqual(rerun.classification, OUTAGE_CORRECTED)
+        self.assertIsNone(rerun.proposed_wh)
+        self.assertIsNone(rerun.proposed_intervals)
+
+    def test_the_rerun_recognises_the_write_for_any_named_add(self):
+        # The corrected state is the write's own artefacts — the list
+        # reconciles with the stored wh and exactly one interval carries
+        # INTERVAL + ADD — not "%g(stored) == %g(ORIGINAL + ADD)": 723.004
+        # writes wh 2812.6459, whose %g reads 2812.65 while ORIGINAL + ADD
+        # still reads 2812.64, so the aggregate comparison alone reported the
+        # repaired record not-outage-unticked.
+        for add in (OUTAGE_ADD, 723.004, 722.996):
+            with self.subTest(add=add):
+                document = outage_unticked_1796698797()
+                first = classify_outage_unticked(
+                    document, OUTAGE_ORIGINAL, OUTAGE_INTERVAL, add
+                )
+                self.assertEqual(first.classification, OUTAGE_WRITE)
+                document["wh"] = first.proposed_wh
+                document["intervals"] = list(first.proposed_intervals)
+                rerun = classify_outage_unticked(
+                    document, OUTAGE_ORIGINAL, OUTAGE_INTERVAL, add
+                )
+                self.assertEqual(rerun.classification, OUTAGE_CORRECTED)
+                self.assertIsNone(rerun.proposed_wh)
+                self.assertIsNone(rerun.proposed_intervals)
+
+    def test_a_stored_figure_that_no_longer_matches_the_journal_is_changed(self):
+        document = outage_unticked_1796698797()
+        decision = classify_outage_unticked(
+            document, 9999.0, OUTAGE_INTERVAL, OUTAGE_ADD
+        )
+        self.assertEqual(decision.classification, OUTAGE_CHANGED)
+        self.assertIsNone(decision.proposed_wh)
+        self.assertEqual(decision.matched, 0)
+
+    def test_a_record_that_does_not_reconcile_is_refused(self):
+        document = outage_unticked_1796698797()
+        document["wh"] = OUTAGE_SUM + 1
+        decision = classify_outage_unticked(
+            document, OUTAGE_SUM + 1, OUTAGE_INTERVAL, OUTAGE_ADD
+        )
+        self.assertEqual(decision.classification, OUTAGE_NOT_SHAPE)
+        self.assertIsNone(decision.proposed_wh)
+
+    def test_no_interval_at_the_evidenced_figure_is_refused(self):
+        decision = classify_outage_unticked(
+            outage_unticked_1796698797(), OUTAGE_ORIGINAL, 1234.5, OUTAGE_ADD
+        )
+        self.assertEqual(decision.classification, OUTAGE_NOT_SHAPE)
+        self.assertIsNone(decision.proposed_wh)
+
+    def test_more_than_one_interval_at_the_evidenced_figure_is_ambiguous(self):
+        document = outage_unticked_1796698797(
+            wh=2088.6789 + 2088.6789 + OUTAGE_SECOND_WH,
+            first_wh=2088.6789,
+        )
+        document["intervals"].insert(
+            1, {"started_at": document["intervals"][0]["ended_at"],
+                "ended_at": document["intervals"][1]["started_at"],
+                "wh": 2088.6789}
+        )
+        decision = classify_outage_unticked(
+            document, document["wh"], 2088.6789, OUTAGE_ADD
+        )
+        self.assertEqual(decision.classification, OUTAGE_AMBIGUOUS)
+        self.assertIsNone(decision.proposed_wh)
+
+    def test_an_unusable_or_unordered_interval_list_is_refused(self):
+        cases = {}
+        document = outage_unticked_1796698797()
+        document["intervals"] = None
+        cases["none"] = document
+        document = outage_unticked_1796698797()
+        document["intervals"] = []
+        cases["empty"] = document
+        document = outage_unticked_1796698797()
+        document["intervals"][1]["wh"] = 0
+        cases["zero"] = document
+        document = outage_unticked_1796698797()
+        document["intervals"][1]["started_at"] = document["intervals"][0][
+            "ended_at"
+        ] - timedelta(minutes=1)
+        cases["overlap"] = document
+        for name, document in cases.items():
+            with self.subTest(case=name):
+                decision = classify_outage_unticked(
+                    document, OUTAGE_ORIGINAL, OUTAGE_INTERVAL, OUTAGE_ADD
+                )
+                self.assertEqual(decision.classification, OUTAGE_NOT_SHAPE)
+                self.assertIsNone(decision.proposed_wh)
+
+    def test_a_missing_document_is_missing(self):
+        decision = classify_outage_unticked(
+            None, OUTAGE_ORIGINAL, OUTAGE_INTERVAL, OUTAGE_ADD
+        )
+        self.assertEqual(decision.classification, OUTAGE_MISSING)
+        self.assertIsNone(decision.stored_wh)
+        self.assertIsNone(decision.proposed_wh)
+
+    def test_a_non_dict_document_is_changed(self):
+        for document in ("sessions/1796698797", [1], 7):
+            with self.subTest(document=document):
+                decision = classify_outage_unticked(
+                    document, OUTAGE_ORIGINAL, OUTAGE_INTERVAL, OUTAGE_ADD
+                )
+                self.assertEqual(decision.classification, OUTAGE_CHANGED)
+
+    def test_an_open_charging_block_is_refused(self):
+        document = outage_unticked_1796698797()
+        document["open"] = True
+        decision = classify_outage_unticked(
+            document, OUTAGE_ORIGINAL, OUTAGE_INTERVAL, OUTAGE_ADD
+        )
+        self.assertEqual(decision.classification, OPEN)
+        self.assertIsNone(decision.proposed_wh)
+        self.assertIsNone(decision.proposed_intervals)
+
+
+class OutageUntickedTargetParsing(unittest.TestCase):
+    """``--outage-unticked ID=ORIGINAL/INTERVAL/ADD``: one target, refusals."""
+
+    def test_one_target_parses_its_three_figures(self):
+        (target,) = parse_outage_targets(["1796698797=2089.64/2088.68/723.0"])
+        self.assertEqual(target.session_id, "1796698797")
+        self.assertEqual(target.original, 2089.64)
+        self.assertEqual(target.interval_wh, 2088.68)
+        self.assertEqual(target.add, 723.0)
+
+    def test_a_comma_list_and_repeated_flags_both_work(self):
+        targets = parse_outage_targets(["1=10/9/1,2=20/19/1", "3=30/29/1"])
+        self.assertEqual([target.session_id for target in targets], ["1", "2", "3"])
+
+    def test_surrounding_whitespace_is_stripped_from_every_part(self):
+        (target,) = parse_outage_targets(
+            [" 1796698797 = 2089.64 / 2088.68 / 723.0 "]
+        )
+        self.assertEqual(target.session_id, "1796698797")
+        self.assertEqual(target.add, 723.0)
+
+    def test_spaced_spellings_of_one_id_are_still_a_duplicate(self):
+        with self.assertRaises(ValueError) as raised:
+            parse_outage_targets(["5=10/9/1", " 5 =20/19/1"])
+        self.assertIn("duplicate target for session 5", str(raised.exception))
+
+    def test_no_targets_is_an_empty_list(self):
+        self.assertEqual(parse_outage_targets([]), [])
+
+    def test_malformed_targets_are_rejected_with_the_item_named(self):
+        cases = {
+            "1796698797": "expected ID=ORIGINAL/INTERVAL/ADD",
+            "1796698797=": "expected ID=ORIGINAL/INTERVAL/ADD",
+            "=10/9/1": "expected ID=ORIGINAL/INTERVAL/ADD",
+            "1796698797=10/9": "expected ID=ORIGINAL/INTERVAL/ADD",
+            "1796698797=10/9/1/2": "expected ID=ORIGINAL/INTERVAL/ADD",
+            "1796698797=abc/9/1": "must be numbers",
+            "1796698797=10/abc/1": "must be numbers",
+            "1796698797=10/9/abc": "must be numbers",
+            "1796698797=inf/9/1": "must be finite",
+            "1796698797=10/9/nan": "must be finite",
+            "1796698797=0/9/1": "must be positive",
+            "1796698797=10/0/1": "must be positive",
+            "1796698797=10/9/0": "must be positive",
+            "1796698797=10/9/-1": "must be positive",
+        }
+        for item, message in cases.items():
+            with self.subTest(item=item):
+                with self.assertRaises(ValueError) as raised:
+                    parse_outage_targets([item])
+                self.assertIn(message, str(raised.exception))
+                self.assertIn(item, str(raised.exception))
+
+    def test_an_id_with_inner_whitespace_or_a_slash_is_rejected(self):
+        for item in ("17 96698797=10/9/1", "a/b=10/9/1"):
+            with self.subTest(item=item):
+                with self.assertRaises(ValueError) as raised:
+                    parse_outage_targets([item])
+                self.assertIn("session id must not contain", str(raised.exception))
+
+    def test_an_empty_item_names_the_outage_flag(self):
+        for value in ("", " ", ",", "1796698797=10/9/1,"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError) as raised:
+                    parse_outage_targets([value])
+                self.assertIn(
+                    "empty target in --outage-unticked", str(raised.exception)
+                )
+
+
+class StaleRestoreOutageCrossMode(unittest.TestCase):
+    """No earlier mode names either #266 record."""
+
+    def test_the_stale_restore_record_is_intervals_short_for_the_legacy_mode(self):
+        decision = classify_session(stale_restore_1795281665())
+        self.assertEqual(decision.classification, INTERVALS_SHORT)
+        self.assertIsNone(decision.repaired_wh)
+
+    def test_the_outage_record_reconciles_for_the_legacy_mode(self):
+        decision = classify_session(outage_unticked_1796698797())
+        self.assertEqual(decision.classification, RECONCILE)
+        self.assertIsNone(decision.repaired_wh)
+
+    def test_the_epoch_scans_do_not_select_either_record(self):
+        for document in (
+            stale_restore_1795281665(),
+            outage_unticked_1796698797(),
+        ):
+            with self.subTest(session=document["started_at"]):
+                self.assertFalse(epoch_candidate(document))
+                self.assertFalse(suffix_candidate(document))
+                self.assertFalse(partial_candidate(document))
 
 
 if __name__ == "__main__":

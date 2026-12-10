@@ -1090,7 +1090,7 @@ class StatusTracker:
             # no figure this record could own. Writing the cumulative would
             # be a phantom carrying it into a second document.
             if checkpoint:
-                # H.28 diagnoses a clean stop from the ``session checkpoint``
+                # H.29 diagnoses a clean stop from the ``session checkpoint``
                 # lines: a skipped one must say so, or it reads as "no open
                 # block" in the journal.
                 log(
