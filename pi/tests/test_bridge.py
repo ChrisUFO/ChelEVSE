@@ -6874,5 +6874,104 @@ class MainExitTests(unittest.TestCase):
         run.assert_not_called()
 
 
+class SessionCheckpointTests(unittest.TestCase):
+    """The open charging block is checkpointed on a clean stop and resumed.
+
+    The drain writes the open block into its session document with an ``open``
+    marker; the next start measures from that document's stored close instead
+    of the status seed. ``tick`` follows ``IntervalTests``: every observation
+    goes through ``observe`` with both clocks patched, so the interval and the
+    step allowance see a plausible charger.
+    """
+
+    def setUp(self):
+        self.db = FakeDB()
+        self.tracker = bridge.StatusTracker(self.db)
+        self.now = datetime(2026, 12, 4, 12, 16, 22, tzinfo=UTC)
+        self.mono = 1000.0
+        self.boot = 5000.0
+
+    def tick(
+        self,
+        state,
+        energy,
+        elapsed,
+        vehicle=1,
+        step=timedelta(minutes=1),
+        tracker=None,
+    ):
+        self.now += step
+        self.mono += step.total_seconds()
+        self.boot += step.total_seconds()
+        with (
+            mock.patch.object(bridge, "_utcnow", return_value=self.now),
+            mock.patch.object(bridge.time, "monotonic", return_value=self.mono),
+            mock.patch.object(
+                bridge.time, "clock_gettime", return_value=self.boot, create=True
+            ),
+        ):
+            (tracker or self.tracker).observe(
+                {
+                    "state": state,
+                    "session_energy": energy,
+                    "elapsed": elapsed,
+                    "vehicle": vehicle,
+                }
+            )
+        return self.now
+
+    def sessions(self):
+        return self.db.data.get("sessions", {})
+
+    def checkpoint(self, tracker=None):
+        (tracker or self.tracker).checkpoint_session("test")
+
+    def stop(self, tracker=None):
+        (tracker or self.tracker).drain_session()
+
+    def restart(self, state, energy, elapsed, total_energy=20.0):
+        """A new process seeding from status/current."""
+        self.db.data["status"] = {
+            "current": {
+                "state": state,
+                "session_energy": energy,
+                "elapsed": elapsed,
+                "total_energy": total_energy,
+            }
+        }
+        self.tracker = bridge.StatusTracker(self.db)
+        self.assertTrue(self.tracker.seed())
+        return self.tracker
+
+    def charge_to_10461(self):
+        """Charge a plug-in to the 12-04 incident's 10461 Wh (opens at 0)."""
+        self.tick(3, 0, 0)
+        for energy, elapsed in ((2600, 5000), (5200, 10000), (7800, 15000), (10461, 20000)):
+            self.tick(3, energy, elapsed, step=timedelta(seconds=4500))
+
+    def test_a_reset_after_the_restart_keeps_the_pre_restart_energy(self):
+        # The 12-04 shape, the red case this change exists for: the charger
+        # pauses (block A closes), resets its counter between blocks while the
+        # car stays plugged in, and block B grows. ``wh`` must be the stored
+        # close's figure plus everything since, and the intervals must sum to it
+        # — the pre-restart 10461 Wh may not vanish on the accumulated basis.
+        self.charge_to_10461()
+        self.stop()  # the clean stop writes the open document
+        self.restart(3, 10461, 20000)
+        self.tick(3, 10461, 20000, step=timedelta(seconds=10))
+        self.tick(3, 17154.08, 33100, step=timedelta(seconds=3300))
+        self.tick(1, 17154.08, 33117, step=timedelta(seconds=17))  # pause closes A
+        self.tick(1, 0, 33117, step=timedelta(seconds=15))  # reset between blocks
+        self.tick(3, 0, 0, step=timedelta(seconds=13))  # block B opens
+        for energy, elapsed in ((6000, 12000), (12000, 24000), (18554.55, 36000)):
+            self.tick(3, energy, elapsed, step=timedelta(seconds=12000))
+        self.tick(1, 18554.55, 36000, step=timedelta(seconds=60))  # B closes
+        (record,) = self.sessions().values()
+        self.assertEqual(record["wh"], 10461 + 6693.08 + 18554.55)
+        self.assertEqual(
+            sum(interval["wh"] for interval in record["intervals"]), record["wh"]
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
