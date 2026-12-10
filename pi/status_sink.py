@@ -326,6 +326,19 @@ class StatusSink:
         with self._lock:
             self.tracker.history.flush("shutdown")
 
+    def drain_session(self):
+        """Checkpoint the open block and retry a pending session, under the lock.
+
+        The status and MQTT loops are daemon threads ``run()`` never joins, so
+        a session edge can still be mid-flight when the drain fires; the
+        tracker's open-block state is advanced only under this lock, and the
+        checkpoint must see it whole (a concurrent apply could otherwise split
+        the block or drop a just-attributed delta). Same lock discipline as
+        :meth:`drain_history`.
+        """
+        with self._lock:
+            self.tracker.drain_session()
+
     def heartbeat_due(self):
         """(due, watermark) for a heartbeat write, under the lock.
 

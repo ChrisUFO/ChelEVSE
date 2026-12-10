@@ -93,6 +93,10 @@ VEHICLE_GONE_TICKS = 2
 # retained list still accounts for the session's whole energy while the document
 # stays small (a record is one Firestore document).
 MAX_SESSION_INTERVALS = 100
+# The marker a checkpointed, still-open session document carries. The next full
+# write of that document (its close, or a replay) drops it by replacing the
+# whole payload; the boot seed reads it to resume the block instead of losing it.
+OPEN_FIELD = "open"
 
 
 class StatusTracker:
@@ -122,6 +126,14 @@ class StatusTracker:
         self.seed_retry_at = 0.0
         self.pending_session = None
         self._history_paused_logged = False
+        # The open charging block as the previous process last checkpointed it,
+        # when the start resumed it: {id, wh, close}. ``wh`` is the energy the
+        # stored document already holds (the base a reset-seen accumulation is
+        # measured on top of) and ``close`` its raw counter baseline.
+        self.resume = None
+        # The latest observation, kept whole so the shutdown checkpoint can
+        # write the open block as the last tick saw it.
+        self.last_observation = None
         # Charging intervals: the open one while state 3 and the session_energy
         # baseline the next tick's grown-by delta is measured from.
         self.open_interval = None
@@ -343,10 +355,44 @@ class StatusTracker:
                     # close means this step already counts energy that document
                     # holds.
                     self.block_seed_wh = float(self.session_energy)
+            self._resume_open_session(state)
         self.seeded = True
         self._history_paused_logged = False
         log(f"status seeded: state={state} total_energy={self.total_energy}")
         return True
+
+    def _resume_open_session(self, state):
+        """Continue the block the previous process left open, or close it.
+
+        Called once, from the first successful seed. An ``open`` document whose
+        stored close is usable and whose seed says charging is the block a
+        clean stop checkpointed: the next step is measured from that close, and
+        that stored figure (not the status seed) is the base a resumed
+        accumulation stands on. Every other open document is finalized as it
+        stood -- the marker is removed and its figures are untouched -- because
+        there is no block to continue: the charger is not charging now, or the
+        document cannot supply a usable close.
+        """
+        latest = self._latest_session()
+        if not latest or not latest.get(OPEN_FIELD):
+            return
+        session_id = latest.get("_id")
+        close = _usable_counter_close(latest.get("counter_close_wh"))
+        stored_wh = _usable_reading(latest.get("wh"))
+        if state == 3 and close is not None and stored_wh is not None and stored_wh > 0:
+            self.interval_energy = close
+            self.block_seed_wh = close
+            self.resume = {
+                "id": session_id,
+                "wh": stored_wh,
+                "close": close,
+            }
+            log(
+                f"session resumed: {session_id} left open at {stored_wh:g} Wh "
+                f"(close {close:g} Wh)"
+            )
+            return
+        self._close_open_document(session_id)
 
     def maybe_seed(self):
         """Retry a failed seed on later ticks, at most once per interval."""
@@ -373,6 +419,7 @@ class StatusTracker:
         # if it was live when the tick arrived -- ``_track_interval`` clears
         # the flag below, before the finalize that needs it.
         self.plug_in_live_before = self.plug_in_live
+        self.last_observation = data
         self._flush_pending_session()
         state = data.get("state")
         previous_energy = self.interval_energy
@@ -538,6 +585,11 @@ class StatusTracker:
                     )
                 self.plug_in_live = False
                 self.vehicle_gone_seen = True
+                # The resumed plug-in ended here. A later plug-in restarts its
+                # own accumulation, so the stored base belongs to no block of
+                # it: keeping it would add the resumed figure to a new
+                # plug-in's accumulated record.
+                self.resume = None
             return 0.0
         # Charging means the car is plugged in: a charging tick breaks any run
         # of absent readings, so the debounce never carries one across a block.
@@ -813,8 +865,13 @@ class StatusTracker:
         else:
             self.charging_stopped_at = None
 
-    def _close_interval(self):
+    def _close_interval(self, detach=True):
         """Detach the open interval for the record being written, ending now.
+
+        ``detach`` is False for a checkpoint: the block is still open, so the
+        interval is copied closed at this instant and left in place to keep
+        growing. A checkpoint therefore never changes what the eventual close
+        writes.
 
         Returns the just-closed interval as a one-item list, or an empty list
         when there is nothing trustworthy to store: an interval with no energy
@@ -833,7 +890,8 @@ class StatusTracker:
         In both cases the stored shape stays ``{started_at, ended_at, wh}``.
         """
         interval = self.open_interval
-        self.open_interval = None
+        if detach:
+            self.open_interval = None
         if interval is None:
             return []
         wh = interval.get("wh")
@@ -863,9 +921,17 @@ class StatusTracker:
             )
         return [{"started_at": started_at, "ended_at": ended_at, "wh": float(wh)}]
 
-    def _latest_session(self):
-        """Most recent session record (a pending write wins), or None."""
-        if self.pending_session is not None:
+    def _latest_session(self, required=False):
+        """Most recent session record (a pending write wins), or None.
+
+        ``required`` is the checkpoint's lookup: a read failure must not be
+        mistaken for "no previous document" and write a second one, so it
+        raises instead (the caller skips the checkpoint and logs it). It also
+        reads the stored collection rather than a pending payload: a
+        checkpoint describes the still-open block, and the pending record is a
+        *closed* one waiting to land, not its merge candidate.
+        """
+        if self.pending_session is not None and not required:
             return self.pending_session
         try:
             docs = list(
@@ -876,6 +942,8 @@ class StatusTracker:
             )
         except Exception as exc:
             log(f"session lookup failed ({exc.__class__.__name__}: {exc})")
+            if required:
+                raise
             return None
         if not docs:
             return None
@@ -883,14 +951,23 @@ class StatusTracker:
             data = docs[0].to_dict() or {}
         except Exception as exc:
             log(f"session lookup failed ({exc.__class__.__name__}: {exc})")
+            if required:
+                raise
             return None
         if not isinstance(data, dict):
             return None
         data["_id"] = docs[0].id
         return data
 
-    def _finalize_session(self, data):
+    def _finalize_session(self, data, *, checkpoint=False):
         """Write (or merge into) the record for a just-ended charging session.
+
+        With ``checkpoint`` the block is still open: the document is written
+        as a close at this instant would write it, plus the ``open`` marker,
+        and none of the per-block state (the open interval, the provenance
+        facts, the live pair, the last charging counters) is consumed -- so the
+        eventual close writes exactly the document an uninterrupted run would
+        have written.
 
         Firmware v5.1.5 keeps session_energy/elapsed cumulative for the whole
         plug-in event and clears them when the vehicle disconnects -- except
@@ -945,17 +1022,19 @@ class StatusTracker:
         """
         # This block's provenance facts (#245 PR-2) describe this record only:
         # take them before any early return and clear them for the next block.
+        # A checkpoint copies them and leaves the block's state alone.
         block_open_wh = self.block_open_wh
         block_seed_wh = self.block_seed_wh
         block_first_step_wh = self.block_first_step_wh
         block_open_live = self.block_open_live
         block_step_rejected = self.block_step_rejected
-        self.block_open_wh = None
-        self.block_seed_wh = None
-        self.block_first_step_wh = None
-        self.block_open_live = False
-        self.block_step_rejected = False
-        intervals = self._close_interval()
+        if not checkpoint:
+            self.block_open_wh = None
+            self.block_seed_wh = None
+            self.block_first_step_wh = None
+            self.block_open_live = False
+            self.block_step_rejected = False
+        intervals = self._close_interval(detach=not checkpoint)
         energy = self.last_charging_energy
         if not (_is_number(energy) and energy > 0):
             # Firmware may zero session_energy on the end tick; use it if the
@@ -983,12 +1062,14 @@ class StatusTracker:
             # counters still hold the previous session's energy, so there is
             # no figure this record could own. Writing the cumulative would
             # be a phantom carrying it into a second document.
-            self.last_charging_energy = None
-            self.last_charging_elapsed = None
+            if not checkpoint:
+                self.last_charging_energy = None
+                self.last_charging_elapsed = None
             return
         if energy is None and accumulated is None:
-            self.last_charging_energy = None
-            self.last_charging_elapsed = None
+            if not checkpoint:
+                self.last_charging_energy = None
+                self.last_charging_elapsed = None
             return
         elapsed = self.last_charging_elapsed
         if not (_is_number(elapsed) and elapsed > 0):
@@ -1022,9 +1103,20 @@ class StatusTracker:
             record["counter_close_wh"] = raw_close
         if intervals:
             record["intervals"] = intervals
+        if checkpoint:
+            try:
+                candidate = self._latest_session(required=True)
+            except Exception as exc:
+                log(
+                    f"session checkpoint skipped "
+                    f"({exc.__class__.__name__}: {exc})"
+                )
+                return
+        else:
+            candidate = self._latest_session()
         try:
             merged = _merge_session(
-                self._latest_session(),
+                candidate,
                 record,
                 _vehicle_connected(data),
                 plug_in_live=self.plug_in_live_before,
@@ -1039,6 +1131,8 @@ class StatusTracker:
                 carried_accumulation=self.session_wh_carried,
                 reset_seen=self.session_wh_reset_seen,
                 live_pair_wh=self.live_consecutive_wh,
+                resumed=self.resume is not None,
+                resume_wh=(self.resume or {}).get("wh"),
             )
         except (TypeError, ValueError) as exc:
             # A corrupt previous record must not cost us the current session.
@@ -1047,38 +1141,80 @@ class StatusTracker:
         session_id = merged.pop("_id", None)
         if session_id is None:
             session_id = str(int(merged["started_at"].timestamp()))
-        self.last_charging_energy = None
-        self.last_charging_elapsed = None
-        # This document becomes the candidate (or, on a failure, the pending
-        # payload that wins the next lookup) a later continuation is compared
-        # with, so the boundary evidence starts again here (#245 PR-2): only
-        # readings observed after this finalize are evidence about the epoch it
-        # closes, and a pair never spans the two sides of a finalized record.
-        # A retry of the pending payload is the same candidate, so it leaves
-        # the pair alone (``_flush_pending_session``) -- otherwise a failed
-        # close's retries would erase the idle readings that witnessed a clear.
-        self.live_consecutive_wh = None
-        self.live_reading_wh = None
-        self._write_session(session_id, merged)
+        if self.resume is not None and session_id != self.resume.get("id"):
+            # The resumed record landed in another document (a cleared epoch's
+            # split): the open document must not stay resumable, and the base
+            # belongs to no later accumulation of this process.
+            self._close_open_document(self.resume.get("id"))
+            self.resume = None
+        if checkpoint:
+            merged[OPEN_FIELD] = True
+        else:
+            self.last_charging_energy = None
+            self.last_charging_elapsed = None
+            # This document becomes the candidate (or, on a failure, the pending
+            # payload that wins the next lookup) a later continuation is compared
+            # with, so the boundary evidence starts again here (#245 PR-2): only
+            # readings observed after this finalize are evidence about the epoch it
+            # closes, and a pair never spans the two sides of a finalized record.
+            # A retry of the pending payload is the same candidate, so it leaves
+            # the pair alone (``_flush_pending_session``) -- otherwise a failed
+            # close's retries would erase the idle readings that witnessed a clear.
+            # A checkpoint is not a new candidate: it must not consume the
+            # evidence the eventual close is compared with.
+            self.live_consecutive_wh = None
+            self.live_reading_wh = None
+        self._write_session(session_id, merged, checkpoint=checkpoint)
 
-    def _write_session(self, session_id, record):
-        """Upsert one session; on failure keep it for the next tick.
+    def _write_session(self, session_id, record, checkpoint=False):
+        """Upsert one session; on a close, keep a failure for the next tick.
 
         The payload is written exactly as finalized: a retry persists the
         candidate that ``_finalize_session`` already established, so it never
-        changes the boundary evidence (see the reset there).
+        changes the boundary evidence (see the reset there). A checkpoint is
+        not kept pending: the next due one (or the close) writes fresh figures,
+        so a failure is logged and the block stays exposed only until then.
         """
         payload = {key: value for key, value in record.items() if key != "_id"}
         try:
             self.db.collection("sessions").document(session_id).set(payload)
         except Exception as exc:
             self.counter.note_failure(exc)
+            if checkpoint:
+                log(
+                    f"session checkpoint failed "
+                    f"({exc.__class__.__name__}: {exc})"
+                )
+                return
             self.pending_session = {**payload, "_id": session_id}
             log(f"session write failed ({exc.__class__.__name__}: {exc}); will retry")
         else:
             self.counter.record("session")
-            self.pending_session = None
-            log(f"session recorded: {session_id} ({payload['wh']:g} Wh)")
+            if checkpoint:
+                self.pending_session = None
+                log(f"session checkpoint: {session_id} ({payload['wh']:g} Wh)")
+            else:
+                self.pending_session = None
+                log(f"session recorded: {session_id} ({payload['wh']:g} Wh)")
+
+    def _close_open_document(self, session_id):
+        """Remove the ``open`` marker from a document that cannot be resumed.
+
+        A field-path merge: only the marker is touched, so the recorded figures
+        stand exactly as the checkpoint left them. Counted as a session write.
+        """
+        try:
+            self.db.collection("sessions").document(session_id).set(
+                {OPEN_FIELD: firestore.DELETE_FIELD}, merge=[OPEN_FIELD]
+            )
+        except Exception as exc:
+            self.counter.note_failure(exc)
+            log(
+                f"session open marker clear failed on {session_id} "
+                f"({exc.__class__.__name__}: {exc})"
+            )
+        else:
+            self.counter.record("session")
 
     def _flush_pending_session(self):
         """Retry a session write that failed on an earlier tick."""
@@ -1087,18 +1223,34 @@ class StatusTracker:
         record = self.pending_session
         self._write_session(record.get("_id"), record)
 
-    def drain_session(self):
-        """Give a still-pending session record one final, bounded attempt.
+    def checkpoint_session(self, reason, force=False):
+        """Persist the open charging block into its session document.
 
-        The per-tick retry keeps a failed finalize alive only while the
-        loops run; the shutdown path in ``run`` calls this beside the
-        history drain (#94's exit honesty, applied to sessions), so a stop
-        or restart — a deploy's ``systemctl restart`` above all — cannot
-        drop the one record whose write failed in its final window. One
-        attempt, not a loop: a failure is logged by the write itself and
-        the record is lost with the process, exactly the bounded loss the
-        history drain keeps.
+        PR-A writes it on a clean stop only: ``drain_session`` calls this
+        forced. The periodic 300 s cadence (and the latch that makes a
+        checkpoint's own document its base) is PR-B; ``force`` is the drain's
+        explicit request, and a block with no open interval writes nothing
+        either way.
         """
+        if self.open_interval is None:
+            return False
+        self._finalize_session(self.last_observation or {}, checkpoint=True)
+        return True
+
+    def drain_session(self):
+        """Checkpoint the open block, then give a pending record its last try.
+
+        The shutdown path in ``run`` calls this beside the history drain, under
+        the sink's lock. A clean stop (a deploy's ``systemctl restart``) is
+        exactly the case this closes: the open block becomes its own session
+        document with the ``open`` marker, and the next start resumes it from
+        its stored counter close, so the pre-restart energy survives instead of
+        being lost with the process. Then the per-tick retry's last bounded
+        attempt, exactly as before: a failure is logged by the write itself and
+        the record is lost with the process, the same bounded loss the history
+        drain keeps.
+        """
+        self.checkpoint_session("shutdown", force=True)
         self._flush_pending_session()
 
     def record_history(self, total):
@@ -1245,6 +1397,8 @@ def _merge_session(
     carried_accumulation=False,
     reset_seen=False,
     live_pair_wh=None,
+    resumed=False,
+    resume_wh=None,
 ):
     """Merge one session record into the previous one when it is a continuation.
 
@@ -1376,6 +1530,15 @@ def _merge_session(
     second: its ``wh`` deliberately excludes a jump the allowance called
     physically impossible, so the raw delta would re-admit exactly that energy.
     Both fall back to the legacy accepted basis.
+
+    ``resumed`` says this process continued a block the previous one left open:
+    its boundaries may fall outside the touching/gap window (a replay after a
+    long outage, a restarted charger timer), so the merge is licensed by the
+    stored document's identity instead. ``resume_wh`` is that document's own
+    ``wh`` -- the base the resumed per-tick accumulation is measured on top of.
+    On an accumulated basis (``reset_seen`` or ``carried_accumulation``) the
+    accumulation restarted at zero in this process and must be added to that
+    base; a cumulative record already contains it.
     """
     if not candidate:
         return dict(record)
@@ -1504,6 +1667,13 @@ def _merge_session(
                 f"(wh {record['wh']:g} Wh)"
             )
             return dict(record)
+    if resumed and not cleared_boundary:
+        # A resumed block measures from the stored close, so its boundaries
+        # may sit outside the touching/gap window: a replay after a long
+        # outage, or a block whose charger timer restarted, still belongs to
+        # the resumed document. The forced overlap licenses the merge for that
+        # identity; the energy decision below is unchanged.
+        overlaps = True
     if (
         delta is None
         and not cleared_boundary
@@ -1570,7 +1740,22 @@ def _merge_session(
         # the legacy decision, reached only where the provenance rule cannot
         # decide: no usable stored close, a watched clear that regrew past the
         # close first, a reset seen inside this block, or a rejected step.
-        merged["wh"] = max(existing_wh, record["wh"])
+        #
+        # A resumed plug-in's accumulation restarts at zero in this process, so
+        # it covers only the energy drawn since the restart. On the accumulated
+        # bases (a reset seen, or a carried plug-in) the stored document's own
+        # figure is that accumulation's base and must be added back; the
+        # cumulative bases already contain it and add nothing.
+        base = _usable_reading(resume_wh)
+        record_wh = record["wh"]
+        if base is not None and (reset_seen or carried_accumulation):
+            record_wh = record["wh"] + base
+            log(
+                f"session {candidate.get('_id') or 'pending'}: resumed "
+                f"accumulation stands on {base:g} Wh; wh {record['wh']:g} + "
+                f"{base:g} -> {max(existing_wh, record_wh):g}"
+            )
+        merged["wh"] = max(existing_wh, record_wh)
     else:
         # The counter continued: the raw difference is the energy drawn since
         # the previous document's own close, so it adds to the previous figure
@@ -1807,13 +1992,16 @@ def _merge_intervals(*groups, session_id=None):
     earliest dropped start and its energy their sum): the list keeps the most
     recent MAX_SESSION_INTERVALS intervals in start order, no energy is lost,
     and only that folded head is pro-rated over the idle stretch it spans — the
-    same approximation a legacy record gets. Entries that are not usable
-    intervals (a hand-edited document, a half-written one) are dropped
+    same approximation a legacy record gets. An entry with the same
+    ``started_at`` as an earlier one is the same block re-written (a
+    checkpoint's interval, or a replay): the later group's entry replaces it,
+    so its energy cannot be counted twice while it grows. Entries that are not
+    usable intervals (a hand-edited document, a half-written one) are dropped
     individually, so one corrupt entry cannot discard a session's good blocks;
     a fold and any dropped entries are logged, because both change what the
     session can be priced from.
     """
-    entries = []
+    entries = {}
     unusable = 0
     for group in groups:
         if not isinstance(group, (list, tuple)):
@@ -1823,17 +2011,21 @@ def _merge_intervals(*groups, session_id=None):
             if interval is None:
                 unusable += 1
             else:
-                entries.append(interval)
+                # A later group is the newer observation: the same block
+                # re-written (a checkpoint's interval, or a replay) replaces
+                # the earlier entry instead of sitting beside it and counting
+                # its energy twice.
+                entries[interval["started_at"]] = interval
     label = session_id or "pending"
     if unusable:
         log(f"session {label}: {unusable} unusable interval(s) dropped")
     if not entries:
         return []
-    entries.sort(key=lambda item: item["started_at"])
-    if len(entries) <= MAX_SESSION_INTERVALS:
-        return entries
-    head = entries[: len(entries) - MAX_SESSION_INTERVALS + 1]
-    tail = entries[len(entries) - MAX_SESSION_INTERVALS + 1 :]
+    ordered = [entries[start] for start in sorted(entries)]
+    if len(ordered) <= MAX_SESSION_INTERVALS:
+        return ordered
+    head = ordered[: len(ordered) - MAX_SESSION_INTERVALS + 1]
+    tail = ordered[len(ordered) - MAX_SESSION_INTERVALS + 1 :]
     folded = {
         "started_at": head[0]["started_at"],
         "ended_at": head[-1]["ended_at"],

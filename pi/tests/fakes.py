@@ -92,6 +92,9 @@ def _write_path(target, segments, value):
     head = segments[0]
     existing = target.get(head)
     if len(segments) == 1:
+        if value is firestore.DELETE_FIELD:
+            target.pop(head, None)
+            return
         target[head] = _leaf_write(existing, value, ".".join(segments))
         return
     if existing is None:
@@ -111,7 +114,9 @@ def _merge_field_paths(existing, data, field_paths):
     The payload is addressed by the same nested shape the caller sent (the hour
     bucket lives under ``hours``), and only the masked leaf is written, so
     sibling leaves and every unmasked field stay exactly as they were. A mask
-    naming a field the payload does not carry raises, as the server would.
+    naming a field the payload does not carry raises, as the server would. A
+    ``DELETE_FIELD`` sentinel removes the named leaf, the mask's own way to
+    drop a field without replacing the document.
     """
     merged = dict(existing)
     for path in field_paths:
