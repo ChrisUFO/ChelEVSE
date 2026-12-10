@@ -1173,7 +1173,10 @@ class StatusTracker:
         candidate that ``_finalize_session`` already established, so it never
         changes the boundary evidence (see the reset there). A checkpoint is
         not kept pending: the next due one (or the close) writes fresh figures,
-        so a failure is logged and the block stays exposed only until then.
+        so a failure is logged and the block stays exposed only until then. Its
+        success, however, says nothing about a pending *close* payload: that
+        record is a different, closed document -- the checkpoint's lookup
+        deliberately bypasses it -- so only a close write clears it.
         """
         payload = {key: value for key, value in record.items() if key != "_id"}
         try:
@@ -1191,7 +1194,6 @@ class StatusTracker:
         else:
             self.counter.record("session")
             if checkpoint:
-                self.pending_session = None
                 log(f"session checkpoint: {session_id} ({payload['wh']:g} Wh)")
             else:
                 self.pending_session = None
@@ -1223,14 +1225,13 @@ class StatusTracker:
         record = self.pending_session
         self._write_session(record.get("_id"), record)
 
-    def checkpoint_session(self, reason, force=False):
+    def checkpoint_session(self):
         """Persist the open charging block into its session document.
 
-        PR-A writes it on a clean stop only: ``drain_session`` calls this
-        forced. The periodic 300 s cadence (and the latch that makes a
-        checkpoint's own document its base) is PR-B; ``force`` is the drain's
-        explicit request, and a block with no open interval writes nothing
-        either way.
+        PR-A writes it on a clean stop only: ``drain_session`` calls this once.
+        The periodic 300 s cadence (and the latch that makes a checkpoint's own
+        document its base) is PR-B; a block with no open interval writes
+        nothing.
         """
         if self.open_interval is None:
             return False
@@ -1238,20 +1239,33 @@ class StatusTracker:
         return True
 
     def drain_session(self):
-        """Checkpoint the open block, then give a pending record its last try.
+        """Give a pending record its last bounded try, then checkpoint the block.
 
         The shutdown path in ``run`` calls this beside the history drain, under
         the sink's lock. A clean stop (a deploy's ``systemctl restart``) is
         exactly the case this closes: the open block becomes its own session
         document with the ``open`` marker, and the next start resumes it from
         its stored counter close, so the pre-restart energy survives instead of
-        being lost with the process. Then the per-tick retry's last bounded
-        attempt, exactly as before: a failure is logged by the write itself and
-        the record is lost with the process, the same bounded loss the history
-        drain keeps.
+        being lost with the process.
+
+        The pending record (#212) is flushed first, and the checkpoint is not
+        allowed to stand in for it or to skip it: a pending payload is a
+        *closed* record the checkpoint's lookup deliberately bypasses, so the
+        checkpoint neither represents its energy nor may clear it (see
+        ``_write_session``), and an exception here must not lose it either. A
+        flushed record also becomes the checkpoint's merge candidate, which is
+        the document the open block really continues. The attempt is bounded
+        and happens once, before the checkpoint: a payload still pending after
+        it can share the checkpoint's document id, and retrying then would
+        overwrite the newer ``open`` document with the older figures. A failure
+        is logged by the write itself and the record is lost with the process,
+        the same bounded loss the history drain keeps.
         """
-        self.checkpoint_session("shutdown", force=True)
         self._flush_pending_session()
+        try:
+            self.checkpoint_session()
+        except Exception as exc:
+            log(f"session drain checkpoint failed ({exc.__class__.__name__}: {exc})")
 
     def record_history(self, total):
         """Accumulate the total_energy delta into the history accumulator.

@@ -327,7 +327,7 @@ class StatusSink:
             self.tracker.history.flush("shutdown")
 
     def drain_session(self):
-        """Checkpoint the open block and retry a pending session, under the lock.
+        """Retry a pending session and checkpoint the open block, under the lock.
 
         The status and MQTT loops are daemon threads ``run()`` never joins, so
         a session edge can still be mid-flight when the drain fires; the

@@ -6931,7 +6931,7 @@ class SessionCheckpointTests(unittest.TestCase):
                 bridge.time, "clock_gettime", return_value=self.boot, create=True
             ),
         ):
-            (tracker or self.tracker).checkpoint_session("test")
+            (tracker or self.tracker).checkpoint_session()
 
     def stop(self, tracker=None):
         with (
@@ -7075,6 +7075,75 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertIs(record["open"], True)
         self.assertEqual(record["wh"], 1000.0)
 
+    def test_the_drain_flushes_a_pending_record_beside_the_checkpoint(self):
+        # A close write failed (the record is held pending), the counter then
+        # regrew a block, and writes heal only by the stop. The checkpoint's
+        # lookup bypasses the pending payload and its success may not clear it,
+        # so the drain flushes first and independently: the 4000 Wh closed
+        # record lands, and the checkpoint merges the open block onto it
+        # instead of writing the block alone (#94/#212 at the shutdown exit).
+        self.tick(3, 0, 0)
+        self.tick(3, 4000, 2400)
+        self.db.fail_writes = True
+        self.tick(1, 4000, 2400)  # the close write fails; the record is held
+        self.assertEqual(self.sessions(), {})
+        self.assertIsNotNone(self.tracker.pending_session)
+        self.tick(3, 4000, 0, step=timedelta(seconds=60))  # the next block opens
+        self.tick(3, 6000, 1200, step=timedelta(seconds=600))
+        self.assertEqual(self.sessions(), {})
+        self.db.fail_writes = False
+        with mock.patch.object(bridge, "log") as log:
+            self.stop()  # the shutdown drain
+        lines = [call.args[0] for call in log.call_args_list]
+        # The closed record landed on its own write, before the checkpoint.
+        self.assertTrue(
+            any(
+                "session recorded:" in line and "(4000 Wh)" in line for line in lines
+            ),
+            lines,
+        )
+        self.assertIsNone(self.tracker.pending_session)
+        (record,) = self.sessions().values()
+        self.assertIs(record["open"], True)
+        self.assertEqual(record["wh"], 6000.0)
+        self.assertEqual(
+            [interval["wh"] for interval in record["intervals"]], [4000.0, 2000.0]
+        )
+
+    def test_a_checkpoint_exception_cannot_skip_the_pending_flush(self):
+        # The drain's checkpoint is a bare call at the shutdown exit: an
+        # exception there may not swallow the pending record or escape
+        # ``run``'s shutdown path, so the flush stands before it and the
+        # checkpoint's failure is logged on its own.
+        self.tick(3, 0, 0)
+        self.tick(3, 4000, 2400)
+        self.db.fail_writes = True
+        self.tick(1, 4000, 2400)  # the close write fails; the record is held
+        self.tick(3, 4000, 0, step=timedelta(seconds=60))  # the next block opens
+        self.assertEqual(self.sessions(), {})
+        self.assertIsNotNone(self.tracker.pending_session)
+        self.db.fail_writes = False
+        with (
+            mock.patch.object(
+                bridge.StatusTracker,
+                "checkpoint_session",
+                side_effect=RuntimeError("boom"),
+            ),
+            mock.patch.object(bridge, "log") as log,
+        ):
+            self.stop()  # must not raise
+        lines = [call.args[0] for call in log.call_args_list]
+        self.assertTrue(
+            any("session drain checkpoint failed" in line for line in lines), lines
+        )
+        self.assertIsNone(self.tracker.pending_session)
+        (record,) = self.sessions().values()
+        self.assertEqual(record["wh"], 4000.0)
+        self.assertAlmostEqual(
+            sum(interval["wh"] for interval in record["intervals"]), 4000.0
+        )
+        self.assertNotIn("open", record)
+
     # -- resume --------------------------------------------------------------
 
     def test_a_clean_stop_then_continue_keeps_one_whole_record(self):
@@ -7126,11 +7195,21 @@ class SessionCheckpointTests(unittest.TestCase):
             self.tick(3, 17154.08, 33100, step=timedelta(seconds=3300))
             self.tick(1, 17154.08, 33117, step=timedelta(seconds=17))
         lines = [call.args[0] for call in log.call_args_list]
-        self.assertFalse(
-            any("stale seed step trimmed" in line for line in lines), lines
+        # The resumed baseline is the stored close (10461), not the newer seed
+        # (10470): the block's own interval is the step from that close
+        # (17154.08 - 10461), so the seed's extra 9 Wh keep their interval and
+        # nothing is left for the stale-seed trim to remove (a seed baseline
+        # would write 6684.08 there and lose them).
+        self.assertTrue(
+            any(
+                "session resumed:" in line and "(close 10461 Wh)" in line
+                for line in lines
+            ),
+            lines,
         )
         (record,) = self.sessions().values()
         self.assertAlmostEqual(record["wh"], 17154.08)
+        self.assertAlmostEqual(record["wh"] - 10461, record["intervals"][-1]["wh"])
         self.assertAlmostEqual(
             sum(interval["wh"] for interval in record["intervals"]), record["wh"]
         )
