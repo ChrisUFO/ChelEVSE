@@ -1,4 +1,4 @@
-"""CLI write-contract tests for ``repair_session_wh.py`` (#195, #229, #242, #254).
+"""CLI write-contract tests for ``repair_session_wh.py`` (#195, #229, #242, #254, #264).
 
 The out-of-repo fake-Firestore smoke, ported in-repo against
 ``pi/tests/fakes.py``: this is a production-write tool, so its write
@@ -18,7 +18,9 @@ split post-clear epoch, plus the tail column that names the matched trailing
 run and its ``ambiguous-boundary`` refusal. The epoch-partial mode
 (``--epoch-partial``, #254) carries it to the boot-truncated earlier epoch:
 PRIOR plus the later epoch's exact energy, written only while the earlier
-intervals sum below PRIOR.
+intervals sum below PRIOR. The restart-dropped mode (``--restart-dropped``,
+#264) is the one mode that also writes ``intervals``: each journal-named
+block is inserted in start order and ``wh`` becomes the merged list's sum.
 """
 
 import io
@@ -287,6 +289,184 @@ def partial_doc(wh=PARTIAL_LATER):
 
 def partial_db(wh=PARTIAL_LATER):
     return RepairDB({"sessions": {"1795224371": partial_doc(wh)}})
+
+
+# The four records a mid-charge bridge restart truncated (issue #264): the open
+# charging block lived only in memory, so each restart dropped it from the
+# record while the charger's counter kept its energy. The first tick after the
+# restart journals `interval opened: baseline <N> Wh`, and the counterpart's
+# reopen baseline makes each block's energy exact. Every record reconciles
+# today — `wh` equals the intervals the post-restart process wrote — which is
+# the opposite of every other mode's predicate.
+RESTART_TARGETS = (
+    "1796411787=2026-12-04T19:16:22Z..2026-12-05T00:52:51Z/10461,"
+    "1796172049=2026-12-02T00:40:45Z..2026-12-02T01:50:36Z/2128,"
+    "1794770213=2026-11-17T01:19:37Z..2026-11-17T02:23:32Z/1963,"
+    "1792959192=started_at..2026-10-25T22:38:39Z/4475"
+    "+2026-10-26T00:27:19Z..2026-10-26T01:55:17Z/2676"
+    "+2026-10-26T01:55:19Z..2026-10-26T02:37:39Z/1288"
+    "+2026-10-26T02:37:40Z..2026-10-26T03:28:58Z/1560"
+)
+RESTART_1796411787_WH = 25357.210000001603
+RESTART_1796172049_WH = 17208.177999999985
+RESTART_1794770213_WH = 48037.966995
+RESTART_1792959192_WH = 46436.672999999995
+
+
+def restart_doc(started_at, ended_at, wh, intervals):
+    """One stored record: the span, the reconciling aggregate, its intervals."""
+    return {
+        "started_at": started_at,
+        "ended_at": ended_at,
+        "wh": wh,
+        "elapsed": 0,
+        "counter_close_wh": None,
+        "intervals": intervals,
+    }
+
+
+def restart_1796411787(wh=RESTART_1796411787_WH):
+    return restart_doc(
+        datetime(2026, 12, 4, 19, 16, 27, 135019, tzinfo=UTC),
+        datetime(2026, 12, 5, 16, 42, 31, 670465, tzinfo=UTC),
+        wh,
+        [
+            {
+                "started_at": datetime(2026, 12, 5, 0, 52, 52, 506681, tzinfo=UTC),
+                "ended_at": datetime(2026, 12, 5, 4, 28, 19, 135009, tzinfo=UTC),
+                "wh": 6693.08,
+            },
+            {
+                "started_at": datetime(2026, 12, 5, 4, 28, 32, 363677, tzinfo=UTC),
+                "ended_at": datetime(2026, 12, 5, 14, 31, 52, 899201, tzinfo=UTC),
+                "wh": 18554.55,
+            },
+            {
+                "started_at": datetime(2026, 12, 5, 16, 36, 55, 826069, tzinfo=UTC),
+                "ended_at": datetime(2026, 12, 5, 16, 42, 31, 670450, tzinfo=UTC),
+                "wh": 109.58000000000175,
+            },
+        ],
+    )
+
+
+def restart_1796172049(wh=RESTART_1796172049_WH):
+    return restart_doc(
+        datetime(2026, 12, 2, 0, 40, 49, 526383, tzinfo=UTC),
+        datetime(2026, 12, 2, 16, 0, 27, 777201, tzinfo=UTC),
+        wh,
+        [
+            {
+                "started_at": datetime(2026, 12, 2, 1, 50, 37, 762672, tzinfo=UTC),
+                "ended_at": datetime(2026, 12, 2, 8, 20, 49, 526368, tzinfo=UTC),
+                "wh": 12039.752999999999,
+            },
+            {
+                "started_at": datetime(2026, 12, 2, 13, 8, 6, 75695, tzinfo=UTC),
+                "ended_at": datetime(2026, 12, 2, 16, 0, 27, 777185, tzinfo=UTC),
+                "wh": 5168.425,
+            },
+        ],
+    )
+
+
+def restart_1794770213(wh=RESTART_1794770213_WH):
+    return restart_doc(
+        datetime(2026, 11, 15, 19, 16, 53, 171191, tzinfo=UTC),
+        datetime(2026, 11, 19, 4, 34, 36, 349649, tzinfo=UTC),
+        wh,
+        [
+            {
+                "started_at": datetime(2026, 11, 15, 19, 16, 50, 632995, tzinfo=UTC),
+                "ended_at": datetime(2026, 11, 15, 19, 21, 40, 171180, tzinfo=UTC),
+                "wh": 3.455995,
+            },
+            {
+                "started_at": datetime(2026, 11, 16, 0, 10, 1, 366229, tzinfo=UTC),
+                "ended_at": datetime(2026, 11, 16, 1, 13, 8, 764908, tzinfo=UTC),
+                "wh": 1917.608,
+            },
+            {
+                "started_at": datetime(2026, 11, 16, 13, 34, 41, 850174, tzinfo=UTC),
+                "ended_at": datetime(2026, 11, 16, 14, 56, 59, 194856, tzinfo=UTC),
+                "wh": 2352.671,
+            },
+            {
+                "started_at": datetime(2026, 11, 16, 18, 9, 3, 787646, tzinfo=UTC),
+                "ended_at": datetime(2026, 11, 16, 19, 47, 2, 741068, tzinfo=UTC),
+                "wh": 2929.679,
+            },
+            {
+                "started_at": datetime(2026, 11, 17, 2, 23, 34, 238614, tzinfo=UTC),
+                "ended_at": datetime(2026, 11, 17, 8, 12, 16, 447263, tzinfo=UTC),
+                "wh": 10736.453,
+            },
+            {
+                "started_at": datetime(2026, 11, 18, 1, 18, 3, 948135, tzinfo=UTC),
+                "ended_at": datetime(2026, 11, 18, 8, 57, 57, 685770, tzinfo=UTC),
+                "wh": 14141.74,
+            },
+            {
+                "started_at": datetime(2026, 11, 18, 19, 57, 54, 346522, tzinfo=UTC),
+                "ended_at": datetime(2026, 11, 19, 4, 34, 36, 349635, tzinfo=UTC),
+                "wh": 15956.36,
+            },
+        ],
+    )
+
+
+def restart_1792959192(wh=RESTART_1792959192_WH):
+    return restart_doc(
+        datetime(2026, 10, 25, 20, 13, 12, 348617, tzinfo=UTC),
+        datetime(2026, 10, 28, 10, 9, 40, 560929, tzinfo=UTC),
+        wh,
+        [
+            {
+                "started_at": datetime(2026, 10, 25, 22, 38, 54, 54251, tzinfo=UTC),
+                "ended_at": datetime(2026, 10, 25, 23, 35, 47, 348603, tzinfo=UTC),
+                "wh": 1788.8369999999995,
+            },
+            {
+                "started_at": datetime(2026, 10, 25, 23, 35, 48, 408064, tzinfo=UTC),
+                "ended_at": datetime(2026, 10, 25, 23, 35, 56, 94882, tzinfo=UTC),
+                "wh": 0.9539999999997235,
+            },
+            {
+                "started_at": datetime(2026, 10, 26, 3, 29, 0, 559200, tzinfo=UTC),
+                "ended_at": datetime(2026, 10, 26, 5, 27, 54, 520183, tzinfo=UTC),
+                "wh": 3629.9259999999995,
+            },
+            {
+                "started_at": datetime(2026, 10, 26, 18, 44, 31, 87605, tzinfo=UTC),
+                "ended_at": datetime(2026, 10, 26, 23, 51, 5, 572946, tzinfo=UTC),
+                "wh": 9469.546,
+            },
+            {
+                "started_at": datetime(2026, 10, 27, 0, 14, 43, 769291, tzinfo=UTC),
+                "ended_at": datetime(2026, 10, 27, 7, 15, 29, 996414, tzinfo=UTC),
+                "wh": 12948.5,
+            },
+            {
+                "started_at": datetime(2026, 10, 28, 0, 7, 14, 324837, tzinfo=UTC),
+                "ended_at": datetime(2026, 10, 28, 10, 9, 40, 560919, tzinfo=UTC),
+                "wh": 18598.91,
+            },
+        ],
+    )
+
+
+def restart_db():
+    """All four live records, each still reconciling on its own intervals."""
+    return RepairDB(
+        {
+            "sessions": {
+                "1796411787": restart_1796411787(),
+                "1796172049": restart_1796172049(),
+                "1794770213": restart_1794770213(),
+                "1792959192": restart_1792959192(),
+            }
+        }
+    )
 
 
 class RejectedDocument:
@@ -1576,6 +1756,408 @@ class ProjectMismatchRefusal(unittest.TestCase):
         )
         self.assertEqual(code, 0)
         client.assert_called_once_with(gac)
+
+
+class RestartDroppedWriteContract(unittest.TestCase):
+    """--restart-dropped (#264): dry run writes nothing, --apply writes wh+intervals.
+
+    The four records a mid-charge restart truncated: each still reconciles on
+    the intervals the post-restart process wrote, and the journal names every
+    dropped block. The write inserts each block in start order and replaces
+    ``wh`` with the merged list's sum — the one mode that writes ``intervals``
+    too, and nothing else.
+    """
+
+    def setUp(self):
+        self.db = restart_db()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.key = write_key(tmp.name)
+
+    def test_the_dry_run_writes_nothing_and_prints_the_four_rows(self):
+        code, out = run_cli(["--restart-dropped", RESTART_TARGETS], self.db, self.key)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertIn("DRY RUN", out)
+        self.assertIn("restart-dropped mode: 4 named session(s)", out)
+        self.assertIn("--before does not apply", out)
+        self.assertIn(
+            f"{'session':<20} {'verdict':<18} {'stored wh':>12} {'int. sum':>12} "
+            f"{'blocks':>6} {'proposed wh':>12}",
+            out,
+        )
+        for row in (
+            restart_row("1796411787", "write", "25357.210000001603", "25357.21", 1, "35818.21"),
+            restart_row("1796172049", "write", "17208.177999999985", "17208.18", 1, "19336.18"),
+            restart_row("1794770213", "write", "48037.966995", "48037.97", 1, "50000.97"),
+            restart_row("1792959192", "write", "46436.672999999995", "46436.67", 4, "56435.67"),
+        ):
+            self.assertIn(row, out)
+        self.assertIn("4 to write", out)
+        self.assertIn(
+            "0 skipped (0 already-corrected, 0 changed, 0 missing, "
+            "0 block-outside-span, 0 block-overlaps, 0 blocks-unordered)",
+            out,
+        )
+        self.assertIn("named blocks:", out)
+        self.assertIn(
+            restart_block_row(
+                "1796411787", "2026-12-04T19:16:22Z", "2026-12-05T00:52:51Z", "10461.00"
+            ),
+            out,
+        )
+        self.assertIn(
+            restart_block_row(
+                "1792959192", "started_at", "2026-10-25T22:38:39Z", "4475.00"
+            ),
+            out,
+        )
+
+    def test_apply_writes_wh_and_intervals_of_each_named_id(self):
+        before = {
+            doc_id: dict(document)
+            for doc_id, document in self.db.data["sessions"].items()
+        }
+        code, out = run_cli(
+            ["--apply", "--restart-dropped", RESTART_TARGETS], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            [write[2] for write in self.db.writes],
+            ["1796411787", "1796172049", "1794770213", "1792959192"],
+        )
+        for kind, collection, _doc_id, data, _merge in self.db.writes:
+            with self.subTest(collection=collection):
+                self.assertEqual(kind, "update", f"a {kind}() was issued")
+                self.assertEqual(set(data), {"wh", "intervals"})
+        stored = self.db.data["sessions"]
+        self.assertAlmostEqual(stored["1796411787"]["wh"], 35818.21000000001, places=6)
+        self.assertEqual(len(stored["1796411787"]["intervals"]), 4)
+        self.assertEqual(
+            [entry["wh"] for entry in stored["1796411787"]["intervals"]],
+            [10461.0, 6693.08, 18554.55, 109.58000000000175],
+        )
+        self.assertAlmostEqual(stored["1796172049"]["wh"], 19336.178, places=6)
+        self.assertAlmostEqual(stored["1794770213"]["wh"], 50000.966995, places=6)
+        self.assertEqual(
+            stored["1794770213"]["intervals"][4]["started_at"],
+            datetime(2026, 11, 17, 1, 19, 37, tzinfo=UTC),
+        )
+        self.assertAlmostEqual(stored["1792959192"]["wh"], 56435.673, places=6)
+        self.assertEqual(len(stored["1792959192"]["intervals"]), 10)
+        self.assertEqual(
+            [entry["wh"] for entry in stored["1792959192"]["intervals"]],
+            [
+                4475.0,
+                1788.8369999999995,
+                0.9539999999997235,
+                2676.0,
+                1288.0,
+                1560.0,
+                3629.9259999999995,
+                9469.546,
+                12948.5,
+                18598.91,
+            ],
+        )
+        # Every other field is untouched — the span, the timer, the counter
+        # provenance.
+        for doc_id, snapshot in before.items():
+            for field in ("started_at", "ended_at", "elapsed", "counter_close_wh"):
+                with self.subTest(doc_id=doc_id, field=field):
+                    self.assertEqual(stored[doc_id][field], snapshot[field])
+        self.assertIn(
+            "applied sessions/1796411787: wh 25357.210000001603 -> 35818.21, "
+            "1 interval(s) restored",
+            out,
+        )
+        self.assertIn("4 applied, 0 failed", out)
+
+    def test_a_second_run_proposes_nothing(self):
+        run_cli(["--apply", "--restart-dropped", RESTART_TARGETS], self.db, self.key)
+        first_run = list(self.db.writes)
+        code, out = run_cli(
+            ["--apply", "--restart-dropped", RESTART_TARGETS], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, first_run)
+        self.assertIn(
+            "summary: 0 applied, 0 failed, 4 skipped (4 already-corrected, "
+            "0 changed, 0 missing, 0 block-outside-span, 0 block-overlaps, "
+            "0 blocks-unordered)",
+            out,
+        )
+        code, out = run_cli(["--restart-dropped", RESTART_TARGETS], self.db, self.key)
+        self.assertEqual(code, 0)
+        self.assertIn("already-corrected", out)
+        self.assertIn("0 to write", out)
+        self.assertIn(
+            "4 skipped (4 already-corrected, 0 changed, 0 missing, "
+            "0 block-outside-span, 0 block-overlaps, 0 blocks-unordered)",
+            out,
+        )
+
+    def test_a_midpoint_block_energy_reruns_as_already_corrected(self):
+        # 10400.14 + the stored list is 35757.35, a sixth-significant-digit
+        # midpoint: the written figure must be the one the shape test reads
+        # back, or the rerun would report the record changed.
+        target = "1796411787=2026-12-04T19:16:22Z..2026-12-05T00:52:51Z/10400.14"
+        code, _out = run_cli(["--apply", "--restart-dropped", target], self.db, self.key)
+        self.assertEqual(code, 0)
+        code, out = run_cli(["--restart-dropped", target], self.db, self.key)
+        self.assertEqual(code, 0)
+        self.assertIn(
+            restart_row(
+                "1796411787", "already-corrected", "35757.35", "35757.35", "0 of 1", "-"
+            ),
+            out,
+        )
+        self.assertIn("0 to write", out)
+
+    def test_a_split_run_restores_the_blocks_a_first_run_left(self):
+        first = "1792959192=started_at..2026-10-25T22:38:39Z/4475"
+        code, out = run_cli(["--apply", "--restart-dropped", first], self.db, self.key)
+        self.assertEqual(code, 0)
+        self.assertIn("1 interval(s) restored", out)
+        code, out = run_cli(
+            ["--apply", "--restart-dropped", RESTART_TARGETS], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertIn(
+            restart_row(
+                "1792959192",
+                "write",
+                "50911.672999999995",
+                "50911.67",
+                "3 of 4",
+                "56435.67",
+            ),
+            out,
+        )
+        self.assertIn("3 interval(s) restored", out)
+        stored = self.db.data["sessions"]["1792959192"]
+        self.assertEqual(len(stored["intervals"]), 10)
+        self.assertAlmostEqual(stored["wh"], 56435.673, places=6)
+
+    def test_a_changed_document_is_reported_and_not_written(self):
+        self.db.data["sessions"]["1796411787"]["wh"] = 25000.0
+        code, out = run_cli(
+            ["--apply", "--restart-dropped", RESTART_TARGETS], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual([write[2] for write in self.db.writes], [
+            "1796172049",
+            "1794770213",
+            "1792959192",
+        ])
+        self.assertEqual(self.db.data["sessions"]["1796411787"]["wh"], 25000.0)
+        self.assertIn(
+            restart_row("1796411787", "changed", "25000.0", "25357.21", 1, "-"), out
+        )
+
+    def test_a_named_absent_document_is_reported_not_written(self):
+        code, out = run_cli(
+            [
+                "--apply",
+                "--restart-dropped",
+                "1790000000=2026-12-04T19:16:22Z..2026-12-04T20:00:00Z/10",
+            ],
+            self.db,
+            self.key,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertIn(
+            restart_row("1790000000", "missing", "n/a", "n/a", 1, "-"), out
+        )
+
+    def test_a_block_outside_the_span_is_refused_not_written(self):
+        code, out = run_cli(
+            [
+                "--apply",
+                "--restart-dropped",
+                "1796411787=2026-12-04T19:16:22Z..2026-12-06T00:52:51Z/10461",
+            ],
+            self.db,
+            self.key,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertIn("block-outside-span", out)
+        self.assertIn(
+            restart_row("1796411787", "block-outside-span", "25357.210000001603", "25357.21", 1, "-"),
+            out,
+        )
+
+    def test_a_refusal_still_counts_the_block_the_record_already_carries(self):
+        # A first run restores the opening block; naming it beside a block
+        # whose bounds sit inside that restored interval is refused
+        # block-overlaps. The count is what the record would gain, so the
+        # present block is excluded even on the refusal path: "1 of 2".
+        first = "1792959192=started_at..2026-10-25T22:38:39Z/4475"
+        code, _out = run_cli(["--apply", "--restart-dropped", first], self.db, self.key)
+        self.assertEqual(code, 0)
+        target = first + "+2026-10-25T20:13:12.348617Z..2026-10-25T22:00:00Z/2000"
+        code, out = run_cli(["--apply", "--restart-dropped", target], self.db, self.key)
+        self.assertEqual(code, 0)
+        self.assertEqual([write[2] for write in self.db.writes], ["1792959192"])
+        self.assertIn(
+            restart_row(
+                "1792959192",
+                "block-overlaps",
+                "50911.672999999995",
+                "50911.67",
+                "1 of 2",
+                "-",
+            ),
+            out,
+        )
+
+    def test_a_document_changed_after_classification_is_not_overwritten(self):
+        # The mode writes through the shared conditioned update: the classified
+        # snapshot's update_time is the compare-and-set token, so a bridge close
+        # or merge in between fails the write instead of installing the old list.
+        real_collect = cli.collect_restart
+        retained = []
+
+        def collect_then_replace(target_db, targets):
+            rows, preconditions = real_collect(target_db, targets)
+            retained.append(preconditions)
+            target_db.collection("sessions").document("1796411787").set(
+                {"wh": 26000.0}, merge=True
+            )
+            return rows, preconditions
+
+        with mock.patch.object(cli, "collect_restart", side_effect=collect_then_replace):
+            code, out = run_cli(
+                ["--apply", "--restart-dropped", RESTART_TARGETS], self.db, self.key
+            )
+        self.assertEqual(set(retained[0]), set(self.db.data["sessions"]))
+        self.assertIn(
+            "FAILED sessions/1796411787: Failed precondition: "
+            "the document changed since it was read",
+            out,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("3 applied, 1 failed", out)
+        self.assertEqual(
+            [
+                write
+                for write in self.db.writes
+                if write[0] == "update" and write[2] == "1796411787"
+            ],
+            [],
+        )
+        stored = self.db.data["sessions"]["1796411787"]
+        self.assertEqual(stored["wh"], 26000.0)
+        self.assertEqual(len(stored["intervals"]), 3)
+
+    def test_restart_dropped_bypasses_the_before_bound(self):
+        for bound in ("2020-01-01T00:00:00Z", "2026-12-01T00:00:00Z"):
+            with self.subTest(bound=bound):
+                db = restart_db()
+                code, out = run_cli(
+                    [
+                        "--apply",
+                        "--before",
+                        bound,
+                        "--restart-dropped",
+                        "1796411787=2026-12-04T19:16:22Z..2026-12-05T00:52:51Z/10461",
+                    ],
+                    db,
+                    self.key,
+                )
+                self.assertEqual(code, 0)
+                self.assertEqual([write[2] for write in db.writes], ["1796411787"])
+                self.assertNotIn("era bound:", out)
+                self.assertIn("--before does not apply", out)
+
+
+class RestartDroppedArgumentContract(unittest.TestCase):
+    """argparse: the restart-dropped mode's exit-2 refusals."""
+
+    def test_a_restart_target_parses_into_the_args(self):
+        args = cli.parse_args(["--restart-dropped", RESTART_TARGETS])
+        self.assertEqual(
+            [(target.session_id, len(target.blocks)) for target in args.restart_dropped],
+            [
+                ("1796411787", 1),
+                ("1796172049", 1),
+                ("1794770213", 1),
+                ("1792959192", 4),
+            ],
+        )
+        self.assertEqual(args.carried, [])
+        self.assertEqual(args.epoch_only, [])
+        self.assertEqual(args.epoch_suffix, [])
+        self.assertEqual(args.epoch_partial, [])
+
+    def test_restart_dropped_is_mutually_exclusive_with_each_other_named_mode(self):
+        for argv in (
+            ["--restart-dropped", RESTART_TARGETS, "--epoch-partial", PARTIAL_TARGET],
+            ["--restart-dropped", RESTART_TARGETS, "--epoch-suffix", SUFFIX_TARGET],
+            ["--restart-dropped", RESTART_TARGETS, "--epoch-only", EPOCH_TARGET],
+            [
+                "--carried",
+                "1795512899=11390.1/11143.5",
+                "--restart-dropped",
+                RESTART_TARGETS,
+            ],
+        ):
+            with self.subTest(argv=argv[-2:]):
+                err = io.StringIO()
+                with self.assertRaises(SystemExit) as raised, redirect_stderr(err):
+                    cli.parse_args(argv)
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("not allowed with argument", err.getvalue())
+
+    def test_a_malformed_restart_target_exits_2_with_the_item_named(self):
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as raised, redirect_stderr(err):
+            cli.parse_args(
+                ["--restart-dropped", "1796411787=2026-12-04T19:16:22Z..2026-12-04/10"]
+            )
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("must carry an explicit offset", err.getvalue())
+        self.assertIn("1796411787=2026-12-04T19:16:22Z..2026-12-04/10", err.getvalue())
+
+    def test_a_datetime_limit_instant_exits_2_rather_than_crashing(self):
+        # Shifting 0001-01-01 into UTC overflows the datetime range; that is
+        # a usage error like any other unusable instant, not a traceback.
+        item = "5=0001-01-01T00:00:00+14:00..0001-01-02T00:00:00+14:00/5"
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as raised, redirect_stderr(err):
+            cli.parse_args(["--restart-dropped", item])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("must be ISO-8601 instants", err.getvalue())
+        self.assertIn(item, err.getvalue())
+
+    def test_an_empty_restart_item_names_the_restart_flag(self):
+        for value in ("", "   ", ",", f"{RESTART_TARGETS},"):
+            with self.subTest(value=value):
+                err = io.StringIO()
+                with self.assertRaises(SystemExit) as raised, redirect_stderr(err):
+                    cli.parse_args(["--restart-dropped", value])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn(
+                    "error: empty target in --restart-dropped", err.getvalue()
+                )
+
+    def test_no_restart_targets_leaves_the_legacy_mode(self):
+        self.assertEqual(cli.parse_args([]).restart_dropped, [])
+
+
+def restart_row(doc_id, verdict, stored_wh, interval_sum, blocks, proposed):
+    """The restart mode's table row, as the run prints it."""
+    return (
+        f"{doc_id:<20} {verdict:<18} {stored_wh:>12} {interval_sum:>12} "
+        f"{blocks:>6} {proposed:>12}"
+    )
+
+
+def restart_block_row(doc_id, start, end, wh):
+    """One row of the restart mode's named-blocks table."""
+    return f"{doc_id:<20} {start:<21} {end:<21} {wh:>10}"
 
 
 if __name__ == "__main__":
