@@ -1,4 +1,5 @@
-"""CLI write-contract tests for ``repair_session_wh.py`` (#195, #229, #242, #254, #264).
+"""CLI write-contract tests for ``repair_session_wh.py`` (#195, #229, #242,
+#254, #264, #266).
 
 The out-of-repo fake-Firestore smoke, ported in-repo against
 ``pi/tests/fakes.py``: this is a production-write tool, so its write
@@ -19,8 +20,12 @@ run and its ``ambiguous-boundary`` refusal. The epoch-partial mode
 (``--epoch-partial``, #254) carries it to the boot-truncated earlier epoch:
 PRIOR plus the later epoch's exact energy, written only while the earlier
 intervals sum below PRIOR. The restart-dropped mode (``--restart-dropped``,
-#264) is the one mode that also writes ``intervals``: each journal-named
-block is inserted in start order and ``wh`` becomes the merged list's sum.
+#264) writes ``intervals`` as well as ``wh``: each journal-named block is
+inserted in start order and ``wh`` becomes the merged list's sum. The two
+#266 modes split that difference: stale-restore writes the exact interval sum
+to ``wh`` alone, and outage-unticked writes ``wh`` and the one interval the
+journalled outage step belongs to — both conditioned on the classified
+snapshot's version and both refusing a document carrying ``open: true``.
 """
 
 import io
@@ -1735,8 +1740,8 @@ class RestartDroppedWriteContract(unittest.TestCase):
     The four records a mid-charge restart truncated: each still reconciles on
     the intervals the post-restart process wrote, and the journal names every
     dropped block. The write inserts each block in start order and replaces
-    ``wh`` with the merged list's sum — the one mode that writes ``intervals``
-    too, and nothing else.
+    ``wh`` with the merged list's sum — one of the two modes that write
+    ``intervals`` too, and it touches no other field.
     """
 
     def setUp(self):
@@ -2129,6 +2134,577 @@ def restart_row(doc_id, verdict, stored_wh, interval_sum, blocks, proposed):
 def restart_block_row(doc_id, start, end, wh):
     """One row of the restart mode's named-blocks table."""
     return f"{doc_id:<20} {start:<21} {end:<21} {wh:>10}"
+
+
+# The two live #266 records. 1795281665 stores an over-count whose interval
+# sum is exact — the inverse of the legacy under-count — and 1796698797
+# reconciles while the energy drawn during a gateway outage was never credited
+# to either the figure or the interval that carries it.
+STALE_1795281665 = "1795281665"
+STALE_TARGET = "1795281665=12261.16"
+STALE_SUM = 1.7289999999998145 + 5333.549999999999
+OUTAGE_1796698797 = "1796698797"
+OUTAGE_TARGET = "1796698797=2089.64/2088.68/723.0"
+OUTAGE_FIRST_WH = 2088.6789000000003
+OUTAGE_SECOND_WH = 0.9629999999999654
+OUTAGE_SUM = OUTAGE_FIRST_WH + OUTAGE_SECOND_WH
+
+
+def stale_restore_1795281665(wh=12261.16):
+    return {
+        "elapsed": 29061,
+        "started_at": datetime(2026, 11, 21, 15, 1, 53, 941859, tzinfo=UTC),
+        "ended_at": datetime(2026, 11, 21, 23, 6, 14, 941859, tzinfo=UTC),
+        "wh": wh,
+        "intervals": [
+            {
+                "started_at": datetime(2026, 11, 21, 18, 46, 31, 529446, tzinfo=UTC),
+                "ended_at": datetime(2026, 11, 21, 18, 48, 29, 878554, tzinfo=UTC),
+                "wh": 1.7289999999998145,
+            },
+            {
+                "started_at": datetime(2026, 11, 21, 20, 12, 37, 818113, tzinfo=UTC),
+                "ended_at": datetime(2026, 11, 21, 23, 6, 14, 941844, tzinfo=UTC),
+                "wh": 5333.549999999999,
+            },
+        ],
+    }
+
+
+def stale_db():
+    return RepairDB({"sessions": {STALE_1795281665: stale_restore_1795281665()}})
+
+
+def outage_unticked_1796698797(wh=OUTAGE_SUM, first_wh=OUTAGE_FIRST_WH):
+    return {
+        "elapsed": 4091,
+        "started_at": datetime(2026, 12, 8, 2, 27, 22, 259350, tzinfo=UTC),
+        "ended_at": datetime(2026, 12, 8, 13, 45, 2, 294324, tzinfo=UTC),
+        "counter_close_wh": 1851.104,
+        "wh": wh,
+        "intervals": [
+            {
+                "started_at": datetime(2026, 12, 8, 2, 27, 22, 259367, tzinfo=UTC),
+                "ended_at": datetime(2026, 12, 8, 4, 8, 8, 509907, tzinfo=UTC),
+                "wh": first_wh,
+            },
+            {
+                "started_at": datetime(2026, 12, 8, 13, 43, 54, 725864, tzinfo=UTC),
+                "ended_at": datetime(2026, 12, 8, 13, 45, 2, 294315, tzinfo=UTC),
+                "wh": OUTAGE_SECOND_WH,
+            },
+        ],
+    }
+
+
+def outage_db():
+    return RepairDB({"sessions": {OUTAGE_1796698797: outage_unticked_1796698797()}})
+
+
+class StaleRestoreWriteContract(unittest.TestCase):
+    """--stale-restore (#266 § 1): dry run writes nothing, --apply writes wh.
+
+    The stored figure sits above an energy-complete interval list because the
+    charger restored its counters from a stale checkpoint; the repair writes
+    the exact interval sum and leaves the list — and every other field — as it
+    was.
+    """
+
+    def setUp(self):
+        self.db = stale_db()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.key = write_key(tmp.name)
+
+    def test_the_dry_run_writes_nothing_and_prints_the_row(self):
+        code, out = run_cli(["--stale-restore", STALE_TARGET], self.db, self.key)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertIn("DRY RUN", out)
+        self.assertIn("stale-restore mode: 1 named session(s)", out)
+        self.assertIn("--before does not apply", out)
+        self.assertIn(
+            f"{'session':<20} {'verdict':<18} {'stored wh':>12} {'int. sum':>12} "
+            f"{'original':>12} {'proposed wh':>12}",
+            out,
+        )
+        self.assertIn(
+            stale_row(
+                "1795281665", "write", "12261.16", "5335.2790", "12261.1600",
+                "5335.2790",
+            ),
+            out,
+        )
+        self.assertIn("1 to write", out)
+        self.assertIn(
+            "0 skipped (0 already-corrected, 0 changed, 0 missing, "
+            "0 not-stale-restore, 0 open)",
+            out,
+        )
+
+    def test_apply_writes_only_wh_of_each_named_id(self):
+        before = dict(self.db.data["sessions"][STALE_1795281665])
+        code, out = run_cli(
+            ["--apply", "--stale-restore", STALE_TARGET], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.db.writes), 1)
+        kind, collection, doc_id, data, merge = self.db.writes[0]
+        self.assertEqual(kind, "update")
+        self.assertEqual(collection, "sessions")
+        self.assertEqual(doc_id, STALE_1795281665)
+        self.assertEqual(set(data), {"wh"})
+        self.assertIsNone(merge)
+        self.assertEqual(data["wh"], STALE_SUM)
+        stored = self.db.data["sessions"][STALE_1795281665]
+        self.assertEqual(stored["wh"], STALE_SUM)
+        # The delivered intervals and every other field are untouched.
+        self.assertEqual(stored["intervals"], before["intervals"])
+        for field in ("started_at", "ended_at", "elapsed"):
+            self.assertEqual(stored[field], before[field])
+        self.assertIn(
+            "applied sessions/1795281665: wh 12261.16 -> 5335.2790", out
+        )
+        self.assertIn("1 applied, 0 failed", out)
+
+    def test_a_second_run_proposes_nothing(self):
+        run_cli(["--apply", "--stale-restore", STALE_TARGET], self.db, self.key)
+        first_run = list(self.db.writes)
+        code, out = run_cli(
+            ["--apply", "--stale-restore", STALE_TARGET], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, first_run)
+        self.assertIn(
+            "summary: 0 applied, 0 failed, 1 skipped (1 already-corrected, "
+            "0 changed, 0 missing, 0 not-stale-restore, 0 open)",
+            out,
+        )
+        code, out = run_cli(["--stale-restore", STALE_TARGET], self.db, self.key)
+        self.assertEqual(code, 0)
+        self.assertIn(
+            stale_row(
+                "1795281665", "already-corrected", "5335.278999999999",
+                "5335.2790", "12261.1600", "-",
+            ),
+            out,
+        )
+        self.assertIn("0 to write", out)
+
+    def test_a_changed_document_is_reported_and_not_written(self):
+        self.db.data["sessions"][STALE_1795281665]["wh"] = 13000.0
+        code, out = run_cli(
+            ["--apply", "--stale-restore", STALE_TARGET], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertIn(
+            stale_row(
+                "1795281665", "changed", "13000.0", "5335.2790", "12261.1600", "-"
+            ),
+            out,
+        )
+
+    def test_a_named_absent_document_is_reported_not_written(self):
+        code, out = run_cli(
+            ["--apply", "--stale-restore", "1790000000=12261.16"],
+            self.db,
+            self.key,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertIn(
+            stale_row("1790000000", "missing", "n/a", "n/a", "12261.1600", "-"),
+            out,
+        )
+
+    def test_a_shape_that_does_not_hold_is_refused_not_written(self):
+        self.db.data["sessions"][STALE_1795281665]["intervals"] = []
+        code, out = run_cli(
+            ["--apply", "--stale-restore", STALE_TARGET], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertIn("not-stale-restore", out)
+
+    def test_an_open_charging_block_is_refused_not_written(self):
+        self.db.data["sessions"][STALE_1795281665]["open"] = True
+        code, out = run_cli(
+            ["--apply", "--stale-restore", STALE_TARGET], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertIn("open", out)
+        self.assertIn("0 applied, 0 failed", out)
+        self.assertIn("1 skipped", out)
+
+    def test_a_document_changed_after_classification_is_not_overwritten(self):
+        real_collect = cli.collect_stale
+        retained = []
+
+        def collect_then_replace(target_db, targets):
+            rows, preconditions = real_collect(target_db, targets)
+            retained.append(preconditions)
+            target_db.collection("sessions").document(STALE_1795281665).set(
+                {"wh": 12400.0}, merge=True
+            )
+            return rows, preconditions
+
+        with mock.patch.object(cli, "collect_stale", side_effect=collect_then_replace):
+            code, out = run_cli(
+                ["--apply", "--stale-restore", STALE_TARGET], self.db, self.key
+            )
+        self.assertEqual(set(retained[0]), {STALE_1795281665})
+        self.assertIn(
+            "FAILED sessions/1795281665: Failed precondition: "
+            "the document changed since it was read",
+            out,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("0 applied, 1 failed", out)
+        self.assertEqual(self.db.data["sessions"][STALE_1795281665]["wh"], 12400.0)
+
+    def test_stale_restore_bypasses_the_before_bound(self):
+        for bound in ("2020-01-01T00:00:00Z", "2026-12-01T00:00:00Z"):
+            with self.subTest(bound=bound):
+                db = stale_db()
+                code, out = run_cli(
+                    ["--apply", "--before", bound, "--stale-restore", STALE_TARGET],
+                    db,
+                    self.key,
+                )
+                self.assertEqual(code, 0)
+                self.assertEqual([write[2] for write in db.writes], [STALE_1795281665])
+                self.assertNotIn("era bound:", out)
+                self.assertIn("--before does not apply", out)
+
+
+class OutageUntickedWriteContract(unittest.TestCase):
+    """--outage-unticked (#266 § 2): dry run writes nothing, --apply writes
+    wh and the one interval the evidenced figure names."""
+
+    def setUp(self):
+        self.db = outage_db()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.key = write_key(tmp.name)
+
+    def test_the_dry_run_writes_nothing_and_prints_the_two_tables(self):
+        code, out = run_cli(["--outage-unticked", OUTAGE_TARGET], self.db, self.key)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertIn("DRY RUN", out)
+        self.assertIn("outage-unticked mode: 1 named session(s)", out)
+        self.assertIn("--before does not apply", out)
+        self.assertIn(
+            f"{'session':<20} {'verdict':<18} {'stored wh':>12} {'int. sum':>12} "
+            f"{'add':>12} {'proposed wh':>12}",
+            out,
+        )
+        self.assertIn(
+            outage_row(
+                "1796698797", "write", "2089.6419000000005", "2089.6419",
+                "723.0000", "2812.6419",
+            ),
+            out,
+        )
+        self.assertIn("1 to write", out)
+        self.assertIn("matched interval:", out)
+        self.assertIn(
+            matched_row(
+                "1796698797", "2026-12-08T02:27:22Z", "2026-12-08T04:08:08Z",
+                "2088.6789", "2811.6789",
+            ),
+            out,
+        )
+        self.assertIn(
+            "0 skipped (0 already-corrected, 0 changed, 0 missing, "
+            "0 not-outage-unticked, 0 ambiguous-interval, 0 open)",
+            out,
+        )
+
+    def test_apply_writes_wh_and_the_matched_interval_only(self):
+        before = dict(self.db.data["sessions"][OUTAGE_1796698797])
+        code, out = run_cli(
+            ["--apply", "--outage-unticked", OUTAGE_TARGET], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.db.writes), 1)
+        kind, collection, doc_id, data, merge = self.db.writes[0]
+        self.assertEqual(kind, "update")
+        self.assertEqual(collection, "sessions")
+        self.assertEqual(doc_id, OUTAGE_1796698797)
+        self.assertEqual(set(data), {"wh", "intervals"})
+        self.assertIsNone(merge)
+        self.assertEqual(data["wh"], OUTAGE_SUM + 723.0)
+        self.assertEqual(data["intervals"][0]["wh"], OUTAGE_FIRST_WH + 723.0)
+        self.assertEqual(data["intervals"][1], before["intervals"][1])
+        stored = self.db.data["sessions"][OUTAGE_1796698797]
+        self.assertEqual(stored["wh"], OUTAGE_SUM + 723.0)
+        self.assertEqual(stored["intervals"][0]["wh"], OUTAGE_FIRST_WH + 723.0)
+        # The span, the timer and the counter provenance stay as they were.
+        for field in ("started_at", "ended_at", "elapsed", "counter_close_wh"):
+            self.assertEqual(stored[field], before[field])
+        self.assertIn(
+            "applied sessions/1796698797: wh 2089.6419000000005 -> 2812.6419, "
+            "interval 2026-12-08T02:27:22Z..2026-12-08T04:08:08Z "
+            "2088.6789 -> 2811.6789",
+            out,
+        )
+        self.assertIn("1 applied, 0 failed", out)
+
+    def test_a_second_run_proposes_nothing(self):
+        run_cli(["--apply", "--outage-unticked", OUTAGE_TARGET], self.db, self.key)
+        first_run = list(self.db.writes)
+        code, out = run_cli(
+            ["--apply", "--outage-unticked", OUTAGE_TARGET], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, first_run)
+        self.assertIn(
+            "summary: 0 applied, 0 failed, 1 skipped (1 already-corrected, "
+            "0 changed, 0 missing, 0 not-outage-unticked, 0 ambiguous-interval, "
+            "0 open)",
+            out,
+        )
+        code, out = run_cli(
+            ["--outage-unticked", OUTAGE_TARGET], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertIn(
+            outage_row(
+                "1796698797", "already-corrected", "2812.6419000000005",
+                "2812.6419", "723.0000", "-",
+            ),
+            out,
+        )
+        self.assertIn("0 to write", out)
+
+    def test_a_stored_figure_that_no_longer_matches_the_journal_is_changed(self):
+        code, out = run_cli(
+            ["--apply", "--outage-unticked", "1796698797=9999/2088.68/723.0"],
+            self.db,
+            self.key,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertIn(
+            outage_row(
+                "1796698797", "changed", "2089.6419000000005", "2089.6419",
+                "723.0000", "-",
+            ),
+            out,
+        )
+
+    def test_no_interval_at_the_evidenced_figure_is_refused(self):
+        code, out = run_cli(
+            ["--apply", "--outage-unticked", "1796698797=2089.64/1234.5/723.0"],
+            self.db,
+            self.key,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertIn("not-outage-unticked", out)
+
+    def test_an_ambiguous_interval_match_is_refused(self):
+        document = outage_unticked_1796698797(
+            wh=2088.6789 + 2088.6789 + OUTAGE_SECOND_WH, first_wh=2088.6789
+        )
+        document["intervals"].insert(
+            1,
+            {
+                "started_at": document["intervals"][0]["ended_at"],
+                "ended_at": document["intervals"][1]["started_at"],
+                "wh": 2088.6789,
+            },
+        )
+        self.db.data["sessions"][OUTAGE_1796698797] = document
+        code, out = run_cli(
+            ["--apply", "--outage-unticked", "1796698797=4178.32/2088.68/723.0"],
+            self.db,
+            self.key,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertIn("ambiguous-interval", out)
+
+    def test_an_open_charging_block_is_refused_not_written(self):
+        self.db.data["sessions"][OUTAGE_1796698797]["open"] = True
+        code, out = run_cli(
+            ["--apply", "--outage-unticked", OUTAGE_TARGET], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.writes, [])
+        self.assertIn("open", out)
+        self.assertIn("0 applied, 0 failed", out)
+        self.assertIn("1 skipped", out)
+
+    def test_a_document_changed_after_classification_is_not_overwritten(self):
+        real_collect = cli.collect_outage
+
+        def collect_then_replace(target_db, targets):
+            rows, preconditions = real_collect(target_db, targets)
+            target_db.collection("sessions").document(OUTAGE_1796698797).set(
+                {"wh": 2200.0}, merge=True
+            )
+            return rows, preconditions
+
+        with mock.patch.object(cli, "collect_outage", side_effect=collect_then_replace):
+            code, out = run_cli(
+                ["--apply", "--outage-unticked", OUTAGE_TARGET], self.db, self.key
+            )
+        self.assertIn(
+            "FAILED sessions/1796698797: Failed precondition: "
+            "the document changed since it was read",
+            out,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("0 applied, 1 failed", out)
+        self.assertEqual(
+            self.db.data["sessions"][OUTAGE_1796698797]["wh"], 2200.0
+        )
+
+    def test_outage_unticked_bypasses_the_before_bound(self):
+        for bound in ("2020-01-01T00:00:00Z", "2026-12-20T00:00:00Z"):
+            with self.subTest(bound=bound):
+                db = outage_db()
+                code, out = run_cli(
+                    [
+                        "--apply",
+                        "--before",
+                        bound,
+                        "--outage-unticked",
+                        OUTAGE_TARGET,
+                    ],
+                    db,
+                    self.key,
+                )
+                self.assertEqual(code, 0)
+                self.assertEqual([write[2] for write in db.writes], [OUTAGE_1796698797])
+                self.assertNotIn("era bound:", out)
+                self.assertIn("--before does not apply", out)
+
+
+class StaleRestoreArgumentContract(unittest.TestCase):
+    """argparse: the stale-restore mode's exit-2 refusals."""
+
+    def test_a_stale_target_parses_into_the_args(self):
+        args = cli.parse_args(["--stale-restore", STALE_TARGET])
+        self.assertEqual(
+            [(target.session_id, target.original) for target in args.stale_restore],
+            [("1795281665", 12261.16)],
+        )
+        self.assertEqual(args.outage_unticked, [])
+
+    def test_stale_restore_is_mutually_exclusive_with_each_named_mode(self):
+        for argv in (
+            ["--stale-restore", STALE_TARGET, "--outage-unticked", OUTAGE_TARGET],
+            ["--stale-restore", STALE_TARGET, "--restart-dropped", RESTART_TARGETS],
+            ["--stale-restore", STALE_TARGET, "--epoch-partial", PARTIAL_TARGET],
+            ["--stale-restore", STALE_TARGET, "--epoch-suffix", SUFFIX_TARGET],
+            ["--stale-restore", STALE_TARGET, "--epoch-only", EPOCH_TARGET],
+            ["--carried", "1795512899=11390.1/11143.5",
+             "--stale-restore", STALE_TARGET],
+        ):
+            with self.subTest(argv=argv[-2:]):
+                err = io.StringIO()
+                with self.assertRaises(SystemExit) as raised, redirect_stderr(err):
+                    cli.parse_args(argv)
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("not allowed with argument", err.getvalue())
+
+    def test_a_malformed_stale_target_exits_2_with_the_item_named(self):
+        item = "1795281665=abc"
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as raised, redirect_stderr(err):
+            cli.parse_args(["--stale-restore", item])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("must be a number", err.getvalue())
+        self.assertIn(item, err.getvalue())
+
+    def test_an_empty_stale_item_names_the_stale_flag(self):
+        for value in ("", "   ", ",", f"{STALE_TARGET},"):
+            with self.subTest(value=value):
+                err = io.StringIO()
+                with self.assertRaises(SystemExit) as raised, redirect_stderr(err):
+                    cli.parse_args(["--stale-restore", value])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("error: empty target in --stale-restore", err.getvalue())
+
+
+class OutageUntickedArgumentContract(unittest.TestCase):
+    """argparse: the outage-unticked mode's exit-2 refusals."""
+
+    def test_an_outage_target_parses_into_the_args(self):
+        args = cli.parse_args(["--outage-unticked", OUTAGE_TARGET])
+        (target,) = args.outage_unticked
+        self.assertEqual(target.session_id, "1796698797")
+        self.assertEqual(target.original, 2089.64)
+        self.assertEqual(target.interval_wh, 2088.68)
+        self.assertEqual(target.add, 723.0)
+        self.assertEqual(args.stale_restore, [])
+
+    def test_outage_unticked_is_mutually_exclusive_with_each_named_mode(self):
+        for argv in (
+            ["--outage-unticked", OUTAGE_TARGET, "--stale-restore", STALE_TARGET],
+            ["--outage-unticked", OUTAGE_TARGET, "--restart-dropped", RESTART_TARGETS],
+            ["--outage-unticked", OUTAGE_TARGET, "--epoch-partial", PARTIAL_TARGET],
+            ["--outage-unticked", OUTAGE_TARGET, "--epoch-suffix", SUFFIX_TARGET],
+            ["--outage-unticked", OUTAGE_TARGET, "--epoch-only", EPOCH_TARGET],
+            ["--carried", "1795512899=11390.1/11143.5",
+             "--outage-unticked", OUTAGE_TARGET],
+        ):
+            with self.subTest(argv=argv[-2:]):
+                err = io.StringIO()
+                with self.assertRaises(SystemExit) as raised, redirect_stderr(err):
+                    cli.parse_args(argv)
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("not allowed with argument", err.getvalue())
+
+    def test_a_malformed_outage_target_exits_2_with_the_item_named(self):
+        item = "1796698797=2089.64/2088.68"
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as raised, redirect_stderr(err):
+            cli.parse_args(["--outage-unticked", item])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("expected ID=ORIGINAL/INTERVAL/ADD", err.getvalue())
+        self.assertIn(item, err.getvalue())
+
+    def test_an_empty_outage_item_names_the_outage_flag(self):
+        for value in ("", "   ", ",", f"{OUTAGE_TARGET},"):
+            with self.subTest(value=value):
+                err = io.StringIO()
+                with self.assertRaises(SystemExit) as raised, redirect_stderr(err):
+                    cli.parse_args(["--outage-unticked", value])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn(
+                    "error: empty target in --outage-unticked", err.getvalue()
+                )
+
+    def test_no_outage_targets_leaves_the_legacy_mode(self):
+        self.assertEqual(cli.parse_args([]).stale_restore, [])
+        self.assertEqual(cli.parse_args([]).outage_unticked, [])
+
+
+def stale_row(doc_id, verdict, stored_wh, interval_sum, original, proposed):
+    """The stale-restore table row, as the run prints it."""
+    return (
+        f"{doc_id:<20} {verdict:<18} {stored_wh:>12} {interval_sum:>12} "
+        f"{original:>12} {proposed:>12}"
+    )
+
+
+def outage_row(doc_id, verdict, stored_wh, interval_sum, add, proposed):
+    """The outage-unticked record table row, as the run prints it."""
+    return (
+        f"{doc_id:<20} {verdict:<18} {stored_wh:>12} {interval_sum:>12} "
+        f"{add:>12} {proposed:>12}"
+    )
+
+
+def matched_row(doc_id, start, end, wh, new_wh):
+    """One row of the outage mode's matched-interval table."""
+    return f"{doc_id:<20} {start:<21} {end:<21} {wh:>12} {new_wh:>12}"
 
 
 if __name__ == "__main__":

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Owner-run repair for stored session ``wh`` (#195, #229, #242, #254, #255, #264).
+"""Owner-run repair for stored session ``wh`` (#195, #229, #242, #254, #255,
+#264, #266).
 
-Six modes, all dry-run by default with ``--apply`` as the only write mode.
-Five of them write only the ``wh`` field of the documents they select and
+Eight modes, all dry-run by default with ``--apply`` as the only write mode.
+Six of them write only the ``wh`` field of the documents they select and
 nothing else; the restart-dropped mode writes ``wh`` and ``intervals``,
-because the energy it restores has known instants.
+because the energy it restores has known instants, and the outage-unticked
+mode writes both because the energy it restores belongs to a stored interval.
 
 **The legacy mode (the default) — issue #195.** Sessions written before the
 bridge accumulated every counter epoch's per-tick deltas into ``wh`` can carry
@@ -139,10 +141,53 @@ which a record that kept charging after it records no interval for — and sets
 `block-outside-span`, one overlapping a stored interval `block-overlaps`, a
 named sequence that is not start-ordered or overlaps itself
 `blocks-unordered`, and a record that has moved `changed` or `missing`; none of
-those is ever written, so a rerun reports `already-corrected`. This is the one
-mode that also writes `intervals`; every other field stays as it was, and the
+those is ever written, so a rerun reports `already-corrected`. This is one of
+the two modes that also write `intervals` (the other is `--outage-unticked`);
+every other field stays as it was, and the
 write is conditioned on the classified snapshot's `update_time` exactly as the
 epoch modes' is.
+
+**The stale-restore mode — `--stale-restore ID=ORIGINAL` (#266 § 1).** The
+inverse of the legacy mode: the stored `wh` sits *above* an energy-complete
+interval list, past the web band, because a watchdog gateway restart made the
+charger restore all its counters from a stale checkpoint. `sessions/1795281665`
+reads 12261.16 against a list summing 5335.279 (1.729 + 5333.55); the 6.9 kWh
+above the list is a figure the counter had already carried before the restore,
+not energy, and the record was later "repaired" by `--carried` on an unsound
+premise. Each target names the record and ORIGINAL, the stored figure the
+operator reads for it (here the 12261.16 `--carried` wrote; the journal's own
+last line holds the pre-carried 14890.8). A write is proposed only while the
+document is still that shape (a usable, start-ordered list whose sum sits below
+the stored figure by more than the web band computed from it) and the stored
+`wh` still equals ORIGINAL at journal precision, and the write is the exact
+interval sum. A list inside the band, above the stored figure, or unusable is
+`not-stale-restore`, a moved figure `changed`, a named id with no document
+`missing`, an open charging block `open`; none of those is ever written, so a
+rerun reports `already-corrected`. The shape is **necessary, not sufficient**:
+a legitimately short list (#229/#254) satisfies it too and its stored `wh` is
+the better figure — `1795224371`, `1794598243` and `1792613313` must never be
+named, and the journal's stale-restore evidence is what authorises a write.
+The write is conditioned on the classified
+snapshot's `update_time` exactly as the epoch modes' is.
+
+**The outage-unticked mode — `--outage-unticked ID=ORIGINAL/INTERVAL/ADD`
+(#266 § 2).** The record *reconciles* and is still short: the charger gateway
+went unreachable while charging, history booked the counter's step across the
+gap, and the session path — which measures charging-to-charging steps — closed
+the block on the recovering tick without credit. `sessions/1796698797` reads
+2089.6419 against its own intervals (2088.6789 + 0.963); the journalled step
+across the 31-minute outage was 0.723 kWh, so the figure and the first
+interval are each 723 Wh short. Each target names the record (ORIGINAL), the
+energy the interval carries (INTERVAL, matched against exactly one stored
+interval at journal precision) and the step across the gap (ADD). A write is
+proposed only while the record still reconciles, one interval matches and the
+stored `wh` still equals ORIGINAL, and it raises that interval's energy and the
+record's `wh` by ADD in one conditioned update. No interval at INTERVAL reads
+`not-outage-unticked`, more than one `ambiguous-interval`, a moved figure
+`changed`, a named id with no document `missing`, an open charging block
+`open`; none of those is ever written, so a rerun reports `already-corrected`.
+Every other field — the span, `elapsed`, `counter_close_wh` and the other
+interval's entry — stays exactly as it was.
 
 Credentials resolve the way the bridge's tooling does —
 `GOOGLE_APPLICATION_CREDENTIALS` (the deploy guard's variable), else
@@ -169,6 +214,10 @@ Run on the Pi with the venv that has google-cloud-firestore:
         --epoch-partial 1795224371=16368.6/5211.95       # the #254 record
     pi/.venv/bin/python pi/repair_session_wh.py \\
         --restart-dropped 1796411787=2026-12-04T19:16:22Z..2026-12-05T00:52:51Z/10461
+    pi/.venv/bin/python pi/repair_session_wh.py \\
+        --stale-restore 1795281665=12261.16               # the stale restore
+    pi/.venv/bin/python pi/repair_session_wh.py \\
+        --outage-unticked 1796698797=2089.64/2088.68/723.0
 """
 
 import argparse
@@ -194,6 +243,13 @@ from session_wh_repair import (  # noqa: E402
     EPOCH_WRITE,
     INTERVALS_SHORT,
     NO_INTERVALS,
+    OPEN,
+    OUTAGE_AMBIGUOUS,
+    OUTAGE_CHANGED,
+    OUTAGE_CORRECTED,
+    OUTAGE_MISSING,
+    OUTAGE_NOT_SHAPE,
+    OUTAGE_WRITE,
     PARTIAL_CHANGED,
     PARTIAL_CORRECTED,
     PARTIAL_MISSING,
@@ -208,6 +264,11 @@ from session_wh_repair import (  # noqa: E402
     RESTART_CORRECTED,
     RESTART_MISSING,
     RESTART_WRITE,
+    STALE_CHANGED,
+    STALE_CORRECTED,
+    STALE_MISSING,
+    STALE_NOT_SHAPE,
+    STALE_WRITE,
     SUFFIX_AMBIGUOUS,
     SUFFIX_CHANGED,
     SUFFIX_CORRECTED,
@@ -220,12 +281,16 @@ from session_wh_repair import (  # noqa: E402
     classify_epoch_only,
     classify_epoch_partial,
     classify_epoch_suffix,
+    classify_outage_unticked,
     classify_restart_dropped,
     classify_session,
+    classify_stale_restore,
     parse_before,
     parse_carried_targets,
     parse_epoch_targets,
+    parse_outage_targets,
     parse_restart_targets,
+    parse_stale_targets,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -269,6 +334,21 @@ RESTART_REFUSALS = (
     RESTART_BLOCK_OVERLAPS,
     RESTART_BLOCKS_UNORDERED,
 )
+STALE_REFUSALS = (
+    STALE_CORRECTED,
+    STALE_CHANGED,
+    STALE_MISSING,
+    STALE_NOT_SHAPE,
+    OPEN,
+)
+OUTAGE_REFUSALS = (
+    OUTAGE_CORRECTED,
+    OUTAGE_CHANGED,
+    OUTAGE_MISSING,
+    OUTAGE_NOT_SHAPE,
+    OUTAGE_AMBIGUOUS,
+    OPEN,
+)
 
 EXPECTED_KEY_PATHS = (
     "  1. $GOOGLE_APPLICATION_CREDENTIALS (absolute, or relative to the "
@@ -293,7 +373,7 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(
         prog="repair_session_wh.py",
         description=(
-            "Owner-run repair of stored session wh, in six modes. Legacy "
+            "Owner-run repair of stored session wh, in eight modes. Legacy "
             "mode (#195): sets wh to the interval sum when the sum exceeds "
             "wh by more than max(250 Wh, 2%), era-bounded by --before. "
             "Carried mode (#229): for each --carried target, sets wh to "
@@ -309,17 +389,26 @@ def parse_args(argv):
             "intervals sum below that figure. Restart-dropped mode (#264): "
             "for each --restart-dropped target, inserts the journal's dropped "
             "charging blocks in start order and sets wh to the merged list's "
-            "sum. Dry-run by default; --apply writes only the wh field of the "
-            "selected documents, except in restart-dropped mode, which writes "
-            "wh and intervals."
+            "sum. Stale-restore mode (#266): for each --stale-restore target, "
+            "sets wh to the exact interval sum when the stored figure sits "
+            "above an energy-complete list past the web band. "
+            "Outage-unticked mode (#266): for each --outage-unticked target, "
+            "adds the journalled outage step to the stored figure and to the "
+            "one interval that carries it. Dry-run by default; --apply writes "
+            "only the wh field of the selected documents, except in "
+            "restart-dropped and outage-unticked mode, which also write "
+            "intervals."
         ),
         epilog=(
             "Idempotent in every mode: repaired documents reconcile (legacy), "
             "carry the corrected figure (carried), the interval sum "
             "(epoch-only), the whole list's sum (epoch-suffix), the "
             "journal's earlier epoch plus the later epoch's energy "
-            "(epoch-partial) or the merged interval list (restart-dropped), "
-            "and are skipped on rerun."
+            "(epoch-partial), the merged interval list (restart-dropped), the "
+            "interval sum (stale-restore) or the corrected figure and "
+            "interval (outage-unticked), and are skipped on rerun. A record "
+            "carrying the open charging-block checkpoint (open: true) is "
+            "refused by both new modes."
         ),
         allow_abbrev=False,
     )
@@ -336,7 +425,7 @@ def parse_args(argv):
         default=False,
         help=(
             "write the repaired wh field - plus intervals in restart-dropped "
-            "mode - to Firestore"
+            "and outage-unticked mode - to Firestore"
         ),
     )
     parser.add_argument(
@@ -354,7 +443,8 @@ def parse_args(argv):
             "(ARCHITECTURE §4) legitimately exceeds wh, and there wh is the "
             "better figure. Same-day pre-fix closes before the bound stay "
             "eligible. Does not apply to --carried, --epoch-only, "
-            "--epoch-suffix, --epoch-partial or --restart-dropped targets."
+            "--epoch-suffix, --epoch-partial, --restart-dropped, "
+            "--stale-restore or --outage-unticked targets."
         ),
     )
     named = parser.add_mutually_exclusive_group()
@@ -422,9 +512,46 @@ def parse_args(argv):
             "'started_at' for a block that opened before the journal's first "
             "entry. A write is proposed only while the record still reconciles "
             "and no block overlaps a stored interval, and inserts every block "
-            "in start order, setting wh to the merged list's sum — the one "
-            "mode that also writes intervals. Comma lists, repeated flags and "
+            "in start order, setting wh to the merged list's sum — one of the "
+            "two modes that also write intervals (the other is "
+            "--outage-unticked). Comma lists, repeated flags and "
             "several '+' blocks per id all work; --before does not apply."
+        ),
+    )
+    named.add_argument(
+        "--stale-restore",
+        metavar="ID=ORIGINAL",
+        action="append",
+        default=[],
+        help=(
+            "repair a named record whose stored wh sits above an "
+            "energy-complete interval list, past the web band, because a "
+            "watchdog gateway restart made the charger restore its counters "
+            "from a stale checkpoint (#266). ID is the session id and ORIGINAL "
+            "the stored wh the operator reads for it (the journal's own last "
+            "line only while the bridge wrote that figure); a write is "
+            "proposed only while the stored wh still equals ORIGINAL and sets "
+            "it to the exact interval sum, leaving intervals and every other "
+            "field untouched. Comma lists and repeated flags both work; "
+            "--before does not apply."
+        ),
+    )
+    named.add_argument(
+        "--outage-unticked",
+        metavar="ID=ORIGINAL/INTERVAL/ADD",
+        action="append",
+        default=[],
+        help=(
+            "repair a named record that reconciles with its interval list "
+            "while the energy drawn during a charger-gateway outage was never "
+            "credited to it (#266). ID is the session id, ORIGINAL the wh the "
+            "journal recorded, INTERVAL the energy the affected interval "
+            "carries and ADD the journalled step across the outage; a write is "
+            "proposed only while the record still reconciles, exactly one "
+            "interval matches INTERVAL and the stored wh still equals "
+            "ORIGINAL, and adds ADD to that interval and to wh in one "
+            "conditioned update. Comma lists and repeated flags both work; "
+            "--before does not apply."
         ),
     )
     named.add_argument(
@@ -451,6 +578,8 @@ def parse_args(argv):
             args.epoch_partial, flag="--epoch-partial"
         )
         args.restart_dropped = parse_restart_targets(args.restart_dropped)
+        args.stale_restore = parse_stale_targets(args.stale_restore)
+        args.outage_unticked = parse_outage_targets(args.outage_unticked)
     except ValueError as error:
         # A usage error, exit 2, before any credential or collection is read.
         parser.error(str(error))
@@ -770,6 +899,12 @@ def _energy(value):
     return f"{value:.2f}"
 
 
+def _energy4(value):
+    """A figure at the precision the #266 evidence carries: ten-thousandths of
+    a Wh (2812.6419), because both modes' targets are named that way."""
+    return f"{value:.4f}"
+
+
 def print_carried_report(rows):
     """The carried mode's table: per named record, the stored ``wh``, the
     interval sum (a cross-check only), the baseline, the evidenced original,
@@ -811,7 +946,7 @@ def print_carried_summary(rows):
     )
 
 
-def _write_wh_rows(db, rows, verdict, preconditions=None):
+def _write_wh_rows(db, rows, verdict, preconditions=None, energy=_energy):
     """Write only the wh field of each row carrying ``verdict``; log every write.
 
     Returns ``(applied, failed)`` — what actually happened, not what the plan
@@ -825,7 +960,9 @@ def _write_wh_rows(db, rows, verdict, preconditions=None):
     it between classification and write fails as a write failure instead of
     installing the old interval sum over a newer aggregate. A row without a
     retained version is never written. Without ``preconditions`` (the carried
-    mode) the update is unconditional, exactly as before.
+    mode) the update is unconditional, exactly as before. ``energy`` formats
+    the proposed figure in the log: the default two decimals, or the #266
+    modes' four for the precision their evidence carries.
     """
     applied = 0
     failures = 0
@@ -854,7 +991,7 @@ def _write_wh_rows(db, rows, verdict, preconditions=None):
         applied += 1
         print(
             f"applied sessions/{doc_id}: wh {_raw_figure(decision.stored_wh)} -> "
-            f"{_energy(decision.proposed_wh)}"
+            f"{energy(decision.proposed_wh)}"
         )
     return applied, failures
 
@@ -999,6 +1136,59 @@ def collect_restart(db, targets):
     return rows, preconditions
 
 
+def collect_stale(db, targets):
+    """The verdict for every named target, in the operator's order.
+
+    The stale-restore mode's read: one collection snapshot for every named
+    verdict, with the snapshot's ``update_time`` retained as the write's
+    compare-and-set token. A named id that is absent is reported, not guessed.
+    """
+    snapshots = _named_snapshots(db)
+    rows = []
+    preconditions = {}
+    for target in targets:
+        snapshot = snapshots.get(target.session_id)
+        document = snapshot.to_dict() if snapshot is not None else None
+        rows.append(
+            (
+                target.session_id,
+                classify_stale_restore(document, target.original),
+            )
+        )
+        if snapshot is not None:
+            preconditions[target.session_id] = snapshot.update_time
+    return rows, preconditions
+
+
+def collect_outage(db, targets):
+    """The verdict for every named target, in the operator's order.
+
+    The outage-unticked mode's read: the same one-snapshot evidence and
+    retained versions, with each target's three figures handed to the
+    classifier.
+    """
+    snapshots = _named_snapshots(db)
+    rows = []
+    preconditions = {}
+    for target in targets:
+        snapshot = snapshots.get(target.session_id)
+        document = snapshot.to_dict() if snapshot is not None else None
+        rows.append(
+            (
+                target.session_id,
+                classify_outage_unticked(
+                    document,
+                    target.original,
+                    target.interval_wh,
+                    target.add,
+                ),
+            )
+        )
+        if snapshot is not None:
+            preconditions[target.session_id] = snapshot.update_time
+    return rows, preconditions
+
+
 def print_epoch_report(rows):
     """The epoch-only table: per named record, the stored ``wh``, the interval
     sum (the proposed figure), the prior, the evidenced original, the proposed
@@ -1075,6 +1265,88 @@ def print_restart_report(rows):
             )
 
 
+def print_stale_report(rows):
+    """The stale-restore table: per named record, the stored ``wh`` (raw), the
+    interval sum (the proposed figure), the evidenced original, the proposed
+    ``wh`` and the verdict."""
+    header = (
+        f"{'session':<20} {'verdict':<18} {'stored wh':>12} {'int. sum':>12} "
+        f"{'original':>12} {'proposed wh':>12}"
+    )
+    print(header)
+    print("-" * len(header))
+    for doc_id, decision in rows:
+        total = (
+            _energy4(decision.interval_sum)
+            if decision.interval_sum is not None
+            else "n/a"
+        )
+        proposed = (
+            _energy4(decision.proposed_wh)
+            if decision.proposed_wh is not None
+            else "-"
+        )
+        print(
+            f"{doc_id:<20} {decision.classification:<18} "
+            f"{_raw_figure(decision.stored_wh):>12} {total:>12} "
+            f"{_energy4(decision.original):>12} {proposed:>12}"
+        )
+
+
+def print_outage_report(rows):
+    """The outage-unticked tables: per record, then the matched interval.
+
+    The record table prints the stored ``wh`` (raw), the stored interval sum,
+    the journalled ADD, the proposed figure and the verdict. The second table
+    names the interval the evidence selected — its stored span, its current
+    energy and the energy the write gives it (``-`` when no write is proposed)
+    — so the operator can tie every figure to the journal and the issue's
+    table.
+    """
+    header = (
+        f"{'session':<20} {'verdict':<18} {'stored wh':>12} {'int. sum':>12} "
+        f"{'add':>12} {'proposed wh':>12}"
+    )
+    print(header)
+    print("-" * len(header))
+    for doc_id, decision in rows:
+        total = (
+            _energy4(decision.interval_sum)
+            if decision.interval_sum is not None
+            else "n/a"
+        )
+        proposed = (
+            _energy4(decision.proposed_wh)
+            if decision.proposed_wh is not None
+            else "-"
+        )
+        print(
+            f"{doc_id:<20} {decision.classification:<18} "
+            f"{_raw_figure(decision.stored_wh):>12} {total:>12} "
+            f"{_energy4(decision.add):>12} {proposed:>12}"
+        )
+    print()
+    print("matched interval:")
+    header = (
+        f"{'session':<20} {'start':<21} {'end':<21} {'wh':>12} {'new wh':>12}"
+    )
+    print(header)
+    print("-" * len(header))
+    for doc_id, decision in rows:
+        if decision.matched is None:
+            continue
+        new_wh = (
+            _energy4(decision.proposed_interval_wh)
+            if decision.proposed_interval_wh is not None
+            else "-"
+        )
+        print(
+            f"{doc_id:<20} {_format_instant(decision.matched_started_at):<21} "
+            f"{_format_instant(decision.matched_ended_at):<21} "
+            f"{_energy4(decision.matched_wh):>12} {new_wh:>12}"
+        )
+
+
 def _format_instant(value):
     """A stored interval endpoint rendered as UTC ``YYYY-MM-DDTHH:MM:SSZ``."""
     ms = _endpoint_ms(value)
@@ -1143,6 +1415,14 @@ def print_restart_summary(rows):
     _print_named_summary(rows, RESTART_WRITE, RESTART_REFUSALS)
 
 
+def print_stale_summary(rows):
+    _print_named_summary(rows, STALE_WRITE, STALE_REFUSALS)
+
+
+def print_outage_summary(rows):
+    _print_named_summary(rows, OUTAGE_WRITE, OUTAGE_REFUSALS)
+
+
 def _print_named_summary(rows, verdict, refused):
     counts = {}
     for _, decision in rows:
@@ -1172,6 +1452,16 @@ def print_partial_outcome(rows, applied, failed):
 def print_restart_outcome(rows, applied, failed):
     """The restart-dropped apply summary: writes landed, failed and skips."""
     _print_named_outcome(rows, applied, failed, RESTART_WRITE, RESTART_REFUSALS)
+
+
+def print_stale_outcome(rows, applied, failed):
+    """The stale-restore apply summary: writes landed, failed and skips."""
+    _print_named_outcome(rows, applied, failed, STALE_WRITE, STALE_REFUSALS)
+
+
+def print_outage_outcome(rows, applied, failed):
+    """The outage-unticked apply summary: writes landed, failed and skips."""
+    _print_named_outcome(rows, applied, failed, OUTAGE_WRITE, OUTAGE_REFUSALS)
 
 
 def _print_named_outcome(rows, applied, failed, verdict, refused):
@@ -1221,7 +1511,8 @@ def apply_partial(db, rows, preconditions):
 def apply_restart(db, rows, preconditions):
     """Write wh and intervals of each 'write' row, conditioned on its version.
 
-    The one mode that writes ``intervals``: the classified merged list replaces
+    One of the two modes that write ``intervals`` (the other is
+    ``apply_outage``): the classified merged list replaces
     the stored one and ``wh`` becomes its sum, in one update that touches no
     other field. Every write is a compare-and-set against the ``update_time``
     retained by ``collect_restart``, so a document replaced between
@@ -1256,6 +1547,63 @@ def apply_restart(db, rows, preconditions):
             f"{_energy(decision.proposed_wh)}, "
             f"{len(decision.blocks) - len(decision.present)} "
             "interval(s) restored"
+        )
+    return applied, failures
+
+
+def apply_stale(db, rows, preconditions):
+    """Write only the wh field of each 'write' row, conditioned on its version.
+
+    The stale-restore mode's conditioned write: the figure becomes the exact
+    interval sum in a single-field update, and a document replaced between
+    classification and write fails the precondition instead of being
+    overwritten.
+    """
+    return _write_wh_rows(db, rows, STALE_WRITE, preconditions, energy=_energy4)
+
+
+def apply_outage(db, rows, preconditions):
+    """Write wh and intervals of each 'write' row, conditioned on its version.
+
+    The outage-unticked write adds ADD to the stored figure and to the matched
+    interval's energy in one update. Every other field — the span, ``elapsed``,
+    ``counter_close_wh`` and the other interval's entry — is untouched, and a
+    document replaced between classification and write fails the precondition
+    instead of installing the old list over newer evidence.
+    """
+    applied = 0
+    failures = 0
+    for doc_id, decision in rows:
+        if decision.classification != OUTAGE_WRITE:
+            continue
+        precondition = preconditions.get(doc_id)
+        if precondition is None:
+            failures += 1
+            print(
+                f"FAILED sessions/{doc_id}: no snapshot version to condition "
+                "the write on; re-run"
+            )
+            continue
+        try:
+            db.collection(SESSIONS).document(doc_id).update(
+                {
+                    "wh": decision.proposed_wh,
+                    "intervals": list(decision.proposed_intervals),
+                },
+                option=db.write_option(last_update_time=precondition),
+            )
+        except Exception as error:  # noqa: BLE001 — report and keep going
+            failures += 1
+            print(f"FAILED sessions/{doc_id}: {error}")
+            continue
+        applied += 1
+        print(
+            f"applied sessions/{doc_id}: wh {_raw_figure(decision.stored_wh)} -> "
+            f"{_energy4(decision.proposed_wh)}, interval "
+            f"{_format_instant(decision.matched_started_at)}"
+            f"..{_format_instant(decision.matched_ended_at)} "
+            f"{_energy4(decision.matched_wh)} -> "
+            f"{_energy4(decision.proposed_interval_wh)}"
         )
     return applied, failures
 
@@ -1377,6 +1725,40 @@ def run_restart(db, key_file, args):
     )
 
 
+def run_stale(db, key_file, args):
+    """The stale-restore mode's run: its own report and summary, --before unused."""
+    return run_named(
+        db,
+        key_file,
+        args,
+        "stale-restore",
+        args.stale_restore,
+        collect_stale,
+        print_stale_report,
+        apply_stale,
+        print_stale_summary,
+        print_stale_outcome,
+    )
+
+
+def run_outage(db, key_file, args):
+    """The outage-unticked mode's run: its own report and summary."""
+    return run_named(
+        db,
+        key_file,
+        args,
+        "outage-unticked",
+        args.outage_unticked,
+        collect_outage,
+        print_outage_report,
+        apply_outage,
+        print_outage_summary,
+        print_outage_outcome,
+        write_fields="the wh and intervals fields",
+        write_target="the proposed wh and intervals",
+    )
+
+
 def main(argv=None):
     args = parse_args(argv)
     mismatch = project_mismatch(dict(os.environ))
@@ -1390,6 +1772,12 @@ def main(argv=None):
     except RuntimeError as error:
         print(f"repair_session_wh: {error}", file=sys.stderr)
         return 1
+
+    if args.stale_restore:
+        return run_stale(db, key_file, args)
+
+    if args.outage_unticked:
+        return run_outage(db, key_file, args)
 
     if args.restart_dropped:
         return run_restart(db, key_file, args)

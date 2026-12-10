@@ -1704,12 +1704,13 @@ temperatures no longer reach it (#159): they are parsed from the live
 
 ### Maintenance: repairing legacy session energy
 
-`pi/repair_session_wh.py` is the owner-run repair for the six ways a stored
-session `wh` can misstate a record's own energy. All six modes are dry-run by
+`pi/repair_session_wh.py` is the owner-run repair for the eight ways a stored
+session `wh` can misstate a record's own energy. All eight modes are dry-run by
 default, `--apply` is the only write mode, and each writes only the `wh`
 field of the documents it selects — except `--restart-dropped`, which also
-writes `intervals`, because the energy it restores is anchored to journalled
-instants.
+writes `intervals` because the energy it restores is anchored to journalled
+instants, and `--outage-unticked`, which also writes the one interval the
+journalled outage step belongs to.
 
 **The legacy undercount (#195).** Sessions whose `wh` carries only the last
 counter epoch's cumulative while their interval list is energy-complete (live
@@ -1823,11 +1824,14 @@ a test would subtract again.
 
 The dry run prints, per named record: the stored `wh` (raw, as Firestore
 returned it), the interval sum, the baseline, the evidenced original, the
-proposed `wh` and the verdict. The interval sum is a **cross-check only** —
-for 1795281665 it reads about 5.3 kWh against an own energy of about
-12.26 kWh because a bridge restart and a charger outage left about 6.9 kWh
-unticked — so the aggregate, never the sum, is the figure written. `--before`
-does not apply to these records: they closed long after that bound.
+proposed `wh` and the verdict. The interval sum is a **cross-check only**
+here. For 1795281665 it reads about 5.3 kWh against an own energy of about
+12.26 kWh, and this mode was run on the premise that a bridge restart and a
+charger outage had left about 6.9 kWh unticked. **That premise was unsound:**
+the 6.9 kWh was a stale counter restore, not energy, so the sum — not the
+carried aggregate — is that record's own energy. `--stale-restore` (below)
+now writes the interval sum to it. `--before` does not apply to these records:
+they closed long after that bound.
 
 The evidenced table (issue #229 — own energy = recorded `wh` − baseline):
 
@@ -1840,6 +1844,10 @@ The evidenced table (issue #229 — own energy = recorded `wh` − baseline):
 | 1795443319 | 7323.35       | 7320.45  | 2.9          |
 | 1795512899 | 11390.1       | 11143.5  | 246.6        |
 | 1795687051 | 15923.2       | 15285.9  | 637.3        |
+
+1795281665's 12261.16 is the carried mode's figure, not the record's final
+one: #266's stale-restore analysis (below) shows the 6.9 kWh was a stale
+counter restore, and that mode writes **5335.279** instead.
 
 **Procedure** (on the Pi, as the owner):
 
@@ -2299,7 +2307,7 @@ repeat, so the four-record invocation is one paste. A malformed target, an
 instant without an offset, a non-number, a non-positive energy, or a start
 not strictly before its end is a usage error (exit 2, before anything is
 read); the same session named twice is one too. The mode is **mutually
-exclusive with the other four named modes**: one invocation repairs one kind
+exclusive with every other named mode**: one invocation repairs one kind
 of defect.
 
 - The record must still be the evidenced shape: `wh` a finite number ≥ 0,
@@ -2319,8 +2327,9 @@ of defect.
   between its 16 Nov and 17 Nov sessions, and `1792959192`'s last three
   between its 25 Oct and 26 Oct ones. The write inserts every block at its
   start-order position — it is **additive**, never a rewrite of a stored
-  interval — and sets `wh` to the merged list's exact sum. This is the one
-  mode that writes `intervals`; `started_at`, `ended_at`, `elapsed`,
+  interval — and sets `wh` to the merged list's exact sum. This is one of the
+  two modes that write `intervals` (the other is `--outage-unticked`, below);
+  `started_at`, `ended_at`, `elapsed`,
   `counter_close_wh` and every other field stay exactly as they were.
 - A block the stored list already carries is left in place rather than
   inserted again, so a record repaired in two runs (or one that gained a
@@ -2393,6 +2402,294 @@ summary: 4 to write, 0 skipped (0 already-corrected, 0 changed, 0 missing, 0 blo
 | 16 Nov | 15.755       | 13.794            | +1.962          | −0.002         |
 | 1 Dec  | 17.862       | 15.710            | +2.152          | +0.024         |
 | 4 Dec  | 27.028       | 16.558            | +10.470         | +0.009         |
+
+**A stale counter restore's over-count (#266 § 1) — `--stale-restore`.** The
+inverse of the legacy under-count: the stored `wh` sits **above** an
+energy-complete interval list, past the web band, and the energy above the list
+is not energy at all. On 21 Nov 2026 the watchdog restarted the charger gateway
+and the charger restored _all_ its energy counters from a checkpoint about
+9.5 hours old. `sessions/1795281665` closed at **14890.8 Wh** — 9557 Wh of
+which the counter had already carried into the previous record — and
+`--carried` then subtracted that record's 2629.64 Wh, leaving **12261.16**
+against intervals summing **5335.279** (1.729 + 5333.55). The carried repair's
+premise, that a bridge restart and a charger outage left about 6.9 kWh
+unticked, was unsound: the 6.9 kWh is the stale checkpoint's figure, and the
+two intervals are the energy that was actually delivered.
+
+The journal (UTC, the bridge's own timestamps) shows the restore:
+
+```
+11-21T19:31:50Z  watchdog: restart_gateway -> mqtt restart device=gateway
+                 (failures=3 http_ok=False controller_ok=True charging=False mqtt_ready=True)
+11-21T19:32:25Z  total_energy reset; rebaselining history
+11-21T19:32:40Z  day counter rollover observed at 2026-11-21 12:32:40 local
+                 (14.956 -> 5.512 kwh); rebaselining
+11-21T19:32:40Z  month counter rollover observed at 2026-11-21 12:32:40 local
+                 (218.031 -> 208.588 kwh); rebaselining
+11-21T20:12:37Z  interval opened: baseline 9557 Wh
+11-21T23:06:15Z  session recorded: 1795281665 (14890.8 Wh)
+```
+
+Every restored value points at about 02:59 that night, inside the overnight
+block already stored in `sessions/1795224371` (`session_energy` 9557 Wh); the
+lifetime counter seeds moved 603.3132 → 606.5267 against 12.657 kWh bridged —
+9.44 kWh lost, the same figure as the day and month drops. After the restore
+the charger's own day counter moved 5.512 → 10.847 kWh, exactly the +5.335 kWh
+of the 20:12–23:06Z block: nothing more was delivered. The charger is 120 V ×
+16 A (≈1.85 kW), so 6.9 kWh needs at least 3.7 h; the window was 84 minutes,
+the car was unplugged, and the day document's hours 11–12 hold 0.002 kWh. The
+interval sum is bounded by three independent readings: the journal's own
+figures ((2631.89 − 2630) + (14890.8 − 9557) = 5335.69 ± 1.5 Wh), the day
+document (hours 13–16: 5.3346 kWh) and the charger's day counter (+5.335 kWh).
+
+```bash
+# Always dry-run first (the default) and compare the row with the table below.
+GOOGLE_APPLICATION_CREDENTIALS=private/service-account.json \
+  pi/.venv/bin/python pi/repair_session_wh.py --stale-restore 1795281665=12261.16
+# Then write — only the wh field of the rows whose verdict is "write".
+GOOGLE_APPLICATION_CREDENTIALS=private/service-account.json \
+  pi/.venv/bin/python pi/repair_session_wh.py --apply --stale-restore 1795281665=12261.16
+```
+
+Each target is `ID=ORIGINAL`; the grammar is the carried mode's with one
+figure (whitespace tolerated, an id with whitespace or `/` rejected, comma
+lists and repeated flags, a malformed or non-positive figure a usage error,
+exit 2 before anything is read). The mode is **mutually exclusive with every
+other named mode**: one invocation repairs one kind of defect.
+
+- **ORIGINAL** is the record's stored `wh` — the figure the operator reads
+  before the repair, which for this record is the 12261.16 `--carried` wrote
+  (the journal's own last `session recorded` line holds the pre-carried
+  14890.8). It is the anchor that makes the mode evidence-tied and idempotent:
+  the write is proposed only while the stored figure still equals it, at the
+  journal's own `%g` precision.
+- The document must be the inverse of the legacy shape: a non-empty, usable,
+  non-overlapping list in start order whose sum sits **strictly below** the
+  stored `wh` by more than `max(250 Wh, 2%·stored wh)` — the excess and band
+  `web/js/cost.js` itself computes, from the stored figure. A list inside the
+  band, above the stored figure, empty, unusable or unordered is
+  `not-stale-restore`: that is not this over-count and no write here could
+  repair it.
+- The written `wh` is the **exact interval sum** — 5335.279 here. `intervals`
+  is not written: the list is already the correct evidence.
+
+**The shape is necessary, not sufficient.** `wh` above an energy-complete
+interval list is **not unique** to this over-count: a short list is also the
+legitimate #229/#254 shape, where the aggregate carries energy no interval
+does. A read-only census of production `sessions` at this head found **four**
+records that satisfy the shape — the target and three the mode must **never**
+be pointed at:
+
+| never name   | stored `wh` (ORIGINAL) | interval sum | why its `wh` is the better figure                                                                                                                  |
+| ------------ | ---------------------- | ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `1795224371` | 21580.57               | 17196.984    | the #254 epoch-partial repair: its list is short by the boot-truncated earlier epoch, and `--epoch-partial` already reports it `already-corrected` |
+| `1794598243` | 13977.85               | 9446.787     | the short-list class (#229): energy drawn before the restart or the first observation lives in `wh` only                                           |
+| `1792613313` | 10833.34               | 3134.83      | the same class: no interval holds the energy `wh` carries                                                                                          |
+
+Naming any of the three would discard 4.4–7.7 kWh of valid energy — and the
+rerun would then read `already-corrected`, so the tool could not tell its own
+damage from a correct repair: the mistake self-hides. The sufficiency test is
+therefore the **journal**, not the verdict. Before `--apply`, confirm this
+record's own stale-restore evidence inside its span: a
+`watchdog: restart_gateway` followed by `total_energy reset; rebaselining
+history` (and the day/month rebaseline lines), or a stale
+`interval opened: baseline <N> Wh` after that restart. The 21 Nov sequence
+above is that evidence for `1795281665`.
+
+**Evidence-tied and idempotent.** The verdicts, in precedence order: `missing`
+(no such document); `open` (the record carries the open charging-block
+checkpoint, `open: true` — a live plug-in's figure is never rewritten);
+`already-corrected` (the stored `wh` already equals the interval sum at
+journal precision — the rerun state); `not-stale-restore` (the shape does not
+hold); `changed` (the stored `wh` no longer equals ORIGINAL); and only then
+`write`. The idempotency check comes first because the corrected figure _is_
+the interval sum, which the shape test would otherwise refuse as not below
+itself. Nothing outside `write` is ever written, so a second run proposes
+nothing.
+
+The dry run prints, per named record, the stored `wh` (raw), the interval sum,
+the evidenced original, the proposed `wh` and the verdict — at four decimal
+places, the precision the #266 evidence carries:
+
+```
+session              verdict               stored wh     int. sum     original  proposed wh
+-------------------------------------------------------------------------------------------
+1795281665           write                  12261.16    5335.2790   12261.1600    5335.2790
+
+summary: 1 to write, 0 skipped (0 already-corrected, 0 changed, 0 missing, 0 not-stale-restore, 0 open)
+```
+
+| record id    | stored `wh` (ORIGINAL) | interval sum = written `wh` | intervals          |
+| ------------ | ---------------------- | --------------------------- | ------------------ |
+| `1795281665` | 12261.16               | 5335.279                    | 1.729 + 5333.55 Wh |
+
+`--before` does not apply to this record: it closed long after that bound (the
+legacy mode files it `intervals-short`). The read-only scan below does not
+select it either: its predicates look for lists that **exceed** `wh`, and this
+defect is the inverse (a list below `wh`), so this mode names its own evidence.
+
+**Procedure** (on the Pi, as the owner):
+
+1. Confirm the record is the stale-restore one: its id is `1795281665`, and
+   the journal shows the `restart_gateway` → `total_energy reset;
+rebaselining history` sequence (or a stale `interval opened: baseline`)
+   inside its span. The shape verdict is **necessary, not sufficient**: three
+   other production records satisfy it — `1795224371`, `1794598243` and
+   `1792613313` — and must never be named, because their stored `wh` is the
+   better figure; a write there would discard 4.4–7.7 kWh of valid energy and
+   the rerun's `already-corrected` would hide it.
+2. Dry run the command above and compare every figure with the table. The row
+   must read `write`; anything else means the stored document is not the
+   evidenced one — investigate before writing.
+3. Run the same command with `--apply`. Only the `wh` field changes; the
+   interval list, the span, `elapsed` and `counter_close_wh` stay exactly as
+   they were. The update is conditioned on the document version the run
+   classified, so a bridge close or merge in between makes it fail rather than
+   overwrite newer evidence. A rejected or precondition-failed write prints
+   `FAILED sessions/<id>` and exits 1; re-run the dry run to re-classify
+   before retrying.
+4. Re-run the dry run: the row must read `already-corrected` and the summary
+   `0 to write`. That is the idempotency check.
+5. Check History: the record now prices per interval instead of pro-rating
+   12.26 kWh, so 21 Nov's residual (recorded kWh − session-attributed kWh)
+   falls from −6.370 to about +0.56 kWh. Its pair, 20 Nov, stays about −0.52:
+   the two days are the pro-rata split of `1795224371`, which
+   `--epoch-partial` repaired wh-only and leaves pro-rated.
+
+| Day    | Recorded kWh | Residual today | Residual after |
+| ------ | ------------ | -------------- | -------------- |
+| 21 Nov | 20.296       | −6.370         | ≈ +0.56        |
+
+**An outage's unticked energy (#266 § 2) — `--outage-unticked`.** The record
+**reconciles** — its stored `wh` equals its interval sum — and is still short:
+the charger gateway went unreachable while charging and charging ended during
+the 31-minute outage. History booked the counter's step across the gap; the
+session path measures only charging-to-charging steps and closed the block on
+the recovering tick without credit. `sessions/1796698797` stores **2089.6419**
+against its own intervals, 2088.6789 Wh (02:27:22–04:08:08Z) and 0.963 Wh
+(13:43:54–13:45:02Z). The journalled step across the outage was **0.723 kWh**,
+so the figure and the first interval are each 723 Wh short.
+
+The journal (UTC, the bridge's own timestamps):
+
+```
+12-08T03:35:49Z  history flush on charging interval: 0.188 kWh across 1 bucket(s), 1 day doc(s)
+12-08T04:07:48Z  watchdog: none (charging in progress; WATCHDOG_RESTART_WHILE_CHARGING is off)
+12-08T04:08:08Z  charger online (mqtt)
+12-08T04:08:08Z  history flush on hour rollover: 0.723 kWh across 1 bucket(s), 1 day doc(s)
+12-08T04:08:08Z  session recorded: 1796698797 (2088.68 Wh)
+12-08T13:45:02Z  session recorded: 1796698797 (2089.64 Wh)
+```
+
+The history side accepted the `total_energy` step across the gap (0.723 kWh,
+booked in hour 21); the session side closed the block on the recovering tick
+without it. The day document's verdict is exact: `history/2026-12-07`
+`gap_wh` **724.545** — the 723.0 Wh of outage energy plus about 1.5 Wh of the
+ordinary close-tick loss. The charger's own day meter (10.015 kWh) includes
+it, so it is real energy, delivered inside the stored interval's own span — a
+`wh`-only repair would leave the list 723 Wh short and the web would pro-rate
+across the plug-in.
+
+```bash
+# Always dry-run first (the default) and compare the row with the table below.
+GOOGLE_APPLICATION_CREDENTIALS=private/service-account.json \
+  pi/.venv/bin/python pi/repair_session_wh.py --outage-unticked 1796698797=2089.64/2088.68/723.0
+# Then write — wh and intervals of the rows whose verdict is "write".
+GOOGLE_APPLICATION_CREDENTIALS=private/service-account.json \
+  pi/.venv/bin/python pi/repair_session_wh.py --apply --outage-unticked 1796698797=2089.64/2088.68/723.0
+```
+
+Each target is `ID=ORIGINAL/INTERVAL/ADD`; the grammar is the epoch modes' with
+three figures (whitespace tolerated, an id with whitespace or `/` rejected,
+comma lists and repeated flags, a malformed or non-positive figure a usage
+error, exit 2 before anything is read). The mode is **mutually exclusive with
+every other named mode**.
+
+- **ORIGINAL** is the `wh` the journal's **last** `session recorded: <id>`
+  line carries — 2089.64, the closed record's figure. **INTERVAL** is the
+  energy the affected interval stores (2088.68, the journal's first line);
+  **ADD** is the step across the outage (723.0). All three are compared at the
+  journal's own precision (`%g`, six significant digits).
+- The document must still reconcile: a non-empty, usable, non-overlapping
+  interval list in start order whose sum equals the stored `wh` at journal
+  precision (binary noise included — the bridge accumulates `wh`, this tool
+  sums the list). Exactly one stored interval must carry INTERVAL. No match is
+  `not-outage-unticked`; more than one is `ambiguous-interval` (real only for
+  sub-granularity intervals).
+- The write adds ADD to that interval's energy **and** to the stored `wh`, in
+  one conditioned update, so the list and the aggregate stay reconciled. The
+  span, `elapsed`, `counter_close_wh` and every other interval entry stay
+  exactly as they were. This is the second mode that writes `intervals`.
+
+ADD and INTERVAL are operator-supplied, so they are evidence the tool cannot
+derive: confirm ADD from the journal's `history flush on hour rollover: 0.723
+kWh` line across the outage, or from the day document's own `gap_wh` (724.545
+for 7 Dec — the step plus about 1.5 Wh of ordinary close-tick loss). The row
+proves the reconciles-and-carries-INTERVAL shape; it cannot prove the step's
+size.
+
+**Evidence-tied and idempotent.** The verdicts, in precedence order: `missing`
+(no such document); `open` (the open charging-block checkpoint is never
+rewritten); `already-corrected` (the write's own artefacts — the list
+reconciles with the stored `wh` and exactly one interval carries
+INTERVAL + ADD — the rerun state, recognised for every named ADD rather than
+by the aggregate's `%g` against ORIGINAL + ADD); `not-outage-unticked` (the
+list does not reconcile, is unusable or unordered, or no interval carries
+INTERVAL); `ambiguous-interval` (more than one does); `changed` (the stored
+`wh` no longer equals ORIGINAL); and only then `write`. The idempotency check
+comes first so the corrected figure — which no longer carries the evidenced
+interval energy — is never mistaken for a shape refusal. Nothing outside
+`write` is ever written, so a second run proposes nothing.
+
+The dry run prints, per named record, the stored `wh` (raw), the interval
+sum, ADD, the proposed `wh` and the verdict — then the matched interval's
+stored span, its current energy and the energy the write gives it:
+
+```
+session              verdict               stored wh     int. sum          add  proposed wh
+-------------------------------------------------------------------------------------------
+1796698797           write              2089.6419000000005    2089.6419     723.0000    2812.6419
+
+matched interval:
+session              start                 end                             wh       new wh
+------------------------------------------------------------------------------------------
+1796698797           2026-12-08T02:27:22Z  2026-12-08T04:08:08Z     2088.6789    2811.6789
+
+summary: 1 to write, 0 skipped (0 already-corrected, 0 changed, 0 missing, 0 not-outage-unticked, 0 ambiguous-interval, 0 open)
+```
+
+| record id    | stored `wh` (ORIGINAL) | interval (INTERVAL) | ADD   | written `wh` | written interval |
+| ------------ | ---------------------- | ------------------- | ----- | ------------ | ---------------- |
+| `1796698797` | 2089.64                | 2088.68 Wh          | 723.0 | 2812.6419    | 2811.6789 Wh     |
+
+`--before` does not apply to this record: it closed long after that bound (the
+legacy mode files it `reconcile`).
+
+**Procedure** (on the Pi, as the owner):
+
+1. Confirm ADD from the journal (`history flush on hour rollover: 0.723 kWh`
+   across the outage) or the day document's `gap_wh` (724.545), and INTERVAL
+   from the stored record. Both are operator-supplied: the dry run proves the
+   shape and names the matched interval, never the step's size.
+2. Dry run the command above and compare every figure with the table. The row
+   must read `write`, the matched interval `2026-12-08T02:27:22Z…04:08:08Z`
+   with 2811.6789 Wh; anything else means the stored document is not the
+   evidenced one — investigate before writing.
+3. Run the same command with `--apply`. `wh` and the matched interval's energy
+   change; the span, `elapsed`, `counter_close_wh` and the other interval
+   stay exactly as they were. The update is conditioned on the document
+   version the run classified, so a bridge close or merge in between makes it
+   fail rather than overwrite newer evidence. A rejected or precondition-failed
+   write prints `FAILED sessions/<id>` and exits 1; re-run the dry run to
+   re-classify before retrying.
+4. Re-run the dry run: the row must read `already-corrected` and the summary
+   `0 to write`. That is the idempotency check.
+5. Check History: 7 Dec now prices the outage energy inside its own interval,
+   so the day's residual falls from +0.725 to about +0.002 kWh.
+
+| Day   | Recorded kWh | Residual today | Residual after |
+| ----- | ------------ | -------------- | -------------- |
+| 7 Dec | 10.052       | +0.725         | ≈ +0.002       |
 
 **Is it the only one?** The read-only scan PR #246 wrote for this unit answers
 issue #242's open question, and it stays owner-run: the local attempt found no
@@ -2499,7 +2796,7 @@ print(f"{counts['epoch-only']} epoch-only, {counts['epoch-suffix']} epoch-suffix
 PY
 ```
 
-The credential rules are the same for all six modes. The tool refuses `--apply`
+The credential rules are the same for all eight modes. The tool refuses `--apply`
 without a service-account key, printing the expected
 paths (`GOOGLE_APPLICATION_CREDENTIALS`, `FIREBASE_SERVICE_ACCOUNT` from
 `private/bridge.env`, or `private/service-account.json`). It also refuses
