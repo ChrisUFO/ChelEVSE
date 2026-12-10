@@ -1468,6 +1468,40 @@ test('a settled live charge prices exactly once across the transition', () => {
   assert.ok(Math.abs(sessionBucketCost(live, '2026-01-05', 2, settings).cost - 0.2) < 1e-9);
 });
 
+test('an open checkpointed session prices its intervals and contributes only its tail', () => {
+  const settings = nightly();
+  // A clean-stop checkpoint (#263): the still-open document already holds the
+  // plug-in's energy as of its last checkpoint (10461 Wh, its one interval).
+  // The meter now reads 12000 Wh; the live contribution is only the residual
+  // 1539 Wh tail from the recorded end, never the whole window again.
+  const at = date(2026, 1, 5, 18, 0).getTime();
+  const status = liveStatus(3, at, 36000, 12000);
+  const open = {
+    wh: 10461,
+    started_at: date(2026, 1, 5, 8, 0),
+    ended_at: date(2026, 1, 5, 16, 0),
+    intervals: [
+      { started_at: date(2026, 1, 5, 8, 0), ended_at: date(2026, 1, 5, 16, 0), wh: 10461 },
+    ],
+    open: true,
+  };
+  // The reconciling interval list is the pricing input: exact attribution.
+  assert.deepEqual(sessionCostSpans(open), open.intervals);
+  const tail = liveSessionContribution(status, [open], settings);
+  assert.deepEqual(tail, {
+    started_at: date(2026, 1, 5, 16, 0).getTime(),
+    ended_at: at,
+    wh: 1539,
+  });
+  // Recorded 10461 + residual 1539 = the meter's 12000, priced once.
+  const merged = periodCostSpans(status, [open], settings, true);
+  assert.deepEqual(merged, [...open.intervals, tail]);
+  const totals = sessionBucketCost(merged, '2026-01-05', 12, settings);
+  assert.ok(Math.abs(totals.cost - 3.6) < 1e-9);
+  assert.ok(Math.abs(totals.wh - 12000) < 1e-9);
+  assert.equal(totals.covered, true);
+});
+
 // ---------- the one span list (#210) ----------
 
 test('periodCostSpans is the only pricing input: spans, sessions, live alike', () => {
