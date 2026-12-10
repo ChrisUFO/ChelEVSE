@@ -2145,17 +2145,28 @@ test('a covered period discloses nothing; one missing Wh discloses (#211)', () =
   const covered = windowCostSummary(spansOf(...sessions), window, sumSeries(points), NIGHTLY);
   assert.ok(Math.abs(covered.cost - 0.2) < 1e-9);
   assert.equal(coverageDisclosure(covered), null);
-  // #211: the tolerance band is gone. A single missing Wh fires the line —
-  // even when both figures read alike at the caption's 0.01 kWh precision,
-  // the line itself is the disclosure.
+  // #211: the tolerance band is gone — no floor scales with the period. The
+  // one silence #271 adds is the line's own legibility: a gap so small both
+  // two-decimal figures render alike (`priced 3.00 of 3.00 kWh`) states
+  // nothing, so it fires nothing. A gap that shows at that precision does.
   const day = periodSeries('week', [{ id: '2026-10-14', kwh: 3 }], today);
+  const short = windowCostSummary(
+    spansOf({ wh: 2900, started_at: new Date(2026, 9, 14, 1), ended_at: new Date(2026, 9, 14, 2) }),
+    window,
+    sumSeries(day),
+    NIGHTLY,
+  );
+  assert.equal(coverageDisclosure(short), 'priced 2.90 of 3.00 kWh');
+  // A single missing Wh still has no tolerance band, but 2999 of 3000 rounds
+  // to `priced 3.00 of 3.00 kWh`: the line is suppressed rather than stating
+  // a difference it cannot show (#271).
   const oneWh = windowCostSummary(
     spansOf({ wh: 2999, started_at: new Date(2026, 9, 14, 1), ended_at: new Date(2026, 9, 14, 2) }),
     window,
     sumSeries(day),
     NIGHTLY,
   );
-  assert.equal(coverageDisclosure(oneWh), 'priced 3.00 of 3.00 kWh');
+  assert.equal(coverageDisclosure(oneWh), null);
   // The compare happens at whole-Wh resolution — the charger counter's own
   // 0.001 kWh quantum — so quantization and attribution float noise cannot
   // flicker the caption. Exactly zero at Wh resolution is the only silent
@@ -2393,25 +2404,66 @@ test('a settled window classifies every day: numbers, clean absences, drift sums
   });
 });
 
-test('a single ≥10 Wh day verdict renders the full caption from the verdict sum', () => {
+test('a single ≥10 Wh day verdict chooses the priced sentence, never its own arithmetic', () => {
   // The owner decision of 2026-11-22: production clean-day verdicts run
   // ±0.6–3.1 Wh of two-meter drift, so one day 10 Wh out is archive loss,
-  // not drift — the full `priced X of Y` caption fires with X = recorded
-  // minus the verdict sum, whatever the attributed coverage says.
+  // not drift — the full `priced X of Y` sentence fires. #271 splits the
+  // roles: the verdict selects the sentence, and X is the summary pass's own
+  // `coveredWh` — the exact energy the $ prices — never recorded minus the
+  // verdict sum, which is interval-basis arithmetic the pass may contradict.
   const docs = VERDICT_WEEK.map((id) => ({ id, kwh: 3 }));
   docs[4].gap_wh = 4800; // Thu 16 Oct: the archive gap
   const verdicts = dayVerdicts(VERDICT_WEEK, docs, VERDICT_FROM, VERDICT_TODAY);
   assert.equal(verdicts.settled, true);
   const points = periodSeries('week', docs, new Date(2026, 9, 18, 12));
   const bounds = periodBounds('week', new Date(2026, 9, 18, 12));
-  const summary = windowCostSummary(
-    spansOf(),
-    rangeWindow(bounds.startId, bounds.endId),
-    sumSeries(points),
+  const window = rangeWindow(bounds.startId, bounds.endId);
+  const recorded = sumSeries(points);
+  const short = windowCostSummary(
+    spansOf({
+      wh: 16200,
+      started_at: new Date(2026, 9, 13, 1),
+      ended_at: new Date(2026, 9, 13, 9),
+    }),
+    window,
+    recorded,
     NIGHTLY,
   );
-  assert.ok(Math.abs(summary.recordedWh - 21000) < 1e-9);
-  assert.equal(verdictCaption(verdicts, summary), 'priced 16.2 of 21.0 kWh');
+  assert.ok(Math.abs(short.recordedWh - 21000) < 1e-9);
+  assert.ok(Math.abs(short.coveredWh - 16200) < 1e-9);
+  assert.equal(verdictCaption(verdicts, short), 'priced 16.2 of 21.0 kWh');
+  // The regression pin for the whole stale-verdict class: the same 4.8 kWh
+  // verdict over a week the pass covers in full states no gap at all. Trusting
+  // the verdict here would print `priced 16.2 of 21.0` beside a $ that priced
+  // all 21.0 kWh — the false caption #271 retires.
+  const full = windowCostSummary(
+    spansOf({
+      wh: 21000,
+      started_at: new Date(2026, 9, 13, 1),
+      ended_at: new Date(2026, 9, 13, 9),
+    }),
+    window,
+    recorded,
+    NIGHTLY,
+  );
+  assert.equal(verdictCaption(verdicts, full), null);
+});
+
+test('a verdict the pricing pass contradicts renders no figure at all (#271)', () => {
+  // The two live shapes the issue measured. In both, the day verdict is far
+  // past the 10 Wh trigger while the pass and the day documents disagree in
+  // the other direction: the honest render is silence.
+  const day = (gap) =>
+    dayVerdicts(['2026-10-14'], [{ id: '2026-10-14', gap_wh: gap }], VERDICT_FROM, VERDICT_TODAY);
+  // 10-22: the pass attributes MORE than the day recorded (3998 of 3048 Wh) —
+  // the interval basis moved 0 Wh into the day while the pro-rata fallback
+  // moved ~998, so the verdict's 47.755 Wh has no missing energy to state.
+  assert.equal(verdictCaption(day(47.755), { recordedWh: 3048, coveredWh: 3998 }), null);
+  // 12-07: the verdict (724.545 Wh) was written before the #266 outage repair
+  // added 723 Wh to the session; the pass now misses 1.5 Wh, and its caption
+  // would read `priced 10.05 of 10.05 kWh` — a line that discloses nothing at
+  // the precision it prints at, so it stays silent.
+  assert.equal(verdictCaption(day(724.545), { recordedWh: 10052.2, coveredWh: 10050.7 }), null);
 });
 
 test('sub-10 Wh drift renders one quiet tolerance note, never silence', () => {
@@ -2550,12 +2602,11 @@ test('a negative verdict sum renders the tolerance note, not a clamped caption',
 });
 
 test('a large positive day verdict survives a larger negative one', () => {
-  // The missing-energy rule (#211's contract): a +4.8 kWh day is archive
-  // loss the caption must warn about, and a −5 kWh day elsewhere in the
-  // window is over-attribution — it must not cancel the loss out of the
-  // warning and relabel it "within meter tolerance". The full caption
-  // keys on the single positive day and prices recorded minus the sum of
-  // POSITIVE verdicts.
+  // The missing-energy rule: a +4.8 kWh day is archive loss the caption must
+  // warn about, and a −5 kWh day elsewhere in the window is over-attribution
+  // — it must not cancel the loss out of the warning and relabel it "within
+  // meter tolerance". The sentence keys on the single positive day (#212);
+  // since #271 its number is the pass's own coverage, here 16.2 of 21.0 kWh.
   const verdicts = dayVerdicts(
     VERDICT_WEEK,
     [
@@ -2568,7 +2619,10 @@ test('a large positive day verdict survives a larger negative one', () => {
   assert.equal(verdicts.settled, true);
   assert.equal(verdicts.maxPosWh, 4800);
   assert.ok(Math.abs(verdicts.sumWh - -200) < 1e-9);
-  assert.equal(verdictCaption(verdicts, { recordedWh: 21000 }), 'priced 16.2 of 21.0 kWh');
+  assert.equal(
+    verdictCaption(verdicts, { recordedWh: 21000, coveredWh: 16200 }),
+    'priced 16.2 of 21.0 kWh',
+  );
   // The owner rule's other arm holds: a month of sub-10 Wh positive drift
   // days accumulates well past 10 Wh of posSum without any single-day
   // signal — still the tolerance note, never a caption.
@@ -2590,16 +2644,21 @@ test('a large positive day verdict survives a larger negative one', () => {
   );
 });
 
-test('a verdict sum past the recorded total prices nothing, never more than everything', () => {
-  // Archive loss larger than the window recorded: X clamps at zero rather
-  // than going negative or past Y — a fired line keeps its magnitude.
+test('a window the pass prices nothing of states 0.00, never more than everything', () => {
+  // Archive loss larger than the pass covers: the caption states the pass's
+  // own zero against the recorded total — the same clamp the helper applies
+  // to any under-coverage (X never exceeds Y, never negative) — rather than
+  // a negative figure from verdict arithmetic.
   const verdicts = dayVerdicts(
     ['2026-10-14'],
     [{ id: '2026-10-14', gap_wh: 50000 }],
     VERDICT_FROM,
     VERDICT_TODAY,
   );
-  assert.equal(verdictCaption(verdicts, { recordedWh: 36000 }), 'priced 0.00 of 36.0 kWh');
+  assert.equal(
+    verdictCaption(verdicts, { recordedWh: 36000, coveredWh: 0 }),
+    'priced 0.00 of 36.0 kWh',
+  );
 });
 
 test('the Day period renders the range caption — the carve-out is gone (#210)', () => {
@@ -2607,18 +2666,24 @@ test('the Day period renders the range caption — the carve-out is gone (#210)'
   // then priced the day document's own hour buckets in full. Under #210 the
   // Day period prices from the same session basis as every period, coverage
   // is comparable, and the range caption logic applies uniformly: the flag
-  // and its shortfall sentence are deleted, not wrapped.
+  // and its shortfall sentence are deleted, not wrapped. Since #271 the
+  // verdict owns only the sentence: the same 2 kWh verdict yields the pass's
+  // own number, so a pass covering half the day reads 1.00 and one covering
+  // none reads 0.00, both of the day's 3.00 kWh.
   const verdicts = dayVerdicts(
     ['2026-10-14'],
     [{ id: '2026-10-14', kwh: 3, gap_wh: 2000 }],
     VERDICT_FROM,
     VERDICT_TODAY,
   );
-  assert.equal(verdictCaption(verdicts, { recordedWh: 3000 }), 'priced 1.00 of 3.00 kWh');
-  // The recorded total is the summary's own basis either way: the same
-  // figure renders whatever the pass attributed, because the verdict — not
-  // the attribution — owns the caption on a settled window.
-  assert.equal(verdictCaption(verdicts, { recordedWh: 1000 }), 'priced 0.00 of 1.00 kWh');
+  assert.equal(
+    verdictCaption(verdicts, { recordedWh: 3000, coveredWh: 1000 }),
+    'priced 1.00 of 3.00 kWh',
+  );
+  assert.equal(
+    verdictCaption(verdicts, { recordedWh: 3000, coveredWh: 0 }),
+    'priced 0.00 of 3.00 kWh',
+  );
 });
 
 // ---------- the per-window rate-scope flag (#193) ----------

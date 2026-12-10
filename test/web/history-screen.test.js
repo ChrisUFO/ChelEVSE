@@ -739,7 +739,7 @@ test('a partially covered week renders the disclosure under the summary $', () =
   );
 });
 
-test('one missing Wh renders the caption the tolerance band used to hide (#211)', () => {
+test('a gap under the retired tolerance band renders the caption (#211)', () => {
   resetHistory();
   enterHistory();
   const today = new Date(2026, 9, 18, 12);
@@ -748,17 +748,18 @@ test('one missing Wh renders the caption the tolerance band used to hide (#211)'
     { docs: [{ id: '2026-10-18', kwh: 2 }], fromCache: false },
     null,
     today,
-    // A session inside the day covering 1,999 of its 2,000 Wh.
-    [{ wh: 1999, started_at: new Date(2026, 9, 18, 1), ended_at: new Date(2026, 9, 18, 3) }],
+    // A session inside the day covering 1,990 of its 2,000 Wh.
+    [{ wh: 1990, started_at: new Date(2026, 9, 18, 1), ended_at: new Date(2026, 9, 18, 3) }],
   );
   showHistorySettings(nightly());
-  // The retired band's floor was 250 Wh, so this 1 Wh gap stayed silent
-  // through #194. The caption now fires on any missing Wh: both figures read
-  // alike at the caption's 0.01 kWh precision, so the line itself carries
-  // the disclosure. The pure math is pinned in history.test.js.
+  // The retired band's floor was 250 Wh, so this 10 Wh gap stayed silent
+  // through #194. The caption now fires on any gap that survives whole-Wh
+  // rounding and shows at its own two-decimal precision; a gap smaller than
+  // that (#271) would print `priced 2.00 of 2.00 kWh` and is suppressed as
+  // saying nothing. The pure math is pinned in history.test.js.
   assert.equal(element('history-cost-cell').hidden, false);
   assert.equal(element('history-cost-coverage').hidden, false);
-  assert.equal(element('history-cost-coverage').textContent, 'priced 2.00 of 2.00 kWh');
+  assert.equal(element('history-cost-coverage').textContent, 'priced 1.99 of 2.00 kWh');
 });
 
 // (#210 honesty pin, the range shape) A window whose day documents recorded
@@ -841,22 +842,25 @@ test('a day with a total but no hours prices from the session basis (#210)', asy
   assert.equal(element('history-cost').textContent, 'GBP 1.05');
 });
 
-// ---------- the day-verdict caption, executed (#212) ----------
+// ---------- the day-verdict caption, executed (#212, #271) ----------
 //
 // The same fetch→apply seam as the pricing pass, with the read's
-// reconciliation marker beside the payload: a window whose every day is
-// verdict-settled takes its caption from the bridge's per-day `gap_wh`
-// verdicts (the pure classification and caption decision are pinned in
-// history.test.js), and anything the marker cannot vouch for keeps the
-// #211 attribution compare above. The settled fixtures sit a week back from
-// the clock so no day is inside the reconciler's trailing deferral window.
+// reconciliation marker beside the payload. Since #271 a verdict-settled
+// window uses the bridge's per-day `gap_wh` verdicts to choose the SENTENCE
+// only (the pure classification and caption decision are pinned in
+// history.test.js): the number is always the summary pass's own `coveredWh`,
+// so a verdict the pass contradicts renders silence. Anything the marker
+// cannot vouch for keeps the #211 attribution compare above. The settled
+// fixtures sit a week back from the clock so no day is inside the
+// reconciler's trailing deferral window.
 
 // The week of Mon 2 – Sun 8 Nov 2026: every day at or after the marker
-// ('2026-11-01') and eleven days before the clock (Thu 19 Nov), with one
-// plug-in covering the whole week so the attribution compare stays silent —
-// whatever the caption shows is the verdict's alone. Days absent from
-// `gaps` keep their document (its kWh rides in the series) with no verdict
-// written: the reconciler's clean case.
+// ('2026-11-01') and eleven days before the clock (Thu 19 Nov). Its default
+// plug-in covers the whole week, so a test that passes its own shorter span
+// list is the only way a priced caption can appear — the number then comes
+// from the pass it handed in. Days absent from `gaps` keep their document
+// (its kWh rides in the series) with no verdict written: the reconciler's
+// clean case.
 function settledNovemberWeek(gaps) {
   const docs = [
     '2026-11-02',
@@ -879,7 +883,36 @@ function settledNovemberWeek(gaps) {
   };
 }
 
-test("a settled week's ≥10 Wh verdict renders the full caption the attribution missed", () => {
+test("a settled week's ≥10 Wh verdict renders the pass's own shortfall, never its arithmetic", () => {
+  resetHistory();
+  enterHistory();
+  const { docs } = settledNovemberWeek({ '2026-11-06': 4800 });
+  applyHistory(
+    periodById('week'),
+    { docs, fromCache: false },
+    null,
+    new Date(2026, 10, 2, 12), // the window's anchor: Monday 2 November
+    // A pass that genuinely prices 16.2 of the week's 21 kWh (#271): the
+    // 4.8 kWh verdict chooses the sentence, and the figure beside it is the
+    // energy the $ prices — the agreement is what the caption may state.
+    [{ wh: 16200, started_at: new Date(2026, 10, 2, 1), ended_at: new Date(2026, 10, 5, 5) }],
+    new Date(2026, 10, 19, 12), // the clock: Thursday 19 November
+    { reconFrom: '2026-11-01' },
+  );
+  showHistorySettings(nightly());
+  assert.equal(element('history-cost-cell').hidden, false);
+  assert.equal(element('history-cost-coverage').hidden, false);
+  assert.equal(element('history-cost-coverage').textContent, 'priced 16.2 of 21.0 kWh');
+  assert.equal(element('history-total').textContent, '16.2');
+});
+
+test('a settled week the pass fully covers states no gap, however large its verdict (#271)', () => {
+  // The retired false caption, executed end to end: the fixture's 4.8 kWh
+  // day verdict and a pass covering all 21 recorded kWh. A verdict is
+  // interval-basis arithmetic; the $ priced the whole week, so no caption
+  // may claim otherwise — the trigger fires, the number leaves nothing to
+  // disclose, and the line stays hidden rather than printing `priced 16.2
+  // of 21.0 kWh` over a fully priced week.
   resetHistory();
   enterHistory();
   const { docs, sessions } = settledNovemberWeek({ '2026-11-06': 4800 });
@@ -887,18 +920,15 @@ test("a settled week's ≥10 Wh verdict renders the full caption the attribution
     periodById('week'),
     { docs, fromCache: false },
     null,
-    new Date(2026, 10, 2, 12), // the window's anchor: Monday 2 November
+    new Date(2026, 10, 2, 12),
     sessions,
-    new Date(2026, 10, 19, 12), // the clock: Thursday 19 November
+    new Date(2026, 10, 19, 12),
     { reconFrom: '2026-11-01' },
   );
   showHistorySettings(nightly());
-  // The sessions cover the week's every kWh, so the #211 compare is silent
-  // — the 4.8 kWh day verdict alone says its $ prices 16.2 of the 21 kWh
-  // shown, on the same muted caption the compare uses.
   assert.equal(element('history-cost-cell').hidden, false);
-  assert.equal(element('history-cost-coverage').hidden, false);
-  assert.equal(element('history-cost-coverage').textContent, 'priced 16.2 of 21.0 kWh');
+  assert.equal(element('history-cost-coverage').hidden, true);
+  assert.equal(element('history-cost-coverage').textContent, '');
   assert.equal(element('history-total').textContent, '21.0');
 });
 
