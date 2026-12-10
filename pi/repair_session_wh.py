@@ -334,7 +334,10 @@ def parse_args(argv):
         "--apply",
         action="store_true",
         default=False,
-        help="write the repaired wh field (and nothing else) to Firestore",
+        help=(
+            "write the repaired wh field - plus intervals in restart-dropped "
+            "mode - to Firestore"
+        ),
     )
     parser.add_argument(
         "--before",
@@ -1023,11 +1026,12 @@ def print_restart_report(rows):
     """The restart-dropped tables: per record, then every named block.
 
     The record table prints the stored ``wh`` (raw), the stored interval sum,
-    the block count (the repair is additive, so the block count is what the
-    record gains), the proposed merged sum and the verdict. The block table
-    then names each block the evidence supplied — its start (``started_at``
-    when the target used the record's own start token), its end and its energy
-    — so every figure can be compared with the issue's table and the journal.
+    the block count (the repair is additive, so the count is what the record
+    gains — ``N of M`` when the stored list already carries some of the named
+    blocks), the proposed merged sum and the verdict. The block table then
+    names each block the evidence supplied — its start (``started_at`` when the
+    target used the record's own start token), its end and its energy — so
+    every figure can be compared with the issue's table and the journal.
     """
     header = (
         f"{'session':<20} {'verdict':<18} {'stored wh':>12} {'int. sum':>12} "
@@ -1042,10 +1046,16 @@ def print_restart_report(rows):
         proposed = (
             _energy(decision.proposed_wh) if decision.proposed_wh is not None else "-"
         )
+        missing = len(decision.blocks) - len(decision.present)
+        blocks = (
+            f"{missing} of {len(decision.blocks)}"
+            if decision.present
+            else str(missing)
+        )
         print(
             f"{doc_id:<20} {decision.classification:<18} "
             f"{_raw_figure(decision.stored_wh):>12} {total:>12} "
-            f"{len(decision.blocks):>6} {proposed:>12}"
+            f"{blocks:>6} {proposed:>12}"
         )
     print()
     print("named blocks:")
@@ -1243,7 +1253,8 @@ def apply_restart(db, rows, preconditions):
         applied += 1
         print(
             f"applied sessions/{doc_id}: wh {_raw_figure(decision.stored_wh)} -> "
-            f"{_energy(decision.proposed_wh)}, {len(decision.blocks)} "
+            f"{_energy(decision.proposed_wh)}, "
+            f"{len(decision.blocks) - len(decision.present)} "
             "interval(s) restored"
         )
     return applied, failures

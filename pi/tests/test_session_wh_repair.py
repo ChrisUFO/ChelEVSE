@@ -2014,7 +2014,7 @@ class RestartDroppedRepair(unittest.TestCase):
             ],
         )
         self.assertEqual(decision.classification, RESTART_WRITE)
-        self.assertEqual(decision.proposed_wh, 50000.966994999995)
+        self.assertEqual(decision.proposed_wh, 50000.966995)
         starts = [entry["started_at"] for entry in decision.intervals]
         self.assertEqual(starts[4], utc(2026, 11, 17, 1, 19, 37))
         self.assertEqual(starts[5], utc(2026, 11, 17, 2, 23, 34, 238614))
@@ -2117,10 +2117,84 @@ class RestartDroppedRepair(unittest.TestCase):
         for document, blocks in cases:
             with self.subTest(session=document["started_at"]):
                 decision = classify_restart_dropped(document, blocks)
-                total = 0.0
-                for entry in decision.intervals:
-                    total += float(entry["wh"])
-                self.assertEqual(decision.proposed_wh, total)
+                # An exactly rounded sum, computed independently of the
+                # production loop: a replay of that loop cannot catch an
+                # addition-order difference, and the shape test reads the
+                # stored figure back with `sum()`.
+                self.assertEqual(
+                    decision.proposed_wh,
+                    math.fsum(float(entry["wh"]) for entry in decision.intervals),
+                )
+
+    def test_a_midpoint_block_energy_reruns_as_already_corrected(self):
+        # 35757.35 sits on a sixth-significant-digit midpoint: summed one way
+        # it renders 35757.3, the other 35757.4. The proposal must therefore be
+        # the same float the shape test reads back, or the run's own write
+        # would classify as changed on the rerun.
+        blocks = [
+            restart_block(
+                utc(2026, 12, 4, 19, 16, 22), utc(2026, 12, 5, 0, 52, 51), 10400.14
+            )
+        ]
+        decision = classify_restart_dropped(restart_1796411787(), blocks)
+        self.assertEqual(decision.classification, RESTART_WRITE)
+        corrected = restart_1796411787(decision.proposed_wh)
+        corrected["intervals"] = list(decision.intervals)
+        rerun = classify_restart_dropped(corrected, blocks)
+        self.assertEqual(rerun.classification, RESTART_CORRECTED)
+        self.assertIsNone(rerun.proposed_wh)
+
+    def test_a_bridge_accumulated_midpoint_rerun_is_already_corrected(self):
+        # The bridge accumulates wh tick by tick (``self.session_wh += delta``),
+        # so the same total can land on the other side of a sixth-significant-
+        # digit midpoint than this module's compensated sum. That is binary
+        # noise, not a moved figure, so the rerun must still read corrected.
+        blocks = [
+            restart_block(
+                utc(2026, 12, 4, 19, 16, 22), utc(2026, 12, 5, 0, 52, 51), 10400.14
+            )
+        ]
+        decision = classify_restart_dropped(restart_1796411787(), blocks)
+        accumulated = 0.0
+        for entry in decision.intervals:
+            accumulated += float(entry["wh"])
+        self.assertNotEqual("%g" % accumulated, "%g" % decision.proposed_wh)
+        stored = restart_1796411787(accumulated)
+        stored["intervals"] = list(decision.intervals)
+        self.assertEqual(
+            classify_restart_dropped(stored, blocks).classification, RESTART_CORRECTED
+        )
+
+    def test_a_bridge_accumulated_midpoint_record_still_repairs(self):
+        # The mirror: a record the bridge wrote (its wh the naive accumulation
+        # of its own list, on a rounding midpoint) is still the mode's
+        # candidate, so a missing block beside that noise is written rather
+        # than skipped as changed.
+        document = restart_document(
+            utc(2026, 12, 1, 0, 0, 0),
+            utc(2026, 12, 1, 12, 0, 0),
+            45581.850000000006,
+            [
+                epoch_interval(
+                    7028.35, utc(2026, 12, 1, 0, 5, 0), utc(2026, 12, 1, 3, 0, 0)
+                ),
+                epoch_interval(
+                    24622.48, utc(2026, 12, 1, 3, 0, 0), utc(2026, 12, 1, 8, 0, 0)
+                ),
+                epoch_interval(
+                    13931.02, utc(2026, 12, 1, 8, 0, 0), utc(2026, 12, 1, 11, 0, 0)
+                ),
+            ],
+        )
+        self.assertNotEqual(
+            "%g" % document["wh"],
+            "%g" % float(sum(entry["wh"] for entry in document["intervals"])),
+        )
+        decision = classify_restart_dropped(
+            document,
+            [restart_block(utc(2026, 12, 1, 11, 0, 5), utc(2026, 12, 1, 11, 55, 0), 500)],
+        )
+        self.assertEqual(decision.classification, RESTART_WRITE)
 
     def test_a_rerun_on_the_corrected_document_proposes_nothing(self):
         blocks = [
@@ -2134,6 +2208,30 @@ class RestartDroppedRepair(unittest.TestCase):
         rerun = classify_restart_dropped(corrected, blocks)
         self.assertEqual(rerun.classification, RESTART_CORRECTED)
         self.assertIsNone(rerun.proposed_wh)
+
+    def test_a_target_naming_a_restored_block_beside_missing_ones_writes(self):
+        # Blocks can be named in two runs, or a newly found block named beside
+        # one a previous run restored: a stored block is dropped from the
+        # insert rather than refused for overlapping itself.
+        target = parse_restart_targets(
+            [
+                "1792959192=started_at..2026-10-25T22:38:39Z/4475"
+                "+2026-10-26T00:27:19Z..2026-10-26T01:55:17Z/2676"
+                "+2026-10-26T01:55:19Z..2026-10-26T02:37:39Z/1288"
+                "+2026-10-26T02:37:40Z..2026-10-26T03:28:58Z/1560"
+            ]
+        )[0]
+        first = classify_restart_dropped(restart_1792959192(), target.blocks[:1])
+        stored = restart_1792959192(first.proposed_wh)
+        stored["intervals"] = list(first.intervals)
+        decision = classify_restart_dropped(stored, target.blocks)
+        self.assertEqual(decision.classification, RESTART_WRITE)
+        self.assertEqual(decision.present, target.blocks[:1])
+        self.assertEqual(decision.blocks, target.blocks)
+        # The split run converges on the record one run would have written.
+        single = classify_restart_dropped(restart_1792959192(), target.blocks)
+        self.assertEqual(decision.intervals, single.intervals)
+        self.assertEqual(decision.proposed_wh, single.proposed_wh)
 
     def test_the_stored_wh_that_no_longer_reconciles_is_changed(self):
         for wh in (25000.0, 35818.21, 0.0):
@@ -2342,6 +2440,27 @@ class RestartBlockRefusals(unittest.TestCase):
             RESTART_BLOCKS_UNORDERED,
         )
 
+    def test_a_mixed_violation_reports_the_sequence_refusal_first(self):
+        # The README lists the refusals in the classifier's precedence: an
+        # unordered pair is blocks-unordered even when a block also ends
+        # outside the span.
+        self.assert_refused(
+            restart_1792959192(),
+            [
+                restart_block(
+                    utc(2026, 10, 25, 20, 13, 12),
+                    utc(2026, 10, 25, 22, 38, 39),
+                    4475,
+                ),
+                restart_block(
+                    utc(2026, 10, 25, 19, 0, 0),
+                    utc(2026, 10, 25, 20, 0, 0),
+                    100,
+                ),
+            ],
+            RESTART_BLOCKS_UNORDERED,
+        )
+
 
 class RestartCrossMode(unittest.TestCase):
     """The other modes cannot select or write a reconciled restart record."""
@@ -2477,6 +2596,9 @@ class RestartTargetParsing(unittest.TestCase):
                 "expected START..END/WH"
             ),
             "1796411787=nope..2026-12-04T20:00:00Z/10": "must be ISO-8601",
+            "1796411787=0001-01-01T00:00:00+14:00..0001-01-02T00:00:00+14:00/5": (
+                "must be ISO-8601"
+            ),
             "1796411787=2026-12-04T19:16:22..2026-12-04T20:00:00Z/10": "explicit offset",
             "1796411787=2026-12-04T19:16:22Z..2026-12-04T20:00:00Z/abc": "must be a number",
             "1796411787=2026-12-04T19:16:22Z..2026-12-04T20:00:00Z/inf": "must be finite",

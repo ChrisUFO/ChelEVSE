@@ -2270,7 +2270,10 @@ stored `started_at` — the target names it with the literal token
 `started_at`. Its later blocks are the four restarts' chain: each reopen
 baseline less the previous one (2676 − 0, 3964 − 2676, 5524 − 3964) is that
 block's energy, and `session recorded: 1792959192 (9139.08 Wh)` at 05:27:54Z
-is the record's post-restart energy alone.
+is the charger's cumulative for the 00:27:19Z epoch — the three dropped
+blocks' 5524 Wh plus the roughly 3.6 kWh drawn after the last restart (the
+stored 03:29:00 → 05:27:54Z interval itself carries 3629.926 Wh) — not the
+post-restart energy alone.
 
 ```bash
 RESTART="1796411787=2026-12-04T19:16:22Z..2026-12-05T00:52:51Z/10461,\
@@ -2303,11 +2306,14 @@ of defect.
   a non-empty list of usable, non-overlapping intervals in start order, and
   `wh` equal to that list's sum — at the journal's six-significant-digit
   precision, which is how the two records whose `wh` carries float noise
-  (`25357.210000001603` against a list summing `25357.21`) reconcile.
+  (`25357.210000001603` against a list summing `25357.21`) reconcile; a
+  difference that is only the two additions' rounding (the bridge accumulates
+  `wh` tick by tick, this tool sums the list) is that same noise.
 - Every named block must end inside the record's stored span and may not
   overlap a stored interval. Its open may precede the record's `started_at`:
-  that field is the first poll's stamp, so `1796411787`'s block opened at
-  19:16:22Z and the record starts at 19:16:27.135019Z.
+  that field is the charger's charging-timer start, derived at close as
+  `ended_at − elapsed`, so `1796411787`'s block opened at 19:16:22Z and the
+  record starts at 19:16:27.135019Z.
 - A restart drops whichever block was open, so a record that kept charging
   after it reopens writes later intervals too: `1794770213`'s block belongs
   between its 16 Nov and 17 Nov sessions, and `1792959192`'s last three
@@ -2316,15 +2322,20 @@ of defect.
   interval — and sets `wh` to the merged list's exact sum. This is the one
   mode that writes `intervals`; `started_at`, `ended_at`, `elapsed`,
   `counter_close_wh` and every other field stay exactly as they were.
+- A block the stored list already carries is left in place rather than
+  inserted again, so a record repaired in two runs (or one that gained a
+  newly found block after a repair) can take the rest without hand-pruning
+  the target; the row's block count then reads `N of M`, N the blocks the
+  write restores.
 
 **Evidence-tied and idempotent.** The verdicts, in precedence order: `missing`
 (no such document); `already-corrected` (the stored list already carries every
 named block and `wh` equals its sum — the rerun state); `changed` (the record
-no longer reconciles, or its list is unusable or unordered); `block-outside-span`
-(a block's end falls outside the stored span); `block-overlaps` (a block
-overlaps a stored interval); `blocks-unordered` (the named blocks are not in
-start order or overlap each other); and only then `write`. Nothing outside
-`write` is ever written, so a second run proposes nothing.
+no longer reconciles, or its list is unusable or unordered); `blocks-unordered`
+(the named blocks are not in start order or overlap each other);
+`block-outside-span` (a block's end falls outside the stored span);
+`block-overlaps` (a block overlaps a stored interval); and only then `write`.
+Nothing outside `write` is ever written, so a second run proposes nothing.
 
 The dry run prints, per named record: the stored `wh` (raw, as Firestore
 returned it), the stored interval sum, the block count, the proposed merged
@@ -2369,10 +2380,11 @@ summary: 4 to write, 0 skipped (0 already-corrected, 0 changed, 0 missing, 0 blo
    exits 1; re-run the dry run to re-classify before retrying.
 3. Re-run the dry run: every row must read `already-corrected` and the summary
    `0 to write`. That is the idempotency check.
-4. Check History: the records now price per interval, so each affected day
-   attributes its own blocks instead of pro-rating an under-count. The day
-   documents' residuals (recorded kWh − session-attributed kWh) move from the
-   dropped blocks' energy to the normal one-poll shortfall:
+4. Check History: these records already priced per interval — their lists
+   reconcile — but without the dropped blocks; each affected day now
+   attributes those restored blocks too, so its residual (recorded kWh −
+   session-attributed kWh) falls from the dropped energy to the normal
+   one-poll shortfall:
 
 | Day    | Recorded kWh | Attributed before | Residual before | Residual after |
 | ------ | ------------ | ----------------- | --------------- | -------------- |

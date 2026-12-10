@@ -621,7 +621,14 @@ def _restart_instant(text, item):
         raise ValueError(
             f"block start and end must carry an explicit offset, got {item!r}"
         )
-    return parsed.astimezone(timezone.utc)
+    try:
+        return parsed.astimezone(timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        # An instant near the datetime limits cannot be shifted into UTC;
+        # like an unparseable one it is a usage error, not a traceback.
+        raise ValueError(
+            f"block start and end must be ISO-8601 instants, got {item!r}"
+        ) from None
 
 
 def _split_restart_blocks(text):
@@ -687,13 +694,12 @@ def _restart_target(item):
     return RestartTarget(session_id, blocks)
 
 
-def parse_restart_targets(values, flag="--restart-dropped"):
+def parse_restart_targets(values):
     """Expand the ``--restart-dropped`` arguments into targets.
 
-    ``flag`` names the mode in the empty-item refusal, as the epoch modes'
-    parser does. Each argument is ``ID=START..END/WH[+START..END/WH…]``; one
-    argument may list several comma-separated targets and the flag repeats, so
-    a paste of the evidenced table works as-is. Order is the operator's. Raises
+    Each argument is ``ID=START..END/WH[+START..END/WH…]``; one argument may
+    list several comma-separated targets and the flag repeats, so a paste of
+    the evidenced table works as-is. Order is the operator's. Raises
     ValueError naming the offending item: a malformed target, an id with
     whitespace or ``/`` inside it, an instant that is not ISO-8601 with an
     explicit offset, a non-number, a non-positive energy, a block whose start
@@ -708,7 +714,7 @@ def parse_restart_targets(values, flag="--restart-dropped"):
         for item in value.split(","):
             item = item.strip()
             if not item:
-                raise ValueError(f"empty target in {flag}")
+                raise ValueError("empty target in --restart-dropped")
             target = _restart_target(item)
             if target.session_id in seen:
                 raise ValueError(f"duplicate target for session {target.session_id}")
@@ -1155,9 +1161,10 @@ class RestartDecision(NamedTuple):
     """One named record's verdict, its figures and the proposed interval list.
 
     ``intervals`` is the merged list the write installs — the stored entries
-    with each named block inserted at its start-order position — and is set
+    with each missing block inserted at its start-order position — and is set
     only for RESTART_WRITE. ``blocks`` is the target's block list, so the
-    report can name every block the evidence supplied.
+    report can name every block the evidence supplied; ``present`` is the
+    subset the stored list already carries, which the write leaves in place.
     """
 
     classification: str
@@ -1166,6 +1173,7 @@ class RestartDecision(NamedTuple):
     proposed_wh: Optional[float]
     intervals: Optional[tuple]
     blocks: tuple
+    present: tuple = ()
 
 
 def _block_bounds(block, document):
@@ -1189,7 +1197,11 @@ def _is_restart_shape(document):
     list's sum. The equality is the module's ``%g`` comparison, not bit
     equality: two of the four records carry float noise in ``wh``
     (25357.210000001603 against a list summing 25357.21), and reconciling at
-    that precision is exactly what makes them the mode's candidates.
+    that precision is exactly what makes them the mode's candidates. Binary
+    noise alone also reconciles: the bridge accumulates ``wh`` tick by tick
+    while this sums the stored list, so a total sitting on a ``%g`` midpoint
+    can render one digit apart in the two, and a difference that small is
+    never a different figure.
     """
     intervals = document.get("intervals")
     if not isinstance(intervals, (list, tuple)) or not intervals:
@@ -1205,41 +1217,31 @@ def _is_restart_shape(document):
     stored = document.get("wh")
     if not _is_number(stored) or stored < 0:
         return False
-    return same_at_journal_precision(
-        stored, float(sum(float(entry["wh"]) for entry in intervals))
+    total = float(sum(float(entry["wh"]) for entry in intervals))
+    return same_at_journal_precision(stored, total) or math.isclose(
+        float(stored), total, rel_tol=1e-12
     )
 
 
-def _contains_blocks(document, blocks):
-    """True when the stored list already carries every named block.
+def _block_is_present(document, block):
+    """True when the stored list already carries this block.
 
-    The idempotency test: each block must match a stored interval's bounds and
-    energy exactly, which is what the repair itself writes. The blocks do not
-    overlap each other, so each match is a distinct interval.
+    The idempotency test: bounds and energy must match a stored interval
+    exactly, which is what the repair itself writes. The blocks of one target
+    never overlap each other, so each match is a distinct interval.
     """
     intervals = document.get("intervals")
-    if not isinstance(intervals, (list, tuple)) or len(intervals) < len(blocks):
+    if not isinstance(intervals, (list, tuple)):
         return False
-    stored = [
-        (
-            _endpoint_ms(entry.get("started_at")),
-            _endpoint_ms(entry.get("ended_at")),
-            entry.get("wh"),
-        )
+    start_ms, end_ms, _start_value = _block_bounds(block, document)
+    return any(
+        isinstance(entry, dict)
+        and start_ms == _endpoint_ms(entry.get("started_at"))
+        and end_ms == _endpoint_ms(entry.get("ended_at"))
+        and _is_number(entry.get("wh"))
+        and float(entry["wh"]) == block.wh
         for entry in intervals
-        if isinstance(entry, dict)
-    ]
-    for block in blocks:
-        start_ms, end_ms, _start_value = _block_bounds(block, document)
-        if not any(
-            start_ms == interval_start
-            and end_ms == interval_end
-            and _is_number(interval_wh)
-            and float(interval_wh) == block.wh
-            for interval_start, interval_end, interval_wh in stored
-        ):
-            return False
-    return True
+    )
 
 
 def _restart_block_refusal(document, blocks):
@@ -1248,11 +1250,11 @@ def _restart_block_refusal(document, blocks):
     The checks, in the order the evidence reads: a block's own bounds must be
     ordered, the named blocks must be a start-ordered, non-overlapping
     sequence, each block must end inside the record's stored span (its open may
-    precede the record's first observation — the journal timestamps the block's
-    open and ``started_at`` the first poll), and no block may overlap a stored
-    interval. The span test is on the block's end because the record's own
-    start is a poll instant: 1796411787's block opened at 19:16:22Z and the
-    record starts at 19:16:27.135019Z, five seconds later.
+    precede the record's start — the journal timestamps the block's open and
+    ``started_at`` the charger's timer, derived at close), and no block may
+    overlap a stored interval. The span test is on the block's end because the
+    record's own start is derived from that timer: 1796411787's block opened at
+    19:16:22Z and the record starts at 19:16:27.135019Z, five seconds later.
     """
     resolved = [_block_bounds(block, document) for block in blocks]
     previous_end = None
@@ -1279,7 +1281,7 @@ def _restart_block_refusal(document, blocks):
 
 
 def _merged_intervals(document, blocks):
-    """The stored list with each named block inserted in start order.
+    """The stored list with each missing block inserted in start order.
 
     A restart drops whichever block was open, so a record that kept charging
     after it reopens writes later intervals too: 1794770213's dropped block
@@ -1319,14 +1321,16 @@ def classify_restart_dropped(document, blocks):
     non-overlapping sequence, whose end is outside the stored span or which
     overlaps a stored interval is refused as RESTART_BLOCKS_UNORDERED,
     RESTART_BLOCK_OUTSIDE or RESTART_BLOCK_OVERLAPS; only then is the write
-    proposed, with ``intervals`` the merged list in start order and
-    ``proposed_wh`` its exact sum.
+    proposed, with ``intervals`` the stored list plus the missing blocks in
+    start order and ``proposed_wh`` its exact sum.
 
     The idempotency check comes first so a corrected record is never mistaken
-    for a changed one, and the record's shape is judged before the blocks so a
-    document that has moved is reported as such even when the target also
-    names blocks it can no longer take. Nothing outside the write state is ever
-    written.
+    for a changed one, and a block a previous run already restored is dropped
+    from the insert rather than refused for overlapping itself, so a split run
+    (or a newly found block beside restored ones) still repairs the record.
+    The record's shape is judged before the blocks so a document that has moved
+    is reported as such even when the target also names blocks it can no
+    longer take. Nothing outside the write state is ever written.
     """
     blocks = tuple(blocks)
     if document is None:
@@ -1335,22 +1339,28 @@ def classify_restart_dropped(document, blocks):
         return RestartDecision(RESTART_CHANGED, None, None, None, None, blocks)
     stored = document.get("wh")
     interval_sum = _interval_sum(document.get("intervals"))
-    shape = _is_restart_shape(document)
-    if shape and _contains_blocks(document, blocks):
-        return RestartDecision(
-            RESTART_CORRECTED, stored, interval_sum, None, None, blocks
-        )
-    if not shape:
+    if not _is_restart_shape(document):
         return RestartDecision(
             RESTART_CHANGED, stored, interval_sum, None, None, blocks
         )
-    refusal = _restart_block_refusal(document, blocks)
+    present = []
+    missing = []
+    for block in blocks:
+        if _block_is_present(document, block):
+            present.append(block)
+        else:
+            missing.append(block)
+    present = tuple(present)
+    missing = tuple(missing)
+    if not missing:
+        return RestartDecision(
+            RESTART_CORRECTED, stored, interval_sum, None, None, blocks, present
+        )
+    refusal = _restart_block_refusal(document, missing)
     if refusal is not None:
         return RestartDecision(refusal, stored, interval_sum, None, None, blocks)
-    intervals = _merged_intervals(document, blocks)
-    total = 0.0
-    for entry in intervals:
-        total += float(entry["wh"])
+    intervals = _merged_intervals(document, missing)
+    total = float(sum(float(entry["wh"]) for entry in intervals))
     return RestartDecision(
-        RESTART_WRITE, stored, interval_sum, total, intervals, blocks
+        RESTART_WRITE, stored, interval_sum, total, intervals, blocks, present
     )

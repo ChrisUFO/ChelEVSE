@@ -1868,6 +1868,48 @@ class RestartDroppedWriteContract(unittest.TestCase):
             out,
         )
 
+    def test_a_midpoint_block_energy_reruns_as_already_corrected(self):
+        # 10400.14 + the stored list is 35757.35, a sixth-significant-digit
+        # midpoint: the written figure must be the one the shape test reads
+        # back, or the rerun would report the record changed.
+        target = "1796411787=2026-12-04T19:16:22Z..2026-12-05T00:52:51Z/10400.14"
+        code, _out = run_cli(["--apply", "--restart-dropped", target], self.db, self.key)
+        self.assertEqual(code, 0)
+        code, out = run_cli(["--restart-dropped", target], self.db, self.key)
+        self.assertEqual(code, 0)
+        self.assertIn(
+            restart_row(
+                "1796411787", "already-corrected", "35757.35", "35757.35", "0 of 1", "-"
+            ),
+            out,
+        )
+        self.assertIn("0 to write", out)
+
+    def test_a_split_run_restores_the_blocks_a_first_run_left(self):
+        first = "1792959192=started_at..2026-10-25T22:38:39Z/4475"
+        code, out = run_cli(["--apply", "--restart-dropped", first], self.db, self.key)
+        self.assertEqual(code, 0)
+        self.assertIn("1 interval(s) restored", out)
+        code, out = run_cli(
+            ["--apply", "--restart-dropped", RESTART_TARGETS], self.db, self.key
+        )
+        self.assertEqual(code, 0)
+        self.assertIn(
+            restart_row(
+                "1792959192",
+                "write",
+                "50911.672999999995",
+                "50911.67",
+                "3 of 4",
+                "56435.67",
+            ),
+            out,
+        )
+        self.assertIn("3 interval(s) restored", out)
+        stored = self.db.data["sessions"]["1792959192"]
+        self.assertEqual(len(stored["intervals"]), 10)
+        self.assertAlmostEqual(stored["wh"], 56435.673, places=6)
+
     def test_a_changed_document_is_reported_and_not_written(self):
         self.db.data["sessions"]["1796411787"]["wh"] = 25000.0
         code, out = run_cli(
@@ -2025,6 +2067,17 @@ class RestartDroppedArgumentContract(unittest.TestCase):
         self.assertEqual(raised.exception.code, 2)
         self.assertIn("must carry an explicit offset", err.getvalue())
         self.assertIn("1796411787=2026-12-04T19:16:22Z..2026-12-04/10", err.getvalue())
+
+    def test_a_datetime_limit_instant_exits_2_rather_than_crashing(self):
+        # Shifting 0001-01-01 into UTC overflows the datetime range; that is
+        # a usage error like any other unusable instant, not a traceback.
+        item = "5=0001-01-01T00:00:00+14:00..0001-01-02T00:00:00+14:00/5"
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as raised, redirect_stderr(err):
+            cli.parse_args(["--restart-dropped", item])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("must be ISO-8601 instants", err.getvalue())
+        self.assertIn(item, err.getvalue())
 
     def test_an_empty_restart_item_names_the_restart_flag(self):
         for value in ("", "   ", ",", f"{RESTART_TARGETS},"):
