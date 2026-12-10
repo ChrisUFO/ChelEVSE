@@ -18,6 +18,7 @@ import bridge  # noqa: E402
 import status_tracker  # noqa: E402
 from fakes import (  # noqa: E402
     FakeDB,
+    FakeDocument,
     FakeResponse,
     FakeSession,
     _StopAfter,
@@ -7144,6 +7145,32 @@ class SessionCheckpointTests(unittest.TestCase):
         )
         self.assertNotIn("open", record)
 
+    def test_a_tick_after_the_drain_cannot_reflush_a_pending_payload(self):
+        # A status tick that raced the sink lock can reach ``observe`` after
+        # the drain released it. The drain's pending flush happens once, before
+        # the checkpoint, so a payload still pending afterwards may share the
+        # checkpoint's document id: re-flushing it would overwrite the newer
+        # ``open`` record with the older closed figures.
+        self.tick(3, 0, 0)
+        self.tick(3, 4000, 2400)
+        self.db.fail_writes = True
+        self.tick(1, 4000, 2400)  # the close fails; the record is held
+        self.tick(3, 4000, 0, step=timedelta(seconds=60))  # the next block opens
+        self.tick(3, 6000, 1200, step=timedelta(seconds=600))
+        with mock.patch.object(bridge, "log"):
+            self.stop()  # the flush and the checkpoint both fail
+        self.db.fail_writes = False
+        self.assertIsNotNone(self.tracker.pending_session)
+        self.assertTrue(self.tracker.drained)
+        self.assertEqual(
+            [write for write in self.db.writes if write[1] == "sessions"], []
+        )
+        self.tick(3, 7000, 1800)  # a tick that raced the drain
+        self.assertEqual(
+            [write for write in self.db.writes if write[1] == "sessions"], []
+        )
+        self.assertIsNotNone(self.tracker.pending_session)
+
     # -- resume --------------------------------------------------------------
 
     def test_a_clean_stop_then_continue_keeps_one_whole_record(self):
@@ -7213,6 +7240,61 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertAlmostEqual(
             sum(interval["wh"] for interval in record["intervals"]), record["wh"]
         )
+
+    def test_a_status_seed_behind_the_stored_close_keeps_the_full_growth(self):
+        # The ordinary clean stop: status/current is written on the status
+        # cadence, so it normally sits *behind* the drain's close. The resumed
+        # baseline must be that stored close, not the seed: a seed baseline
+        # (the mutant that drops ``block_seed_wh = close``) makes the
+        # stale-seed trim subtract the 41 Wh the close already holds from an
+        # interval that never contained it.
+        self.charge_to_10461()
+        self.stop()
+        with mock.patch.object(bridge, "log") as log:
+            self.restart(3, 10420, 19800)
+            self.tick(3, 10470, 19870, step=timedelta(seconds=10))
+            self.tick(3, 17154.08, 33100, step=timedelta(seconds=3300))
+            self.tick(1, 17154.08, 33117, step=timedelta(seconds=17))
+        lines = [call.args[0] for call in log.call_args_list]
+        self.assertTrue(any("session resumed:" in line for line in lines), lines)
+        self.assertFalse(
+            any("stale seed step trimmed" in line for line in lines), lines
+        )
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 17154.08)
+        # The full post-close growth (17154.08 - 10461 = 6693.08 Wh) is kept.
+        self.assertAlmostEqual(record["wh"] - 10461, record["intervals"][-1]["wh"])
+        self.assertAlmostEqual(
+            sum(interval["wh"] for interval in record["intervals"]), record["wh"]
+        )
+
+    def test_a_resume_opening_below_the_stored_close_is_the_cleared_epoch(self):
+        # The documented cleared-on-a-non-zero-baseline limit: the resume's
+        # baseline is the stored close, so a first live reading *below* it is a
+        # cleared counter, not a reset the plug-in survived. The fused ``wh``
+        # carries the new epoch's whole cumulative, while the interval list can
+        # only hold what was measured after the first observation -- ``wh`` is
+        # the better figure and the era bound keeps the repair tool off it.
+        self.charge_to_10461()
+        self.stop()
+        self.restart(3, 10461, 20000)
+        self.tick(3, 10450, 20010, step=timedelta(seconds=10))
+        self.tick(3, 17154.08, 33100, step=timedelta(seconds=3300))
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 17154.08, 33117, step=timedelta(seconds=17))
+        lines = [call.args[0] for call in log.call_args_list]
+        self.assertTrue(
+            any("fused into the previous document" in line for line in lines), lines
+        )
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 10461 + 17154.08)
+        self.assertAlmostEqual(
+            sum(interval["wh"] for interval in record["intervals"]),
+            10461 + (17154.08 - 10450),
+        )
+        from session_wh_repair import INTERVALS_SHORT, classify_session  # noqa: PLC0415
+
+        self.assertEqual(classify_session(record).classification, INTERVALS_SHORT)
 
     def test_a_crash_before_the_first_checkpoint_keeps_todays_behaviour(self):
         # No clean stop, so nothing was checkpointed: the next process measures
@@ -7412,6 +7494,99 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertEqual(open_document["wh"], 2000.0)
         self.assertEqual(open_document["counter_close_wh"], 2000.0)
 
+    def test_a_failed_marker_clear_is_retried_by_the_next_clean_stop(self):
+        # One transient ``["open"]`` delete failure, then a close that leaves
+        # no block open: without the drain's retry the id is never revisited
+        # (the next boot reads only the newest document), so ``open: true``
+        # would outlive the plug-in and every repair mode would refuse it
+        # forever.
+        self.tick(3, 0, 0)
+        self.tick(3, 6000, 2400)
+        self.stop()
+        (checkpoint_id,) = self.sessions()
+        self.restart(3, 50, 100)
+        self.tick(3, 60, 160)
+        self.tick(3, 2000, 2100)
+        original = FakeDocument.set
+        failures = []
+
+        def flaky_set(document, data, merge=False):
+            if merge == ["open"] and not failures:
+                failures.append(data)
+                raise RuntimeError("transient delete failure")
+            return original(document, data, merge=merge)
+
+        with (
+            mock.patch.object(FakeDocument, "set", flaky_set),
+            mock.patch.object(bridge, "log") as log,
+        ):
+            self.tick(1, 2000, 2100, step=timedelta(seconds=60))
+        lines = [call.args[0] for call in log.call_args_list]
+        self.assertTrue(
+            any("session open marker clear failed" in line for line in lines), lines
+        )
+        self.assertEqual(len(failures), 1)
+        # The close wrote its own document; the old marker is still recorded.
+        self.assertIs(self.sessions()[checkpoint_id]["open"], True)
+        self.assertIn(checkpoint_id, self.tracker.open_session_ids)
+        self.assertIsNone(self.tracker.open_interval)
+        self.stop()  # the clean stop: no block left to checkpoint
+        self.assertNotIn(checkpoint_id, self.tracker.open_session_ids)
+        for document in self.sessions().values():
+            self.assertNotIn("open", document)
+        from session_wh_repair import OPEN, classify_session  # noqa: PLC0415
+
+        self.assertNotEqual(
+            classify_session(self.sessions()[checkpoint_id]).classification, OPEN
+        )
+        # A later boot finds nothing open and writes nothing.
+        tracker = self.restart(1, 0, 0)
+        self.assertIsNone(tracker.resume)
+        for document in self.sessions().values():
+            self.assertNotIn("open", document)
+
+    def test_a_failed_marker_clear_at_the_checkpoint_is_retried_by_the_drain(self):
+        # The same retry when the drain does checkpoint: a resumed block whose
+        # counter was cleared splits at the stop into a new document, and the
+        # old checkpoint's clear fails once. The drain must clear that orphan
+        # and leave the document it just checkpointed open -- returning None
+        # from ``checkpoint_session`` would clear the live one too.
+        self.tick(3, 0, 0)
+        self.tick(3, 6000, 2400)
+        self.stop()
+        (old_id,) = self.sessions()
+        self.restart(3, 50, 100)
+        self.assertIsNotNone(self.tracker.resume)
+        self.tick(3, 60, 160)
+        original = FakeDocument.set
+        failures = []
+
+        def flaky_set(document, data, merge=False):
+            if merge == ["open"] and document.id == old_id and not failures:
+                failures.append(data)
+                raise RuntimeError("transient delete failure")
+            return original(document, data, merge=merge)
+
+        with (
+            mock.patch.object(FakeDocument, "set", flaky_set),
+            mock.patch.object(bridge, "log") as log,
+        ):
+            self.stop()
+        lines = [call.args[0] for call in log.call_args_list]
+        self.assertTrue(
+            any("session open marker clear failed" in line for line in lines), lines
+        )
+        self.assertEqual(len(failures), 1)
+        documents = self.sessions()
+        self.assertEqual(len(documents), 2)
+        self.assertNotIn("open", documents[old_id])
+        (open_id,) = (doc_id for doc_id, doc in documents.items() if doc.get("open"))
+        self.assertEqual(self.tracker.open_session_ids, {open_id})
+        self.assertEqual(documents[open_id]["wh"], 60.0)
+        # A later boot resumes the document this drain just checkpointed.
+        tracker = self.restart(3, 60, 160)
+        self.assertEqual(tracker.resume["id"], open_id)
+
     def test_a_failed_checkpoint_is_logged_and_not_queued(self):
         # The bounded-loss contract: a checkpoint write that fails is logged
         # and dropped (the process is exiting), never held pending -- a queued
@@ -7430,7 +7605,7 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertIsNone(self.tracker.pending_session)
 
     def test_a_skipped_checkpoint_says_so_in_the_journal(self):
-        # H.27 tells the operator to diagnose a clean stop from the
+        # H.28 tells the operator to diagnose a clean stop from the
         # ``session checkpoint`` lines: a block with no usable figure must not
         # read as "no open block at all".
         self.tick(3, 0, 0)
@@ -7441,6 +7616,61 @@ class SessionCheckpointTests(unittest.TestCase):
             any("session checkpoint skipped:" in line for line in lines), lines
         )
         self.assertEqual(self.sessions(), {})
+
+    def test_a_carried_plug_in_that_never_grew_checkpoints_nothing(self):
+        # The carried-no-growth return: the counters still hold the previous
+        # session's energy, so a clean stop mid-block has no figure this record
+        # could own. It must journal the skip and write no document at all --
+        # writing the cumulative would be the phantom of the previous 8 kWh.
+        self.tick(3, 0, 0)
+        self.tick(3, 8000, 2400)
+        self.tick(1, 8000, 2400, vehicle=0)
+        self.tick(1, 8000, 2400, vehicle=0, step=timedelta(seconds=60))  # still gone
+        self.tick(3, 8000, 0, step=timedelta(minutes=30))
+        self.assertTrue(self.tracker.session_wh_carried)
+        self.assertIsNotNone(self.tracker.open_interval)
+        before = dict(self.sessions())
+        writes_before = len(self.db.writes)
+        with mock.patch.object(bridge, "log") as log:
+            self.stop()
+        lines = [call.args[0] for call in log.call_args_list]
+        self.assertTrue(
+            any(
+                "session checkpoint skipped: the carried plug-in recorded no growth"
+                in line
+                for line in lines
+            ),
+            lines,
+        )
+        self.assertEqual(self.sessions(), before)
+        self.assertEqual(len(self.db.writes), writes_before)
+
+    def test_a_failed_checkpoint_lookup_skips_the_checkpoint_and_says_so(self):
+        # The failed-lookup return: the checkpoint reads the candidate it
+        # merges into and must refuse to write blind when that read fails --
+        # and say so, because the journal is how H.28's operator tells a skip
+        # from "no open block at all".
+        self.tick(3, 0, 0)
+        self.tick(3, 1000, 600)
+        with (
+            mock.patch.object(
+                bridge.StatusTracker,
+                "_latest_session",
+                side_effect=RuntimeError("lookup failed"),
+            ),
+            mock.patch.object(bridge, "log") as log,
+        ):
+            self.stop()
+        lines = [call.args[0] for call in log.call_args_list]
+        self.assertTrue(
+            any(
+                "session checkpoint skipped (RuntimeError: lookup failed)" in line
+                for line in lines
+            ),
+            lines,
+        )
+        self.assertEqual(self.sessions(), {})
+        self.assertIsNone(self.tracker.pending_session)
 
 
 if __name__ == "__main__":

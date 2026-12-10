@@ -1,4 +1,10 @@
-"""Repair decisions for stored session ``wh`` (issues #195, #229, #242, #254, #255).
+"""Repair decisions for stored session ``wh``
+(issues #195, #229, #242, #254, #255, #263, #264).
+
+Every classifier refuses a document carrying ``open: true`` first (#263): a
+clean stop's checkpoint is a live block's as-of-now figures whose interval
+list still grows in place, and no write mode may touch it, so ``OPEN``
+precedes every mode's own verdict, the era bound included.
 
 Pure logic, no I/O: given a session document as a plain dict (the shape
 ``.to_dict()`` returns), decide what to write, if anything.
@@ -480,7 +486,8 @@ def classify_carried(document, original, baseline):
     ``original - baseline``. A document already carrying that figure — at the
     same precision — is CARRIED_CORRECTED, and any other value, unusable ones
     included, is CARRIED_CHANGED: neither is ever written, so every rerun is a
-    no-op. A missing document is CARRIED_MISSING.
+    no-op. A missing document is CARRIED_MISSING, and a document carrying
+    ``open: true`` is OPEN -- checked before every other verdict (#263).
 
     ``interval_sum`` is reported for a cross-check only: an outage can leave
     energy unticked (1795281665's list sums ~5.3 kWh against an own energy of
@@ -832,7 +839,8 @@ def epoch_candidate(document):
 def classify_epoch_only(document, original, prior):
     """Verdict for one named record: write, already-corrected, changed, etc.
 
-    Precedence, most specific state first: a missing document is
+    Precedence, most specific state first: a document carrying ``open: true``
+    is OPEN, checked before all of them (#263); a missing document is
     EPOCH_MISSING; a document already carrying the interval sum — at the
     journal's precision — is EPOCH_CORRECTED; a document that is not the
     evidenced interval shape is EPOCH_NOT_EPOCH_ONLY; a stored figure that no
@@ -938,7 +946,8 @@ def _suffix_boundary(document, original, prior):
 def classify_epoch_suffix(document, original, prior):
     """Verdict for one split post-clear epoch: write, corrected, changed, etc.
 
-    Precedence, most specific state first: a missing document is
+    Precedence, most specific state first: a document carrying ``open: true``
+    is OPEN, checked before all of them (#263); a missing document is
     SUFFIX_MISSING; a document already carrying the interval sum — at the
     journal's precision — is SUFFIX_CORRECTED; a document whose interval list
     admits no unique journal-precision split into (PRIOR, ORIGINAL) is
@@ -1143,7 +1152,8 @@ def _is_partial_shape(document, original, prior):
 def classify_epoch_partial(document, original, prior):
     """Verdict for one boot-truncated earlier epoch: write, corrected, etc.
 
-    Precedence, most specific state first: a missing document is
+    Precedence, most specific state first: a document carrying ``open: true``
+    is OPEN, checked before all of them (#263); a missing document is
     PARTIAL_MISSING; a document already carrying PRIOR plus the last
     interval's energy — at the journal's precision — is PARTIAL_CORRECTED; a
     document that is not the evidenced interval shape is PARTIAL_NOT_SHAPE; a

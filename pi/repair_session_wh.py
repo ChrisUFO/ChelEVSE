@@ -29,7 +29,9 @@ the Pi restarted onto the #195 bridge) are eligible, and a document with no
 parseable `ended_at` — anything the bridge has not closed — is skipped, with
 one closed at or after the bound, as `after-bound`, never written. A
 document carrying `open: true` (a clean stop's checkpoint, #263) is refused
-as `open` before the bound, so a live block is never filed as `after-bound`.
+as `open` before the bound, so a live checkpoint is never filed as
+`after-bound` (an unmarked document a stop left unclosed keeps its bound
+verdict: only the marker proves a block is live).
 The bound is the second fence, not the only one: sessions
 closed by the post-fix bridge reconcile by construction (the first fence),
 but the same-plug-in "reset-to-exactly-0" resume documented in
@@ -245,9 +247,9 @@ SESSIONS = "sessions"
 # undercounts, same-day pre-fix closes included); documents closed at or
 # after it are after-bound and never written, which keeps the tool off the
 # post-#195 reset-to-exactly-0 resume corner (ARCHITECTURE §4) where wh is
-# the better figure. A document still open is refused by its own `open`
-# verdict, checked before the bound (#263), so it is never mistaken for
-# after-bound.
+# the better figure. A document carrying `open: true` is refused by its own
+# `open` verdict, checked before the bound (#263), so a live checkpoint is
+# never mistaken for after-bound.
 DEFAULT_BEFORE = "2026-11-20T18:41:52Z"
 
 # The named modes' skip breakdowns, in the report's verdict order.

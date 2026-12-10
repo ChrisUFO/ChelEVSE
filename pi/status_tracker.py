@@ -145,6 +145,11 @@ class StatusTracker:
         # no later process revisits an older document, and the repair tool
         # refuses ``open`` in every mode, so a marker left behind is permanent.
         self.open_session_ids = set()
+        # Set once the shutdown drain has run: a tick that raced the sink lock
+        # and then called ``observe`` may not re-flush a pending payload, which
+        # could share the checkpoint's document id and overwrite the newer
+        # ``open`` record with the older closed figures.
+        self.drained = False
         # The latest observation, kept whole so the shutdown checkpoint can
         # write the open block as the last tick saw it.
         self.last_observation = None
@@ -441,7 +446,8 @@ class StatusTracker:
         # the flag below, before the finalize that needs it.
         self.plug_in_live_before = self.plug_in_live
         self.last_observation = data
-        self._flush_pending_session()
+        if not self.drained:
+            self._flush_pending_session()
         state = data.get("state")
         previous_energy = self.interval_energy
         # Seconds between the two charging readings a step is measured across.
@@ -1084,7 +1090,7 @@ class StatusTracker:
             # no figure this record could own. Writing the cumulative would
             # be a phantom carrying it into a second document.
             if checkpoint:
-                # H.27 diagnoses a clean stop from the ``session checkpoint``
+                # H.28 diagnoses a clean stop from the ``session checkpoint``
                 # lines: a skipped one must say so, or it reads as "no open
                 # block" in the journal.
                 log(
@@ -1210,10 +1216,13 @@ class StatusTracker:
             self.live_reading_wh = None
         wrote = self._write_session(session_id, merged, checkpoint=checkpoint)
         if checkpoint and wrote:
-            # The one open document this process stands behind. A failed
-            # checkpoint leaves any earlier one (a resumed document, or a
-            # recorded orphan) in place for the next write to close.
+            # The one open document this process stands behind. Earlier ids
+            # were already cleared above, so a failed checkpoint may have
+            # orphaned none; an id whose clear failed stays recorded for the
+            # next write -- or the shutdown drain -- to retry.
             self.open_session_ids.add(session_id)
+            return session_id
+        return None
 
     def _write_session(self, session_id, record, checkpoint=False):
         """Upsert one session; on a close, keep a failure for the next tick.
@@ -1308,12 +1317,12 @@ class StatusTracker:
         PR-A writes it on a clean stop only: ``drain_session`` calls this once.
         The periodic 300 s cadence (and the latch that makes a checkpoint's own
         document its base) is PR-B; a block with no open interval writes
-        nothing.
+        nothing. Returns the document this process now stands behind -- the one
+        that must keep its ``open`` marker -- or None when nothing was written.
         """
         if self.open_interval is None:
-            return False
-        self._finalize_session(self.last_observation or {}, checkpoint=True)
-        return True
+            return None
+        return self._finalize_session(self.last_observation or {}, checkpoint=True)
 
     def drain_session(self):
         """Give a pending record its last bounded try, then checkpoint the block.
@@ -1337,12 +1346,39 @@ class StatusTracker:
         overwrite the newer ``open`` document with the older figures. A failure
         is logged by the write itself and the record is lost with the process,
         the same bounded loss the history drain keeps.
+
+        A marker a previous write failed to clear is retried here: the id stays
+        recorded for the next write, and after this drain there is none -- the
+        next boot reads only the newest document -- so one transient clear
+        failure would otherwise leave ``open: true`` on a document no process
+        writes and no repair mode may touch. The retry never touches the
+        document this drain just checkpointed, and a drain whose checkpoint
+        wrote nothing (no usable figure, a failed read, or a failed write)
+        leaves every marker alone: the live block's own document may be one of
+        them. ``drained`` then stops a tick that raced the sink lock from
+        re-flushing a pending payload over the ``open`` document this drain
+        just checkpointed.
         """
         self._flush_pending_session()
-        try:
-            self.checkpoint_session()
-        except Exception as exc:
-            log(f"session drain checkpoint failed ({exc.__class__.__name__}: {exc})")
+        checkpoint_id = None
+        if self.open_interval is not None:
+            try:
+                checkpoint_id = self.checkpoint_session()
+            except Exception as exc:
+                # The document this drain stood behind is unknown, so clearing
+                # any recorded marker now could orphan a live resumed block.
+                log(
+                    f"session drain checkpoint failed ({exc.__class__.__name__}: {exc})"
+                )
+                self.drained = True
+                return
+            if checkpoint_id is None:
+                # Nothing was written, so the block stays live in memory-as-of-
+                # now and so does its marker: no clear is safe here.
+                self.drained = True
+                return
+        self._close_orphaned_open_documents(checkpoint_id)
+        self.drained = True
 
     def record_history(self, total):
         """Accumulate the total_energy delta into the history accumulator.
@@ -1833,13 +1869,15 @@ def _merge_session(
         # close first, a reset seen inside this block, or a rejected step.
         #
         # A resumed plug-in's accumulation restarts at zero in this process, so
-        # it covers only the energy drawn since the restart. On the accumulated
-        # bases (a reset seen, or a carried plug-in) the stored document's own
-        # figure is that accumulation's base and must be added back; the
-        # cumulative bases already contain it and add nothing.
+        # it covers only the energy drawn since the restart. On a reset-seen
+        # basis the stored document's own figure is that accumulation's base
+        # and must be added back; the cumulative bases already contain it and
+        # add nothing. A carried basis cannot coincide with a resume: the
+        # observed disconnect that opens a carried plug-in clears
+        # ``self.resume``, so ``resume_wh`` is absent there.
         base = _usable_reading(resume_wh)
         record_wh = record["wh"]
-        if base is not None and (reset_seen or carried_accumulation):
+        if base is not None and reset_seen:
             record_wh = record["wh"] + base
             log(
                 f"session {candidate.get('_id') or 'pending'}: resumed "

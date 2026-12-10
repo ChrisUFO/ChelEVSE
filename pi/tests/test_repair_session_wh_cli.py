@@ -958,6 +958,23 @@ class EpochOnlyWriteContract(unittest.TestCase):
         self.assertEqual(self.db.writes, [])
         self.assertIn(f"{'1790000000':<20} {'missing':<18} {'n/a':>12}", out)
 
+    def test_an_open_named_document_is_reported_and_never_written(self):
+        # The shared write filter refuses a clean stop's checkpoint (#263)
+        # before this mode's own shape test, exactly like the other modes.
+        self.db.data["sessions"]["1795538823"]["open"] = True
+        for apply in (False, True):
+            with self.subTest(mode="apply" if apply else "dry-run"):
+                argv = ["--epoch-only", EPOCH_TARGET]
+                if apply:
+                    argv.insert(0, "--apply")
+                code, out = run_cli(argv, self.db, self.key)
+                self.assertEqual(code, 0)
+                self.assertEqual(self.db.writes, [])
+                self.assertIn(f"{'1795538823':<20} {'open':<18}", out)
+                self.assertIn("0 applied" if apply else "0 to write", out)
+                self.assertIn("1 skipped (1 open, 0 already-corrected", out)
+                self.assertTrue(self.db.data["sessions"]["1795538823"]["open"])
+
     def test_a_document_changed_after_classification_is_not_overwritten(self):
         # A bridge close/merge can replace the named document between the
         # classification read and the update. The write is conditioned on the
@@ -1163,6 +1180,23 @@ class EpochSuffixWriteContract(unittest.TestCase):
         self.assertEqual(self.db.writes, [])
         self.assertIn(f"{'1790000000':<20} {'missing':<18} {'n/a':>12}", out)
 
+    def test_an_open_named_document_is_reported_and_never_written(self):
+        # The shared write filter refuses a clean stop's checkpoint (#263)
+        # before this mode's boundary search, exactly like the other modes.
+        self.db.data["sessions"]["1795978254"]["open"] = True
+        for apply in (False, True):
+            with self.subTest(mode="apply" if apply else "dry-run"):
+                argv = ["--epoch-suffix", SUFFIX_TARGET]
+                if apply:
+                    argv.insert(0, "--apply")
+                code, out = run_cli(argv, self.db, self.key)
+                self.assertEqual(code, 0)
+                self.assertEqual(self.db.writes, [])
+                self.assertIn(f"{'1795978254':<20} {'open':<18}", out)
+                self.assertIn("0 applied" if apply else "0 to write", out)
+                self.assertIn("1 skipped (1 open, 0 already-corrected", out)
+                self.assertTrue(self.db.data["sessions"]["1795978254"]["open"])
+
     def test_a_document_changed_after_classification_is_not_overwritten(self):
         # The suffix mode writes through the same conditioned update as the
         # epoch mode: the classified snapshot's update_time is the
@@ -1356,6 +1390,23 @@ class EpochPartialWriteContract(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(self.db.writes, [])
         self.assertIn(f"{'1790000000':<20} {'missing':<18} {'n/a':>12}", out)
+
+    def test_an_open_named_document_is_reported_and_never_written(self):
+        # The shared write filter refuses a clean stop's checkpoint (#263)
+        # before this mode's shape test, exactly like the other modes.
+        self.db.data["sessions"]["1795224371"]["open"] = True
+        for apply in (False, True):
+            with self.subTest(mode="apply" if apply else "dry-run"):
+                argv = ["--epoch-partial", PARTIAL_TARGET]
+                if apply:
+                    argv.insert(0, "--apply")
+                code, out = run_cli(argv, self.db, self.key)
+                self.assertEqual(code, 0)
+                self.assertEqual(self.db.writes, [])
+                self.assertIn(f"{'1795224371':<20} {'open':<18}", out)
+                self.assertIn("0 applied" if apply else "0 to write", out)
+                self.assertIn("1 skipped (1 open, 0 already-corrected", out)
+                self.assertTrue(self.db.data["sessions"]["1795224371"]["open"])
 
     def test_a_document_changed_after_classification_is_not_overwritten(self):
         # The partial mode writes through the shared conditioned update: the

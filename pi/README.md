@@ -1685,6 +1685,14 @@ and the clean-stop resume adds the over-attribution below (#263 PR-A):
   duplicated and never lowering the figure, but over-attributing that rise to
   the post-stop interval. The stale-counter-restore guard is #267, sequenced
   after #263, and is not implemented here;
+- a resume whose **first live reading sits below the stored close** is the
+  cleared-epoch shape, not a reset the plug-in survived: the counter fell, so
+  the block is fused into the checkpointed document, whose `wh` becomes the
+  stored close plus the new epoch's whole cumulative. The interval list can
+  hold only what was measured after that first reading, so `wh` exceeds its sum
+  by the epoch's unobserved opening — the same "cleared epoch first observed on
+  a non-zero baseline" limit ARCHITECTURE §4 documents, `wh` remaining the
+  better figure (the era bound keeps `pi/repair_session_wh.py` off it);
 - a replug that happens while the bridge is down or the charger unreachable is
   unwitnessed, so the next plug-in opens on whatever the counter says, on the
   pre-fix test: if the counter was carried and its step across the outage is
@@ -1836,7 +1844,9 @@ A document is repaired exactly when: `wh` is a finite number ≥ 0,
 guard uses, so a repaired document reconciles by construction — and its
 `ended_at` is strictly before the era bound. Everything else is classified
 for the report and left alone: `open` (a clean stop's checkpoint, #263 — a
-document still open is refused before the bound, never as `after-bound`),
+document carrying `open: true` is refused before the bound, never as
+`after-bound`; an unmarked document a stop left unclosed keeps its bound
+verdict, because only the marker proves a block is live),
 `reconcile` (already within the band), `after-bound` (not strictly before the
 bound — a malformed `ended_at`, and every post-#195 close), `intervals-short`
 (a restart left energy in the aggregate and in no interval — `wh` is the
@@ -2417,9 +2427,11 @@ of defect.
   that field is the charger's charging-timer start, derived at close as
   `ended_at − elapsed`, so `1796411787`'s block opened at 19:16:22Z and the
   record starts at 19:16:27.135019Z.
-- A restart drops whichever block was open, so a record that kept charging
-  after it reopens writes later intervals too: `1794770213`'s block belongs
-  between its 16 Nov and 17 Nov sessions, and `1792959192`'s last three
+- A restart drops whichever block was open — the shape these records were
+  written in, before #263 PR-A's clean-stop checkpoint; a clean stop now
+  checkpoints the open block instead of dropping it — so a record that kept
+  charging after it reopens writes later intervals too: `1794770213`'s block
+  belongs between its 16 Nov and 17 Nov sessions, and `1792959192`'s last three
   between its 25 Oct and 26 Oct ones. The write inserts every block at its
   start-order position — it is **additive**, never a rewrite of a stored
   interval — and sets `wh` to the merged list's exact sum. This is the one
