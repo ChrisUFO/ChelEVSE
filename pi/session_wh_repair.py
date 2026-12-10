@@ -1443,9 +1443,11 @@ def classify_restart_dropped(document, blocks):
 class StaleTarget(NamedTuple):
     """One named stale-restore repair.
 
-    ``session_id`` is the record's id and ``original`` the ``wh`` the journal
-    recorded for it — the figure the stale counter restore left, and the only
-    evidence the repair has.
+    ``session_id`` is the record's id and ``original`` the record's stored
+    ``wh`` — the figure the operator reads before the repair (1795281665's is
+    the 12261.16 ``--carried`` wrote; the journal's own last line holds the
+    pre-carried 14890.8). It is the anchor that makes the repair evidence-tied
+    and idempotent, not the target: the write is the interval sum.
     """
 
     session_id: str

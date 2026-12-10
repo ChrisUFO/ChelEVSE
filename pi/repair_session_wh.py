@@ -153,12 +153,13 @@ charger restore all its counters from a stale checkpoint. `sessions/1795281665`
 reads 12261.16 against a list summing 5335.279 (1.729 + 5333.55); the 6.9 kWh
 above the list is a figure the counter had already carried before the restore,
 not energy, and the record was later "repaired" by `--carried` on an unsound
-premise. Each target names the record and ORIGINAL, the figure the journal
-recorded for it. A write is proposed only while the document is still that
-shape (a usable, start-ordered list whose sum sits below the stored figure by
-more than the web band computed from it) and the stored `wh` still equals
-ORIGINAL at journal precision, and the write is the exact interval sum. A
-normalising list — inside the band, above the stored figure, or unusable — is
+premise. Each target names the record and ORIGINAL, the stored figure the
+operator reads for it (here the 12261.16 `--carried` wrote; the journal's own
+last line holds the pre-carried 14890.8). A write is proposed only while the
+document is still that shape (a usable, start-ordered list whose sum sits below
+the stored figure by more than the web band computed from it) and the stored
+`wh` still equals ORIGINAL at journal precision, and the write is the exact
+interval sum. A list inside the band, above the stored figure, or unusable is
 `not-stale-restore`, a moved figure `changed`, a named id with no document
 `missing`, an open charging block `open`; none of those is ever written, so a
 rerun reports `already-corrected`. The write is conditioned on the classified
@@ -521,11 +522,12 @@ def parse_args(argv):
             "energy-complete interval list, past the web band, because a "
             "watchdog gateway restart made the charger restore its counters "
             "from a stale checkpoint (#266). ID is the session id and ORIGINAL "
-            "the wh the journal recorded for it; a write is proposed only "
-            "while the stored wh still equals ORIGINAL and sets it to the "
-            "exact interval sum, leaving intervals and every other field "
-            "untouched. Comma lists and repeated flags both work; --before "
-            "does not apply."
+            "the stored wh the operator reads for it (the journal's own last "
+            "line only while the bridge wrote that figure); a write is "
+            "proposed only while the stored wh still equals ORIGINAL and sets "
+            "it to the exact interval sum, leaving intervals and every other "
+            "field untouched. Comma lists and repeated flags both work; "
+            "--before does not apply."
         ),
     )
     named.add_argument(
