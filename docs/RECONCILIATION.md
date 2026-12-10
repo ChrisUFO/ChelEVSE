@@ -61,7 +61,12 @@ bridge history …` — not lost energy; the charger counter looks Wh-scaled
      part of the day, a power cut while charging (each side loses its own
      unsaved tail — see _Firmware caveats_; the gap can land on either
      side), or implausible charger steps the validator dropped
-     (`counter step dropped` lines).
+     (`counter step dropped` lines). A **clean stop** (a deploy's
+     `systemctl restart`) no longer adds the sessions-seam gap: the shutdown
+     drain checkpoints the open charging block and the next start resumes it
+     from its stored close (#263 PR-A). An unclean stop (a crash or power
+     loss) can still drop the open block; PR-B's periodic checkpoint bounds
+     that to one interval.
    - **`bridge high`** (archive > charger): the bridge recorded energy the
      charger's period counter does not account for — usually a charger
      counter event: `/emeter.json` loss with a lifetime re-import from RAPI
