@@ -1860,8 +1860,13 @@ class RestartDroppedWriteContract(unittest.TestCase):
         )
         code, out = run_cli(["--restart-dropped", RESTART_TARGETS], self.db, self.key)
         self.assertEqual(code, 0)
-        self.assertEqual(out.count("already-corrected"), 4)
+        self.assertIn("already-corrected", out)
         self.assertIn("0 to write", out)
+        self.assertIn(
+            "4 skipped (4 already-corrected, 0 changed, 0 missing, "
+            "0 block-outside-span, 0 block-overlaps, 0 blocks-unordered)",
+            out,
+        )
 
     def test_a_changed_document_is_reported_and_not_written(self):
         self.db.data["sessions"]["1796411787"]["wh"] = 25000.0
@@ -1908,7 +1913,10 @@ class RestartDroppedWriteContract(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(self.db.writes, [])
         self.assertIn("block-outside-span", out)
-        self.assertIn("0 to write", out)
+        self.assertIn(
+            restart_row("1796411787", "block-outside-span", "25357.210000001603", "25357.21", 1, "-"),
+            out,
+        )
 
     def test_a_document_changed_after_classification_is_not_overwritten(self):
         # The mode writes through the shared conditioned update: the classified
@@ -1938,7 +1946,12 @@ class RestartDroppedWriteContract(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("3 applied, 1 failed", out)
         self.assertEqual(
-            [write for write in self.db.writes if write[2] == "1796411787"], []
+            [
+                write
+                for write in self.db.writes
+                if write[0] == "update" and write[2] == "1796411787"
+            ],
+            [],
         )
         stored = self.db.data["sessions"]["1796411787"]
         self.assertEqual(stored["wh"], 26000.0)
@@ -2010,7 +2023,7 @@ class RestartDroppedArgumentContract(unittest.TestCase):
                 ["--restart-dropped", "1796411787=2026-12-04T19:16:22Z..2026-12-04/10"]
             )
         self.assertEqual(raised.exception.code, 2)
-        self.assertIn("must be ISO-8601", err.getvalue())
+        self.assertIn("must carry an explicit offset", err.getvalue())
         self.assertIn("1796411787=2026-12-04T19:16:22Z..2026-12-04/10", err.getvalue())
 
     def test_an_empty_restart_item_names_the_restart_flag(self):

@@ -2014,7 +2014,7 @@ class RestartDroppedRepair(unittest.TestCase):
             ],
         )
         self.assertEqual(decision.classification, RESTART_WRITE)
-        self.assertAlmostEqual(decision.proposed_wh, 50000.967, places=6)
+        self.assertEqual(decision.proposed_wh, 50000.966994999995)
         starts = [entry["started_at"] for entry in decision.intervals]
         self.assertEqual(starts[4], utc(2026, 11, 17, 1, 19, 37))
         self.assertEqual(starts[5], utc(2026, 11, 17, 2, 23, 34, 238614))
@@ -2179,7 +2179,9 @@ class RestartDroppedRepair(unittest.TestCase):
         document["intervals"][1]["wh"] = 0
         cases["zero"] = document
         document = restart_1796411787()
-        document["intervals"][1]["started_at"] = document["intervals"][0]["ended_at"]
+        document["intervals"][1]["started_at"] = document["intervals"][0][
+            "ended_at"
+        ] - timedelta(minutes=1)
         cases["overlap"] = document
         for name, document in cases.items():
             with self.subTest(case=name):
@@ -2469,10 +2471,10 @@ class RestartTargetParsing(unittest.TestCase):
             "1796411787": "expected ID=START..END/WH",
             "1796411787=": "expected ID=START..END/WH",
             "=2026-12-04T19:16:22Z..2026-12-04T20:00:00Z/10": "expected ID=START..END/WH",
-            "1796411787=2026-12-04T19:16:22Z/10": "expected ID=START..END/WH",
-            "1796411787=2026-12-04T19:16:22Z..2026-12-04T20:00:00Z": "must be a number",
+            "1796411787=2026-12-04T19:16:22Z/10": "expected START..END/WH",
+            "1796411787=2026-12-04T19:16:22Z..2026-12-04T20:00:00Z": "expected START..END/WH",
             "1796411787=2026-12-04T19:16:22Z..2026-12-04T20:00:00Z/10/2": (
-                "expected ID=START..END/WH"
+                "expected START..END/WH"
             ),
             "1796411787=nope..2026-12-04T20:00:00Z/10": "must be ISO-8601",
             "1796411787=2026-12-04T19:16:22..2026-12-04T20:00:00Z/10": "explicit offset",
@@ -2503,7 +2505,8 @@ class RestartTargetParsing(unittest.TestCase):
         self.assertIn("must be ISO-8601", str(raised.exception))
 
     def test_an_empty_item_is_rejected(self):
-        for value in ("", " ", "1796411787=x,", ",1796411787=x"):
+        valid = "1796411787=2026-12-04T19:16:22Z..2026-12-04T20:00:00Z/10"
+        for value in ("", " ", f"{valid},", f",{valid}"):
             with self.subTest(value=value):
                 with self.assertRaises(ValueError) as raised:
                     parse_restart_targets([value])
