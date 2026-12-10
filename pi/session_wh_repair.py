@@ -96,8 +96,9 @@ mode's predicate, so nothing else in the tool can select these records. The
 repair names each record together with its blocks and, while the document is
 still that reconciling shape and no block overlaps a stored interval, inserts
 each block at its start-order position and writes the merged list and its sum.
-This is the one mode that writes ``intervals`` as well as ``wh``; everything
-else is reported, never written, so a rerun is a no-op.
+This is one of the two modes that write ``intervals`` as well as ``wh`` (the
+other is the outage-unticked repair below); every other verdict is reported,
+never written, so a rerun is a no-op.
 
 ``classify_stale_restore`` — the over-count a stale counter restore left (issue
 #266 § 1). The inverse of the legacy undercount: the stored ``wh`` sits *above*
@@ -109,7 +110,10 @@ record's own energy is the exact interval sum. The document cannot prove that
 alone, so the repair names the journal's figure (ORIGINAL, the stored ``wh``)
 and writes the interval sum only while the stored figure still equals it and
 the list is usable, start-ordered and below the stored figure past the band.
-Everything else is reported, never written, so a rerun is a no-op.
+That shape is necessary, not sufficient: a short list (#229/#254) satisfies it
+too, and its stored figure is the better one, so the journal's stale-restore
+evidence is what authorises the write. Every other verdict is reported, never
+written, so a rerun is a no-op.
 
 ``classify_outage_unticked`` — the energy a gateway outage left unticked
 (issue #266 § 2). The record *reconciles* — its stored ``wh`` equals its
@@ -1715,13 +1719,39 @@ def _outage_interval_matches(intervals, figure):
     ]
 
 
+def _outage_corrected(stored, intervals, interval_wh, add):
+    """True when the document carries the state the outage write installs.
+
+    The write adds ADD to the matched interval's own figure and to the stored
+    ``wh``, so the corrected document reconciles and carries exactly one
+    interval at INTERVAL + ADD — the named figure plus the named step, at
+    journal precision. Recognising that artefact, instead of comparing the
+    aggregate with ORIGINAL + ADD, is what makes the rerun a no-op for every
+    named ADD: 723.004 writes ``wh`` 2812.6459, whose ``%g`` reads 2812.65
+    while ORIGINAL + ADD still reads 2812.64, so the aggregate comparison
+    alone would call the repaired record ``not-outage-unticked``.
+    """
+    total = float(sum(float(entry["wh"]) for entry in intervals))
+    if not _reconciles(stored, total):
+        return False
+    return (
+        sum(
+            1
+            for entry in intervals
+            if same_at_journal_precision(float(entry["wh"]) - add, interval_wh)
+        )
+        == 1
+    )
+
+
 def classify_outage_unticked(document, original, interval_wh, add):
     """Verdict for one outage-unticked shortfall: write, corrected, changed…
 
     Precedence, most specific state first: a missing document is
     OUTAGE_MISSING; a document carrying the open charging-block checkpoint is
-    OPEN; a document already at ``original + add`` with its list reconciled is
-    OUTAGE_CORRECTED (the rerun state); a document whose list is unusable,
+    OPEN; a document carrying the write's own artefacts — its list reconciled
+    with the stored figure and exactly one interval at ``interval_wh + add`` —
+    is OUTAGE_CORRECTED (the rerun state); a document whose list is unusable,
     unordered or not reconciled with the stored figure is OUTAGE_NOT_SHAPE; a
     list with no interval at ``interval_wh`` is OUTAGE_NOT_SHAPE, and more than
     one is OUTAGE_AMBIGUOUS; a stored figure that no longer equals ``original``
@@ -1751,8 +1781,9 @@ def classify_outage_unticked(document, original, interval_wh, add):
         return OutageDecision(
             OPEN, stored, interval_sum, original, interval_wh, add, None, None
         )
-    if _reconciles(stored, interval_sum) and same_at_journal_precision(
-        stored, original + add
+    intervals = _ordered_usable_intervals(document)
+    if intervals is not None and _outage_corrected(
+        stored, intervals, interval_wh, add
     ):
         return OutageDecision(
             OUTAGE_CORRECTED,
@@ -1764,7 +1795,6 @@ def classify_outage_unticked(document, original, interval_wh, add):
             None,
             None,
         )
-    intervals = _ordered_usable_intervals(document)
     if intervals is None or not _is_number(stored) or stored < 0:
         return OutageDecision(
             OUTAGE_NOT_SHAPE,

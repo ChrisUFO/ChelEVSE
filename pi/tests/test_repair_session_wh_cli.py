@@ -1740,8 +1740,8 @@ class RestartDroppedWriteContract(unittest.TestCase):
     The four records a mid-charge restart truncated: each still reconciles on
     the intervals the post-restart process wrote, and the journal names every
     dropped block. The write inserts each block in start order and replaces
-    ``wh`` with the merged list's sum — the one mode that writes ``intervals``
-    too, and nothing else.
+    ``wh`` with the merged list's sum — one of the two modes that write
+    ``intervals`` too, and it touches no other field.
     """
 
     def setUp(self):

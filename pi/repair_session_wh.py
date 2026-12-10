@@ -141,8 +141,9 @@ which a record that kept charging after it records no interval for — and sets
 `block-outside-span`, one overlapping a stored interval `block-overlaps`, a
 named sequence that is not start-ordered or overlaps itself
 `blocks-unordered`, and a record that has moved `changed` or `missing`; none of
-those is ever written, so a rerun reports `already-corrected`. This is the one
-mode that also writes `intervals`; every other field stays as it was, and the
+those is ever written, so a rerun reports `already-corrected`. This is one of
+the two modes that also write `intervals` (the other is `--outage-unticked`);
+every other field stays as it was, and the
 write is conditioned on the classified snapshot's `update_time` exactly as the
 epoch modes' is.
 
@@ -162,7 +163,11 @@ the stored figure by more than the web band computed from it) and the stored
 interval sum. A list inside the band, above the stored figure, or unusable is
 `not-stale-restore`, a moved figure `changed`, a named id with no document
 `missing`, an open charging block `open`; none of those is ever written, so a
-rerun reports `already-corrected`. The write is conditioned on the classified
+rerun reports `already-corrected`. The shape is **necessary, not sufficient**:
+a legitimately short list (#229/#254) satisfies it too and its stored `wh` is
+the better figure — `1795224371`, `1794598243` and `1792613313` must never be
+named, and the journal's stale-restore evidence is what authorises a write.
+The write is conditioned on the classified
 snapshot's `update_time` exactly as the epoch modes' is.
 
 **The outage-unticked mode — `--outage-unticked ID=ORIGINAL/INTERVAL/ADD`
@@ -507,8 +512,9 @@ def parse_args(argv):
             "'started_at' for a block that opened before the journal's first "
             "entry. A write is proposed only while the record still reconciles "
             "and no block overlaps a stored interval, and inserts every block "
-            "in start order, setting wh to the merged list's sum — the one "
-            "mode that also writes intervals. Comma lists, repeated flags and "
+            "in start order, setting wh to the merged list's sum — one of the "
+            "two modes that also write intervals (the other is "
+            "--outage-unticked). Comma lists, repeated flags and "
             "several '+' blocks per id all work; --before does not apply."
         ),
     )
@@ -1505,7 +1511,8 @@ def apply_partial(db, rows, preconditions):
 def apply_restart(db, rows, preconditions):
     """Write wh and intervals of each 'write' row, conditioned on its version.
 
-    The one mode that writes ``intervals``: the classified merged list replaces
+    One of the two modes that write ``intervals`` (the other is
+    ``apply_outage``): the classified merged list replaces
     the stored one and ``wh`` becomes its sum, in one update that touches no
     other field. Every write is a compare-and-set against the ``update_time``
     retained by ``collect_restart``, so a document replaced between

@@ -2327,8 +2327,9 @@ of defect.
   between its 16 Nov and 17 Nov sessions, and `1792959192`'s last three
   between its 25 Oct and 26 Oct ones. The write inserts every block at its
   start-order position — it is **additive**, never a rewrite of a stored
-  interval — and sets `wh` to the merged list's exact sum. This is the one
-  mode that writes `intervals`; `started_at`, `ended_at`, `elapsed`,
+  interval — and sets `wh` to the merged list's exact sum. This is one of the
+  two modes that write `intervals` (the other is `--outage-unticked`, below);
+  `started_at`, `ended_at`, `elapsed`,
   `counter_close_wh` and every other field stay exactly as they were.
 - A block the stored list already carries is left in place rather than
   inserted again, so a record repaired in two runs (or one that gained a
@@ -2472,6 +2473,29 @@ other named mode**: one invocation repairs one kind of defect.
 - The written `wh` is the **exact interval sum** — 5335.279 here. `intervals`
   is not written: the list is already the correct evidence.
 
+**The shape is necessary, not sufficient.** `wh` above an energy-complete
+interval list is **not unique** to this over-count: a short list is also the
+legitimate #229/#254 shape, where the aggregate carries energy no interval
+does. A read-only census of production `sessions` at this head found **four**
+records that satisfy the shape — the target and three the mode must **never**
+be pointed at:
+
+| never name   | stored `wh` (ORIGINAL) | interval sum | why its `wh` is the better figure                                                                                                                  |
+| ------------ | ---------------------- | ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `1795224371` | 21580.57               | 17196.984    | the #254 epoch-partial repair: its list is short by the boot-truncated earlier epoch, and `--epoch-partial` already reports it `already-corrected` |
+| `1794598243` | 13977.85               | 9446.787     | the short-list class (#229): energy drawn before the restart or the first observation lives in `wh` only                                           |
+| `1792613313` | 10833.34               | 3134.83      | the same class: no interval holds the energy `wh` carries                                                                                          |
+
+Naming any of the three would discard 4.4–7.7 kWh of valid energy — and the
+rerun would then read `already-corrected`, so the tool could not tell its own
+damage from a correct repair: the mistake self-hides. The sufficiency test is
+therefore the **journal**, not the verdict. Before `--apply`, confirm this
+record's own stale-restore evidence inside its span: a
+`watchdog: restart_gateway` followed by `total_energy reset; rebaselining
+history` (and the day/month rebaseline lines), or a stale
+`interval opened: baseline <N> Wh` after that restart. The 21 Nov sequence
+above is that evidence for `1795281665`.
+
 **Evidence-tied and idempotent.** The verdicts, in precedence order: `missing`
 (no such document); `open` (the record carries the open charging-block
 checkpoint, `open: true` — a live plug-in's figure is never rewritten);
@@ -2506,19 +2530,27 @@ defect is the inverse (a list below `wh`), so this mode names its own evidence.
 
 **Procedure** (on the Pi, as the owner):
 
-1. Dry run the command above and compare every figure with the table. The row
+1. Confirm the record is the stale-restore one: its id is `1795281665`, and
+   the journal shows the `restart_gateway` → `total_energy reset;
+rebaselining history` sequence (or a stale `interval opened: baseline`)
+   inside its span. The shape verdict is **necessary, not sufficient**: three
+   other production records satisfy it — `1795224371`, `1794598243` and
+   `1792613313` — and must never be named, because their stored `wh` is the
+   better figure; a write there would discard 4.4–7.7 kWh of valid energy and
+   the rerun's `already-corrected` would hide it.
+2. Dry run the command above and compare every figure with the table. The row
    must read `write`; anything else means the stored document is not the
    evidenced one — investigate before writing.
-2. Run the same command with `--apply`. Only the `wh` field changes; the
+3. Run the same command with `--apply`. Only the `wh` field changes; the
    interval list, the span, `elapsed` and `counter_close_wh` stay exactly as
    they were. The update is conditioned on the document version the run
    classified, so a bridge close or merge in between makes it fail rather than
    overwrite newer evidence. A rejected or precondition-failed write prints
    `FAILED sessions/<id>` and exits 1; re-run the dry run to re-classify
    before retrying.
-3. Re-run the dry run: the row must read `already-corrected` and the summary
+4. Re-run the dry run: the row must read `already-corrected` and the summary
    `0 to write`. That is the idempotency check.
-4. Check History: the record now prices per interval instead of pro-rating
+5. Check History: the record now prices per interval instead of pro-rating
    12.26 kWh, so 21 Nov's residual (recorded kWh − session-attributed kWh)
    falls from −6.370 to about +0.56 kWh. Its pair, 20 Nov, stays about −0.52:
    the two days are the pro-rata split of `1795224371`, which
@@ -2589,11 +2621,20 @@ every other named mode**.
   span, `elapsed`, `counter_close_wh` and every other interval entry stay
   exactly as they were. This is the second mode that writes `intervals`.
 
+ADD and INTERVAL are operator-supplied, so they are evidence the tool cannot
+derive: confirm ADD from the journal's `history flush on hour rollover: 0.723
+kWh` line across the outage, or from the day document's own `gap_wh` (724.545
+for 7 Dec — the step plus about 1.5 Wh of ordinary close-tick loss). The row
+proves the reconciles-and-carries-INTERVAL shape; it cannot prove the step's
+size.
+
 **Evidence-tied and idempotent.** The verdicts, in precedence order: `missing`
 (no such document); `open` (the open charging-block checkpoint is never
-rewritten); `already-corrected` (the stored `wh` already equals ORIGINAL + ADD
-with its list reconciled — the rerun state); `not-outage-unticked` (the list
-does not reconcile, is unusable or unordered, or no interval carries
+rewritten); `already-corrected` (the write's own artefacts — the list
+reconciles with the stored `wh` and exactly one interval carries
+INTERVAL + ADD — the rerun state, recognised for every named ADD rather than
+by the aggregate's `%g` against ORIGINAL + ADD); `not-outage-unticked` (the
+list does not reconcile, is unusable or unordered, or no interval carries
 INTERVAL); `ambiguous-interval` (more than one does); `changed` (the stored
 `wh` no longer equals ORIGINAL); and only then `write`. The idempotency check
 comes first so the corrected figure — which no longer carries the evidenced
@@ -2626,20 +2667,24 @@ legacy mode files it `reconcile`).
 
 **Procedure** (on the Pi, as the owner):
 
-1. Dry run the command above and compare every figure with the table. The row
+1. Confirm ADD from the journal (`history flush on hour rollover: 0.723 kWh`
+   across the outage) or the day document's `gap_wh` (724.545), and INTERVAL
+   from the stored record. Both are operator-supplied: the dry run proves the
+   shape and names the matched interval, never the step's size.
+2. Dry run the command above and compare every figure with the table. The row
    must read `write`, the matched interval `2026-12-08T02:27:22Z…04:08:08Z`
    with 2811.6789 Wh; anything else means the stored document is not the
    evidenced one — investigate before writing.
-2. Run the same command with `--apply`. `wh` and the matched interval's energy
+3. Run the same command with `--apply`. `wh` and the matched interval's energy
    change; the span, `elapsed`, `counter_close_wh` and the other interval
    stay exactly as they were. The update is conditioned on the document
    version the run classified, so a bridge close or merge in between makes it
    fail rather than overwrite newer evidence. A rejected or precondition-failed
    write prints `FAILED sessions/<id>` and exits 1; re-run the dry run to
    re-classify before retrying.
-3. Re-run the dry run: the row must read `already-corrected` and the summary
+4. Re-run the dry run: the row must read `already-corrected` and the summary
    `0 to write`. That is the idempotency check.
-4. Check History: 7 Dec now prices the outage energy inside its own interval,
+5. Check History: 7 Dec now prices the outage energy inside its own interval,
    so the day's residual falls from +0.725 to about +0.002 kWh.
 
 | Day   | Recorded kWh | Residual today | Residual after |

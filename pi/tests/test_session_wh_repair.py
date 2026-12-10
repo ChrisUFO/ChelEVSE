@@ -2817,6 +2817,44 @@ class StaleRestoreRepair(unittest.TestCase):
         decision = classify_stale_restore(document, 1000.0)
         self.assertEqual(decision.classification, STALE_NOT_SHAPE)
 
+    def test_the_shape_alone_does_not_identify_the_defect(self):
+        """A short list satisfies the shape and reads ``write`` too.
+
+        The shape is necessary, not sufficient. A read-only census of
+        production ``sessions`` found four records with ``wh`` above their
+        interval sum past the band, and all four classify ``write`` with their
+        own stored figure: the target ``1795281665`` and three that must never
+        be named — ``1795224371`` (the #254 epoch-partial repair, 21580.57
+        over 17196.984), ``1794598243`` (13977.85 over 9446.787) and
+        ``1792613313`` (10833.34 over 3134.83). The last three are short
+        lists (#229/#254 classes) whose stored ``wh`` is the better figure,
+        so naming them would discard 4.4–7.7 kWh of valid energy and the
+        rerun would then read ``already-corrected``, hiding the mistake. This
+        pin keeps that class from being re-discovered as a repair: the
+        classifier stays as issue #266 specifies, and the operator's journal
+        evidence is the sufficiency test.
+        """
+        records = (
+            ("1795224371", 21580.57, 17196.984),
+            ("1794598243", 13977.85, 9446.787),
+            ("1792613313", 10833.34, 3134.83),
+        )
+        for session_id, stored_wh, interval_sum in records:
+            with self.subTest(session_id=session_id):
+                document = session(
+                    stored_wh,
+                    [
+                        interval(interval_sum * 0.05),
+                        interval(
+                            interval_sum * 0.95, start=START + timedelta(hours=1)
+                        ),
+                    ],
+                )
+                decision = classify_stale_restore(document, stored_wh)
+                self.assertEqual(decision.classification, STALE_WRITE)
+                self.assertEqual(decision.original, stored_wh)
+                self.assertEqual(decision.proposed_wh, decision.interval_sum)
+
     def test_an_unusable_or_unordered_interval_list_is_refused(self):
         cases = {}
         document = stale_restore_1795281665()
@@ -2998,6 +3036,29 @@ class OutageUntickedRepair(unittest.TestCase):
         self.assertEqual(rerun.classification, OUTAGE_CORRECTED)
         self.assertIsNone(rerun.proposed_wh)
         self.assertIsNone(rerun.proposed_intervals)
+
+    def test_the_rerun_recognises_the_write_for_any_named_add(self):
+        # The corrected state is the write's own artefacts — the list
+        # reconciles with the stored wh and exactly one interval carries
+        # INTERVAL + ADD — not "%g(stored) == %g(ORIGINAL + ADD)": 723.004
+        # writes wh 2812.6459, whose %g reads 2812.65 while ORIGINAL + ADD
+        # still reads 2812.64, so the aggregate comparison alone reported the
+        # repaired record not-outage-unticked.
+        for add in (OUTAGE_ADD, 723.004, 722.996):
+            with self.subTest(add=add):
+                document = outage_unticked_1796698797()
+                first = classify_outage_unticked(
+                    document, OUTAGE_ORIGINAL, OUTAGE_INTERVAL, add
+                )
+                self.assertEqual(first.classification, OUTAGE_WRITE)
+                document["wh"] = first.proposed_wh
+                document["intervals"] = list(first.proposed_intervals)
+                rerun = classify_outage_unticked(
+                    document, OUTAGE_ORIGINAL, OUTAGE_INTERVAL, add
+                )
+                self.assertEqual(rerun.classification, OUTAGE_CORRECTED)
+                self.assertIsNone(rerun.proposed_wh)
+                self.assertIsNone(rerun.proposed_intervals)
 
     def test_a_stored_figure_that_no_longer_matches_the_journal_is_changed(self):
         document = outage_unticked_1796698797()
