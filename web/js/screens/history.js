@@ -485,12 +485,15 @@ function renderSummary() {
     // the kWh total is untouched either way.
     //
     // #212: a window whose every day carries a vouching bridge verdict
-    // takes its caption from those verdicts instead — the exact same-basis
-    // measure is the authority, so a clean verdict silences the attribution
-    // compare's noise beside it, and any verdict the marker cannot vouch
-    // for (legacy, null-marked, deferred-but-unsettled) keeps the #211
-    // any-gap compare exactly as it is. One logic for every period (#210):
-    // Day prices from the same session basis, so no carve-out remains.
+    // uses those verdicts to choose this caption's wording — a clean
+    // verdict silences the attribution compare's noise beside it, and any
+    // verdict the marker cannot vouch for (legacy, null-marked,
+    // deferred-but-unsettled) keeps the #211 any-gap compare exactly as it
+    // is. Since #271 the verdict owns only the sentence: the number inside
+    // it is always the summary pass's own `coveredWh` — the energy the $
+    // prices — so a verdict the pass contradicts renders no figure at all.
+    // One logic for every period (#210): Day prices from the same session
+    // basis, so no carve-out remains.
     disclosure =
       periodVerdicts && periodVerdicts.settled
         ? verdictCaption(periodVerdicts, summary)
