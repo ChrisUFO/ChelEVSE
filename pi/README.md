@@ -1412,7 +1412,7 @@ session write, no history write). The next start reads that document from
 `counter_close_wh`, not from `status/current`, so the two sides share one
 baseline (the journal logs `session resumed: <id> left open at <wh> Wh (close
 <close> Wh)`). The block spanning the stop is then two intervals — the
-pre-stop block and the continuation — that sum to `wh` (H.27). If charging
+pre-stop block and the continuation — that sum to `wh` (H.28). If charging
 resumes and the charger later resets its counter between blocks, the
 continuation's merge adds the resumed document's own `wh` back as the base
 (`resumed accumulation stands on <wh> Wh`), so `wh` stays the stored close's
