@@ -643,7 +643,11 @@ def _restart_block(text, item):
     if not slash or not dots or not start_text or not end_text or "/" in energy:
         raise ValueError(f"expected START..END/WH, got {item!r}")
     starts_at_record_start = start_text == RECORD_START
-    started = RECORD_START if starts_at_record_start else _restart_instant(start_text, item)
+    started = (
+        RECORD_START
+        if starts_at_record_start
+        else _restart_instant(start_text, item)
+    )
     ended = _restart_instant(end_text, item)
     try:
         wh = float(energy)
@@ -677,7 +681,8 @@ def _restart_target(item):
     if "/" in session_id or any(character.isspace() for character in session_id):
         raise ValueError(f"session id must not contain whitespace or '/', got {item!r}")
     blocks = tuple(
-        _restart_block(part, item) for part in _split_restart_blocks(blocks_text.strip())
+        _restart_block(part, item)
+        for part in _split_restart_blocks(blocks_text.strip())
     )
     return RestartTarget(session_id, blocks)
 
@@ -1330,12 +1335,15 @@ def classify_restart_dropped(document, blocks):
         return RestartDecision(RESTART_CHANGED, None, None, None, None, blocks)
     stored = document.get("wh")
     interval_sum = _interval_sum(document.get("intervals"))
-    if _is_restart_shape(document) and _contains_blocks(document, blocks):
+    shape = _is_restart_shape(document)
+    if shape and _contains_blocks(document, blocks):
         return RestartDecision(
             RESTART_CORRECTED, stored, interval_sum, None, None, blocks
         )
-    if not _is_restart_shape(document):
-        return RestartDecision(RESTART_CHANGED, stored, interval_sum, None, None, blocks)
+    if not shape:
+        return RestartDecision(
+            RESTART_CHANGED, stored, interval_sum, None, None, blocks
+        )
     refusal = _restart_block_refusal(document, blocks)
     if refusal is not None:
         return RestartDecision(refusal, stored, interval_sum, None, None, blocks)
