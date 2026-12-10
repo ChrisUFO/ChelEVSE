@@ -1341,13 +1341,17 @@ growth` — a plug-in opened on a counter the charger did not clear (#229). The
   withdraws the carried reading and leaves the plug-in on the cumulative path it
   had before the fix, so a phantom's lack of growth cannot swallow its record.
 
-Three lines name a clean stop's checkpoint and its resume (#263 PR-A):
+Four lines name a clean stop's checkpoint and its resume (#263 PR-A):
 
 - `session checkpoint: <id> (<wh:g> Wh)` — the shutdown drain wrote the open
   charging block into its session document with `open: true`. One write, on a
   clean stop taken while a block is open; a checkpoint write that fails is
   logged (`session checkpoint failed (…)`) and is not retried from a pending
   queue (the process is exiting).
+- `session checkpoint skipped: <reason>` — the drain found a block but wrote
+  nothing it could own (a carried plug-in that never grew, or no usable energy
+  at all), so the journal does not let a skipped checkpoint read as "no open
+  block".
 - `session resumed: <id> left open at <wh> Wh (close <close> Wh)` — the start
   read an `open` document whose stored close is usable and the charger reports
   charging, so the next step is measured from that stored close instead of
@@ -1413,7 +1417,11 @@ continuation's merge adds the resumed document's own `wh` back as the base
 figure plus everything since. An `open` document is **not** resumed when the
 charger is not charging at start (the vehicle left during downtime): the marker
 is removed, the figures stand as checkpointed, and the next plug-in writes its
-own record. A periodic 300 s checkpoint that bounds a crash to one interval is
+own record. A start that could not evaluate the checkpoint — a failed
+`status/current` seed, or a failed session lookup at boot — still clears the
+checkpointed document's marker when its record lands in another document (the
+cleared-counter split), so an `open` document cannot outlive the plug-in it
+describes. A periodic 300 s checkpoint that bounds a crash to one interval is
 PR-B of #263 and is not implemented here.
 
 On every `state 3 → non-3` edge the bridge looks up the most recent session. It
@@ -1814,11 +1822,12 @@ A document is repaired exactly when: `wh` is a finite number ≥ 0,
 `sum(intervals) > wh + max(250 Wh, 2%·wh)` — the same tolerance the web's
 guard uses, so a repaired document reconciles by construction — and its
 `ended_at` is strictly before the era bound. Everything else is classified
-for the report and left alone: `reconcile` (already within the band),
-`after-bound` (not strictly before the bound — live sessions, malformed
-`ended_at`, and every post-#195 close), `intervals-short` (a restart left
-energy in the aggregate and in no interval — `wh` is the better figure),
-`no-intervals`, `unusable-intervals` and `bad-wh`. The decision is pure
+for the report and left alone: `open` (a clean stop's checkpoint, #263 — a
+document still open is refused before the bound, never as `after-bound`),
+`reconcile` (already within the band), `after-bound` (not strictly before the
+bound — a malformed `ended_at`, and every post-#195 close), `intervals-short`
+(a restart left energy in the aggregate and in no interval — `wh` is the
+better figure), `no-intervals`, `unusable-intervals` and `bad-wh`. The decision is pure
 logic (`pi/session_wh_repair.py`, unit-tested), the tool writes no Firestore
 field but `wh`, and it is idempotent: once `wh` equals the interval sum the
 document reconciles, so a rerun writes nothing.
@@ -1890,7 +1899,8 @@ stored `wh` still equals ORIGINAL at that precision; only then is its verdict
 `already-corrected`, one carrying anything else is `changed`, a named id
 with no document is `missing`, and one carrying `open: true` (a clean stop's
 checkpoint, #263) is `open` — none of those is ever written, and the summary's
-skip breakdown names each of them in that order. That match,
+skip breakdown names them `open` first, then already-corrected, changed and
+missing. That match,
 not a `wh <= baseline` test, is what makes every rerun a no-op: 1795281665 is
 corrected to 12261.16 Wh against a 2629.64 Wh baseline, so a rerun under such
 a test would subtract again.

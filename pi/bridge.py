@@ -3022,11 +3022,13 @@ def run(
     # lost with the process, bounded by the flush interval (the
     # unclean-power-loss window).
     sink.drain_history()
-    # The same exit honesty for sessions: the shutdown drain checkpoints the
-    # open charging block into its own document (with the ``open`` marker) so a
-    # clean stop -- a deploy's ``systemctl restart`` above all -- resumes it on
-    # the next start, then gives the one record a failed finalize left pending
-    # its last bounded attempt (#212's writer half).
+    # The same exit honesty for sessions: the shutdown drain first gives the
+    # one record a failed finalize left pending its last bounded attempt
+    # (#212's writer half) -- a closed record the checkpoint's lookup
+    # deliberately bypasses -- then checkpoints the open charging block into
+    # its own document (with the ``open`` marker) so a clean stop -- a
+    # deploy's ``systemctl restart`` above all -- resumes it on the next
+    # start.
     sink.drain_session()
 
 

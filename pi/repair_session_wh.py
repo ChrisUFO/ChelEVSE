@@ -198,9 +198,11 @@ SESSIONS = "sessions"
 # The default era bound: the instant the Pi restarted onto the #195 bridge.
 # Documents closed strictly before it are the tool's charter (the pre-#195
 # undercounts, same-day pre-fix closes included); documents closed at or
-# after it — or still open — are after-bound and never written, which keeps
-# the tool off the post-#195 reset-to-exactly-0 resume corner
-# (ARCHITECTURE §4) where wh is the better figure.
+# after it are after-bound and never written, which keeps the tool off the
+# post-#195 reset-to-exactly-0 resume corner (ARCHITECTURE §4) where wh is
+# the better figure. A document still open is refused by its own `open`
+# verdict, checked before the bound (#263), so it is never mistaken for
+# after-bound.
 DEFAULT_BEFORE = "2026-11-20T18:41:52Z"
 
 # The named modes' skip breakdowns, in the report's verdict order.
