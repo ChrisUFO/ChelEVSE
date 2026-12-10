@@ -1652,16 +1652,24 @@ interval, or a replay; one corrupt entry is dropped without discarding the
 rest, and the drop is logged), and the aggregates still cover the whole session
 even when the cap has folded the oldest blocks.
 
-**Accepted limits (#229).** The pre-fix behaviour still covers what nothing the
-bridge persists can tell apart from a new session, the continuation path adds
-two under-counts of its own, and the debounced boundary adds one blind spot
-(#240):
+**Accepted limits (#229, #263).** The pre-fix behaviour still covers what nothing
+the bridge persists can tell apart from a new session, the continuation path adds
+two under-counts of its own, the debounced boundary adds one blind spot (#240),
+and the clean-stop resume adds the over-attribution below (#263 PR-A):
 
 - an **unclean stop** (a crash, power loss, or reboot before any checkpoint)
   still loses the open block: PR-A checkpoints only on a clean stop, so an
   unclean stop leaves the block's energy out of the archive (its `wh` may reach
   the record only through the charger's cumulative if the counter survives).
   The periodic 300 s checkpoint (#263 PR-B) is what bounds this to one interval;
+- a **counter restored above the stored close** across a restart is credited as
+  continuation energy, not guarded: a resume measures the block from the
+  checkpointed document's stored close (#263 PR-A), so a counter that comes back
+  higher than that close puts the rise into the interval after the stop —
+  exactly what the continuation rule already does for any boundary step, never
+  duplicated and never lowering the figure, but over-attributing that rise to
+  the post-stop interval. The stale-counter-restore guard is #267, sequenced
+  after #263, and is not implemented here;
 - a replug that happens while the bridge is down or the charger unreachable is
   unwitnessed, so the next plug-in opens on whatever the counter says, on the
   pre-fix test: if the counter was carried and its step across the outage is
@@ -1879,8 +1887,10 @@ error (exit 2, before anything is read).
 **Evidence-tied and idempotent.** A row is written only while the document's
 stored `wh` still equals ORIGINAL at that precision; only then is its verdict
 `write`. A document already carrying the corrected figure is
-`already-corrected`, one carrying anything else is `changed`, and a named id
-with no document is `missing` — none of those is ever written. That match,
+`already-corrected`, one carrying anything else is `changed`, a named id
+with no document is `missing`, and one carrying `open: true` (a clean stop's
+checkpoint, #263) is `open` — none of those is ever written, and the summary's
+skip breakdown names each of them in that order. That match,
 not a `wh <= baseline` test, is what makes every rerun a no-op: 1795281665 is
 corrected to 12261.16 Wh against a 2629.64 Wh baseline, so a rerun under such
 a test would subtract again.
