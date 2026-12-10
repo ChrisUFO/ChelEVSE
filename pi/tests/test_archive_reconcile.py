@@ -1236,6 +1236,65 @@ class MidChargeRestartLossTests(ArchiveBase):
         self.assertEqual(self.day_doc("2026-11-19")["kwh"], 7.0)
 
 
+class MidChargeRestartResumeTests(ArchiveBase):
+    """A clean stop mid-charge converges: the day's verdict stays clean."""
+
+    def test_a_checkpointed_restart_leaves_the_days_verdict_clean(self):
+        self.seed_marker()
+        self.tick(_at(19, 9))
+        # The first process: two observed hours on the 19th, then a clean stop
+        # mid-charge. The drain checkpoints the open block (6000 Wh) into its
+        # own document with the open marker.
+        self.apply(_at(19, 12), 3, 0, total_kwh=1000.0)
+        self.apply(_at(19, 13), 3, 3000, total_kwh=1003.0)
+        self.apply(_at(19, 14), 3, 6000, total_kwh=1006.0)
+        with (
+            mock.patch.object(bridge, "_utcnow", return_value=_at(19, 14)),
+            mock.patch.object(bridge.time, "clock_gettime", return_value=self.boot, create=True),
+        ):
+            self.sink.drain_session()
+        (open_doc,) = self.db.data["sessions"].values()
+        self.assertIs(open_doc["open"], True)
+        self.assertEqual(open_doc["wh"], 6000.0)
+        # The restart: status/current still says charging at 6000 Wh, so the
+        # seed resumes the open document from its stored close.
+        self.db.data["status"] = {
+            "current": {
+                "state": 3,
+                "session_energy": 6000,
+                "elapsed": 7200,
+                "total_energy": 1006.0,
+            }
+        }
+        restarted = archive_reconcile.ArchiveReconciler(
+            self.db, counter=WriteCounter(clock=lambda: self.mono)
+        )
+        restarted._started_at = _at(19, 14, 30)
+        tracker = archive_reconcile.SessionBasisTracker(
+            self.db, basis=restarted.basis
+        )
+        self.assertTrue(tracker.seed())
+        self.assertTrue(any("session resumed:" in line for line in self.logs))
+        sink = bridge.StatusSink(self.db, tracker, _QuietNotifier())
+        self.tracker = tracker
+        self.sink = sink
+        # Charging continues and the block closes at 9000 Wh: one document
+        # whose wh and intervals are the whole plug-in.
+        self.apply(_at(19, 15), 3, 7000, total_kwh=1007.0)
+        self.apply(_at(19, 16), 3, 9000, total_kwh=1009.0)
+        self.apply(_at(19, 17), 1, 9000, total_kwh=1009.0)
+        (record,) = self.db.data["sessions"].values()
+        self.assertEqual(record["wh"], 9000.0)
+        self.assertEqual(
+            sum(interval["wh"] for interval in record["intervals"]), 9000.0
+        )
+        with mock.patch.object(bridge, "_localnow", return_value=_at(20, 9)):
+            restarted.tick(_at(20, 9), sink)
+        self.assertEqual(self.verdict_writes(), [])
+        self.assertNotIn("gap_wh", self.day_doc("2026-11-19"))
+        self.assertEqual(self.day_doc("2026-11-19")["kwh"], 9.0)
+
+
 class WriteBudgetTests(ArchiveBase):
     """Steady state: all clean, all finalized -- zero writes per tick."""
 

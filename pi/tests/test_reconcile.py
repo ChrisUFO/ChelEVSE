@@ -988,6 +988,9 @@ class RunWiringTests(unittest.TestCase):
             def drain_history(self):
                 events.append("drain_history")
 
+            def drain_session(self):
+                events.append("drain_session")
+
         # run() builds the real MqttSource only for an enabled config; the
         # stub keeps the MQTT wiring case offline and is unused otherwise.
         with (
@@ -1024,6 +1027,10 @@ class RunWiringTests(unittest.TestCase):
         self.assertLess(
             events.index("join:reconcile_loop"), events.index("drain_history")
         )
+        # Sessions drain after history, both after the reconcile join: the
+        # chatty checkpoint shares the same apply lock.
+        self.assertIn("drain_session", events)
+        self.assertLess(events.index("drain_history"), events.index("drain_session"))
 
     def test_the_freshness_window_scales_with_the_feed_cadence(self):
         # No MQTT source: the day counter rides the status poll (10 s in

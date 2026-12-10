@@ -6897,7 +6897,7 @@ class SessionCheckpointTests(unittest.TestCase):
         energy,
         elapsed,
         vehicle=1,
-        step=timedelta(minutes=1),
+        step=timedelta(minutes=20),
         tracker=None,
     ):
         self.now += step
@@ -6924,10 +6924,24 @@ class SessionCheckpointTests(unittest.TestCase):
         return self.db.data.get("sessions", {})
 
     def checkpoint(self, tracker=None):
-        (tracker or self.tracker).checkpoint_session("test")
+        with (
+            mock.patch.object(bridge, "_utcnow", return_value=self.now),
+            mock.patch.object(bridge.time, "monotonic", return_value=self.mono),
+            mock.patch.object(
+                bridge.time, "clock_gettime", return_value=self.boot, create=True
+            ),
+        ):
+            (tracker or self.tracker).checkpoint_session("test")
 
     def stop(self, tracker=None):
-        (tracker or self.tracker).drain_session()
+        with (
+            mock.patch.object(bridge, "_utcnow", return_value=self.now),
+            mock.patch.object(bridge.time, "monotonic", return_value=self.mono),
+            mock.patch.object(
+                bridge.time, "clock_gettime", return_value=self.boot, create=True
+            ),
+        ):
+            (tracker or self.tracker).drain_session()
 
     def restart(self, state, energy, elapsed, total_energy=20.0):
         """A new process seeding from status/current."""
@@ -6971,6 +6985,262 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertEqual(
             sum(interval["wh"] for interval in record["intervals"]), record["wh"]
         )
+
+    # -- checkpoint mechanics ------------------------------------------------
+
+    def test_a_checkpoint_never_changes_what_the_close_writes(self):
+        # The same ticks with and without checkpoints: the final document is
+        # byte-identical, because a checkpoint leaves the block's state (the
+        # open interval, the provenance facts, the live evidence) untouched.
+        self.tick(3, 0, 0)
+        self.tick(3, 1000, 1200)
+        self.tick(3, 2000, 2400)
+        self.tick(1, 2000, 2400, step=timedelta(0))
+        without = self.sessions()
+
+        self.setUp()
+        self.tick(3, 0, 0)
+        self.tick(3, 1000, 1200)
+        self.checkpoint()
+        self.tick(3, 2000, 2400)
+        self.tick(1, 2000, 2400, step=timedelta(0))
+        self.assertEqual(self.sessions(), without)
+
+    def test_the_shutdown_drain_writes_the_open_document(self):
+        # run() stops mid-charge: the sink's drain checkpoints the open block,
+        # so the session side holds the energy the day documents already do.
+        db = FakeDB()
+
+        def still_charging(
+            _db, _host, _auth, _transport, _interval, _source, sink, _counter
+        ):
+            sink.apply_status(
+                bridge.parse_status(
+                    _status_payload(state=3, session_energy=0, elapsed=0)
+                ),
+                "http",
+            )
+            sink.apply_status(
+                bridge.parse_status(
+                    _status_payload(state=3, session_energy=40, elapsed=600)
+                ),
+                "http",
+            )
+
+        with (
+            mock.patch.object(bridge, "status_loop"),
+            mock.patch.object(bridge, "config_loop"),
+            mock.patch.object(bridge, "settings_loop"),
+            mock.patch.object(bridge, "schedule_loop"),
+            mock.patch.object(bridge, "notifications_loop"),
+            mock.patch.object(bridge, "claims_loop"),
+            mock.patch.object(bridge, "command_loop", side_effect=still_charging),
+        ):
+            bridge.run(
+                db,
+                bridge.ChargerHost("charger"),
+                None,
+                (10, 60, 60, 300, 5, 60, 300),
+                object(),
+                bridge.WatchdogConfig(enabled=False),
+                reconcile=bridge.ReconcileConfig(0),
+            )
+        (record,) = db.data["sessions"].values()
+        self.assertIs(record["open"], True)
+        self.assertEqual(record["wh"], 40.0)
+        self.assertEqual(record["counter_close_wh"], 40.0)
+        self.assertEqual(sum(interval["wh"] for interval in record["intervals"]), 40.0)
+
+    def test_the_session_drain_waits_for_the_sink_lock(self):
+        sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+        self.tick(3, 0, 0)
+        self.tick(3, 1000, 600)
+        started = threading.Event()
+        drained = threading.Event()
+
+        def drain():
+            started.set()
+            sink.drain_session()
+            drained.set()
+
+        with sink._lock:
+            thread = threading.Thread(target=drain, daemon=True)
+            thread.start()
+            self.assertTrue(started.wait(5))
+            # An unlockable drain would finish near-instantly here.
+            self.assertFalse(drained.wait(0.2))
+        self.assertTrue(drained.wait(5))
+        thread.join(5)
+        (record,) = self.sessions().values()
+        self.assertIs(record["open"], True)
+        self.assertEqual(record["wh"], 1000.0)
+
+    # -- resume --------------------------------------------------------------
+
+    def test_a_clean_stop_then_continue_keeps_one_whole_record(self):
+        self.charge_to_10461()
+        with mock.patch.object(bridge, "log") as log:
+            self.stop()
+            self.restart(3, 10461, 20000)
+            self.tick(3, 10461, 20000, step=timedelta(seconds=10))
+            self.tick(3, 17144.9, 33100, step=timedelta(seconds=3300))
+            self.tick(1, 17144.9, 33117, step=timedelta(seconds=17))
+        lines = [call.args[0] for call in log.call_args_list]
+        self.assertTrue(any("session resumed:" in line for line in lines), lines)
+        self.assertTrue(
+            any("counter continued from 10461 Wh" in line for line in lines), lines
+        )
+        (record,) = self.sessions().values()
+        self.assertEqual(record["wh"], 17144.9)
+        self.assertEqual(record["counter_close_wh"], 17144.9)
+        self.assertNotIn("open", record)
+        self.assertAlmostEqual(
+            sum(interval["wh"] for interval in record["intervals"]), record["wh"]
+        )
+
+    def test_an_in_block_reset_after_a_resume_keeps_the_stored_base(self):
+        self.charge_to_10461()
+        self.stop()
+        self.restart(3, 10461, 20000)
+        self.tick(3, 10461, 20000, step=timedelta(seconds=10))
+        self.tick(3, 15000, 10000, step=timedelta(seconds=3000))  # +4539
+        self.tick(3, 500, 11000, step=timedelta(seconds=600))  # reset in block
+        self.tick(3, 4000, 12000, step=timedelta(seconds=1200))  # +3500
+        self.tick(1, 4000, 12000, step=timedelta(seconds=60))
+        (record,) = self.sessions().values()
+        self.assertEqual(record["wh"], 10461 + 4539 + 3500)
+        self.assertAlmostEqual(
+            sum(interval["wh"] for interval in record["intervals"]), record["wh"]
+        )
+        self.assertNotIn("open", record)
+
+    def test_a_status_seed_ahead_of_the_stored_close_uses_the_stored_close(self):
+        # The drain checkpointed 10461; status/current was then written with a
+        # newer 10470 before the restart. The resumed baseline must be the
+        # stored close, not the seed, or the first 9 Wh lose their interval.
+        self.charge_to_10461()
+        self.stop()
+        with mock.patch.object(bridge, "log") as log:
+            self.restart(3, 10470, 20100)
+            self.tick(3, 10470, 20100, step=timedelta(seconds=10))
+            self.tick(3, 17154.08, 33100, step=timedelta(seconds=3300))
+            self.tick(1, 17154.08, 33117, step=timedelta(seconds=17))
+        lines = [call.args[0] for call in log.call_args_list]
+        self.assertFalse(
+            any("stale seed step trimmed" in line for line in lines), lines
+        )
+        (record,) = self.sessions().values()
+        self.assertAlmostEqual(record["wh"], 17154.08)
+        self.assertAlmostEqual(
+            sum(interval["wh"] for interval in record["intervals"]), record["wh"]
+        )
+
+    def test_a_crash_before_the_first_checkpoint_keeps_todays_behaviour(self):
+        # No clean stop, so nothing was checkpointed: the next process measures
+        # from the status seed and the pre-restart energy stays out of the
+        # interval list (the loss PR-B's periodic checkpoint closes).
+        self.charge_to_10461()
+        with mock.patch.object(bridge, "log") as log:
+            self.restart(3, 10461, 20000)
+            self.tick(3, 10461, 20000, step=timedelta(seconds=10))
+            self.tick(3, 17144.9, 33100, step=timedelta(seconds=3300))
+            self.tick(1, 17144.9, 33117, step=timedelta(seconds=17))
+        lines = [call.args[0] for call in log.call_args_list]
+        self.assertFalse(any("session resumed:" in line for line in lines), lines)
+        (record,) = self.sessions().values()
+        self.assertEqual(record["wh"], 17144.9)
+        self.assertNotIn("open", record)
+        self.assertAlmostEqual(
+            sum(interval["wh"] for interval in record["intervals"]), 6683.9
+        )
+
+    def test_a_restart_while_idle_writes_no_session(self):
+        self.db.data["status"] = {
+            "current": {
+                "state": 1,
+                "session_energy": 0,
+                "elapsed": 0,
+                "total_energy": 20.0,
+            }
+        }
+        tracker = bridge.StatusTracker(self.db)
+        self.assertTrue(tracker.seed())
+        self.tick(1, 0, 0, tracker=tracker)
+        self.assertEqual(self.sessions(), {})
+        self.assertEqual(
+            [write for write in self.db.writes if write[1] == "sessions"], []
+        )
+
+    def test_an_open_document_on_an_idle_charger_is_closed_as_recorded(self):
+        self.charge_to_10461()
+        self.stop()
+        (session_id,) = self.sessions()
+        (open_doc,) = self.sessions().values()
+        stored = {key: value for key, value in open_doc.items() if key != "open"}
+        self.db.data["status"] = {
+            "current": {
+                "state": 1,
+                "session_energy": 0,
+                "elapsed": 0,
+                "total_energy": 20.0,
+            }
+        }
+        writes_before = len(self.db.writes)
+        tracker = bridge.StatusTracker(self.db)
+        self.assertTrue(tracker.seed())
+        (record,) = self.sessions().values()
+        self.assertEqual(record, stored)
+        new_writes = self.db.writes[writes_before:]
+        self.assertEqual(len(new_writes), 1)
+        kind, collection, written_id, payload, merge = new_writes[0]
+        self.assertEqual((kind, collection), ("set", "sessions"))
+        self.assertEqual(written_id, session_id)
+        self.assertEqual(payload, {"open": bridge.firestore.DELETE_FIELD})
+        self.assertEqual(merge, ["open"])
+
+    def test_the_vehicle_left_during_the_outage_finalises_the_open_document(self):
+        self.charge_to_10461()
+        self.stop()
+        self.restart(3, 12000, 40000)
+        self.tick(1, 12000, 40000, vehicle=0, step=timedelta(hours=30))
+        (record,) = self.sessions().values()
+        self.assertEqual(record["wh"], max(10461.0, 12000.0))
+        self.assertNotIn("open", record)
+
+    def test_a_cleared_counter_across_the_restart_splits_and_clears_the_marker(self):
+        self.charge_to_10461()
+        self.stop()
+        self.restart(3, 50, 100)
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(3, 60, 160, step=timedelta(hours=2))
+            self.tick(3, 2000, 2100, step=timedelta(seconds=1200))
+            self.tick(1, 2000, 2100, step=timedelta(seconds=60))
+        lines = [call.args[0] for call in log.call_args_list]
+        self.assertTrue(
+            any("split into a new document" in line for line in lines), lines
+        )
+        documents = self.sessions()
+        self.assertEqual(len(documents), 2)
+        self.assertEqual(
+            sorted(record["wh"] for record in documents.values()), [2000.0, 10461.0]
+        )
+        for document in documents.values():
+            self.assertNotIn("open", document)
+
+    def test_a_resume_writes_nothing_and_can_be_repeated(self):
+        self.charge_to_10461()
+        self.stop()
+        before = {
+            session_id: dict(record) for session_id, record in self.sessions().items()
+        }
+        writes_before = len(self.db.writes)
+        first = self.restart(3, 10461, 20000)
+        self.assertEqual(self.sessions(), before)
+        self.assertEqual(first.resume["close"], 10461.0)
+        second = self.restart(3, 10461, 20000)
+        self.assertEqual(self.sessions(), before)
+        self.assertEqual(second.resume["close"], 10461.0)
+        self.assertEqual(len(self.db.writes), writes_before)
 
 
 if __name__ == "__main__":
