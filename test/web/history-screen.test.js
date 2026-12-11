@@ -680,7 +680,8 @@ for (const { day, coveredWh, kwh, total, cost, caption } of [
   test(`October ${day} prices the meter and shows the signed adjustment`, async () => {
     resetHistory();
     enterHistory();
-    const today = new Date(2026, 9, day, 12);
+    const anchor = new Date(2026, 9, day, 12);
+    const now = new Date(2026, 9, day + 1, 12);
     const id = `2026-10-${day}`;
     const session = {
       wh: coveredWh,
@@ -692,10 +693,16 @@ for (const { day, coveredWh, kwh, total, cost, caption } of [
       currency: '$',
       rates: [{ ...nightly().rates[0], rate: 0.15303 }],
     };
-    applyHistory(periodById('month'), { docs: [{ id, kwh }], fromCache: false }, null, today, [
-      session,
-    ]);
+    applyHistory(
+      periodById('month'),
+      { docs: [{ id, kwh }], fromCache: false },
+      null,
+      anchor,
+      [session],
+      now,
+    );
     showHistorySettings(settings);
+    keydown('history-chart', 'ArrowLeft');
     assert.equal(element('chart-kwh').textContent, total);
     assert.equal(element('chart-cost').textContent, cost);
     assert.equal(element('history-total').textContent, total);
@@ -710,8 +717,9 @@ for (const { day, coveredWh, kwh, total, cost, caption } of [
       periodById('day'),
       { id, exists: true, kwh, hours: null, fromCache: false },
       null,
-      today,
+      anchor,
       [session],
+      now,
     );
     showHistorySettings(settings);
     assert.equal(element('history-total').textContent, total);
@@ -765,21 +773,21 @@ test('a partially covered week renders the disclosure under the summary $', () =
   );
   showHistorySettings(novemberPlan());
   assert.equal(element('history-cost-cell').hidden, false);
-  assert.equal(element('history-cost').textContent, 'USD 5.42');
+  assert.equal(element('history-cost').textContent, 'USD 4.22');
   assert.equal(element('history-cost-coverage').hidden, false);
   assert.equal(
     element('history-cost-coverage').textContent,
-    'metered, not attributable to a recorded session — 34.40 kWh × USD 0.1127 = USD 3.88',
+    'metered, not attributable to a recorded session — 23.77 kWh × USD 0.1127 = USD 2.68',
   );
   assert.equal(element('history-total').textContent, '48.1');
-  // Each bar prices its own day meter.
+  // Past bars reconcile their meters; Thursday prices only its spans.
   assert.deepEqual(
     drawnBars().map((bar) => bar.getAttribute('aria-label')),
     [
       'Mon 16 Nov: 12.4 kWh, USD 1.40',
       'Tue 17 Nov: 11.8 kWh, USD 1.33',
       'Wed 18 Nov: 11.9 kWh, USD 1.34',
-      'Thu 19 Nov: 12.0 kWh, USD 1.35',
+      'Thu 19 Nov: 12.0 kWh, USD 0.15',
     ],
   );
 });
@@ -795,6 +803,7 @@ test('a gap under the retired tolerance band renders the caption (#211)', () => 
     today,
     // A session inside the day covering 1,990 of its 2,000 Wh.
     [{ wh: 1990, started_at: new Date(2026, 9, 18, 1), ended_at: new Date(2026, 9, 18, 3) }],
+    new Date(2026, 9, 19, 12),
   );
   showHistorySettings(nightly());
   // A 10 Wh discrepancy can show even when its cost rounds to zero cents.
@@ -969,7 +978,7 @@ test('a fully covered window under a gapped plan, and flat-only, keep the note h
   assert.equal(element('history-cost').textContent, 'USD 0.24');
 });
 
-test('the rate-scope note composes with the coverage caption under the summary $', () => {
+test('the rate-scope note composes with the meter adjustment under the summary $', () => {
   // The #194 live case on a season that expires inside the window (through
   // Wednesday 18 November): the cost cell keeps its own sentence — which
   // energy the $ prices, on the small muted caption under the figure — and
@@ -1029,11 +1038,11 @@ test('the rate-scope note composes with the coverage caption under the summary $
       },
     ],
   });
-  assert.equal(element('history-cost').textContent, 'USD 5.42');
+  assert.equal(element('history-cost').textContent, 'USD 4.48');
   assert.equal(element('history-cost-coverage').hidden, false);
   assert.equal(
     element('history-cost-coverage').textContent,
-    'metered, not attributable to a recorded session — 32.14 kWh × USD 0.1127 = USD 3.62',
+    'metered, not attributable to a recorded session — 23.77 kWh × USD 0.1127 = USD 2.68',
   );
   assert.equal(element('history-window-note').hidden, false);
   assert.equal(
@@ -1197,7 +1206,7 @@ test("a mid-charge week carries the live estimate in today's bar and the summary
   assert.equal(element('history-cost-coverage').textContent, '');
 });
 
-test('resetHistory clears the coverage caption with its cell (#194)', () => {
+test('resetHistory clears the meter adjustment with its cell', () => {
   resetHistory();
   enterHistory();
   const today = new Date(2026, 9, 18, 12);
@@ -1464,8 +1473,8 @@ test('an offline marker hides the live contribution instead of repricing it', ()
   assert.equal(element('history-cost-cell').hidden, true);
   // A later live write restores the estimate at its own, newer window.
   showHistoryStatus(statusAt(3, today.getTime() + 2400_000, 7440, 1030));
-  assert.equal(element('history-cost').textContent, fmtMoney(0.3, 'GBP'));
-  assert.match(element('history-cost-coverage').textContent, /meter credit .*0.03 kWh/);
+  assert.equal(element('history-cost').textContent, fmtMoney(0.31, 'GBP'));
+  assert.equal(element('history-cost-coverage').hidden, true);
 });
 
 test('the flat path is byte-identical with a charge in progress', () => {
@@ -1580,8 +1589,8 @@ test('a settle that lands while the tab is hidden is caught up on the return vis
   assert.equal(element('history-cost').textContent, fmtMoney(0.3, 'GBP'));
   element('panel-history').hidden = false;
   activateHistory();
-  assert.equal(element('history-cost').textContent, fmtMoney(0.3, 'GBP'));
-  assert.match(element('history-cost-coverage').textContent, /meter credit .*0.03 kWh/);
+  assert.equal(element('history-cost').textContent, fmtMoney(0.31, 'GBP'));
+  assert.equal(element('history-cost-coverage').hidden, true);
 
   // The stopped push queues the settle while hidden; the return visit spends
   // it through activateHistory — the loading copy readHistory paints before
@@ -1710,12 +1719,14 @@ test("a disagreeing day's bar prints its Day summary's kWh beside the same $, in
   resetHistory();
   enterHistory();
   const { today, docs, sessions, dayDoc } = disagreeingDay();
+  const now = new Date(2026, 10, 25, 12);
 
-  // Week: the window selects today, its current slot.
+  // Week: select yesterday's settled bar.
   await switchTo('week');
-  applyHistory(periodById('week'), { docs, fromCache: false }, null, today, sessions, today);
+  applyHistory(periodById('week'), { docs, fromCache: false }, null, today, sessions, now);
   showHistorySettings(novemberPlan());
-  assert.equal(element('chart-day').textContent, 'Today · Tue 24 Nov');
+  keydown('history-chart', 'ArrowLeft');
+  assert.equal(element('chart-day').textContent, 'Tue 24 Nov');
   assert.equal(element('chart-kwh').textContent, '2.25');
   assert.equal(element('chart-cost').textContent, 'USD 0.25');
   const [monday, tuesday] = drawnBars();
@@ -1732,26 +1743,27 @@ test("a disagreeing day's bar prints its Day summary's kWh beside the same $, in
 
   // Day shows the same metered kWh and cost as that day’s bar.
   await switchTo('day');
-  applyHistory(periodById('day'), dayDoc, null, today, sessions, today);
+  applyHistory(periodById('day'), dayDoc, null, today, sessions, now);
   showHistorySettings(novemberPlan());
   assert.equal(element('history-total').textContent, '2.25');
   assert.equal(element('history-cost').textContent, 'USD 0.25');
-  // The hour bars stay the document's own: arrow back from the hour in
-  // progress (15:00) to the nine o'clock bucket and the readout prints its
+  // The hour bars stay the document's own: arrow back from the last hour
+  // to the nine o'clock bucket and the readout prints its
   // recorded 1.10 kWh — not a figure attributed from the sessions.
-  for (let i = 0; i < 6; i++) keydown('history-chart', 'ArrowLeft');
+  for (let i = 0; i < 14; i++) keydown('history-chart', 'ArrowLeft');
   assert.equal(element('chart-day').textContent, '09:00–10:00');
   assert.equal(element('chart-kwh').textContent, '1.10');
 
-  // Month: today's bar reads exactly as the Day summary did.
+  // Month: yesterday's bar reads exactly as the Day summary did.
   await switchTo('month');
-  applyHistory(periodById('month'), { docs, fromCache: false }, null, today, sessions, today);
+  applyHistory(periodById('month'), { docs, fromCache: false }, null, today, sessions, now);
   showHistorySettings(novemberPlan());
-  assert.equal(element('chart-day').textContent, 'Today · Tue 24 Nov');
+  keydown('history-chart', 'ArrowLeft');
+  assert.equal(element('chart-day').textContent, 'Tue 24 Nov');
   assert.equal(element('chart-kwh').textContent, '2.25');
   assert.equal(element('chart-cost').textContent, 'USD 0.25');
-  assert.equal(drawnBars().at(-1).getAttribute('aria-label'), 'Tue 24 Nov: 2.25 kWh, USD 0.25');
-  assert.equal(drawnBars().length, 24);
+  assert.equal(drawnBars().at(-2).getAttribute('aria-label'), 'Tue 24 Nov: 2.25 kWh, USD 0.25');
+  assert.equal(drawnBars().length, 25);
 
   // One rate: the same documents print as they always did — the bar's kWh is
   // the day document's own, priced by the one rate, at its recorded height…
@@ -1759,30 +1771,31 @@ test("a disagreeing day's bar prints its Day summary's kWh beside the same $, in
   assert.equal(element('chart-kwh').textContent, '2.25');
   assert.equal(element('chart-cost').textContent, 'USD 0.25');
   assert.equal(element('history-total').textContent, '20.1');
-  assert.equal(drawnBars().at(-1).getAttribute('aria-label'), 'Tue 24 Nov: 2.25 kWh, USD 0.25');
+  assert.equal(drawnBars().at(-2).getAttribute('aria-label'), 'Tue 24 Nov: 2.25 kWh, USD 0.25');
   assert.ok(
-    Math.abs(Number(fillOf(drawnBars().at(-1)).attrs.height) - (2.25 / 17.8) * FULL_HEIGHT) < 1e-9,
+    Math.abs(Number(fillOf(drawnBars().at(-2)).attrs.height) - (2.25 / 17.8) * FULL_HEIGHT) < 1e-9,
   );
   // …and saving a schedule re-prices the same series back to the one figure.
   showHistorySettings(novemberPlan());
   assert.equal(element('chart-kwh').textContent, '2.25');
-  assert.equal(drawnBars().at(-1).getAttribute('aria-label'), 'Tue 24 Nov: 2.25 kWh, USD 0.25');
+  assert.equal(drawnBars().at(-2).getAttribute('aria-label'), 'Tue 24 Nov: 2.25 kWh, USD 0.25');
 });
 
 test("a Year month bar prints the Month summary's kWh when a month's documents disagree", async () => {
   resetHistory();
   enterHistory();
   const { today, docs, sessions } = disagreeingDay();
+  const now = new Date(2026, 10, 25, 12);
   // The month's day documents sum to 20.05 kWh; its sessions attribute 30.7.
   // The default view is the Month, so no switch is needed for its summary.
-  applyHistory(periodById('month'), { docs, fromCache: false }, null, today, sessions, today);
+  applyHistory(periodById('month'), { docs, fromCache: false }, null, today, sessions, now);
   showHistorySettings(novemberPlan());
   assert.equal(element('history-total').textContent, '20.1');
   assert.equal(element('history-cost').textContent, 'USD 2.26');
 
   // Year: the current month is the selected slot.
   await switchTo('year');
-  applyHistory(periodById('year'), { docs, fromCache: false }, null, today, sessions, today);
+  applyHistory(periodById('year'), { docs, fromCache: false }, null, today, sessions, now);
   showHistorySettings(novemberPlan());
   assert.equal(element('chart-day').textContent, 'Nov 2026');
   // The bar prints the Month summary’s metered kWh beside the same cost.
@@ -1889,6 +1902,73 @@ test('a mid-charge day does not add the live tail to its meter total', async () 
   assert.equal(element('history-total').textContent, '1.00');
 });
 
+test('lagging current meter never credits a live charge, but the same day can after midnight', async () => {
+  resetHistory();
+  enterHistory();
+  const noon = new Date(2026, 10, 24, 12);
+  const id = '2026-11-24';
+  const charging = statusAt(3, noon.getTime(), 7200, 5400);
+  const settings = { ...nightly(), currency: 'USD' };
+  const session = { wh: 5400, started_at: new Date(2026, 10, 24, 10), ended_at: noon };
+
+  showHistoryStatus(charging);
+  assert.equal(statusCostLabel(charging, settings), 'USD 1.62');
+  for (const period of ['month', 'week', 'year', 'day']) {
+    if (period !== 'month') await switchTo(period);
+    for (const kwh of [5, 6]) {
+      const doc = { id, kwh };
+      const payload =
+        period === 'day'
+          ? { ...doc, exists: true, hours: { 10: kwh }, fromCache: false }
+          : { docs: [doc], fromCache: false };
+      applyHistory(periodById(period), payload, null, noon, [], noon);
+      showHistorySettings(settings);
+      assert.equal(element('history-cost').textContent, 'USD 1.62', `${period}, ${kwh} kWh`);
+      assert.equal(element('history-cost-coverage').hidden, true);
+      assert.equal(element('history-cost-coverage').textContent, '');
+      if (period !== 'day') assert.equal(element('chart-cost').textContent, 'USD 1.62');
+    }
+  }
+
+  const final = { id, exists: true, kwh: 5, hours: { 10: 5 }, fromCache: false };
+  const loadDay = (now, fromCache = false) => {
+    applyHistory(periodById('day'), { ...final, fromCache }, null, noon, [session], now);
+    showHistorySettings(settings);
+  };
+  loadDay(new Date(2026, 10, 25, 0, 4, 59));
+  assert.equal(element('history-cost').textContent, 'USD 1.62');
+  assert.equal(element('history-cost-coverage').hidden, true);
+  loadDay(new Date(2026, 10, 25, 0, 5), true);
+  assert.equal(element('history-cost').textContent, 'USD 1.62');
+  assert.equal(element('history-cost-coverage').hidden, true);
+  loadDay(new Date(2026, 10, 25, 0, 5));
+  assert.equal(element('history-cost').textContent, 'USD 1.50');
+  assert.equal(element('history-cost-coverage').hidden, false);
+  assert.equal(
+    element('history-cost-coverage').textContent,
+    'meter credit for excess session energy — 0.40 kWh × USD 0.30 = USD 0.12',
+  );
+});
+
+test('a live charge crossing midnight defers the prior day even on its paged Day view', async () => {
+  resetHistory();
+  enterHistory();
+  await switchTo('day');
+  const anchor = new Date(2026, 10, 24, 12);
+  const now = new Date(2026, 10, 25, 1);
+  const session = {
+    wh: 1000,
+    started_at: new Date(2026, 10, 24, 22),
+    ended_at: new Date(2026, 10, 24, 23),
+  };
+  const doc = { id: '2026-11-24', exists: true, kwh: 1.5, hours: { 22: 1, 23: 0.5 } };
+  showHistoryStatus(statusAt(3, now.getTime(), 7200, 1000));
+  applyHistory(periodById('day'), { ...doc, fromCache: false }, null, anchor, [session], now);
+  showHistorySettings(nightly());
+  assert.equal(element('history-cost').textContent, 'GBP 0.30');
+  assert.equal(element('history-cost-coverage').hidden, true);
+});
+
 test('a day no session covers keeps its recorded kWh while its $ hides', async () => {
   resetHistory();
   enterHistory();
@@ -1935,7 +2015,7 @@ test('a day no session covers keeps its recorded kWh while its $ hides', async (
         ended_at: new Date(2026, 10, 23, 6, 0),
       },
     ],
-    today,
+    new Date(2026, 10, 25, 12),
   );
   showHistorySettings(novemberPlan());
   assert.equal(element('history-total').textContent, '20.1');
@@ -1943,8 +2023,8 @@ test('a day no session covers keeps its recorded kWh while its $ hides', async (
     element('history-cost-coverage').textContent,
     'metered, not attributable to a recorded session — 2.25 kWh × USD 0.1127 = USD 0.25',
   );
-  assert.equal(drawnBars().at(-1).getAttribute('aria-label'), 'Tue 24 Nov: 2.25 kWh');
-  assert.equal(drawnBars().at(-2).getAttribute('aria-label'), 'Mon 23 Nov: 17.8 kWh, USD 2.01');
+  assert.equal(drawnBars().at(-2).getAttribute('aria-label'), 'Tue 24 Nov: 2.25 kWh');
+  assert.equal(drawnBars().at(-3).getAttribute('aria-label'), 'Mon 23 Nov: 17.8 kWh, USD 2.01');
 });
 
 // The attribution memo (bucketTotals) answers from its cache until one of four
@@ -2003,14 +2083,22 @@ test('a different schedule re-prices the retained payload', () => {
   enterHistory();
   const today = new Date(2026, 10, 24, 15, 50);
   const { docs, sessions } = disagreeingDay();
-  applyHistory(periodById('month'), { docs, fromCache: false }, null, today, sessions, today);
+  applyHistory(
+    periodById('month'),
+    { docs, fromCache: false },
+    null,
+    today,
+    sessions,
+    new Date(2026, 10, 25, 12),
+  );
   showHistorySettings(novemberPlan());
+  keydown('history-chart', 'ArrowLeft');
   assert.equal(element('chart-cost').textContent, 'USD 0.25');
 
   // The same meter is repriced using the night plan’s blended rate.
   showHistorySettings(nightly());
   assert.equal(element('chart-cost').textContent, 'GBP 0.26');
-  assert.equal(drawnBars().at(-1).getAttribute('aria-label'), 'Tue 24 Nov: 2.25 kWh, GBP 0.26');
+  assert.equal(drawnBars().at(-2).getAttribute('aria-label'), 'Tue 24 Nov: 2.25 kWh, GBP 0.26');
 });
 
 // ---------- paging the window (#154) ----------

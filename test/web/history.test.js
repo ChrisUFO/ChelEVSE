@@ -1681,6 +1681,7 @@ test('a day whose energy has no covering session is disclosed, never priced free
     rangeWindow(bounds.startId, bounds.endId),
     sumSeries(points),
     NIGHTLY,
+    { days: points, now: today },
   );
   // The week can price the otherwise untimed 4.2 kWh at its blended rate.
   assert.ok(Math.abs(summary.cost - 0.72) < 1e-9);
@@ -1907,6 +1908,7 @@ test("the Day period's summary prices the session basis; its bars stay display",
     window,
     2,
     NIGHTLY,
+    { days: [{ id: '2026-10-18', kwh: 2 }], now: new Date(2026, 9, 19, 12) },
   );
   assert.equal(
     meterAdjustmentLabel(partial, NIGHTLY.currency),
@@ -1920,20 +1922,18 @@ test('year month points price from the sessions attributed into them', () => {
     // 1 kWh off-peak in October 2026; May's recorded day has no session.
     { wh: 1000, started_at: new Date(2026, 9, 2, 3, 0), ended_at: new Date(2026, 9, 2, 4, 0) },
   ];
-  const points = periodSeries(
-    'year',
-    [
-      { id: '2026-10-02', kwh: 1, hours: { 12: 1 } },
-      { id: '2026-05-06', kwh: 2 }, // no covering session inside May
-    ],
-    today,
-  );
+  const days = [
+    { id: '2026-10-02', kwh: 1, hours: { 12: 1 } },
+    { id: '2026-05-06', kwh: 2 }, // no covering session inside May
+  ];
+  const points = periodSeries('year', days, today);
   const bounds = periodBounds('year', today);
   const summary = windowCostSummary(
     spansOf(...sessions),
     rangeWindow(bounds.startId, bounds.endId),
     sumSeries(points),
     NIGHTLY,
+    { days, now: today },
   );
   // Year can price May’s untimed 2 kWh at October’s observed rate.
   assert.ok(Math.abs(summary.cost - 0.3) < 1e-9);
@@ -2011,7 +2011,7 @@ test('the chart caches bucket costs and reads energy from the meters', () => {
   // That one site is the cache, fed the recorded figure for coverage…
   assert.match(
     body('bucketTotals'),
-    /sessionBucketCost\(attribution\.spans, point\.id, point\.kwh, settings\)/,
+    /sessionBucketCost\(attribution\.spans, point\.id, point\.kwh, settings, attribution\.meters\)/,
   );
   // …and rebuilt whenever an input the figures read is replaced, so no
   // settings save, status push or new payload can be answered from a stale
@@ -2119,6 +2119,7 @@ test('a fully reconciled window shows covered == recorded on every period (#210)
       rangeWindow(bounds.startId, bounds.endId),
       recorded,
       NIGHTLY,
+      { days: docs, now },
     );
     assert.ok(summary.cost != null, period);
     assert.ok(Math.abs(summary.coveredWh - summary.recordedWh) < 1e-6, period);

@@ -424,25 +424,25 @@ function bucketWindow(id) {
   return { start: start.getTime(), end };
 }
 
-// One span's share of the bucket: the part falling inside the window, with the
-// span's energy pro-rated by that part's share of the span's real duration and
-// priced over its own wall-clock span by costForInterval. Returns `{cost, wh}`
-// for a contributing span, `undefined` when the span does not reach the window
-// (skip it), or null when the pricer cannot price the slice — unreachable under
-// a schedule (a slice no row matches prices at the stored flat rate, 0.00 only
-// when no finite flat rate is stored), kept so a null from the engine
-// hides the bucket instead of half-pricing it.
-function bucketSlice(span, window, settings) {
+// Clip by real duration so span pricing and the daily meter comparison use
+// exactly the same attributed energy, including across local midnight.
+function spanShare(span, window) {
   const spanStart = valueMillis(span.started_at);
   const spanEnd = valueMillis(span.ended_at);
   if (spanStart == null || spanEnd == null || spanEnd <= spanStart) return undefined;
   const from = Math.max(spanStart, window.start);
   const to = Math.min(spanEnd, window.end);
   if (to <= from) return undefined;
-  const sliceWh = (span.wh * (to - from)) / (spanEnd - spanStart);
-  const cost = costForInterval(sliceWh, from, to, settings);
+  return { from, to, wh: (span.wh * (to - from)) / (spanEnd - spanStart) };
+}
+
+function bucketSlice(span, window, settings) {
+  const share = spanShare(span, window);
+  if (!share) return undefined;
+  const { from, to, wh } = share;
+  const cost = costForInterval(wh, from, to, settings);
   if (cost == null) return null;
-  return { cost, wh: sliceWh };
+  return { cost, wh };
 }
 
 // One span priced over its own window — the same slice the window pass prices
@@ -487,11 +487,11 @@ function spansTotals(spans, window, settings) {
 
 // A day or month bar uses the same metered pricing as the period summary,
 // with its own window and blended rate. Hour bars use hourCost instead.
-export function sessionBucketCost(spans, id, kwh, settings) {
+export function sessionBucketCost(spans, id, kwh, settings, meters) {
   const normalized = costSettings(settings);
   const window = bucketWindow(id);
   if (!window || !hasRateSchedule(normalized)) return null;
-  return meteredWindowCost(spans, window, kwh, normalized);
+  return meteredWindowCost(spans, window, kwh, normalized, meters);
 }
 
 // The ms window a day-id range names — a period's whole bounds: the first
@@ -744,15 +744,45 @@ function recordedWh(kwh) {
   return Number.isFinite(total) && total > 0 ? total * 1000 : 0;
 }
 
-// Price the already merged session spans first. The day meter difference is
-// not another span: without charge times it takes this window's effective rate.
-export function windowCostSummary(spans, window, recordedKwh, settings) {
-  const normalized = costSettings(settings);
-  if (!hasRateSchedule(normalized)) return { cost: null };
-  return meteredWindowCost(spans, window, recordedKwh, normalized);
+// The bridge rolls over on an observation and normally flushes within 300 s
+// while charging (pi/history_accumulator.py).
+const METER_FLUSH_GRACE_MS = 300_000;
+
+function settledMeterDifference(spans, window, { days = [], now, live } = {}) {
+  if (!days.length || !Number.isFinite(now?.getTime())) return null;
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const latestEnd = Math.min(today, now.getTime() - METER_FLUSH_GRACE_MS);
+  const pricedSpans = Array.isArray(spans) ? spans : [];
+  let recorded = 0;
+  let covered = 0;
+  for (const doc of days) {
+    if (!doc) continue;
+    const meterWh = recordedWh(doc.kwh);
+    if (!meterWh) continue;
+    const day = rangeWindow(doc.id, doc.id);
+    if (!day || day.start < window.start || day.end > window.end || day.end > latestEnd) continue;
+    // Defer an open overlap even if it outlasts the bridge's trailing
+    // reconciliation window or its live tail could not be priced. A sample
+    // from before midnight alone does not establish an open charge today.
+    if (live?.ended_at >= today && spanShare(live, day)) continue;
+    recorded += meterWh;
+    for (const span of pricedSpans) {
+      if (!span || typeof span !== 'object') continue;
+      covered += spanShare(span, day)?.wh ?? 0;
+    }
+  }
+  return recorded > 0 ? { recorded, covered } : null;
 }
 
-function meteredWindowCost(spans, window, recordedKwh, settings) {
+// Price the already merged session spans first. The settled meter difference
+// is not another span: without charge times it takes this window's effective rate.
+export function windowCostSummary(spans, window, recordedKwh, settings, meters) {
+  const normalized = costSettings(settings);
+  if (!hasRateSchedule(normalized)) return { cost: null };
+  return meteredWindowCost(spans, window, recordedKwh, normalized, meters);
+}
+
+function meteredWindowCost(spans, window, recordedKwh, settings, meters) {
   const recorded = recordedWh(recordedKwh);
   const totals = window && spansTotals(spans, window, settings);
   const coveredWh = totals?.wh ?? 0;
@@ -765,10 +795,13 @@ function meteredWindowCost(spans, window, recordedKwh, settings) {
   }
 
   summary.cost = totals.cost;
-  const residualWh = recorded - coveredWh;
+  if (!recorded) return summary;
+  const settled = settledMeterDifference(spans, window, meters);
+  if (!settled) return summary;
+  const residualWh = settled.recorded - settled.covered;
   // Ignore differences below whole-Wh resolution or too small for a 0.01 kWh label.
   if (
-    Math.round(recorded) === Math.round(coveredWh) ||
+    Math.round(settled.recorded) === Math.round(settled.covered) ||
     (Math.abs(residualWh) / 1000).toFixed(2) === '0.00'
   )
     return summary;

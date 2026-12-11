@@ -103,8 +103,9 @@ let sessionsBusy = false;
 // never speaks for the other, and so freshness is never inferred from how much
 // data is on screen.
 let historyState = 'idle';
-// Session spans and meters are read and applied together for the viewed window.
+// Session spans and daily meters are applied together for the viewed window.
 let periodSessions = [];
+let periodMeters = null;
 // The latest status/current snapshot pushed by the app's listener (#126) — the
 // input the live contribution prices today's bucket from, kept beside the
 // period payload so either input may land first: the contribution is decided
@@ -155,7 +156,12 @@ function pricingSpans() {
   );
 }
 
-// Hour bars price their timed buckets; day and month bars price their meters.
+function pricingMeters() {
+  return { ...periodMeters, live: liveSessionSpan(liveStatus) };
+}
+
+// Hour bars price timed meter buckets; day and month bars price spans and
+// reconcile only settled meters.
 function seriesCost(point) {
   if (!hasRateSchedule(settings)) return aggregateCostLabel(point.kwh, settings);
   if (currentPeriod().bucket === 'hour') {
@@ -184,13 +190,14 @@ function bucketTotals(point) {
       settings,
       status: liveStatus,
       spans: pricingSpans(),
+      meters: pricingMeters(),
       buckets: new Map(),
     };
   }
   if (!attribution.buckets.has(point.id)) {
     attribution.buckets.set(
       point.id,
-      sessionBucketCost(attribution.spans, point.id, point.kwh, settings),
+      sessionBucketCost(attribution.spans, point.id, point.kwh, settings, attribution.meters),
     );
   }
   return attribution.buckets.get(point.id);
@@ -232,9 +239,8 @@ function renderPlanBanner() {
 // flags. The predicate is pure (seriesWindowUncovered, js/cost.js) over the
 // series' own bucket windows — exactly the spans the period's figures price —
 // so the sentence's "this week/month/year/day" names the same window the
-// summary does, and it composes with the cost cell untouched: the #194
-// meter adjustment keeps its own line under the figure; this note
-// adds a second sentence beneath the card.
+// summary does. The settled meter adjustment, if any, has its own line under
+// the figure; this note adds a separate sentence beneath the card.
 function renderWindowNote() {
   const note = $('history-window-note');
   if (!note) return;
@@ -346,6 +352,7 @@ function renderSummary() {
           seriesWindowMs,
           isDay ? dayTotal : sumSeries(series),
           settings,
+          pricingMeters(),
         )
       : null;
   const total = summary
@@ -480,8 +487,8 @@ function paintSelection(index) {
   const x = Math.max(0, Math.min(series.length - 1, index));
   const point = series[x];
   selectedId = point.id;
-  // One attribution serves both figures (bucketTotals): the kWh is the energy
-  // the $ beside it prices — the same value the drawn bar was built with.
+  // The readout uses the drawn bar's two inputs: its recorded kWh and the
+  // separately calculated bucket cost.
   const cost = seriesCost(point);
   // The Day period names the selected hour's span; every other period names its
   // bucket (a day or a month). "Today ·" prefixes only a day bucket that the
@@ -915,6 +922,11 @@ export function applyHistory(descriptor, result, failure, anchor, sessions = [],
   const kwh = Number(result.kwh);
   dayTotal = day && Number.isFinite(kwh) && kwh > 0 ? kwh : null;
   historyServer = historyState === 'fresh' || historyState === 'empty';
+  // Keep the read's clock with the meters: a retained or cached payload must
+  // not acquire a settled adjustment just because midnight passed since it loaded.
+  periodMeters = result.fromCache
+    ? null
+    : { now, days: day ? (result.exists ? [result] : []) : result.docs };
   if (!series.some((point) => point.id === selectedId)) {
     // Prefer the slot the series marks as current (today, this month, the hour
     // in progress), else the newest slot — which is what a paged window, whose
@@ -946,6 +958,7 @@ async function readHistory() {
   selectedId = null;
   dayTotal = null;
   periodSessions = [];
+  periodMeters = null;
   historyServer = false;
   // The previous window's series leaves with its span and its pricing window:
   // the new read's own window names the loading copy, and a failed read falls
@@ -1378,6 +1391,7 @@ export function resetHistory() {
   seriesWindowMs = null;
   periodSessions = [];
   attribution = null;
+  periodMeters = null;
   liveStatus = null;
   settlePending = false;
   settleVerify = false;

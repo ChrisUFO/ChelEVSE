@@ -40,7 +40,10 @@ test('meter adjustment uses the energy-weighted window rate, not the flat fallba
     session(date(2026, 10, 19, 4), date(2026, 10, 19, 5), 1000),
     session(date(2026, 10, 19, 7), date(2026, 10, 19, 8), 3000),
   ];
-  const summary = windowCostSummary(spans, rangeWindow(day, day), 5.267, nightly());
+  const summary = windowCostSummary(spans, rangeWindow(day, day), 5.267, nightly(), {
+    days: [{ id: day, kwh: 5.267 }],
+    now: date(2026, 10, 20, 12),
+  });
   assert.equal(summary.coveredWh, 4000);
   assert.equal(summary.adjustment.wh, 1267);
   assert.ok(Math.abs(summary.adjustment.rate - 0.25) < 1e-9);
@@ -53,7 +56,10 @@ test('sub-resolution meter differences of either sign and an exact match add not
   const window = rangeWindow(day, day);
   const spans = [session(date(2026, 10, 19, 4), date(2026, 10, 19, 5), 1000)];
   for (const kwh of [0.996, 0.9996, 1, 1.0004, 1.004]) {
-    const summary = windowCostSummary(spans, window, kwh, nightly());
+    const summary = windowCostSummary(spans, window, kwh, nightly(), {
+      days: [{ id: day, kwh }],
+      now: date(2026, 10, 20, 12),
+    });
     assert.equal(summary.cost, 0.1, `${kwh} kWh`);
     assert.equal(meterAdjustmentLabel(summary, 'GBP'), null);
   }
@@ -70,10 +76,53 @@ test('meter residual excludes an already priced live tail beside an archived pre
     spans.map((span) => span.wh),
     [1000, 2000],
   );
-  const summary = windowCostSummary(spans, window, 3, settings);
+  const summary = windowCostSummary(spans, window, 3, settings, {
+    days: [{ id: day, kwh: 3 }],
+    now: date(2026, 10, 20, 12),
+  });
   assert.equal(summary.coveredWh, 3000);
   assert.equal(meterAdjustmentLabel(summary, 'GBP'), null);
   assert.ok(Math.abs(summary.cost - 0.7) < 1e-9); // £0.10 prefix + £0.60 tail.
+});
+
+test('a settled window preserves span costs when meters are absent, zero or unusable', () => {
+  const id = '2026-10-19';
+  const spans = [session(date(2026, 10, 19, 10), date(2026, 10, 19, 12), 3998)];
+  const now = date(2026, 10, 20, 12);
+  const window = rangeWindow(id, id);
+  for (const kwh of [undefined, 0, 'unknown']) {
+    const meters = { days: kwh === undefined ? [] : [{ id, kwh }], now };
+    const summary = windowCostSummary(spans, window, kwh, nightly(), meters);
+    assert.equal(summary.recordedWh, 0);
+    assert.ok(Math.abs(summary.cost - 1.1994) < 1e-9);
+    assert.equal(meterAdjustmentLabel(summary, 'GBP'), null);
+  }
+});
+
+test('a mixed window adjusts settled readings only, not an overnight live overlap or a missing day', () => {
+  const now = date(2026, 10, 21, 1);
+  const live = liveSessionSpan(liveStatus(3, now.getTime(), 7200, 1000));
+  const spans = [
+    session(date(2026, 10, 18, 10), date(2026, 10, 18, 11), 1000),
+    session(date(2026, 10, 19, 10), date(2026, 10, 19, 11), 1000),
+    live,
+  ];
+  const days = [
+    { id: '2026-10-18', kwh: 1.5 },
+    { id: '2026-10-19', kwh: 0 },
+    { id: '2026-10-20', kwh: 0.25 },
+    { id: '2026-10-21', kwh: 0.1 },
+  ];
+  const summary = windowCostSummary(
+    spans,
+    rangeWindow('2026-10-18', '2026-10-21'),
+    1.85,
+    nightly(),
+    { days, now, live },
+  );
+  assert.equal(summary.coveredWh, 3000);
+  assert.equal(summary.adjustment.wh, 500);
+  assert.ok(Math.abs(summary.cost - (0.8 * 3.5) / 3) < 1e-9);
 });
 
 // Month is 1-based here so the fixtures read like the stored documents.
@@ -1242,11 +1291,24 @@ test('a month bucket attributes the energy the month window prices', () => {
   const spans = spansOf(...sessions);
   // January: its own session off-peak (0.20) and the crossing session's hour
   // before midnight at the base (0.30) — 3 kWh.
-  const january = sessionBucketCost(spans, '2026-01', 2.5, settings);
+  const meters = {
+    days: [
+      { id: '2026-01-05', kwh: 2 },
+      { id: '2026-01-31', kwh: 0.5 },
+    ],
+    now: date(2026, 2, 1, 12),
+  };
+  const january = sessionBucketCost(spans, '2026-01', 2.5, settings, meters);
   assert.ok(Math.abs(january.coveredWh - 3000) < 1e-9);
   assert.ok(Math.abs(january.cost - (0.5 * 2.5) / 3) < 1e-9);
   assert.equal(january.adjustment.wh, -500);
-  const summary = windowCostSummary(spans, rangeWindow('2026-01-01', '2026-01-31'), 2.5, settings);
+  const summary = windowCostSummary(
+    spans,
+    rangeWindow('2026-01-01', '2026-01-31'),
+    2.5,
+    settings,
+    meters,
+  );
   assert.ok(Math.abs(summary.coveredWh - january.coveredWh) < 1e-9);
   assert.ok(Math.abs(summary.cost - january.cost) < 1e-9);
   // February keeps only the crossing session's early hour.
@@ -1529,7 +1591,7 @@ test('a zero-growth resume extending the document end does not disqualify a pric
   const totals = windowCostSummary(spans, window, 7, settings);
   // Actual energy is 7 kWh, but the unchanged raw-close guard withholds
   // the ambiguous 7 kWh estimate rather than inferring a 1 kWh residual.
-  assert.deepEqual([totals.coveredWh, totals.cost?.toFixed(2)], [6000, '2.10']);
+  assert.deepEqual([totals.coveredWh, totals.cost?.toFixed(2)], [6000, '1.80']);
   assert.deepEqual(spans, sessionCostSpans(archived));
 });
 
@@ -1540,7 +1602,7 @@ test('a priced prefix ending exactly at live start qualifies despite a 1 ms enve
   const status = prefixSnapshot(7200);
   const spans = periodCostSpans(status, [archived], settings, true);
   const totals = sessionBucketCost(spans, prefixDay, 12, settings);
-  assert.deepEqual([totals.coveredWh, totals.cost?.toFixed(2)], [10461, '2.22']);
+  assert.deepEqual([totals.coveredWh, totals.cost?.toFixed(2)], [10461, '1.94']);
   assert.deepEqual(spans, sessionCostSpans(archived));
 });
 
@@ -1573,7 +1635,7 @@ for (const [label, fields] of [
     const window = rangeWindow(prefixDay, prefixDay);
     const spans = periodCostSpans(status, [archived], settings, true, window);
     const totals = sessionBucketCost(spans, prefixDay, 7, settings);
-    assert.deepEqual([totals.coveredWh, totals.cost.toFixed(2)], [6000, '2.10']);
+    assert.deepEqual([totals.coveredWh, totals.cost.toFixed(2)], [6000, '1.80']);
     assert.deepEqual(spans, sessionCostSpans(archived));
   });
 }
@@ -1913,7 +1975,7 @@ test('a counter-reset overshoot gates the residual before any bucket sees it', (
   const merged = [...[reset], liveSessionContribution(status, [reset], settings)].filter(Boolean);
   const totals = sessionBucketCost(merged, '2026-01-05', 2, settings);
   assert.notEqual(totals, null);
-  assert.ok(Math.abs(totals.cost - 0.2) < 1e-9);
+  assert.ok(Math.abs(totals.cost - 0.3) < 1e-9);
   assert.ok(Math.abs(totals.coveredWh - 3000) < 1e-9);
 });
 
@@ -1931,7 +1993,7 @@ test('overlapping recorded documents hide the residual, never add it', () => {
   ];
   assert.equal(liveSessionContribution(status, docs, settings), null);
   const totals = sessionBucketCost(docs, '2026-01-05', 2, settings);
-  assert.ok(Math.abs(totals.cost - 0.2) < 1e-9);
+  assert.ok(Math.abs(totals.cost - 0.3) < 1e-9);
   assert.ok(Math.abs(totals.coveredWh - 3000) < 1e-9);
 });
 
