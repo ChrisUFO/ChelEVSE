@@ -206,6 +206,24 @@ would make button presses feel slower); batching would not help either, since
 Firestore bills per document written. Per-state table and rationale:
 `pi/README.md` → _Write budget and counter_.
 
+### History accumulator and day close (#94, #282)
+
+The accumulator keys each meter delta by the Pi-local day and hour of
+observation. The bridge also publishes `history/<day>.closed_at` once: the
+day must be strictly before the current Pi-local day, its pending delta must
+be zero, no open interval may have started on or before it, and its document
+must exist. An unknown input defers the check. The sink checks under the apply
+lock after tracker updates and drained flushes. The first complete status
+observation checks the three previous local days; later observations enroll
+newly elapsed days even when the bridge is idle and no flush runs.
+
+A Firestore transaction checks existence and the absence of `closed_at`,
+then sets a server timestamp with `merge=["closed_at"]`. The marker survives
+restarts and is never rewritten; it cannot change `kwh`, `hours`, `gap_wh`,
+or any other field. It does not recover lost deltas: a successful shutdown
+drain protects a normal stop, but a hard kill (SIGKILL) can lose pending
+in-memory energy. The durable cursor/outbox (#267) will address that case.
+
 ### Status ingestion
 
 - HTTP and MQTT converge on `parse_status`: milliamps → amps, tenths °C → °C, absent sensors → `null`, `uint64` sentinels coerced, curated whitelist. Both feed the same state machine, history and session logic.

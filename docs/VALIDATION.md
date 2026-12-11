@@ -142,6 +142,20 @@ sessions attribute to that day (H.21). That is expected — the pre-deploy energ
 record — and it self-heals the next day. Before its first bucket that day shows H.14's
 no-intraday panel instead.
 
+### History day-close marker (#282)
+
+Read an existing `history/<date>` and the bridge journal around Pi-local
+midnight. The current day has no `closed_at`. After midnight, with zero
+pending kWh and no straddling interval, the prior day gains `closed_at` on the
+next applied observation even if the charger stays idle and nothing flushes.
+If a charge is still open from the prior day, the marker must stay absent
+until that interval closes and the day's pending kWh drains. No document
+should be created for a day with no history. For a normal restart, verify
+that a quiet, unmarked day in the last three local days is caught up and that
+an existing timestamp does not move. The `history closed` journal line
+appears once per marked day and the marker write leaves other fields intact.
+This check does not demonstrate recovery of pending kWh lost to a hard kill.
+
 ### MQTT transport (issue #44)
 
 Run these with `MQTT_ENABLED=true` and the charger publishing to the broker (the

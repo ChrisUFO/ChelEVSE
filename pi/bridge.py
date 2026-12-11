@@ -58,6 +58,7 @@ from write_counter import (  # noqa: E402
     quota_exceeded,
 )
 from history_accumulator import HistoryAccumulator  # noqa: E402
+from day_close import DayClosePublisher  # noqa: E402
 from write_policy import (  # noqa: E402
     WritePolicy,
     WritePolicyConfig,
@@ -2879,6 +2880,7 @@ def run(
         arrivals=source.arrival_generation if source is not None else None,
         policy=WritePolicy(write_policy),
         counter=counter,
+        day_close=DayClosePublisher(db, counter=counter, localnow=_localnow),
     )
     if source is not None:
         mqtt_status_args = (sink, snapshots, claims)

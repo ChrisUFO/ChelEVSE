@@ -24,7 +24,7 @@ def log(message):
 # history/<day> deltas accumulate in memory and flush as one masked-merge
 # write per day document on: hour rollover, session close, this interval
 # while charging, and shutdown. 300 s is 12 writes/hour while charging and
-# zero while idle; the shutdown drain means stops and restarts lose nothing.
+# zero while idle; a successful shutdown drain preserves pending deltas.
 HISTORY_FLUSH_SEC = 300
 
 
@@ -67,6 +67,8 @@ class HistoryAccumulator:
         # failed flush advances it too -- the retry rides the next flush
         # point instead of spinning on every tick.
         self.timed_from = None
+        # Consumed by the sink after the enclosing tracker update completes.
+        self.last_drained_on = None
 
     def observe(self, delta, moment):
         """Attribute one positive delta to the (day, hour) it was observed in.
@@ -128,6 +130,7 @@ class HistoryAccumulator:
         day that succeeded.
         """
         if not self.pending_hours:
+            self.last_drained_on = reason
             return True
         self.timed_from = self.clock()
         by_day = {}
@@ -181,4 +184,6 @@ class HistoryAccumulator:
                 f"history flush on {reason}: {landed_kwh:.3f} kWh across "
                 f"{landed_buckets} bucket(s), {landed_days} day doc(s)"
             )
+        if drained:
+            self.last_drained_on = reason
         return drained

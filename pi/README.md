@@ -550,6 +550,19 @@ its observed hour — including the retry's. An unclean power loss — or a
 shutdown drain whose write fails — can lose at most one flush interval of
 history.
 
+The bridge publishes `history/<date>.closed_at` once per existing day document
+after local midnight, once that day has no pending kWh and no open interval
+that started on or before it. A drained flush or an applied status observation
+can trigger the check, so an idle day does not need a new flush. After the
+first complete status observation on startup, the bridge checks the three
+previous local days. A `history closed` journal line names the day, pending
+kWh, and trigger. The server timestamp is written on its own field path and
+is never replaced.
+
+The marker does not recover unflushed deltas lost to a hard kill (SIGKILL).
+Normal stops drain pending history if the writes succeed. The durable
+cursor/outbox (#267) will address the remaining hard-kill case.
+
 ### Write budget and counter (issue #96)
 
 The bridge counts every successful Firestore write, by kind, in a

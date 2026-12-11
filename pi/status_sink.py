@@ -83,10 +83,21 @@ class StatusSink:
     outage edge, outside the policy's cadences.
     """
 
-    def __init__(self, db, tracker, notifier, arrivals=None, policy=None, counter=None):
+    def __init__(
+        self,
+        db,
+        tracker,
+        notifier,
+        arrivals=None,
+        policy=None,
+        counter=None,
+        day_close=None,
+    ):
         self.status_doc = db.collection("status").document("current")
         self.tracker = tracker
         self.notifier = notifier
+        self._day_close = day_close
+        self._day_close_ready = False
         # Successful status/current writes are counted here (issue #96);
         # ``run()`` threads one counter through every write site.
         self.counter = counter or WriteCounter()
@@ -328,6 +339,7 @@ class StatusSink:
         """
         with self._lock:
             self.tracker.consider_history_flush()
+            self._check_day_close()
 
     def drain_history(self):
         """Flush pending history on shutdown, under the lock like every apply.
@@ -341,6 +353,16 @@ class StatusSink:
         """
         with self._lock:
             self.tracker.history.flush("shutdown")
+            self._check_day_close()
+
+    def _check_day_close(self, *, observed=False):
+        if self._day_close is None or not self._day_close_ready:
+            return
+        history = self.tracker.history
+        drained_on = history.last_drained_on
+        if observed or drained_on is not None:
+            self._day_close.check(self.tracker, drained_on=drained_on)
+            history.last_drained_on = None
 
     def heartbeat_due(self):
         """(due, watermark) for a heartbeat write, under the lock.
@@ -486,6 +508,16 @@ class StatusSink:
         # (issue #94); rollover and session-close flushes fired inside the
         # record/observe calls above.
         tracker.consider_history_flush()
+        # Run after the full tracker update: a rollover drain can happen
+        # before observe() has updated the open interval in this same apply.
+        if (
+            self._day_close is not None
+            and tracker.seeded
+            and complete
+            and fields.get("state") is not None
+        ):
+            self._day_close_ready = True
+        self._check_day_close(observed=True)
 
 
 def mqtt_health_fields(mqtt):

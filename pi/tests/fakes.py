@@ -328,6 +328,35 @@ class FakeCollection:
         return FakeQuery(self._db, self.name).limit(count)
 
 
+class FakeTransaction(firestore.Transaction):
+    """Run the SDK's transaction wrapper with one queued in-memory write."""
+
+    def __init__(self, db):
+        super().__init__(db)
+        self._write = None
+
+    def _begin(self, retry_id=None):
+        self._id = b"fake-transaction"
+        self._write = None
+
+    def get(self, ref):
+        yield ref.get()
+
+    def set(self, ref, data, merge=False):
+        assert self._write is None, "this fake supports one write per transaction"
+        self._write = (ref, data, merge)
+
+    def _commit(self):
+        if self._write is not None:
+            ref, data, merge = self._write
+            ref.set(data, merge=merge)
+        self._rollback()
+
+    def _rollback(self):
+        self._write = None
+        self._clean_up()
+
+
 class FakeDB:
     """Minimal Firestore client: {collection: {doc_id: dict}} plus fault flags."""
 
@@ -366,6 +395,9 @@ class FakeDB:
 
     def collection(self, name):
         return FakeCollection(self, name)
+
+    def transaction(self):
+        return FakeTransaction(self)
 
 
 class FakeResponse:
