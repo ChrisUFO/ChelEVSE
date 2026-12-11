@@ -136,12 +136,20 @@ advancing past midnight and correcting back cannot erase growth. For each
 date, `Δ(archive + pending) = Δ(accepted day kWh)` for the bridge's own
 deltas: each accepted delta enters both totals once, and flushing only moves
 energy from pending to archive.
-If the resulting total at the sample's apply still puts the charger ahead
-beyond the usual tolerance, the result is `held`: no clean verdict or new
-warning, the existing day episode stays open, and the monthly comparison
-does not spend its daily slot. A newer sample that includes the growth can
-be compared normally; a still-divergent current comparison uses the existing
-warning rules.
+
+There are two ways skew can hold a day comparison:
+
+- An apparently clean comparison hides a charger-high gap beyond tolerance
+  at the sample's checkpoint.
+- An apparently bridge-high gap could have accumulated since sampling at or
+  below ceiling power, and the checkpoint does not show a material bridge-high
+  gap already present then. If it does, the comparison follows the usual
+  warning rules rather than holding.
+
+A hold produces neither a clean verdict nor a new warning, keeps any existing
+day episode open, and leaves the monthly slot unspent. A newer eligible day
+and month pair from the same reply can resolve that slot once the day yields
+a verdict that is neither skew-held nor rejected.
 
 The day-close marker is separate: it certifies that the **recorded meter**
 has settled, with no pending meter delta or overlapping open or pending

@@ -273,41 +273,60 @@ Notes:
 
 ### Gateway request budget (#277)
 
-Read cumulative endpoint counters from the Pi journal before and after the
-cadence change. The command does not generate gateway requests:
+**Collect and save the controlled 60 s baseline before replacing or restarting
+the running build.** Record `git rev-parse HEAD` from the clean source checkout at
+each install (or use a trustworthy record from the installation of the
+already-running build). The installed directory has no Git metadata and a
+checkout that has since moved cannot prove what is running. Record the
+effective interval from the invocation's `mqtt: enabled … reconcile=…`
+startup line: it must show `reconcile=60s` for the baseline and
+`reconcile=120s` for the follow-up. A revision default is not proof of the
+effective setting.
+
+Save the following read-only journal output and the invocation ID alongside
+the SHA and the idle/charging evidence, before upgrading:
 
 ```bash
-sudo journalctl -u chelevse-bridge --utc --since '24 hours ago' \
-  --grep='gateway totals|status source:' --no-pager
+invocation=$(systemctl show -p InvocationID --value chelevse-bridge)
+sudo journalctl -u chelevse-bridge "_SYSTEMD_INVOCATION_ID=$invocation" \
+  --utc -o short-iso-precise --grep='mqtt: enabled|gateway totals|status source:' --no-pager
 ```
 
-For each build, record the deployed revision (Git SHA from the install
-record) and effective `MQTT_RECONCILE_SEC` (the deployed setting or that
-revision's default). Use two adjacent `gateway totals` lines from the same
-PID for each controlled window:
+Use two adjacent `gateway totals` lines from the same invocation and bridge
+PID for each controlled window. Begin the uninterrupted condition **before
+an earlier summary**, then use the next two summaries as the measurement pair.
+That gives a full summary interval to settle the regular poll and both
+30 s confirmation rounds before the first measurement boundary.
 
-- **Idle:** leave the vehicle unplugged from before the first summary until
-  after the second. Record the UTC bounds of this controlled idle period.
-- **Charging:** start charging before the first summary and choose a session
-  with enough headroom to stay charging past the second. Capture a
+- **Idle:** leave the vehicle unplugged through settling and until after the
+  second measurement summary. Record the UTC bounds of this controlled period.
+- **Charging:** start before the settling summary and choose a session
+  with enough headroom to stay charging past both measurement summaries. Capture a
   UTC-timestamped recording of actual charging power throughout (for
   example, independent meter telemetry). Retain the trace from before the
-  first summary until after the second; reject a window with zero charging
+  settling summary until after the second measurement summary; reject a window with zero charging
   power, a pause, or a gap in the recording that could hide a stop. A
   plug-in session record or two charging snapshots do not prove continuity.
 
-Exclude startup, plug/boot transitions, manual commands and config changes
-within either pair. Verify that `mode_seconds['mqtt']` rose by about 3600 s
-and HTTP-mode seconds did not increase.
+Reject windows with startup, plug/boot transitions, manual commands, or
+config changes during settling or measurement. Verify the last `status source:`
+before settling is MQTT and there is no switch to HTTP through the second
+measurement summary. Verify that `mode_seconds['mqtt']` rose by about 3600 s,
+HTTP-mode seconds did not increase and there were no HTTP-mode counter deltas.
+Both the journal and condition evidence must cover the whole window; if
+the invocation, revision, cadence, or trace is missing, reject that window.
 
 For each pair, subtract the first `counts` JSON from the second key by key,
 treating missing keys as zero. Compare `mqtt: HTTP GET /status` and the other
-`mqtt: HTTP …` endpoint deltas between versions. Record retry and mode
-deltas alongside the counts (the counts include actual retry requests).
+`mqtt: HTTP …` endpoint deltas between versions. These are client attempts,
+including failed attempts and retries. Record mode deltas and `status retry
+recovered` separately: it counts only successful recoveries and cannot be
+subtracted to infer scheduled rounds.
 Expect roughly 60 → 30 scheduled status rounds per steady hour, not an
 exact count of HTTP requests. Post the revision, effective cadence, both
-UTC windows and the measured endpoint deltas for each build to #277; a
-simulation is not a substitute.
+UTC windows and the measured endpoint deltas for each build to #277. If a
+controlled 60 s baseline is unavailable, report it as missing: the historical
+61/65 attempts are reference only, and a simulation is not a substitute.
 
 ### Watchdog health (`status/health`)
 

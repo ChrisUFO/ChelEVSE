@@ -1872,13 +1872,87 @@ class StatusLoopMqttTests(unittest.TestCase):
         self.assertEqual(times, [0, 30, 60, 120])
 
     def test_hourly_comparisons_recover_after_discarded_on_the_hour_polls(self):
+        self.replay_hourly_recovery(datetime(2026, 11, 20, 13, 58, tzinfo=UTC))
+
+    def test_hourly_recovery_after_midnight(self):
+        self.replay_hourly_recovery(datetime(2026, 11, 20, 23, 58, tzinfo=UTC))
+
+    def test_hourly_recovery_after_month_rollover(self):
+        self.replay_hourly_recovery(datetime(2026, 11, 30, 23, 58, tzinfo=UTC))
+
+    def test_old_month_arms_recovery_even_if_the_new_day_already_compared(self):
+        self.replay_hourly_recovery(
+            datetime(2026, 11, 30, 23, 58, tzinfo=UTC), month_only=True
+        )
+
+    def test_owed_comparisons_wait_for_a_complete_published_pair(self):
+        self.replay_hourly_recovery(
+            datetime(2026, 11, 20, 13, 58, tzinfo=UTC), partial=True
+        )
+
+    def test_held_month_recovers_on_the_same_complete_reply_that_woke_it(self):
+        sink = bridge.StatusSink(self.db, self.tracker, self.notifier)
+        day_counter = bridge.ChargerDayCounter()
+        month_counter = bridge.ChargerDayCounter(period="month")
+        day, month, archive = mock.Mock(), mock.Mock(), mock.Mock()
+        day.evaluate.side_effect = [bridge.DayVerdict.HELD_FOR_SKEW, "clean"]
+        month.evaluate.return_value = "clean"
+        now = datetime(2026, 11, 20, 14, tzinfo=UTC)
+        wall = now
+        elapsed = 0
+
+        def publish(day_kwh, month_kwh, stamp):
+            apply_id = object()
+
+            def note_both(_fields, _observed):
+                day_counter.note(day_kwh, observed_local=stamp, apply_id=apply_id)
+                month_counter.note(month_kwh, observed_local=stamp, apply_id=apply_id)
+
+            sink.apply_status({}, "http", complete=False, after_apply=note_both)
+
+        publish(5, 5, now - timedelta(seconds=100))
+        # Deliberate wall-time replay: matching stamps alone can't pair two applies.
+        steps = iter(((5, None), (None, 5), (5, 5)))
+
+        def next_poll(seconds):
+            nonlocal elapsed, wall
+            elapsed += seconds
+            wall = now + timedelta(seconds=10)
+            publish(*next(steps), wall)
+
+        def run(_name, tick, wait):
+            tick()
+            wait()
+            # A later publication must not replace what the wake admitted.
+            publish(4, 4, wall + timedelta(seconds=1))
+            tick()
+
+        with (
+            mock.patch.object(bridge, "run_loop", side_effect=run),
+            mock.patch.object(bridge.time, "monotonic", side_effect=lambda: elapsed),
+            mock.patch.object(bridge, "_localnow", side_effect=lambda: wall),
+            mock.patch.object(bridge, "_stop") as stop,
+        ):
+            stop.is_set.return_value = False
+            stop.wait.side_effect = next_poll
+            bridge.reconcile_loop(
+                self.db, sink, day_counter, day, 3600, month_counter=month_counter,
+                month_reconciler=month, archive_reconciler=archive,
+            )
+
+        self.assertEqual(elapsed, 3 * bridge.MQTT_TICK_SEC)
+        self.assertEqual(day.evaluate.call_args.kwargs["charger_kwh"], 5)
+        month.evaluate.assert_called_once()
+        self.assertEqual(month.evaluate.call_args.kwargs["charger_kwh"], 5)
+        archive.tick.assert_called_once()
+
+    def replay_hourly_recovery(self, start, *, partial=False, month_only=False):
         client = self.connect()
         sink = bridge.StatusSink(self.db, self.tracker, self.notifier)
         self.mqtt_worker(sink)
-        start = datetime(2026, 11, 20, 13, 58, tzinfo=UTC)
         at = 0
         requests = []
-        discards = (120, 3720)
+        discards = (3720,) if month_only else (120, 3720)
         rejected = 3840
         end_at = 4081
 
@@ -1890,7 +1964,12 @@ class StatusLoopMqttTests(unittest.TestCase):
 
         session = _HookedSession(
             [
-                FakeResponse(200, status_payload(total_day=kwh, total_month=kwh))
+                FakeResponse(200, status_payload(
+                    total_day=None if partial and poll == 360 else kwh,
+                    total_month=None if (partial and poll == 240) or (
+                        month_only and poll == 120
+                    ) else kwh,
+                ))
                 for poll in range(0, end_at, 120)
                 for kwh in (400 if poll == rejected else 5,)
             ],
@@ -1898,6 +1977,12 @@ class StatusLoopMqttTests(unittest.TestCase):
         )
         day_counter = bridge.ChargerDayCounter()
         month_counter = bridge.ChargerDayCounter(period="month")
+        latest = day_counter.latest
+
+        def guarded_latest():
+            self.assertTrue(sink._lock.locked(), "counter read can split an apply")
+            return latest()
+
         day, month, archive = mock.Mock(), mock.Mock(), mock.Mock()
         # Even an inconclusive recovery can't arm another recovery.
         day.evaluate.side_effect = (
@@ -1914,7 +1999,7 @@ class StatusLoopMqttTests(unittest.TestCase):
             while at < end:
                 at += 1
                 status_tick()
-                if at in (150, 3750):
+                if at == 3750 or (at == 150 and not month_only):
                     self.assertEqual((localnow() - day_counter.sample()[1]).total_seconds(), 150)
 
         with (
@@ -1922,6 +2007,7 @@ class StatusLoopMqttTests(unittest.TestCase):
             mock.patch.object(bridge.time, "clock_gettime", side_effect=lambda _: at),
             mock.patch.object(bridge, "_localnow", side_effect=localnow),
             mock.patch.object(bridge, "_stop") as stop,
+            mock.patch.object(day_counter, "latest", side_effect=guarded_latest),
         ):
             with mock.patch.object(bridge, "run_loop") as capture:
                 bridge.status_loop(
@@ -1938,7 +2024,8 @@ class StatusLoopMqttTests(unittest.TestCase):
                 month_counter=month_counter, month_reconciler=month, archive_reconciler=archive,
             )
         self.assertEqual(requests, list(range(0, end_at, 120)))
-        for comparison, expected in ((day, [240, 3960]), (month, [240])):
+        first = 480 if partial else 240
+        for comparison, expected in ((day, [150 if month_only else first, 3960]), (month, [first])):
             self.assertEqual(
                 [c.kwargs["now_local"] for c in comparison.evaluate.call_args_list],
                 [start + timedelta(seconds=t) for t in expected],
@@ -1962,8 +2049,18 @@ class StatusLoopMqttTests(unittest.TestCase):
                 client.deliver("chelevse/power", 123)
                 self.source.flush()
             if at == 40:
-                client.deliver("chelevse/vehicle", 1)
-                self.source.flush()
+                apply = self.source.on_status
+                pending = bridge.queue.Queue()
+                self.source.on_status = lambda record: bridge.enqueue_latest(pending, record)
+                try:
+                    client.deliver("chelevse/vehicle", 1)
+                    self.source.flush()
+                    client.deliver("chelevse/power", 345)
+                    self.source.flush()
+                finally:
+                    self.source.on_status = apply
+                while not pending.empty():
+                    apply(pending.get_nowait())
 
         def contest_recheck(_):
             times.append(bridge.time.monotonic() - 1000)
@@ -1977,6 +2074,21 @@ class StatusLoopMqttTests(unittest.TestCase):
         self.run_loop(session, polls=13, tick_seconds=10, reconcile=120,
                       sink=sink, on_wait=on_wait)
         self.assertEqual(times, [0, 30, 120])
+
+    def test_coalesced_vehicle_witness_keeps_its_original_arrival(self):
+        pending = bridge.queue.Queue()
+        sink = bridge.StatusSink(self.db, self.tracker, self.notifier)
+        http = bridge.parse_status(status_payload(vehicle=1))
+        sink.apply_status(bridge.parse_status(status_payload(vehicle=0)), "http")
+        sink.apply_status(http, "http", arrival=1, confirm_edges=True)
+
+        bridge.enqueue_latest(pending, Snapshot({"vehicle": 1}, 1, True, vehicle_fresh=True))
+        bridge.enqueue_latest(pending, Snapshot({"vehicle": 1, "power": 100}, 2, True))
+        with mock.patch.object(bridge, "_stop") as stop:
+            stop.is_set.side_effect = lambda: pending.empty()
+            bridge.mqtt_status_loop(sink, pending)
+
+        self.assertTrue(sink.take_edge_recheck(float("inf"), True))
 
     def test_simulated_steady_hours_halve_status_requests_in_idle_and_charge(self):
         client = self.connect()
@@ -2372,9 +2484,52 @@ class StatusLoopMqttTests(unittest.TestCase):
         session = _HookedSession([FakeResponse(200, status_payload(state=3))], temperature)
         self.run_loop(session, polls=1, sink=sink)
         self.assertEqual(self.source.arrival_generation(), 1)  # still proof of life
-        self.assertTrue(pending.empty())  # the cached state=1 cannot replay after HTTP
+        with mock.patch.object(bridge, "_stop") as stop:
+            stop.is_set.side_effect = lambda: pending.empty()
+            bridge.mqtt_status_loop(sink, pending)
         self.assertEqual(self.source.snapshot["state"], 3)
         self.assertEqual(self.tracker.state, 3)
+        self.assertEqual(sink.mqtt_generation(), 0)
+
+    def test_temperature_only_recovery_clears_only_a_landed_outage(self):
+        client = self.connect()
+        sink = bridge.StatusSink(
+            self.db, self.tracker, self.notifier, arrivals=self.source.arrival_generation,
+        )
+        pending = bridge.queue.Queue()
+        self.source.on_status = lambda record: bridge.enqueue_latest(pending, record)
+        self.source.seed(status_payload(state=3, vehicle=1))
+        claims = mock.Mock()
+        claims.note_status.return_value = True
+
+        def temperature():
+            client.deliver("chelevse/temp1", 290)
+            self.source.flush()
+
+        def drain():
+            with mock.patch.object(bridge, "_stop") as stop:
+                stop.is_set.side_effect = lambda: pending.empty()
+                bridge.mqtt_status_loop(sink, pending, claims)
+
+        self.tracker.state = 1
+        temperature()  # already queued when the later outage lands
+        self.assertTrue(sink.apply_offline_if_no_snapshot(1, "quiet"))
+        drain()
+        self.assertFalse(self.tracker.charger_online)
+        claims.note_status.assert_not_called()
+
+        temperature()
+        drain()
+        self.assertTrue(self.tracker.charger_online)
+        self.assertEqual(self.tracker.state, 1)
+        self.assertEqual(self.db.data["status"]["current"], {
+            "charger_online": True, "updated_at": bridge.firestore.SERVER_TIMESTAMP,
+        })
+        self.assertEqual(sink.mqtt_generation(), 0)
+        self.assertEqual(self.source.status_arrival_generation(), 0)
+        self.assertEqual(sink._latest_fresh_apply, 0)
+        claims.note_status.assert_called_once_with({})
+        claims.wake.assert_called_once_with()
 
     def test_a_flush_after_the_freshness_read_still_rejects_the_reply(self):
         # The interleaving the separate lock acquisitions allowed: read the

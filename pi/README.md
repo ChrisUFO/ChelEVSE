@@ -187,7 +187,10 @@ carries no temperature field. A temp delivery is still **liveness**: an idle
 charger may publish nothing but a sensor change for minutes, so a temp-only
 burst debounces and flushes with nothing merged, advancing the arrival
 generation the outage classifier reads as proof the charger is publishing (a
-temp-only publish between failed reconciles refuses an outage escalation). The
+temp-only publish between failed reconciles refuses an outage escalation).
+A flush newer than a landed outage can clear `charger_online: false` and
+wake claims without replaying cached status, advancing HTTP ordering, or
+counting as a fresh heartbeat. The
 retained `claim`, `limit` and `boost` documents
 are **ingested as claims evidence** (#159): each delivery is decoded and handed
 to the claims holder, parsed defensively (malformed → ignored), and used for
@@ -1031,14 +1034,16 @@ The day and month freshness window is one configured feed interval (120 s
 for healthy MQTT by default, 10 s for HTTP-only), capped at 240 s by
 `reconcile.covered_window_sec`. If a failed or discarded poll leaves the
 sample outside that window, the comparison skips. A regular tick gets one
-recovery pass on a new accepted sample for a stale skip or skew hold; the
-freshness gate still applies, and no extra `/status` request is sent. A
+recovery pass for a stale or previous-period sample or a skew hold. The
+freshness gate still applies; if both comparisons are owed, recovery waits
+for a new eligible pair from a single reply. No extra `/status` request or
+archive pass runs. A
 bridge-high gap outside tolerance can be held if it fits the energy the
 charger could deliver since sampling at its ceiling (48 A at 253 V). On
 the day side, if the bridge was already materially ahead at the sample's
 checkpoint, the normal divergence path still applies. A held month slot
 stays open until a newer eligible day/month pair from the same applied
-reply can be compared without a skew hold.
+reply can be compared without a skew hold or day rejection.
 
 An in-window sample can still look clean because the bridge grew after it.
 For each accepted `/status` reply, the sink captures one local observation

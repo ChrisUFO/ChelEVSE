@@ -175,9 +175,11 @@ HTTP reconcile; fallback stays at 10 s. An applied `uptime` decrease or
 delaying the regular cadence. Boot and plug budgets are independent; one
 request can service both if due, and a combined regular/recheck poll still
 detects new edges. Applied HTTP settles either edge; fresh MQTT vehicle
-evidence settles only the plug edge. Rechecks spend budget before fetching;
-recheck-only polls cannot re-arm themselves. Only state-bearing MQTT flushes order against HTTP;
-temperature-only flushes remain outage evidence.
+evidence settles only the plug edge and retains its original arrival through
+queue coalescing. Rechecks spend budget before fetching; recheck-only polls
+cannot re-arm themselves. Only state-bearing MQTT flushes order against
+HTTP. Temperature-only flushes can prevent or clear an outage without
+replaying cached status or satisfying a heartbeat.
 
 **Same-instant day reconciliation.** The sink captures the local observation
 time under the apply lock before I/O. The meter delta, both `/status` period
@@ -190,13 +192,15 @@ and compare again at the sample's apply. A material charger-ahead gap in
 that comparison returns `held`: it does not mark the day clean, clear its
 episode, or consume the daily month slot. The next sample that includes the
 growth can be compared normally. Day/month samples remain fresh for one
-configured feed interval, up to 240 s. If a regular tick skips a stale sample
-or holds for skew, it can retry once on a new accepted sample before the
-next regular tick, without another gateway request. A bridge-high day gap
+configured feed interval, up to 240 s. A regular tick that skips a stale or
+previous-period sample or holds for skew can retry once before the next
+regular tick, without another gateway request or archive pass. If both
+comparisons are owed, only a new eligible pair from the same apply can
+wake the retry, and the retry uses that pair. A bridge-high day gap
 within the ceiling-power envelope is held only if the day checkpoint does
 not show the bridge already materially ahead at sampling. A held month slot
 requires a newer eligible day/month pair from the same `/status` apply
-before it can record a verdict.
+and a day verdict that is neither skew-held nor rejected.
 
 **History settlement is independent.** The day-close marker certifies that
 the **recorded meter** is settled: no pending meter delta and no overlapping

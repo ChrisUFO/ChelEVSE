@@ -243,7 +243,7 @@ class ChargerDayCounter:
         # against (a day counter resets at every local midnight, a month
         # counter at the month line).
         self.period = period
-        # (value_kwh, boot_clock, observed_local, eval_ready, bridge checkpoint)
+        # (value_kwh, boot_clock, observed_local, eval_ready, bridge checkpoint, apply ID)
         # of the latest applied sample, replaced whole under the GIL.
         self._state = None
         self._fed = False  # any observation applied here, usable or not
@@ -293,7 +293,13 @@ class ChargerDayCounter:
             return None
         return state[0], state[2], state[3], state[4]
 
-    def note(self, value, *, observed_local=None, bridge_observed_kwh=0.0):
+    @property
+    def apply_id(self):
+        """Identity of the applied reply behind ``latest()``, if supplied."""
+        state = self._state
+        return state[5] if state is not None else None
+
+    def note(self, value, *, observed_local=None, bridge_observed_kwh=0.0, apply_id=None):
         """One observation's period counter; validated, never raised upon."""
         self._fed = True
         if not _is_number(value) or not math.isfinite(value) or value < 0:
@@ -306,7 +312,7 @@ class ChargerDayCounter:
         state = self._state
         if state is None:
             # The first reading is only a baseline: nothing to step against.
-            self._state = (value, boot, now, True, bridge_observed_kwh)
+            self._state = (value, boot, now, True, bridge_observed_kwh, apply_id)
             self._present = True
             return
         gap = None if state[1] is None else boot - state[1]
@@ -327,7 +333,7 @@ class ChargerDayCounter:
                 f"{now:%Y-%m-%d %H:%M:%S} local "
                 f"({state[0]:.3f} -> {value:.3f} kwh); rebaselining"
             )
-            self._state = (value, boot, now, True, bridge_observed_kwh)
+            self._state = (value, boot, now, True, bridge_observed_kwh, apply_id)
             return
         allowed_wh = _interval_step_allowance(gap) if _is_number(gap) else None
         if allowed_wh is not None and step * 1000.0 > allowed_wh:
@@ -343,7 +349,7 @@ class ChargerDayCounter:
                 f"{allowed_wh:.0f} Wh the charger could deliver; rebaselining "
                 f"the {self.period} counter"
             )
-            self._state = (value, boot, now, False, bridge_observed_kwh)
+            self._state = (value, boot, now, False, bridge_observed_kwh, apply_id)
             return
         if (
             allowed_wh is not None
@@ -368,7 +374,7 @@ class ChargerDayCounter:
                 f"({value:.3f} kwh vs {state[0]:.3f} kwh before); period "
                 f"alignment unproven until a boundary reset is observed"
             )
-        self._state = (value, boot, now, True, bridge_observed_kwh)
+        self._state = (value, boot, now, True, bridge_observed_kwh, apply_id)
 
     def _boundary_crossed(self, previous_local, now):
         """Whether two consecutive observations straddled the reset boundary."""
@@ -518,7 +524,7 @@ class DayReconciler:
         if episode is not None and not self._rearmed(episode["gap"], gap):
             # Still the same divergence, neither flipped nor a kWh deeper:
             # the episode has already said its line.
-            return "held"
+            return "rejected" if unit_mismatch else "held"
         first_observed = (
             episode["first_observed"] if episode is not None else charger_observed_local
         )

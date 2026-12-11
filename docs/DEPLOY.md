@@ -542,6 +542,14 @@ topic carries `state: disconnected` as the Last Will, which the bridge consumes
 as the watchdog's availability input — see
 [VALIDATION M.11–M.13](VALIDATION.md#mqtt-transport-issue-44)).
 
+**For the 60 s → 120 s upgrade (#277), stop before changing settings,
+syncing the old checkout or running the installer.** Capture and save both
+controlled 60 s windows, the installed source SHA and the active invocation's
+logged cadence using the [request budget procedure](VALIDATION.md#gateway-request-budget-277).
+If the running revision or either window cannot be verified, the controlled
+baseline is missing; do not substitute historical counts. A fresh MQTT install
+does not have a 60 s baseline unless one was collected separately.
+
 **4. Enable the bridge.** Set `MQTT_ENABLED=true`, then redeploy the service:
 
 ```bash

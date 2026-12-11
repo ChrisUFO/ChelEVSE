@@ -1510,7 +1510,7 @@ class MonthKnownGoodTests(MonthLoopBase):
         self.now = _at(14, 0)
         self.seed_history(5.0)
         sampled = self.now - timedelta(seconds=100)
-        self.note(5.0, sampled)
+        self.note(5000.0, sampled)
         self.note_month(4.7, sampled)
 
         replay = self.now
@@ -1525,21 +1525,14 @@ class MonthKnownGoodTests(MonthLoopBase):
                 self.assertIsNone(self.month_reconciler._last_clean)
                 self.now = when
                 if when == unpaired:
-                    self.note(5.0, when - timedelta(seconds=1))
+                    self.note(5000.0, when - timedelta(seconds=1))
                 self.note_month(4.7 if when == aligned else 5.0)
             if when in (rejected_day, aligned):
-                self.note(5.0)
+                self.note(5000.0 if when == rejected_day else 5.0)
 
-        evaluate_day = self.reconciler.evaluate
-        with (
-            mock.patch.object(
-                self.reconciler, "evaluate",
-                side_effect=lambda **kw: "rejected" if self.now == rejected_day else evaluate_day(**kw),
-            ),
-            mock.patch.object(
-                self.month_reconciler, "evaluate", wraps=self.month_reconciler.evaluate
-            ) as evaluate,
-        ):
+        with mock.patch.object(
+            self.month_reconciler, "evaluate", wraps=self.month_reconciler.evaluate
+        ) as evaluate:
             self.run_loop(5, on_wait=next_sample)
         self.assertEqual(
             [c.kwargs["now_local"] for c in evaluate.call_args_list],
@@ -1548,6 +1541,7 @@ class MonthKnownGoodTests(MonthLoopBase):
         self.assertIsNone(self.month_reconciler._last_clean)
         self.assertIn(("2026-11", "month"), self.month_reconciler._episodes)
         self.assertTrue(any("warning (month" in line for line in self.month_lines()))
+        self.assertEqual(sum("day reconciliation rejected" in line for line in self.logs), 1)
         self.assert_no_writes()
 
     def test_skew_hold_leaves_month_slot_until_a_clean_day(self):

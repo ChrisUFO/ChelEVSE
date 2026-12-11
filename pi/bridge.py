@@ -407,7 +407,7 @@ def settings_loop(db, host, bootstrap, interval, initial_delay=0):
 
 
 def mqtt_status_loop(sink, snapshots, claims=None):
-    """Apply debounced MQTT snapshots as they arrive (state updates only).
+    """Apply debounced MQTT status and liveness as they arrive.
 
     Runs on its own thread so a Firestore write never blocks paho's network
     loop. Every snapshot is parsed here with the same ``parse_status`` the HTTP
@@ -434,7 +434,7 @@ def mqtt_status_loop(sink, snapshots, claims=None):
         except queue.Empty:
             continue
         try:
-            fields = parse_snapshot(record.fields)
+            fields = parse_snapshot(record.fields) if record.status_fresh else {}
             complete = bool(record.complete) and _is_number(fields.get("state"))
             applied = sink.apply_status(
                 fields,
@@ -447,9 +447,9 @@ def mqtt_status_loop(sink, snapshots, claims=None):
                 confirm_edges=True,
                 vehicle_fresh=record.vehicle_fresh,
             )
-            if not applied:
+            if not applied and record.status_fresh:
                 log("mqtt snapshot dropped (a reconcile applied a newer view)")
-            elif claims is not None and claims.note_status(fields):
+            elif applied and claims is not None and claims.note_status(fields):
                 claims.wake()
         except Exception as exc:
             log(f"mqtt status apply failed ({exc.__class__.__name__}: {exc})")
@@ -1239,6 +1239,7 @@ def status_loop(
     reconcile_failures = 0
 
     def note_period_counters(fields, observed):
+        apply_id = object()
         if day_counters is not None:
             day_counters.note(
                 fields.get("total_day"),
@@ -1246,9 +1247,12 @@ def status_loop(
                 bridge_observed_kwh=sink.tracker.history.observed_for_day(
                     observed.date().isoformat()
                 ),
+                apply_id=apply_id,
             )
         if month_counters is not None:
-            month_counters.note(fields.get("total_month"), observed_local=observed)
+            month_counters.note(
+                fields.get("total_month"), observed_local=observed, apply_id=apply_id,
+            )
 
     after_apply = (
         note_period_counters
@@ -2628,8 +2632,9 @@ def reconcile_loop(
     a day clean, or to distinguish actual day divergence from post-sample
     growth. A skew hold keeps the month slot open until a newer, eligible
     day/month pair yields a non-skew verdict. A regular tick that hits stale
-    data or a skew hold gets one recovery tick on a new accepted sample,
-    without fetching status or running the archive seam again.
+    data, a period boundary or a skew hold gets one recovery tick on new,
+    eligible samples for all owed comparisons, without fetching status or
+    running the archive seam again.
     """
     inactive_logged = False
     month_done_day = None  # the local day the month was last compared for
@@ -2637,13 +2642,36 @@ def reconcile_loop(
     owed_day = owed_month = False
     regular = True
     deadline = 0.0
-    day_sample = month_sample = None
+    tick_samples = None
+    recovery = None
     if initial_delay:
         # Offset from the pollers; only the first iteration is delayed, and
         # the first evaluation needs an applied observation behind it.
         _stop.wait(initial_delay)
 
-    def seam_a_tick(compare_day):
+    def in_period(observed, now, *, month=False):
+        if month:
+            return (observed.year, observed.month) == (now.year, now.month)
+        return observed.date() == now.date()
+
+    def eligible(sample, now, *, month=False):
+        return (
+            sample is not None
+            and sample[2]
+            and in_period(sample[1], now, month=month)
+            and (now - sample[1]).total_seconds() <= sample_max_age
+        )
+
+    def paired(samples):
+        (day_sample, day_id), (month_sample, month_id) = samples
+        return (
+            day_sample is not None
+            and month_sample is not None
+            and day_sample[1] == month_sample[1]
+            and day_id is month_id
+        )
+
+    def seam_a_tick(compare_day, now, samples):
         nonlocal inactive_logged, month_done_day, owed_day, owed_month
 
         if not counter.fed:
@@ -2676,7 +2704,7 @@ def reconcile_loop(
                 )
                 inactive_logged = True
             return
-        now = _localnow()
+        (day_sample, _), (month_sample, _) = samples
         day = now.date().isoformat()
 
         # -- the day comparison -------------------------------------------
@@ -2686,28 +2714,21 @@ def reconcile_loop(
             # A usable sample: None or a just-rejected one means comparing
             # it would reconcile corruption.
             charger_kwh, charger_observed, _, bridge_checkpoint = day_sample
-            if charger_observed.date() == now.date():
-                # A sample predating local midnight: the charger was
-                # unreachable across the rollover (overnight outage or
-                # restart loop) while the bridge kept running, so
-                # ``total_day`` still measures yesterday and never expires
-                # on its own. Comparing it against the new day's fresh
-                # totals would warn about the whole of yesterday; the
-                # evaluation waits for a sample of the day being compared.
-                if (now - charger_observed).total_seconds() > sample_max_age:
-                    owed_day = True
-                else:
-                    totals = _day_totals(db, sink, day)
-                    if totals is not None:
-                        day_result = reconciler.evaluate(
-                            day=day,
-                            now_local=now,
-                            archive_kwh=totals[0],
-                            pending_kwh=totals[1],
-                            charger_kwh=charger_kwh,
-                            charger_observed_local=charger_observed,
-                            bridge_growth_kwh=totals[2] - bridge_checkpoint,
-                        )
+            if not eligible(day_sample, now):
+                # Old-period totals cannot be compared, even if still fresh.
+                owed_day = True
+            else:
+                totals = _day_totals(db, sink, day)
+                if totals is not None:
+                    day_result = reconciler.evaluate(
+                        day=day,
+                        now_local=now,
+                        archive_kwh=totals[0],
+                        pending_kwh=totals[1],
+                        charger_kwh=charger_kwh,
+                        charger_observed_local=charger_observed,
+                        bridge_growth_kwh=totals[2] - bridge_checkpoint,
+                    )
 
         # -- the month comparison (once per local day) --------------------
         if day_result is DayVerdict.HELD_FOR_SKEW:
@@ -2716,6 +2737,7 @@ def reconcile_loop(
             return
         if day_result is DayVerdict.HELD_FOR_SKEW:
             held_month_samples[day] = charger_observed
+            owed_month = month_done_day != day and month_counter.present
             return
         if day_result == "clean":
             # The month's authority gate (#161): one clean day comparison
@@ -2731,18 +2753,13 @@ def reconcile_loop(
                 owed_day = owed_month = True
             return
         month_kwh, month_observed = month_sample[0], month_sample[1]
-        if (month_observed.year, month_observed.month) != (now.year, now.month):
-            # The sample measures the previous local month (the tick sits
-            # just past the month line with a sample from before it, inside
-            # the freshness window): it cannot clear or damn the new month.
-            return
-        if (now - month_observed).total_seconds() > sample_max_age:
+        if not eligible(month_sample, now, month=True):
             owed_month = True
             owed_day |= held_at is not None
             return
         if held_at is not None and (
             day_result in (None, "rejected")
-            or month_observed != charger_observed
+            or not paired(samples)
             or month_observed <= held_at
         ):
             owed_day = owed_month = True
@@ -2766,24 +2783,22 @@ def reconcile_loop(
             month_done_day = day
 
     def one_tick():
-        nonlocal deadline, owed_day, owed_month, day_sample, month_sample
+        nonlocal deadline, owed_day, owed_month, tick_samples
         compare_day = regular or owed_day
         owed_day = owed_month = False
-        day_sample = counter.latest()
-        month_sample = month_counter.latest() if month_counter is not None else None
         if regular:
             deadline = time.monotonic() + interval
-        seam_a_tick(compare_day)
+            tick_samples = sink.period_samples(counter, month_counter)
+            now, samples = _localnow(), tick_samples
+        else:
+            now, samples = recovery
+        seam_a_tick(compare_day, now, samples)
         # Seam B stays on the regular cadence, even if seam A is inactive.
         if regular and archive_reconciler is not None:
             archive_reconciler.tick(_localnow(), sink)
 
-    def new_sample(counters, previous):
-        latest = counters.latest() if counters is not None else None
-        return latest is not None and latest[2] and latest != previous
-
     def wait():
-        nonlocal regular
+        nonlocal regular, recovery
         if regular and (owed_day or owed_month):
             # Watch the in-memory samples only while owed. Status is still
             # fed by the existing scheduler; a discarded reply can't wake
@@ -2792,9 +2807,22 @@ def reconcile_loop(
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                if (owed_day and new_sample(counter, day_sample)) or (
-                    owed_month and new_sample(month_counter, month_sample)
+                samples = sink.period_samples(counter, month_counter)
+                now = _localnow()
+                (day_sample, _), (month_sample, _) = samples
+                held_at = held_month_samples.get(now.date().isoformat())
+                if (
+                    (not owed_day or (
+                        samples[0] != tick_samples[0] and eligible(day_sample, now)
+                    ))
+                    and (not owed_month or (
+                        samples[1] != tick_samples[1] and eligible(month_sample, now, month=True)
+                    ))
+                    and (not (owed_day and owed_month) or paired(samples))
+                    and (held_at is None or not owed_month or month_sample[1] > held_at)
+                    and time.monotonic() < deadline
                 ):
+                    recovery = now, samples
                     regular = False
                     return
                 _stop.wait(min(MQTT_TICK_SEC, remaining))
