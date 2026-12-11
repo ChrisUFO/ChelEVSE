@@ -1247,8 +1247,7 @@ def status_loop(
     # failure next to a silent idle charger is not outage evidence.
     reconcile_failures = 0
 
-    def note_period_counters(fields):
-        observed = _localnow()
+    def note_period_counters(fields, observed):
         if day_counters is not None:
             day_counters.note(
                 fields.get("total_day"),
@@ -2494,7 +2493,7 @@ def _day_totals(db, sink, day):
     try:
         with sink._lock:
             if _localnow().date().isoformat() != day:
-                return None  # the current-day checkpoint may have rolled over
+                return None  # the evaluation date already rolled over
             snapshot = db.collection("history").document(day).get()
             data = snapshot.to_dict() if snapshot.exists else None
             archive = data.get("kwh") if isinstance(data, dict) else None

@@ -1572,6 +1572,43 @@ class MonthKnownGoodTests(MonthLoopBase):
         self.assertEqual(self.reconciler._last_clean, _at(9, 4))
         self.assert_no_writes()
 
+    def test_clock_replay_preserves_skew_hold_and_month_slot(self):
+        self.authorize()
+        self.seed_history(4.90)
+        self.now = _at(23, 59, 45)
+        self.seed_pending(0.10)
+        self.note(5.23)
+        self.note_month(5.23)
+        self.assertEqual(self.counter.latest()[3], 0.10)
+        self.assertEqual(
+            self.evaluate(archive=4.90, pending=0.10, charger=5.23), "warned"
+        )
+
+        self.seed_pending(0.02, _at(0, 0, 2, day=21))
+        self.now = _at(23, 59, 55)
+        self.seed_pending(0.04)
+        self.assertAlmostEqual(self.db.data["history"][self.DAY]["kwh"], 5.04)
+        self.db.writes.clear()
+        self._seeded_data = deepcopy(self.db.data)
+        verdicts = []
+        evaluate = self.reconciler.evaluate
+
+        def capture(**kwargs):
+            verdicts.append(evaluate(**kwargs))
+            return verdicts[-1]
+
+        with (
+            mock.patch.object(self.reconciler, "evaluate", side_effect=capture),
+            mock.patch.object(self.month_reconciler, "evaluate") as month_evaluate,
+        ):
+            self.run_loop(1)
+        self.assertEqual(verdicts, ["held"])
+        self.assertIn((self.DAY, "day"), self.reconciler._episodes)
+        self.assertIsNone(self.reconciler._last_clean)
+        self.assertFalse(self.month_reconciler.authorized)
+        month_evaluate.assert_not_called()
+        self.assert_no_writes()
+
     def test_matching_month_totals_are_clean_and_write_free(self):
         self.seed_month_docs(
             {"2026-11-01": 8.2, "2026-11-05": 12.9, "2026-11-19": 30.0}
@@ -2137,7 +2174,68 @@ class DSTFallBackTests(MonthLoopBase):
         self.assert_no_writes()
 
 
-class MonthWiringTests(unittest.TestCase):
+class MonthWiringTests(MonthLoopBase):
+    def test_month_end_apply_uses_the_meter_date_despite_slow_status_write(self):
+        observed = _at(23, 59, 59, day=30)
+        december = _at(0, 0, 1, day=1, month=12)
+        self.now = observed
+        self.tracker.total_energy = 100.0
+        write_status = self.sink.status_doc.set
+
+        def cross_midnight(*args, **kwargs):
+            self.now = december
+            write_status(*args, **kwargs)
+
+        transport = bridge.ChargerTransport(
+            FakeSession(
+                [
+                    FakeResponse(
+                        200,
+                        _status_payload(
+                            total_energy=100.18, total_day=0.18, total_month=80.0
+                        ),
+                    )
+                ]
+            )
+        )
+        with (
+            mock.patch.object(bridge, "_localnow", side_effect=lambda: self.now),
+            mock.patch.object(bridge, "_stop", _StopAfter(1)),
+            mock.patch.object(self.sink.status_doc, "set", side_effect=cross_midnight),
+        ):
+            bridge.status_loop(
+                self.db,
+                _host(),
+                None,
+                transport,
+                10,
+                self.tracker,
+                self.sink.notifier,
+                mock.Mock(),
+                sink=self.sink,
+                day_counters=self.counter,
+                month_counters=self.month_counter,
+            )
+
+        self.assertEqual(self.now, december)
+        self.assertAlmostEqual(self.tracker.history.pending_for_day("2026-11-30"), 0.18)
+        self.assertEqual(self.tracker.history.pending_for_day("2026-12-01"), 0.0)
+        self.db.writes.clear()
+        with mock.patch.object(self.month_reconciler, "evaluate") as month_evaluate:
+            self.run_loop(1)
+        self.assertEqual(
+            (
+                self.counter.sample(),
+                self.month_counter.sample(),
+                self.reconciler._last_clean,
+                month_evaluate.call_count,
+            ),
+            ((0.18, observed), (80.0, observed), None, 0),
+        )
+        self.assertAlmostEqual(self.counter.latest()[3], 0.18)
+        self.assertFalse(self.month_reconciler.authorized)
+        self.assert_no_writes()
+
     def test_status_loop_feeds_the_month_counter(self):
         host = _host()
         session = FakeSession(
