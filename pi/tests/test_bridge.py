@@ -1397,7 +1397,7 @@ class IntervalTests(unittest.TestCase):
         (first,) = self.sessions().values()
         first.pop("counter_close_wh")  # a document written before PR-1
         # 1000 Wh exceeds the fixed 120 s allowance (~883 Wh), but fits
-        # the 240 s allowance that would follow the new reconcile default.
+        # a 240 s allowance if polling were allowed to widen the window.
         self.tick(3, 7000, 0, step=timedelta(minutes=30))  # missed replug
         self.tick(3, 7500, 600)
         self.tick(1, 7500, 900)
@@ -5654,15 +5654,12 @@ class _FakeMqtt:
         self.last_lwt_at = None
         self.subscription = "chelevse/#"
         self.published = []
-        self.refuse = None
 
     @property
     def mqtt_ready(self):
         return self.connected and self.subscribed
 
     def publish(self, topic, payload, qos=0):
-        if self.refuse is not None:
-            raise bridge.MqttPublishError(self.refuse)
         self.published.append((topic, payload, qos))
 
 
@@ -6003,6 +6000,18 @@ class WatchdogLoopTests(unittest.TestCase):
             ],
         )
 
+    def test_charging_diagnostic_vetoes_restart_with_idle_tracker(self):
+        db, session, notifier, _ = self.run_loop(
+            [self.OUTAGE, FakeResponse(200, _status_payload(state=3))],
+            polls=1,
+            data={"status": {"current": {"state": 1}}},
+            config=bridge.WatchdogConfig(threshold=1, auto_restart=True),
+        )
+        self.assertEqual([method for method, _, _ in session.calls], ["get"] * 3)
+        self.assertTrue(self.health(db)["http_ok"])
+        self.assertEqual(self.health(db)["last_action"], "none")
+        self.assertIn(bridge.WATCHDOG_ALERT_BLOCKED_CHARGING, notifier.bodies)
+
     def test_charging_blocks_the_restart_until_configured(self):
         data = {"status": {"current": {"state": 3}}}
         db, session, notifier, watchdog = self.run_loop(
@@ -6010,12 +6019,15 @@ class WatchdogLoopTests(unittest.TestCase):
                 self.OUTAGE,
                 self.OUTAGE,
                 self.OUTAGE,
-                FakeResponse(200, _status_payload()),
+                FakeResponse(200, _status_payload(state=1)),
             ],
             polls=3,
             data=data,
         )
         self.assertEqual(self.posts(session), [])
+        # Cached charging already vetoes recovery: don't even spend the
+        # diagnostic GET that could have returned the scripted idle state.
+        self.assertEqual(len(session.calls), 6)
         health = self.health(db)
         self.assertEqual(
             health["reason"],

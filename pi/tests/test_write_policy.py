@@ -5,10 +5,11 @@ in-memory fakes with an injected clock, so every rate limit, heartbeat and
 trigger boundary is tested at exact simulated times.
 """
 
+import json
 import os
 import sys
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -266,6 +267,7 @@ class HeartbeatTests(WritePolicyBase):
                 "pilot",
                 "charger_online",
                 "updated_at",
+                "pricing_observed_at",
             },
         )
         self.assertEqual(write["amp"], 15.4)
@@ -572,6 +574,41 @@ class DiscardGuardTests(WritePolicyBase):
 
 
 class HeartbeatFreshnessTests(WritePolicyBase):
+    CHARGING = 60.0
+
+    def test_delayed_heartbeat_preserves_pricing_observation_at_tariff_and_day_edges(self):
+        fixture = Path(__file__).resolve().parents[2] / "test/fixtures/delayed-heartbeats.json"
+        for expected in json.loads(fixture.read_text()):
+            with self.subTest(observed_at=expected["pricing_observed_at"]):
+                self.setUp()
+                written_at = datetime.fromisoformat(expected["updated_at"])
+                start = written_at - timedelta(seconds=self.CHARGING)
+                with mock.patch.object(
+                    bridge, "_utcnow", lambda: start + timedelta(seconds=self.clock())
+                ):
+                    self.apply(state=3, session_energy=0, elapsed=0)
+                    self.clock.advance(10)  # queued MQTT apply, observation at t=1
+                    self.sink.apply_status(
+                        bridge.parse_snapshot(status_payload(state=3, session_energy=90, elapsed=30)),
+                        "mqtt",
+                        observed_at=1,
+                    )
+                    self.clock.advance(35)
+                    self.sink.apply_status(
+                        bridge.parse_snapshot({"state": 3, "amp": 10000, "session_energy": 90, "elapsed": 30}),
+                        "mqtt",
+                        counter_fresh=False,
+                    )
+                    self.clock.advance(15)
+                    self.tick()
+                self.assertEqual(len(self.writes()), 2)
+                write = self.writes()[-1]
+                self.assertIs(write["updated_at"], bridge.firestore.SERVER_TIMESTAMP)
+                wire = {key: write[key] for key in expected}
+                wire["pricing_observed_at"] = wire["pricing_observed_at"].isoformat().replace("+00:00", "Z")
+                wire["updated_at"] = (start + timedelta(seconds=self.clock())).isoformat().replace("+00:00", "Z")
+                self.assertEqual(wire, expected)
+
     def test_an_unpublished_mqtt_observation_can_still_be_too_old(self):
         self.apply(total_energy=100)
         self.clock.advance(1)

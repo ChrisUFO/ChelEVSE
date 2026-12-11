@@ -52,13 +52,13 @@ import {
   periodCostSpans,
   rangeWindow,
   sessionBucketCost,
-  sessionCostDetails,
+  sessionCostLabel,
   seriesWindowUncovered,
   verdictCaption,
   windowCostSummary,
 } from '../cost.js';
 import { planHasUnpriced } from '../settings.js';
-import { fmtK, fmtRate, formatDuration, fmtMoney, toNumber } from '../format.js';
+import { fmtK, fmtRate, formatDuration, fmtMoney, statusForPricing, toNumber } from '../format.js';
 import { BASE, BAR_RATIO, VIEW_W, buildBar, svgEl } from './history-chart.js';
 
 let active = false;
@@ -783,7 +783,7 @@ function toDate(value) {
   return null;
 }
 
-export function renderSession(item, pricingSettings) {
+function renderSession(item) {
   const li = el('li', 'session');
   const started = toDate(item.started_at);
   const when = el('div', 'session-when');
@@ -806,14 +806,13 @@ export function renderSession(item, pricingSettings) {
   const meta = el('span', 'session-meta');
   const duration = formatDuration(item.elapsed);
   meta.textContent = duration === '—' ? '—' : `${duration} h`;
-  const { label: cost, disclosure } = sessionCostDetails(item, pricingSettings);
+  const cost = sessionCostLabel(item, settings);
   if (cost) {
     const dot = el('span', 'session-dot', '·');
     dot.setAttribute('aria-hidden', 'true');
     meta.append(dot, el('span', 'session-cost', cost));
   }
   what.append(meta);
-  if (disclosure) what.append(el('span', 'session-meta', disclosure));
   li.append(when, what);
   return li;
 }
@@ -899,7 +898,7 @@ function renderSessions() {
   state.className = 'section-state';
   setText(state, note);
   list.hidden = false;
-  for (const item of sessionsView.sessions) list.append(renderSession(item, settings));
+  for (const item of sessionsView.sessions) list.append(renderSession(item));
 }
 
 // ---------- loading ----------
@@ -1464,8 +1463,7 @@ export function showHistorySettings(data) {
 }
 
 // status/current — the live session's pricing input (#126). The snapshot is
-// kept whole and priced per render, so the contribution stays anchored to the
-// write's own `updated_at` exactly like the Status tab's figure and cannot
+// priced per render, with the same observation anchor as the Status tab so it cannot
 // slide on a repaint. The charging→stopped edge is also the bridge's
 // session-record edge, so it queues one settle re-read through the same
 // guarded path a period switch takes; the guard inside pricingSpans covers
@@ -1477,7 +1475,7 @@ export function showHistoryStatus(data) {
   // A null push is the listener's error state, not a charger observation:
   // keep the last write rather than dropping the screen's input — the figure
   // is anchored to that write and cannot slide while it is held.
-  if (data) liveStatus = data;
+  if (data) liveStatus = statusForPricing(data);
   if (!active) return;
   // The settle edge: a write that ended charging after one that priced live.
   // The bridge's offline markers keep the charging label and are not an edge —

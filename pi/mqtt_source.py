@@ -566,7 +566,7 @@ class MqttSource:
 
         Fields the firmware does not publish over MQTT (``comm_sent``,
         ``comm_success``, ``rapi_connected``, …) stay in the snapshot, so a
-        later MQTT flush cannot null them. The 60 s HTTP reconciliation refreshes
+        later MQTT flush cannot null them. Scheduled HTTP reconciliation refreshes
         the seed. The seed is raw: the receiver parses every snapshot, so the
         snapshot needs the same raw units a ``/status`` reply carries.
 

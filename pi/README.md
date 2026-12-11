@@ -53,7 +53,7 @@ real environment variables take precedence.
 | `CHARGER_HOST`                    | `192.168.0.145`       | Bootstrap charger address; the app's Charger connection value overrides it at runtime (below)                                                                                                                                                                                                                                                                                                                             |
 | `CHARGER_USER` / `CHARGER_PASS`   | unset                 | HTTP Basic auth if set on the charger (blank username is valid)                                                                                                                                                                                                                                                                                                                                                           |
 | `FIREBASE_SERVICE_ACCOUNT`        | —                     | Path to the service-account key (**required**; relative paths resolve from the repo root)                                                                                                                                                                                                                                                                                                                                 |
-| `STATUS_INTERVAL`                 | `30`                  | Seconds between `/status` rounds without usable MQTT or while confirming a boot/plug edge                                                                                                                                                                                                                                                                                                                                 |
+| `STATUS_INTERVAL`                 | `10`                  | Seconds between `/status` rounds without usable MQTT                                                                                                                                                                                                                                                                                                                                                                      |
 | `CONFIG_INTERVAL`                 | `60`                  | Seconds between charger config polls                                                                                                                                                                                                                                                                                                                                                                                      |
 | `SCHEDULE_INTERVAL`               | `60`                  | Seconds between schedule/plan polls and sync checks                                                                                                                                                                                                                                                                                                                                                                       |
 | `SCHEDULE_RECONCILE_INTERVAL`     | `300`                 | Seconds between full `/schedule` reconciles even when the desired digest is unchanged                                                                                                                                                                                                                                                                                                                                     |
@@ -76,7 +76,7 @@ real environment variables take precedence.
 | `MQTT_PORT`                       | `1883`                | Broker port                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `MQTT_USER` / `MQTT_PASS`         | unset                 | Broker credentials; keep the password in `private/bridge.env` only                                                                                                                                                                                                                                                                                                                                                        |
 | `MQTT_TOPIC`                      | `chelevse`            | Base topic the charger publishes to (`mqtt_topic` in the charger config)                                                                                                                                                                                                                                                                                                                                                  |
-| `MQTT_RECONCILE_SEC`              | `120`                 | Seconds between HTTP `/status` rounds while MQTT is healthy and no boundary check is pending                                                                                                                                                                                                                                                                                                                              |
+| `MQTT_RECONCILE_SEC`              | `60`                  | Seconds between HTTP `/status` rounds while MQTT is healthy                                                                                                                                                                                                                                                                                                                                                               |
 | `MQTT_CLIENT_ID`                  | `chelevse-bridge`     | MQTT client id                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `MQTT_ANNOUNCE_TOPIC`             | `openevse/announce/#` | Broker filter carrying the gateway's announce/Last Will (see the watchdog)                                                                                                                                                                                                                                                                                                                                                |
 
@@ -148,7 +148,7 @@ failure logging are unchanged.
 ### MQTT status source (issue #44)
 
 With `MQTT_ENABLED=true` the bridge subscribes to `<MQTT_TOPIC>/#` and applies
-status as the charger publishes it, instead of relying on a 30 s HTTP
+status as the charger publishes it, instead of relying on a 10 s HTTP
 poll — the document itself is written on the [write policy](#write-policy-issue-93)'s
 cadence, not per snapshot. The flag is **off by default**; with it off nothing
 below changes.
@@ -217,13 +217,12 @@ so a Stop pressed after a bridge restart with the charger's HTTP wedged still
 labels `stopped`.
 
 **Cadence.** While the broker is connected **and the subscription is granted**,
-`/status` is fetched once every `MQTT_RECONCILE_SEC` (120 s) and merged into the
-snapshot. MQTT boot/availability and plug/unplug edges advance the next
-scheduled check to the `STATUS_INTERVAL` cadence (30 s), not a separate GET.
+`/status` is fetched once every `MQTT_RECONCILE_SEC` (60 s) and merged into the
+snapshot.
 A [heartbeat](#write-policy-issue-93) uses fresh, unpublished MQTT data or
 waits for the next scheduled successful HTTP observation. A broker that accepts the connection and then
 denies `<MQTT_TOPIC>/#` delivers nothing, which looks exactly like an idle
-charger: the bridge keeps HTTP as the status source at the 30 s cadence,
+charger: the bridge keeps HTTP as the status source at the 10 s cadence,
 logs the degraded source once (`status source: http (mqtt connected,
 <topic>/# not subscribed)`) and writes `source: "http"` with
 `mqtt_connected: true` to `status/health`. `/config` follows the same
@@ -243,7 +242,7 @@ retry is owed with a bounded backoff (5 s, doubling to 60 s); only a _new_
 `config_version` — including the retained value republished on a reconnect —
 re-arms the event and retries immediately. The schedule loop is unchanged. While
 the broker is disconnected — or the flag is off — the defaults are
-30 s status, 60 s config, 60 s schedule.
+10 s status, 60 s config, 60 s schedule.
 
 **Merged snapshots.** A burst carries only the fields that changed, so a burst is
 buffered for ~500 ms and merged into a snapshot seeded from the last `/status`
@@ -305,7 +304,7 @@ not subscribed)` when the topics are denied, or `(mqtt connected, gateway announ
 disconnected)` when only the charger is gone), written to
 `status/health.source` together with the transport fields (a link that drops
 while the source stays `http` is rewritten too, as is the first announcement),
-and a drop returns to the 30 s HTTP cadence. The broker
+and a drop resumes the 10 s HTTP cadence immediately. The broker
 link's own failures are logged too — `mqtt connect refused (…)`, `mqtt connect
 failed (…)`, `mqtt subscription denied (…)`, `mqtt announce subscription denied
 (…)`, `mqtt disconnected (…)` — so a wrong `MQTT_PASS` or an ACL-denied
@@ -364,8 +363,8 @@ schema failures count immediately; mutating requests never get this retry.
 The status probe refuses redirects; other requests retain their existing
 redirect handling.
 After `WATCHDOG_FAILURES` (default 5) the watchdog writes unhealthy health and
-alerts: allow roughly 10 minutes at the quiet MQTT reconcile cadence or
-2½ minutes in HTTP fallback, plus request/retry latency. `WATCHDOG_ENABLED=false`
+alerts: allow roughly five minutes at the quiet MQTT reconcile cadence or
+50 seconds in HTTP fallback, plus request/retry latency. `WATCHDOG_ENABLED=false`
 still disables watchdog health and alerts.
 
 1. **Opt in.** `WATCHDOG_AUTO_RESTART` defaults to `false`. If enabled and
@@ -404,8 +403,8 @@ filter without that suffix is matched exactly), whose retained payload flips to
 announced `disconnected` is treated as unavailable even though our broker link
 is intact: `status/health.mqtt_connected` becomes `false` (with
 `mqtt_announced: false` and `mqtt_last_lwt_at`) and status falls back to the
-30 s HTTP cadence. `{"state": "connected"}` clears the flag and schedules
-a coalesced confirmation. No announcement is not a disconnect.
+10 s HTTP cadence. `{"state": "connected"}` clears the flag and allows
+MQTT status to resume. No announcement is not a disconnect.
 
 Pushes are edge-only: one per unhealthy episode, one if an attempted recovery
 fails, and one on recovery. The separate `Charger offline` push still fires
@@ -503,7 +502,9 @@ guards are unchanged). The cadence, by field kind:
 - **A heartbeat is a full curated payload, never a timestamp-only bump.** When
   due, the scheduler can publish recent MQTT data that no status write has
   used yet, or wait for the next scheduled successful HTTP poll. It never
-  starts a request or stamps stale values with a fresh `updated_at`.
+  starts a request or republishes stale readings as a heartbeat.
+  `updated_at` is the server write time for liveness; `pricing_observed_at`
+  preserves the observed energy/timer anchor for live Status and History pricing.
 - **A completed command forces an immediate write** bypassing both cadences
   and the rate limit: the app holds its session clock until a _status_ write
   lands, so the command document's own write is not a substitute. A failed
@@ -801,7 +802,8 @@ fact beside its own fetch, so a stale arbitration never reads as current.
 
 **Cadence.** The claims loop (`bridge.claims_loop`) has no polling interval of
 its own — a `claims_version` change in an applied `/status` reply, a
-`state`/`state_label` transition over either transport, or a real outage or
+`state`/`state_label` or effective vehicle connectedness change over either
+transport, or a real outage or
 recovery edge wakes it. Unchanged `/status` replies do not. A trigger landing
 inside the debounce window is deferred to its close. A 300 s
 safety cadence refreshes the document even if no trigger ever fires. One `GET
@@ -922,8 +924,8 @@ day `hours["02"]` is absent. `kwh` stays the day's true total either way, so for
 day recorded since hourly capture began `sum(hours) == kwh`.
 
 **Accuracy.** A delta lands in the hour the bridge observed it in, so under
-normal operation the uncertainty is one observation gap: 30 s for HTTP
-polling, or the time between MQTT snapshots (with 120 s HTTP reconciliation).
+normal operation the uncertainty is one observation gap: 10 s for HTTP
+polling, or the time between MQTT snapshots (with 60 s HTTP reconciliation).
 Failed or discarded observations can extend the gap.
 
 `history/<date>` — not `history/daily/<date>` — because
@@ -972,14 +974,19 @@ single-line journal entry per (day, episode)** naming both totals, the gap,
 the likely outage window `[last clean evaluation → first divergent
 observation]` (local), and that no history or session data was modified;
 it re-arms only when the gap changes direction or grows by ≥ 1 kWh.
-Both period counters use one effective status interval plus jitter (25 s
-or half the interval, whichever is smaller): 145 s with the default MQTT
-reconcile, 45 s with default HTTP polling or fallback. Samples older than
-that are not evaluated. With MQTT, the bridge total can advance between
-HTTP samples; when a bridge-side excess beyond tolerance could have been
-delivered since the sample at ceiling power (48 A × 253 V), the comparison
-neither warns nor counts as clean. A stale or skewed month sample does not
-use up the day's month comparison.
+The floor covers one reconcile interval of the MQTT-mode feed gap: the charger
+side advances only at the HTTP reconcile cadence (60 s) while the bridge
+side advances from every applied snapshot, so up to a minute of delivering
+power can sit on one side only (up to the 0.2 kWh floor at the charger's
+ceiling — 48 A at the UK supply-band top of 253 V). The freshness window is
+sized to that cover **by construction** — one feed interval, clamped to the
+floor's coverage at ceiling power (`reconcile.covered_window_sec`, ~59 s) —
+so the two cannot disagree at any configured cadence: a slower
+`MQTT_RECONCILE_SEC` or `STATUS_INTERVAL` keeps the window at the clamp and
+the evaluation waits for a fresh sample instead of warning about observation
+skew, and the same holds when the feed skips or drops reconciles (a failed
+HTTP poll, an MQTT-snapshot discard) and the latest sample ages past the
+window.
 
 Warnings need **warning authority** — evidence that both sides measure the
 same period in the same time zone. The day comparison unlocks it only
@@ -1008,11 +1015,10 @@ still-pending energy (gathered under the same apply lock as the day read)
 against `total_month` from a second guarded counter stream fed by the same
 applied `/status` observations. The tolerance, the episode bounding, the
 zero-writes guarantee and the freshness treatment are the day machinery
-reused: the freshness window is the effective feed interval plus
-`min(25 s, feed interval / 2)` (145 s for default MQTT reconciliation,
-45 s for default HTTP fallback). A tick skips stale samples and samples
-that predate the local month line rather than comparing October's
-counter against November's archive. The month's warning authority is one clean
+reused — the month sample is held to the same clamped window, and a
+sample that predates the local month line (just past midnight on the 1st)
+waits for a same-month sample instead of comparing October's counter
+against November's archive. The month's warning authority is one clean
 _day_ comparison: the day comparison proving the shared period semantics
 and time-zone alignment is exactly what the month needs, since the month
 counter rides the same observations and resets on the same local clock —
@@ -1322,8 +1328,7 @@ their own line: `session <label>: <n> unusable interval(s) dropped`.
 
 Because of those cases the web app does not trust the list blindly: it
 prices per interval only when the intervals add up to the session's `wh` within
-2% or a floor (450 Wh for a shortfall, 250 Wh for an overshoot), whichever is
-larger, and otherwise falls back to pro-rating the aggregate. So a
+`max(250 Wh, 2%)` and otherwise falls back to pro-rating the aggregate. So a
 session with intervals _and_ a divergent energy total still shows a correct
 figure — just computed the older way.
 
@@ -2395,7 +2400,7 @@ summary: 4 to write, 0 skipped (0 open, 0 already-corrected, 0 changed, 0 missin
 
 **A stale counter restore's over-count (#266 § 1) — `--stale-restore`.** The
 inverse of the legacy under-count: the stored `wh` sits **above** an
-energy-complete interval list, past the web band, and the energy above the list
+energy-complete interval list, past the historical repair band, and the energy above the list
 is not energy at all. On 21 Nov 2026 the watchdog restarted the charger gateway
 and the charger restored _all_ its energy counters from a checkpoint about
 9.5 hours old. `sessions/1795281665` closed at **14890.8 Wh** — 9557 Wh of
@@ -2456,8 +2461,8 @@ other named mode**: one invocation repairs one kind of defect.
   journal's own `%g` precision.
 - The document must be the inverse of the legacy shape: a non-empty, usable,
   non-overlapping list in start order whose sum sits **strictly below** the
-  stored `wh` by more than `max(250 Wh, 2%·stored wh)` — the excess and band
-  `web/js/cost.js` itself computes, from the stored figure. A list inside the
+  stored `wh` by more than the historical repair band,
+  `max(250 Wh, 2% of stored Wh)`. A list inside the
   band, above the stored figure, empty, unusable or unordered is
   `not-stale-restore`: that is not this over-count and no write here could
   repair it.

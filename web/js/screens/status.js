@@ -18,6 +18,7 @@ import {
   numOrDash,
   relTime,
   stateFor,
+  statusForPricing,
   toNumber,
 } from '../format.js';
 import {
@@ -115,7 +116,7 @@ let clock = null;
 // to; released only by a new status write or an explicit command failure.
 let clockHold = null;
 // The session cost's frozen anchor (see heldAnchorAfter): the last live
-// charging write's `updated_at` and `elapsed`, captured on every charging
+// observation's pricing time and `elapsed`, captured on every charging
 // write, held from the moment charging stops with session energy still on the
 // meter, and cleared when the session resets or a new charge re-anchors. On a
 // cold open — no charging write witnessed — the bridge's `charging_stopped_at`
@@ -213,7 +214,7 @@ function freezeElapsed() {
 
 function renderCost() {
   // The session's cost owns its tile for the whole plug-in. While charging it
-  // is the live interval, [updated_at - elapsed, updated_at]; once charging
+  // is the live interval ending at the energy observation; once charging
   // stops with session energy still on the meter it freezes at the anchor
   // captured from the last charging write — or, on a cold open, the one
   // reconstructed from the bridge's charging_stopped_at stamp — so fresh
@@ -225,10 +226,11 @@ function renderCost() {
   let uncovered = false;
   let fallback = false;
   if (status) {
-    cost = statusCostLabel(status, settings);
+    const pricing = statusForPricing(status);
+    cost = statusCostLabel(pricing, settings);
     if (cost != null) {
-      uncovered = statusCostUncovered(status, settings);
-      fallback = !uncovered && statusCostFallback(status, settings);
+      uncovered = statusCostUncovered(pricing, settings);
+      fallback = !uncovered && statusCostFallback(pricing, settings);
     } else if (costAnchor) {
       cost = heldCostLabel(status.session_energy, costAnchor.elapsed, costAnchor.ms, settings);
       uncovered = cost != null && heldCostUncovered(costAnchor.elapsed, costAnchor.ms, settings);
@@ -616,7 +618,7 @@ export function showStatus(snap) {
   // stop stamp fills it — never the other way round: the held machine's
   // non-null result (a captured or already-adopted anchor) always wins, which
   // is what keeps repeated polls from re-adopting and moving the figure.
-  costAnchor = heldAnchorAfter(costAnchor, data) ?? adoptedAnchor(data);
+  costAnchor = heldAnchorAfter(costAnchor, statusForPricing(data)) ?? adoptedAnchor(data);
   status = data;
   renderStatus();
 }

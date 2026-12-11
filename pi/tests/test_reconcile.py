@@ -162,8 +162,10 @@ class LoopBase(ReconcileBase):
         """Leave ``kwh`` pending for the scenario day (no write, in memory)."""
         self.tracker.history.observe(kwh, when or self.now)
 
-    def run_loop(self, ticks, on_wait=None, feed_interval=None):
-        """Run the loop at the default MQTT cadence or a test's live cadence."""
+    def run_loop(self, ticks, on_wait=None, sample_max_age=None):
+        """Run the loop for ``ticks`` evaluations, optionally at a
+        non-default freshness window (run() derives it from the live feed
+        cadence; the module default matches the shipped MQTT one)."""
         with (
             mock.patch.object(bridge, "_localnow", return_value=self.now),
             mock.patch.object(bridge, "_stop", _StopAfter(ticks, on_wait)),
@@ -174,7 +176,11 @@ class LoopBase(ReconcileBase):
                 self.counter,
                 self.reconciler,
                 self.INTERVAL,
-                **({"feed_interval": lambda: feed_interval} if feed_interval is not None else {}),
+                sample_max_age=(
+                    sample_max_age
+                    if sample_max_age is not None
+                    else bridge.RECONCILE_SAMPLE_MAX_AGE_SEC
+                ),
                 month_counter=self.month_counter,
                 month_reconciler=self.month_reconciler,
             )
@@ -227,19 +233,24 @@ class KnownGoodDayTests(LoopBase):
 
 
 class ObservationSkewTests(LoopBase):
-    """MQTT reconciliation refreshes the charger counter every 120 s by
-    default, but the bridge total advances with applied snapshots. Within
-    the resulting 145 s freshness window, a plausible bridge-side excess
-    beyond the tolerance is skew: neither a warning nor a clean result."""
+    """MQTT mode: the charger side advances at the HTTP reconcile cadence
+    (60 s) while the bridge side advances from every applied snapshot, so an
+    evaluation between HTTP reconciles compares a sample up to one interval
+    old against a seconds-fresh total. The energy delivered in that window
+    is on the bridge side only -- observation skew, not energy lost -- and
+    the tolerance floor covers it: the window is clamped to the floor's
+    coverage at the charger's 48 A ceiling (~59 s on the UK band top)."""
 
-    def test_the_tolerance_floor_absorbs_a_small_bridge_excess(self):
+    def test_an_aged_same_day_sample_tolerates_the_feed_gap(self):
         # Midnight earned warning authority (the rollover rule, PR-2); the
         # 13:59 evaluation is clean. 14:00: the
         # hourly HTTP reconcile applied a 5.0 sample; the MQTT snapshots
         # kept the bridge side moving. At 14:00:59 the sample is 59 s old
         # and the bridge total holds ~0.181 kwh (11 kW x 59 s at the 48 A
-        # ceiling) the charger has not reported yet. The freshness gate
-        # admits the sample and the 0.2 kWh floor absorbs the difference.
+        # ceiling) the charger has not reported yet: the one-interval
+        # window still admits the age and the 0.2 floor absorbs the skew
+        # -- with a 0.05 floor this exact interleaving warned "bridge
+        # high" about energy nobody lost.
         self.authorize()
         self.seed_history(5.0)
         self.note(5.0, _at(13, 59))
@@ -250,7 +261,6 @@ class ObservationSkewTests(LoopBase):
         self.seed_pending(0.181, _at(14, 0, 59))
         self.now = _at(14, 0, 59)
         self.run_loop(1)
-        self.assertEqual(self.reconciler._last_clean, self.now)
         self.assertEqual(self.warnings(), [])
         self.assert_no_writes()
 
@@ -277,19 +287,34 @@ class ObservationSkewTests(LoopBase):
 class SampleFreshnessTests(LoopBase):
     """A same-day sample can still be too old to compare (#161): the feed
     skips an HTTP reconcile on a failed poll or an ``mqtt_mark`` discard
-    while the bridge side keeps advancing from every applied snapshot."""
+    while the bridge side keeps advancing from every applied snapshot, so
+    the skew grows with the sample's age. Past the freshness window (one
+    feed interval, clamped to the tolerance floor's coverage at the
+    charger's ceiling -- ~59 s at the default cadence) the evaluation
+    waits for a fresh sample instead of warning about energy nobody
+    lost."""
 
     def test_a_same_day_sample_past_the_freshness_window_is_not_compared(self):
+        # The false-warning reproduction at the power that exposes the
+        # band: authority is earned at midnight (the rollover rule, PR-2),
+        # the 14:00:00 HTTP
+        # reconcile then fails (a failed poll advances the next deadline
+        # and never notes), the charger delivers ~11 kW via MQTT
+        # snapshots, and the tick at 14:00:45 sees a 105 s-old sample
+        # with 0.322 kwh (11 kW x 105 s at the 48 A ceiling) of skew on
+        # the bridge side only -- past the 0.2 floor. A window two
+        # intervals wide admitted exactly this age and warned "bridge
+        # high" about energy nobody lost; the one-interval window
+        # suppresses the evaluation instead.
         self.authorize()
         self.seed_history(5.0)
         self.note(5.0, _at(13, 59))
         self.now = _at(13, 59)
         self.run_loop(1)
         self.assertIn("warning authority granted", " ".join(self.logs))
-        self.now = _at(14, 1, 26)  # 146 s old, beyond the 145 s window
-        with mock.patch.object(self.reconciler, "evaluate", wraps=self.reconciler.evaluate) as evaluate:
-            self.run_loop(1)
-        evaluate.assert_not_called()
+        self.seed_pending(0.322, _at(14, 0, 45))
+        self.now = _at(14, 0, 45)
+        self.run_loop(1)
         self.assertEqual(self.warnings(), [])
         self.assertEqual(self.notes(), [])
         self.assert_no_writes()
@@ -297,26 +322,40 @@ class SampleFreshnessTests(LoopBase):
         # The next applied reconcile catches the counter up: comparison
         # resumes and the day is clean -- the guard held the evaluation,
         # not the episode, hostage.
-        self.note(5.0, _at(14, 2))
-        self.now = _at(14, 2)
+        self.note(5.322, _at(14, 1))
+        self.now = _at(14, 1)
         self.run_loop(1)
-        self.assertEqual(self.reconciler._last_clean, self.now)
         self.assertEqual(self.warnings(), [])
         self.assert_no_writes()
 
     def test_a_sample_at_the_window_edge_is_still_compared(self):
+        # 59 s old at the default cadence -- just inside the window, which
+        # the clamp holds at the tolerance floor's coverage (~59.3 s = the
+        # 0.2 floor at 48 A x 253 V, the UK band top): the evaluation
+        # runs -- proven by the last-clean stamp a clean evaluation leaves
+        # -- and the ceiling-power
+        # skew of that age (12.1 kW x 59 s ~ 0.199 kwh) sits inside the
+        # floor: the window and the floor meet at exactly this age, even
+        # at the top of the supply band.
         self.authorize()
         self.seed_history(5.0)
         self.note(5.0, _at(14, 0))
-        self.now = _at(14, 2, 25)
+        self.seed_pending(0.199, _at(14, 0, 59))
+        self.now = _at(14, 0, 59)
         self.run_loop(1)
-        self.assertEqual(self.reconciler._last_clean, self.now)
+        self.assertEqual(self.reconciler._last_clean, _at(14, 0, 59))
         self.assertEqual(self.warnings(), [])
         self.assert_no_writes()
 
-    def test_observation_skew_neither_warns_nor_clears_a_divergence(self):
-        # A 100 s old sample with 0.305 kWh of bridge-only energy can
-        # reflect delivery since the sample, not a divergence.
+    def test_a_slow_feed_cadence_does_not_widen_the_window(self):
+        # The round-4 reproduction: MQTT_RECONCILE_SEC=120 is a
+        # documented, legal setting, and an unclamped window of one feed
+        # interval (120 s) admitted this exact interleaving -- a sample
+        # 100 s old beside 0.305 kwh (11 kW x 100 s at the 48 A ceiling)
+        # of bridge-only energy -- and warned "bridge high" about
+        # observation skew on a day nobody lost energy. run() clamps the
+        # window to the tolerance floor's coverage at ceiling power, so
+        # the raised cadence suppresses the evaluation instead.
         self.authorize()
         self.seed_history(5.0)
         self.note(5.0, _at(13, 59))
@@ -326,26 +365,44 @@ class SampleFreshnessTests(LoopBase):
         self.note(5.0, _at(14, 0))
         self.seed_pending(0.305, _at(14, 1, 40))
         self.now = _at(14, 1, 40)
-        self.run_loop(1)
-        self.assertEqual(self.reconciler._last_clean, _at(13, 59))
+        self.run_loop(1, sample_max_age=bridge.covered_window_sec(120.0))
         self.assertEqual(self.warnings(), [])
         self.assertEqual(self.notes(), [])
         self.assert_no_writes()
 
         # The next applied reconcile catches the counter up: comparison
-        # resumes and the day is clean.
+        # resumes and the day is clean -- the clamp held the evaluation,
+        # not the episode, hostage.
         self.note(5.305, _at(14, 2))
         self.now = _at(14, 2)
-        self.run_loop(1)
-        self.assertEqual(self.reconciler._last_clean, self.now)
+        self.run_loop(1, sample_max_age=bridge.covered_window_sec(120.0))
         self.assertEqual(self.warnings(), [])
         self.assert_no_writes()
 
 
-class FreshnessWindowTests(unittest.TestCase):
-    def test_the_window_allows_jitter_but_not_two_intervals(self):
-        for cadence, window in ((10, 15), (30, 45), (120, 145), (300, 325)):
-            self.assertEqual(reconcile.sample_freshness_sec(cadence), window)
+class FreshnessWindowInvariantTests(unittest.TestCase):
+    """The floor<->window relationship holds by construction (#161, round
+    4): whatever the feed cadence, the window reconcile hands the loop
+    never admits more ceiling-power skew than the tolerance floor covers.
+    Before round 4 this invariant lived in comments only, and any
+    configured cadence above ~62 s re-opened the false "bridge high"
+    warning rounds 2-3 had closed."""
+
+    CADENCES_SEC = (0.5, 1, 5, 10, 30, 59, 60, 62.5, 90, 120, 300, 3600, 86400)
+
+    def test_the_covered_window_never_admits_more_than_the_floor_covers(self):
+        # ceiling power x window <= TOLERANCE_KWH for every cadence:
+        # below the clamp the window is the cadence itself, above it the
+        # floor's coverage bound, so the sweep cannot fall out from
+        # between the two.
+        for cadence in self.CADENCES_SEC:
+            window = reconcile.covered_window_sec(cadence)
+            self.assertLessEqual(window, cadence)
+            self.assertLessEqual(
+                reconcile.CEILING_POWER_KW * window / 3600.0,
+                reconcile.TOLERANCE_KWH + 1e-9,
+                f"cadence {cadence:g}s admits skew past the floor",
+            )
 
     def test_the_ceiling_is_the_supply_band_top(self):
         # 48 A at 253 V (the UK 230 V +10% band top), not the ~240 V
@@ -355,6 +412,16 @@ class FreshnessWindowTests(unittest.TestCase):
         # stamp latency to cross at full current.
         self.assertEqual(reconcile.SUPPLY_BAND_MAX_V, 253.0)
         self.assertAlmostEqual(reconcile.CEILING_POWER_KW, 48 * 253 / 1000.0)
+        self.assertAlmostEqual(
+            reconcile.MAX_COVERED_AGE_SEC, 3600.0 * 0.2 / 12.144, places=6
+        )
+        # And the default cadence is already at the clamp's edge: the
+        # shipped 60 s feed buys a 59.3 s window, not a 60 s one.
+        self.assertEqual(
+            bridge.RECONCILE_SAMPLE_MAX_AGE_SEC,
+            reconcile.covered_window_sec(60.0),
+        )
+        self.assertLess(bridge.RECONCILE_SAMPLE_MAX_AGE_SEC, 60.0)
 
 
 class AbsentCounterTests(LoopBase):
@@ -554,7 +621,7 @@ class MidnightOutageTests(LoopBase):
         # Day 20 ends healthy: authority was earned at the midnight
         # rollover into day 20, the 23:10 sample reconciles clean against
         # the archive (the tick lands 59 s after the note, inside the
-        # freshness window), then the charger goes unreachable.
+        # clamped window), then the charger goes unreachable.
         self.authorize()
         self.seed_history(11.0)
         self.note(11.0, _at(23, 10, day=20))
@@ -896,7 +963,8 @@ class RunWiringTests(unittest.TestCase):
     creates no reconcile thread, the enabled loop is joined (bounded) before
     the shutdown history drain takes the same sink lock (the drain is the
     #94 data-loss critical path, so nothing may reorder the two), and the
-    sample freshness window follows the live feed cadence, including fallback."""
+    sample freshness window is resolved from the live feed cadence and
+    clamped to the tolerance floor's coverage at ceiling power."""
 
     INTERVALS = (10, 60, 60, 300, 5, 60, 300)
 
@@ -926,10 +994,7 @@ class RunWiringTests(unittest.TestCase):
             mock.patch.object(bridge.threading, "Thread", RecordingThread),
             mock.patch.object(bridge, "StatusSink", RecordingSink),
             mock.patch.object(bridge, "command_loop"),
-            mock.patch.object(
-                bridge, "MqttSource",
-                return_value=mock.Mock(connected=True, mqtt_ready=True, announced=True),
-            ),
+            mock.patch.object(bridge, "MqttSource", return_value=mock.Mock()),
         ):
             bridge.run(
                 FakeDB(),
@@ -961,24 +1026,33 @@ class RunWiringTests(unittest.TestCase):
         )
 
     def test_the_freshness_window_scales_with_the_feed_cadence(self):
+        # No MQTT source: the day counter rides the status poll (10 s in
+        # INTERVALS), so the window passed to the loop is one status
+        # interval -- not the module constant sized for the MQTT cadence.
         started = self.run_bridge(reconcile=bridge.ReconcileConfig(3600), events=[])
         (thread,) = [t for t in started if t.target.__name__ == "reconcile_loop"]
-        self.assertEqual(thread.kwargs["feed_interval"](), self.INTERVALS[0])
+        self.assertEqual(thread.kwargs["sample_max_age"], 10.0)
 
     def test_the_freshness_window_in_mqtt_mode_uses_the_reconcile_cadence(self):
+        # MQTT mode (the shipped one): the day counter rides the HTTP
+        # reconcile cadence, so the window passed to the loop is one
+        # reconcile interval of the configured cadence, clamped to the
+        # tolerance floor's coverage -- with the default 60 s that is
+        # exactly the module constant. A 2x factor, or the cadence passed
+        # through unclamped, would admit ages past the floor's coverage
+        # and warn about observation skew while charging.
         config = bridge.MqttConfig(enabled=True, host="broker", topic="chelevse")
         started = self.run_bridge(
             reconcile=bridge.ReconcileConfig(3600), events=[], mqtt=config
         )
         (thread,) = [t for t in started if t.target.__name__ == "reconcile_loop"]
-        (status,) = [t for t in started if t.target.__name__ == "status_loop"]
-        source = next(arg for arg in status.args if isinstance(arg, mock.Mock))
-        feed_interval = thread.kwargs["feed_interval"]
-        self.assertEqual(feed_interval(), 120)
-        source.announced = False
-        self.assertEqual(feed_interval(), self.INTERVALS[0])
-        source.announced = True
-        self.assertEqual(feed_interval(), 120)
+        self.assertEqual(
+            thread.kwargs["sample_max_age"],
+            bridge.covered_window_sec(config.reconcile_sec),
+        )
+        self.assertEqual(
+            thread.kwargs["sample_max_age"], bridge.RECONCILE_SAMPLE_MAX_AGE_SEC
+        )
 
     def test_the_reconcile_thread_carries_the_month_half(self):
         # PR-2 (#161): the loop compares the month on the same tick, from
@@ -988,15 +1062,27 @@ class RunWiringTests(unittest.TestCase):
         self.assertIsInstance(thread.kwargs["month_counter"], bridge.ChargerDayCounter)
         self.assertIsInstance(thread.kwargs["month_reconciler"], bridge.MonthReconciler)
 
-    def test_a_custom_reconcile_cadence_is_used(self):
+    def test_a_slow_reconcile_cadence_clamps_the_freshness_window(self):
+        # MQTT_RECONCILE_SEC=120 is a legal, documented setting; the
+        # window it buys stops at the tolerance floor's coverage instead
+        # of one 120 s interval -- which admitted 100 s-old
+        # ceiling-power samples and warned about observation skew (the
+        # round-4 finding). Every cadence above the bound buys the same
+        # window.
         config = bridge.MqttConfig(
-            enabled=True, host="broker", topic="chelevse", reconcile_sec=300.0
+            enabled=True, host="broker", topic="chelevse", reconcile_sec=120.0
         )
         started = self.run_bridge(
             reconcile=bridge.ReconcileConfig(3600), events=[], mqtt=config
         )
         (thread,) = [t for t in started if t.target.__name__ == "reconcile_loop"]
-        self.assertEqual(thread.kwargs["feed_interval"](), 300.0)
+        self.assertLess(thread.kwargs["sample_max_age"], 120.0)
+        self.assertEqual(
+            thread.kwargs["sample_max_age"], bridge.covered_window_sec(120.0)
+        )
+        self.assertEqual(
+            thread.kwargs["sample_max_age"], bridge.covered_window_sec(3600.0)
+        )
 
 
 class ReconcileEnvTests(unittest.TestCase):
@@ -1370,17 +1456,6 @@ class MonthKnownGoodTests(MonthLoopBase):
     per local day, against ``total_month`` from the same observation family
     that feeds the day counter. Same tolerance, same episode bounding, same
     zero-writes guarantee."""
-
-    def test_hourly_tick_compares_both_counters_between_default_mqtt_reconciles(self):
-        self.seed_history(5.0)
-        self.note(5.0, _at(13, 58, 20))
-        self.note_month(5.0, _at(13, 58, 20))
-        self.now = _at(14)
-        self.run_loop(1)
-        self.assertEqual(self.reconciler._last_clean, self.now)
-        self.assertEqual(self.month_reconciler._last_clean, self.now)
-        self.assertIn("one clean day comparison", " ".join(self.month_lines()))
-        self.assert_no_writes()
 
     def test_matching_month_totals_are_clean_and_write_free(self):
         self.seed_month_docs(

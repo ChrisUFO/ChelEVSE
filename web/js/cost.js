@@ -60,9 +60,10 @@
 // whose two-decimal figures render alike (`priced 3.00 of 3.00 kWh`, #271).
 // Because headline and priced share one pass, the tolerance-swallowing class
 // #211 retired cannot recur: there is no second aggregation for a tolerance
-// to disagree with. The period caption uses neither the bucket coverage band
-// (max(250 Wh, 2%)) nor the session interval reconciliation bands (450 Wh
-// shortfall / 250 Wh overshoot, each with a 2% arm).
+// to disagree with. The max(250 Wh, 2%) band now belongs only to the interval
+// reconciliation and the buckets' own per-bucket $-hiding; the caption no
+// longer shares it. Fully covered periods, hidden figures and every kWh total
+// are untouched.
 //
 // #212 lets the bridge's per-day seam-B verdicts (`gap_wh`) choose the
 // caption's wording when every day of the window is settled — one logic for
@@ -350,19 +351,22 @@ function heldSpanMarker(elapsed, anchorMs, settings, wantsRate) {
 // (long). Pricing on either list moves real money, so the label only takes the
 // interval path when the two agree within the tolerance below.
 //
-// The first charging tick supplies the baseline only, so an interval sum may
-// be short by up to one observation gap. The default HTTP reconcile can be
-// 120 s apart even with MQTT available: 48 A × 253 V × 120 s ≈ 405 Wh.
-// Allow 450 Wh with some jitter margin only for a shortfall; a missing first
-// tick cannot explain an overshoot. Keep the overshoot floor in sync with
-// the legacy undercount check in pi/session_wh_repair.py.
-const INTERVAL_SHORTFALL_FLOOR_WH = 450;
+// The one legitimate divergence is the session's first charging tick, which
+// supplies the baseline only. That costs at most one observation gap of energy:
+// the bridge's widest gap is the 60 s cadence of its slowest status observation
+// (the HTTP reconcile today, the 60 s charging heartbeat once the write policy
+// of #93 lands), and at the charger's 48 A ceiling (~11.5 kW) it is
+// 11.5 kW × 60 s ≈ 192 Wh. A 250 Wh floor covers that
+// with margin (2.5× the 10 s HTTP poll's 32 Wh) and keeps a small session's
+// single-poll loss inside the rule; 2% of `wh` then scales it with the session
+// (600 Wh at 30 kWh) so ordinary counter jitter never forces a fallback.
+// Everything larger is a defect, not jitter: the restart orphan in this PR's
+// own fixture is 4 kWh and the reset overshoot 1.9 kWh.
 const INTERVAL_ENERGY_FLOOR_WH = 250;
 const INTERVAL_ENERGY_SHARE = 0.02;
 
-function intervalEnergyTolerance(wh, gap) {
-  const floor = gap > 0 ? INTERVAL_SHORTFALL_FLOOR_WH : INTERVAL_ENERGY_FLOOR_WH;
-  return Math.max(floor, INTERVAL_ENERGY_SHARE * wh);
+function intervalEnergyTolerance(wh) {
+  return Math.max(INTERVAL_ENERGY_FLOOR_WH, INTERVAL_ENERGY_SHARE * wh);
 }
 
 // Whether a session's stored intervals can be priced as they are: a non-empty
@@ -371,49 +375,30 @@ function intervalEnergyTolerance(wh, gap) {
 // one bad entry, too little or too much energy, an unusable aggregate) is the
 // legacy path, so the whole fallback rule is testable here on its own.
 export function sessionIntervalsValid(intervals, wh) {
-  return reconciledIntervalWh(intervals, toNumber(wh)) != null;
-}
-
-function reconciledIntervalWh(intervals, aggregate) {
-  if (!Array.isArray(intervals) || intervals.length === 0) return null;
-  if (!intervals.every(intervalUsable)) return null;
+  if (!Array.isArray(intervals) || intervals.length === 0) return false;
+  if (!intervals.every(intervalUsable)) return false;
+  const aggregate = toNumber(wh);
   // An unusable aggregate cannot reconcile anything: keep the pre-interval
   // behaviour for such a document (costForSession, which hides a bad `wh`)
   // instead of pricing a list that nothing can check.
-  if (!Number.isFinite(aggregate) || aggregate <= 0) return null;
+  if (!Number.isFinite(aggregate) || aggregate <= 0) return false;
   const total = intervals.reduce((sum, interval) => sum + Number(interval.wh), 0);
-  const gap = aggregate - total;
-  return Math.abs(gap) <= intervalEnergyTolerance(aggregate, gap) ? total : null;
+  return Math.abs(total - aggregate) <= intervalEnergyTolerance(aggregate);
 }
 
 // Finished session cost: its charging intervals when they are usable *and* add
 // up to the session's energy, else its own stored span, else the flat rate. A
 // session with unusable endpoints and no intervals hides (costForSession
-// returns null). Disclose intervals accepted by the wider shortfall band but
-// outside the usual coverage band, using the same basis as the cost.
-export function sessionCostDetails(session, settings) {
-  const normalized = costSettings(settings);
-  if (!hasRateSchedule(normalized)) {
-    return { label: flatCostLabel(session?.wh, normalized), disclosure: null };
-  }
-  const recordedWh = toNumber(session?.wh);
-  const intervalWh = reconciledIntervalWh(session?.intervals, recordedWh);
-  const cost =
-    intervalWh != null
-      ? costForIntervals(session.intervals, normalized)
-      : costForSession(session, normalized);
-  if (cost == null) return { label: null, disclosure: null };
-  return {
-    label: fmtMoney(cost, normalized.currency),
-    disclosure:
-      intervalWh != null && recordedWh - intervalWh > intervalEnergyTolerance(recordedWh)
-        ? pricedOfText(intervalWh, recordedWh)
-        : null,
-  };
-}
-
+// returns null). Both directions of a divergence fall back — an under-priced or
+// over-priced interval sum is never shown.
 export function sessionCostLabel(session, settings) {
-  return sessionCostDetails(session, settings).label;
+  const normalized = costSettings(settings);
+  if (!hasRateSchedule(normalized)) return flatCostLabel(session && session.wh, normalized);
+  const intervals = session && session.intervals;
+  const cost = sessionIntervalsValid(intervals, session && session.wh)
+    ? costForIntervals(intervals, normalized)
+    : costForSession(session, normalized);
+  return cost == null ? null : fmtMoney(cost, normalized.currency);
 }
 
 // ---------- session-attributed period pricing (#123) ----------
@@ -547,9 +532,9 @@ function spansTotals(spans, window, settings) {
   return { cost, wh };
 }
 
-// The bucket coverage band stays at max(250 Wh, 2%) even though session
-// intervals can reconcile with a larger shortfall. An unusable or zero
-// recorded reading is covered by definition (there is nothing to cover).
+// Whether the attributed Wh cover the bucket's recorded kWh: covered within the
+// same max(250 Wh, 2%) tolerance the interval reconciliation uses, and covered
+// by definition when the reading is unusable or zero (there is nothing to cover).
 function bucketCovered(kwh, wh) {
   const totalWh = toNumber(kwh) * 1000;
   if (!Number.isFinite(totalWh) || totalWh <= 0) return true;
@@ -569,8 +554,8 @@ function bucketCovered(kwh, wh) {
 // bar prints under a schedule (the History screen's displayedKwh) whenever it
 // is above zero — so whenever the pass attributes energy to a bucket, its
 // bar's kWh is exactly what its cost prices. `kwh` — the day document's
-// recorded figure — only measures coverage, with the bucket's max(250 Wh, 2%)
-// band: attributed Wh that accounts for
+// recorded figure — only measures coverage, with the same max(250 Wh, 2%)
+// tolerance the interval reconciliation uses: attributed Wh that accounts for
 // the bucket means covered, energy with no covering span beyond that band
 // hides its figure and leaves the recorded kWh on the bar, never priced free
 // (a day recorded at 0.25 kWh or less is covered with nothing attributed, and
@@ -639,9 +624,7 @@ export function liveSessionSpan(status) {
 // `wh`: a straddling record's out-of-window energy is not in the meter
 // reading the residual divides, so subtracting it wholesale would drive the
 // residual negative and hide a tail the record does not price (a quiet
-// misprice). If pricing accepts short intervals, the residual subtracts that
-// smaller priced basis, not the aggregate, and grows by the in-window share
-// of the shortfall compared with aggregate fallback.
+// misprice).
 //
 // tailStart is the latest end among the overlapping spans, or null if none
 // overlap. For the zero-overlap case, select the latest prefix by its last
@@ -882,8 +865,8 @@ export function windowCostSummary(spans, window, recordedKwh, settings) {
 // line; a gap of exactly zero at that resolution is silent, as is one too
 // small to show at the caption's own two decimals (pricedCoverageText's
 // #271 guard).
-// (Bucket coverage and session interval reconciliation have their own bands;
-// this caption uses neither.) Null
+// (The interval reconciliation and the buckets' own per-bucket $-hiding keep
+// their max(250 Wh, 2%) band; this caption no longer shares it.) Null
 // whenever the $ itself hides (a period with nothing covered keeps today's
 // hidden presentation); no figure is invented, and the kWh totals are never
 // touched. Both energies format the way every kWh in the app does (fmtK) —
@@ -920,7 +903,7 @@ function pricedCoverageText(summary) {
   return pricedOfText(capped, recorded);
 }
 
-// Shared `priced X of Y kWh` caption text (#194): the
+// The `priced X of Y kWh` caption text both disclosures share (#194): the
 // app's own kWh formatting, with the two-decimal fallback that keeps a fired
 // line legible whenever fmtK renders both figures alike.
 function pricedOfText(coveredWh, recordedWh) {

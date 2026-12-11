@@ -566,10 +566,11 @@ class ClaimsObservationsTests(unittest.TestCase):
         # The label alone is a transition (a Stop at a constant state 254).
         self.assertTrue(self.note({"state": 254, "state_label": "stopped"}))
 
-    def test_telemetry_and_vehicle_changes_never_wake(self):
-        self.note({"state": 3, "state_label": "charging"})
-        self.assertFalse(self.note({"amp": 15.4, "vehicle": 1}))
-        self.assertFalse(self.note({"vehicle": 0}))
+    def test_telemetry_and_equivalent_vehicle_values_never_wake(self):
+        self.note({"state": 3, "state_label": "charging", "vehicle": 1})
+        self.assertFalse(self.note({"amp": 15.4, "vehicle": "1"}))
+        self.assertTrue(self.note({"vehicle": 0}))
+        self.assertFalse(self.note({"vehicle": 2}))
 
     def test_a_partial_snapshot_keeps_the_fields_it_omitted(self):
         self.note({"state": 3, "state_label": "charging", "vehicle": 1})
@@ -1353,6 +1354,26 @@ class StatusLoopTriggerTests(unittest.TestCase):
         self.run_status([_status_payload(state=1)], holder)
         self.assertIsNone(holder.snapshot()["claims_version"])
         self.assertTrue(holder.trigger.is_set())
+
+    def test_vehicle_only_changes_wake_with_no_winning_claim(self):
+        holder = claims.ClaimsObservations()
+        payload = _status_payload(state=254, vehicle=0, claims_version=7)
+        reasons = []
+        no_winner = claims.normalize_target({"properties": {"state": "none"}, "claims": {}})
+        self.assertIsNotNone(no_winner)
+
+        def fetch():
+            facts = holder.snapshot()
+            self.assertEqual(facts["claims_version"], 7)
+            reasons.append(claims.derive_reason(no_winner, facts)["reason"])
+
+        with mock.patch.object(holder, "wake", side_effect=fetch):
+            self.run_status(
+                [payload, dict(payload, vehicle=1), dict(payload, vehicle=None),
+                 dict(payload, vehicle="unknown")],
+                holder,
+            )
+        self.assertEqual(reasons, ["not_connected", None, None])
 
     def test_a_landed_offline_transition_wakes_the_loop(self):
         # The failure direction of the applied-observation wake: an outage

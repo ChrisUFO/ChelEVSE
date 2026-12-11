@@ -713,16 +713,15 @@ test('sessionIntervalsValid is the fallback rule on its own', () => {
   // Shape and the energy agreement, together.
   assert.equal(sessionIntervalsValid(one(1000), 1000), true);
   assert.equal(sessionIntervalsValid(one(1000), 1125), true, 'inside the floor');
-  assert.equal(sessionIntervalsValid(one(1000), 1405), true, 'one 120 s reconcile gap');
-  assert.equal(sessionIntervalsValid(one(1000), 1450), true, 'exactly the shortfall floor');
-  assert.equal(sessionIntervalsValid(one(1000), 1451), false, 'one Wh past it');
-  assert.equal(sessionIntervalsValid(one(1000), 750), true, 'exactly the overshoot floor');
-  assert.equal(sessionIntervalsValid(one(1000), 749), false, 'one Wh past it');
-  // 2% takes over on a big session: 30 kWh tolerates 600 Wh.
-  assert.equal(sessionIntervalsValid(one(30600), 30000), true, 'exactly 2%');
-  assert.equal(sessionIntervalsValid(one(30601), 30000), false, 'over by one Wh');
-  assert.equal(sessionIntervalsValid(one(29400), 30000), true, 'exactly 2%, short');
-  assert.equal(sessionIntervalsValid(one(29399), 30000), false, 'short by one Wh');
+  assert.equal(sessionIntervalsValid(one(1000), 1250), true, 'exactly the 250 Wh floor');
+  assert.equal(sessionIntervalsValid(one(1000), 1251), false, 'one Wh past the floor');
+  assert.equal(sessionIntervalsValid(one(1000), 750), true, 'exactly the floor, short');
+  assert.equal(sessionIntervalsValid(one(1000), 749), false, 'one Wh past it, short');
+  // 2% takes over on a big session: 20 kWh tolerates 400 Wh.
+  assert.equal(sessionIntervalsValid(one(20400), 20000), true, 'exactly 2%');
+  assert.equal(sessionIntervalsValid(one(20401), 20000), false, 'over by one Wh');
+  assert.equal(sessionIntervalsValid(one(19600), 20000), true, 'exactly 2%, short');
+  assert.equal(sessionIntervalsValid(one(19599), 20000), false, 'short by one Wh');
   // The PR's own two divergence shapes are far outside it.
   assert.equal(sessionIntervalsValid(one(2000), 6000), false, 'restart orphan');
   assert.equal(sessionIntervalsValid(one(2800), 900), false, 'reset overshoot');
@@ -790,8 +789,7 @@ test('a counter-reset overshoot prices by the fallback', () => {
 });
 
 test('the energy tolerance is inclusive on both sides and a fallback beyond it', () => {
-  // 20 kWh aggregate: the overshoot tolerance is 2% (400 Wh) and the
-  // shortfall tolerance is 450 Wh. The interval span (03:00–05:00)
+  // 20 kWh aggregate: the 2% band is 400 Wh, and the interval span (03:00–05:00)
   // prices differently from the aggregate span (03:00–07:00), so the two paths
   // are distinguishable by their figure.
   const session20 = (sum) => {
@@ -817,13 +815,13 @@ test('the energy tolerance is inclusive on both sides and a fallback beyond it',
   };
   assert.equal(sessionCostLabel(session20(20400), nightly()), 'GBP 2.04', 'over, at 2%');
   assert.equal(sessionCostLabel(session20(20401), nightly()), 'GBP 3.00', 'over, past 2%');
-  assert.equal(sessionCostLabel(session20(19550), nightly()), 'GBP 1.96', 'short, at floor');
-  assert.equal(sessionCostLabel(session20(19549), nightly()), 'GBP 3.00', 'short, past floor');
+  assert.equal(sessionCostLabel(session20(19600), nightly()), 'GBP 1.96', 'short, at 2%');
+  assert.equal(sessionCostLabel(session20(19599), nightly()), 'GBP 3.00', 'short, past 2%');
 });
 
 test('a tiny session one poll short still prices per interval', () => {
-  // 0.2 kWh over four hours, its only interval 32 Wh short: inside the
-  // shortfall floor, so the interval figure stands.
+  // 0.2 kWh over four hours, its only interval a single 32 Wh poll short
+  // (11.5 kW for 10 s): inside the 250 Wh floor, so the interval figure stands.
   const tiny = {
     wh: 200,
     elapsed: 4 * 3600,
@@ -1231,8 +1229,8 @@ test('coverage measures attributed session Wh against the recorded kWh', () => {
   assert.deepEqual(none, { cost: 0, wh: 0, covered: false });
   const full = sessionBucketCost([inside], '2026-01-05', 2, settings);
   assert.equal(full.covered, true);
-  // Bucket coverage uses max(250 Wh, 2%), not the interval pricing
-  // shortfall floor of 450 Wh: 40 Wh short of 4 kWh is covered…
+  // The interval reconciliation's tolerance is the coverage tolerance too:
+  // 40 Wh short of 4 kWh is inside the 250 Wh floor…
   const jitter = session(date(2026, 1, 5, 1, 0), date(2026, 1, 5, 2, 0), 3960);
   assert.equal(sessionBucketCost([jitter], '2026-01-05', 4, settings).covered, true);
   // …300 Wh short is not…
@@ -1719,26 +1717,6 @@ test('periodCostSpans is the only pricing input: spans, sessions, live alike', (
 // 2× double-count or a dropped block fails loudly; long-idle fixtures carry
 // structural asserts only (Wh sums, day attribution) with a documented
 // divergence bound.
-
-test('the live residual subtracts the overlap of a short interval accepted at the slower feed', () => {
-  const started_at = date(2026, 1, 5, 4, 0);
-  const ended_at = date(2026, 1, 5, 8, 0);
-  const at = date(2026, 1, 5, 10, 0).getTime();
-  const status = liveStatus(3, at, 3 * 3600, 2000);
-  const aggregate = { started_at, ended_at, wh: 4000 };
-  const recorded = { ...aggregate, intervals: [{ started_at, ended_at, wh: 3595 }] };
-  const tail = { started_at: ended_at.getTime(), ended_at: at };
-
-  // Only 07:00→08:00 overlaps: subtract one quarter of the priced basis.
-  assert.deepEqual(liveSessionContribution(status, [recorded], nightly()), {
-    ...tail,
-    wh: 1101.25,
-  });
-  assert.deepEqual(liveSessionContribution(status, [aggregate], nightly()), {
-    ...tail,
-    wh: 1000,
-  });
-});
 
 test('a pause-resumed block contributes its residual tail, exactly the Status figure', () => {
   const settings = nightly();

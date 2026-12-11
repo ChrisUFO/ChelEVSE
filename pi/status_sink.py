@@ -9,6 +9,7 @@ facts, and the pending-queue capacity constants.
 
 import queue
 import threading
+from datetime import timedelta
 
 from firebase_admin import firestore
 
@@ -21,6 +22,12 @@ def log(message):
     import bridge  # lazy, call-time only
 
     return bridge.log(message)
+
+
+def _utcnow():
+    from bridge import _utcnow as bridge_utcnow
+
+    return bridge_utcnow()
 
 
 OFFLINE = {"charger_online": False, "updated_at": firestore.SERVER_TIMESTAMP}
@@ -106,7 +113,6 @@ class StatusSink:
         # describes the charger *before* those applies, so it is dropped rather
         # than allowed to rewind the state machine and re-fire an edge.
         self._mqtt_applies = 0
-        self._mqtt_plug_edges = 0
         # Highest MQTT arrival sequence a reconcile has applied. A queued
         # snapshot at or below it was flushed before that reply, so applying it
         # would replay an older observation over a newer one. Arrival sequences
@@ -120,11 +126,6 @@ class StatusSink:
         """MQTT apply count; take it before an HTTP GET, pass it to the apply."""
         with self._lock:
             return self._mqtt_applies
-
-    def mqtt_plug_generation(self):
-        """Coalescing token for plug/unplug edges not yet confirmed over HTTP."""
-        with self._lock:
-            return self._mqtt_plug_edges
 
     def apply_status(
         self,
@@ -189,12 +190,6 @@ class StatusSink:
                 return False
             if seed is not None and seed() is False:
                 return False
-            previous_vehicle = self._latest.get("vehicle")
-            if (
-                source == "mqtt" and fields.get("vehicle") in (0, 1)
-                and fields["vehicle"] != previous_vehicle
-            ):
-                self._mqtt_plug_edges += 1
             self._apply(fields, source, complete, counter_fresh, status_fresh, observed_at)
             if source == "mqtt":
                 self._mqtt_applies += 1
@@ -432,6 +427,18 @@ class StatusSink:
         # of it may carry them (#159, #161).
         drop = TEMP_FIELDS + PERIOD_COUNTER_FIELDS
         fields = {k: v for k, v in fields.items() if k not in drop}
+        if status_fresh:
+            now = self.policy.clock()
+            self._last_observed_at = now if observed_at is None else observed_at
+            # An unrelated MQTT field can replay the cached energy and timer.
+            # Keep their anchor unless this observation updates either reading.
+            if (
+                counter_fresh and fields.get("session_energy") is not None
+                or "elapsed" in fields and fields["elapsed"] != self._latest.get("elapsed")
+            ):
+                fields["pricing_observed_at"] = _utcnow() - timedelta(
+                    seconds=max(0, now - self._last_observed_at)
+                )
         # The observation merges into the accumulated view first -- a discrete
         # field it moves arms the write policy's trigger -- and the write
         # itself is decided after the state machine, so the document and the
@@ -474,7 +481,6 @@ class StatusSink:
         self._applies += 1
         if status_fresh:
             self._latest_fresh_apply = self._applies
-            self._last_observed_at = self.policy.clock() if observed_at is None else observed_at
         self._consider_publish()
         # The history accumulator's charging interval resolves on every apply
         # (issue #94); rollover and session-close flushes fired inside the

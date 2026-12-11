@@ -9,11 +9,11 @@ a document's ``wh`` aggregate undercounts an energy-complete interval list —
 the class of documents written before the bridge accumulated every counter
 epoch's per-tick deltas into ``wh`` (status_tracker, #195). The web's
 reconciliation guard (``web/js/cost.js`` ``sessionIntervalsValid``) prices the
-interval list only when the overshoot is within ``max(250 Wh, 2%)``, so
+interval list only when it adds up to ``wh`` within ``max(250 Wh, 2%)``, so
 repairing ``wh`` to the interval sum is what lets those documents price
 exactly instead of pro-rating a bounded undercount.
 
-The decision mirrors that guard's overshoot tolerance, so a repaired document
+The decision mirrors that guard's own tolerance, so a repaired document
 reconciles by construction. Everything else is left alone: a session whose
 intervals are short (a mid-charge restart left energy in the aggregate and in
 no interval) keeps its ``wh``, because the aggregate is the better figure, and
@@ -137,9 +137,9 @@ import re
 from datetime import datetime, timezone
 from typing import NamedTuple, Optional
 
-# Historical repair band: max(250 Wh, 2%), shared with web pricing for
-# overshoots. Stale-restore keeps this 250 Wh floor for shortfalls, narrower
-# than the web's 450 Wh floor; it still requires corroborating journal evidence.
+# The web guard's tolerance (INTERVAL_ENERGY_FLOOR_WH / _SHARE in cost.js):
+# the floor covers one observation gap of energy at the charger's ceiling,
+# the share scales it with the session.
 INTERVAL_ENERGY_FLOOR_WH = 250.0
 INTERVAL_ENERGY_SHARE = 0.02
 
@@ -264,7 +264,7 @@ def _is_open(document):
 
 
 def energy_tolerance(wh):
-    """The historical repair band, still the web's overshoot tolerance."""
+    """The reconciliation band, identical to the web guard's."""
     return max(INTERVAL_ENERGY_FLOOR_WH, INTERVAL_ENERGY_SHARE * wh)
 
 
@@ -1579,9 +1579,8 @@ def classify_stale_restore(document, original):
 
     The shape is the inverse of the legacy predicate: an empty, unusable or
     unordered interval list, or one whose sum is *not below* the stored figure
-    by more than the historical repair band, is refused. The band is computed
-    from the stored figure and retains the original 250 Wh shortfall floor.
-    A corrected record's stored figure is the
+    by more than the historical repair band (max(250 Wh, 2% of stored Wh)),
+    is refused. A corrected record's stored figure is the
     sum, which reconciles, so the idempotency check has to come first or that
     shape would be refused as not below itself. Nothing outside the write
     state is ever written.
