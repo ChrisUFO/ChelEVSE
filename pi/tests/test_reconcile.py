@@ -1609,6 +1609,58 @@ class MonthKnownGoodTests(MonthLoopBase):
         month_evaluate.assert_not_called()
         self.assert_no_writes()
 
+    def test_clock_replay_keeps_month_hold_across_another_day_verdict(self):
+        self.seed_history(5.0)
+        hold_at = _at(23, 59, 45)
+        other_day_at = _at(0, 0, 35, day=21)
+        replay_at = _at(23, 59, 55)
+        release_at = _at(23, 59, 58)
+        self.now = hold_at
+        self.note_month(5.30, _at(23, 59, 35))
+        self.note(5.23)
+        self.seed_pending(0.04)
+
+        ticks = iter(((other_day_at, True), (replay_at, False), (release_at, True)))
+
+        def advance():
+            tick = next(ticks, None)
+            if tick is not None:
+                self.now, feed_day = tick
+                if feed_day:
+                    self.note(5.23)
+
+        day_passes = []
+        month_passes = []
+
+        def capture(evaluate, passes):
+            def record(**kwargs):
+                verdict = evaluate(**kwargs)
+                passes.append((kwargs["now_local"], verdict))
+                return verdict
+
+            return record
+
+        with (
+            mock.patch.object(
+                self.reconciler,
+                "evaluate",
+                side_effect=capture(self.reconciler.evaluate, day_passes),
+            ),
+            mock.patch.object(
+                self.month_reconciler,
+                "evaluate",
+                side_effect=capture(self.month_reconciler.evaluate, month_passes),
+            ),
+        ):
+            self.run_loop(4, on_wait=advance)
+
+        self.assertEqual(
+            day_passes,
+            [(hold_at, "held"), (other_day_at, "noted"), (release_at, "clean")],
+        )
+        self.assertEqual(month_passes, [(release_at, "warned")])
+        self.assert_no_writes()
+
     def test_matching_month_totals_are_clean_and_write_free(self):
         self.seed_month_docs(
             {"2026-11-01": 8.2, "2026-11-05": 12.9, "2026-11-19": 30.0}

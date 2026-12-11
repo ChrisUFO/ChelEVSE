@@ -2636,19 +2636,19 @@ def reconcile_loop(
     that coverage (``reconcile.covered_window_sec``, one place). Even an
     admitted sample can hide a gap if the bridge grew after it: the day
     reconciler checks the bridge total at the sample's apply before it calls
-    a day clean. A skew hold leaves the month slot open until a comparison
-    actually runs.
+    a day clean. A skew hold keeps that date's month slot open until a day
+    comparison for the same date returns a non-skew verdict.
     """
     inactive_logged = False
     month_done_day = None  # the local day the month was last compared for
-    skew_held_day = None
+    skew_held_days = set()
     if initial_delay:
         # Offset from the pollers; only the first iteration is delayed, and
         # the first evaluation needs an applied observation behind it.
         _stop.wait(initial_delay)
 
     def seam_a_tick():
-        nonlocal inactive_logged, month_done_day, skew_held_day
+        nonlocal inactive_logged, month_done_day
 
         if not counter.fed:
             # No status observation has applied yet (a startup race): stay
@@ -2725,12 +2725,14 @@ def reconcile_loop(
                         )
 
         # -- the month comparison (once per local day) --------------------
-        if day_result is not None:
-            skew_held_day = day if day_result is DayVerdict.HELD_FOR_SKEW else None
+        if day_result is DayVerdict.HELD_FOR_SKEW:
+            skew_held_days.add(day)
+        elif day_result is not None:
+            skew_held_days.discard(day)
         if (
             month_counter is None
             or month_reconciler is None
-            or skew_held_day == day
+            or day in skew_held_days
         ):
             return
         if day_result == "clean":
