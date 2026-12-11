@@ -342,7 +342,7 @@ test('a session reset clears the anchor and a new charge re-anchors', () => {
     }),
   );
   assert.equal(cost(), '—');
-  // A new charge prices its own live window from its own write.
+  // A new charge prices its own live window from its own observation.
   showStatus(snapshot({ updated_at: at(2026, 1, 5, 16, 30), elapsed: 3600, session_energy: 1000 }));
   assert.equal(cost(), 'GBP 0.30');
   // And its stop freezes there.

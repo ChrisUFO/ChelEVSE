@@ -55,7 +55,7 @@ class WritePolicy:
 
     A heartbeat is always a full curated payload backed by a fresh
     observation, never a timestamp-only merge: a fresh ``updated_at`` on stale
-    values would corrupt the app's live-cost interval. The sink enforces the
+    values would misstate liveness. The sink enforces the
     freshness; this class owns only the arithmetic. ``last_written`` mirrors
     the document (out-of-policy merges included) for no-op suppression, which
     applies to trigger writes only -- a due heartbeat and a forced write

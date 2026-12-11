@@ -8,7 +8,7 @@
 // byte-identical.
 //
 // Interval costs — every one of them a span priced by the same engine (#210):
-//   - live session   [updated_at - elapsed, updated_at] of the status snapshot
+//   - live session   [observation time - elapsed, observation time]
 //   - held session   [anchor - elapsed, anchor], the last live window frozen
 //   - finished session its stored started_at/ended_at
 // The Status tab's labels construct these spans and price them through the
@@ -94,7 +94,7 @@
 // contribution is schedule-path only (a flat day total already accrues live)
 // and settles exactly once: whichever of the two listener deliveries around a
 // charge's end — the session document or the stopped status write — lands
-// first, a recorded span that reaches the write's own instant drops it. A
+// first, a recorded span that reaches the live observation time drops it. A
 // recorded span that ends *inside* the window no longer drops the whole
 // estimate (#128): a pause-resumed charge's recorded prefix prices its own
 // slice while the residual — the meter's reading minus the recorded energy
@@ -102,18 +102,21 @@
 // resumed block's history figure reconciles with the Status tab's full-window
 // estimate instead of hiding beside the energy the record already prices.
 // Two validity gates hide it (hide-not-misprice): a negative residual, and a
-// recorded end at or past the write's own instant — see liveSessionContribution.
+// recorded end at or past the live observation time — see liveSessionContribution.
 //
-// The live interval ends at the snapshot's own `updated_at`, never at the render
-// instant, and only while the snapshot is a live charging one (`liveCharging`:
+// The live interval ends at the observation time, never at the render instant.
+// `statusForPricing` supplies `pricing_observed_at` in the pricer input's
+// `updated_at` slot, falling back to the server write time for older documents
+// without `pricing_observed_at`. The live interval applies only while the snapshot
+// is a live charging one (`liveCharging`:
 // `state_label` charging and not marked offline). `elapsed` is cumulative for the
 // whole plug-in, so pricing a paused, cached or charger-offline snapshot against a
 // later clock would slide the window over idle hours that drew no energy.
-// Anchoring to the write freezes the figure until a new write arrives.
+// Anchoring to the observation freezes the figure until a new reading arrives.
 //
 // The held session keeps that figure visible once charging stops with energy
 // still on the meter (the common plugged-in-complete end state): the screen
-// freezes the last charging write's own `updated_at` and its `elapsed` as one
+// freezes the last charging observation's pricing time and `elapsed` as one
 // anchor (see heldAnchorAfter) and prices `[anchor - elapsed, anchor]`
 // (heldCostLabel), so the $ survives the whole plug-in while every later write —
 // fresh idle polls, the bridge's offline markers, schedule-only merges — leaves
@@ -158,8 +161,7 @@ function endMillis(now) {
   return null;
 }
 
-// A status document's own write time, or null when it is missing or malformed —
-// the same reading statusCostLabel/statusCostUncovered make inline.
+// The timestamp from the pricing input, or null when missing or malformed.
 function snapshotMillis(status) {
   const updated = status && status.updated_at;
   return updated && typeof updated.toMillis === 'function' ? updated.toMillis() : null;
@@ -168,8 +170,8 @@ function snapshotMillis(status) {
 // ---------- the Status tab's figures (#210: derived from the span pass) ----------
 //
 // The Status tab prices the very same span objects History prices. The live
-// window is liveSessionSpan's — `[updated_at − elapsed, updated_at]`, anchored
-// to the status write so a paused, cached or stale write cannot slide it over
+// window is liveSessionSpan's — `elapsed` seconds ending at the observation
+// time, so a paused, cached or stale snapshot cannot slide it over
 // idle hours — and the held/adopted windows are spans built from their frozen
 // anchor pairs. All four labels below construct their span and hand it to the
 // same slice machinery the period pass prices by (spanCost over the span's own
@@ -180,11 +182,10 @@ function snapshotMillis(status) {
 // write with a positive elapsed duration and energy on the meter (the span's
 // own gates); without one the cost is hidden rather than guessed from the flat
 // fallback, because the fallback would silently misprice a tariff whose
-// windows apply right now. The bridge keeps the last good state and elapsed
-// while the charger is unreachable and stamps a fresh `updated_at` on every
-// failed poll, so without the offline gate those markers would re-price the
-// frozen interval at whatever windows apply now. The flat path ignores all of
-// it, so its output stays byte-identical.
+// windows apply to the reading. An offline marker preserves the last good
+// state and elapsed while refreshing the server write time for liveness.
+// The offline gate keeps that marker from pricing as a live observation.
+// The flat path ignores all of it, so its output stays byte-identical.
 export function statusCostLabel(status, settings) {
   if (!status) return null;
   const normalized = costSettings(settings);
@@ -262,9 +263,8 @@ export function heldAnchorAfter(prev, status) {
 // energy still on the meter and the bridge's `charging_stopped_at` stamp
 // yields the anchor the page would have captured had it been open at the
 // stop -- `{ms: stamp, elapsed}` -- so a reload or late sign-in still shows
-// the session's $. The page cannot reconstruct this alone: `updated_at`
-// refreshes on every poll while `elapsed`/`session_energy` freeze, so
-// anchoring to any web-known clock would slide the window (forbidden).
+// the session's $. A later server write time is not the stop time, so it
+// cannot recover the end of the priced window on its own.
 //
 // Precedence is the caller's explicit `captured ?? adopted` wiring: a
 // captured or held anchor always wins -- by construction it prices the same
@@ -591,8 +591,8 @@ export function rangeWindow(startId, endId) {
 // The in-progress charge as one priceable span `{started_at, ended_at, wh}` —
 // raw ms endpoints, the shape sessionCostSpans' fallback path already accepts —
 // or null. This is exactly the window the Status tab prices (statusCostLabel's):
-// `[updated_at − elapsed, updated_at]`, anchored to the snapshot's own write so
-// a paused, cached or stale write cannot slide it over idle hours, and gated by
+// `elapsed` seconds ending at the observation time, so a paused, cached or
+// stale snapshot cannot slide it over idle hours. It is gated by
 // `liveCharging` so an offline marker or a stopped snapshot contributes nothing
 // (their figures are that screen's held/adopted machinery, not this one). The
 // energy gates mirror the label's null rules: no positive session_energy or
@@ -692,8 +692,8 @@ function recordedInWindow(sessions, liveStart, liveEnd, pricingWindow) {
 //     here, upstream of sessionBucketCost: costForInterval hides a negative
 //     energy, and one null slice nulls the bucket's whole figure
 //     (hide-into-breakage — the one place this rule can regress).
-//   - tailStart ≥ liveEnd — the record prices through the write's own
-//     instant: the settle race's session-first order. The whole window is
+//   - tailStart ≥ liveEnd — the record prices through the live observation
+//     time: the settle race's session-first order. The whole window is
 //     already priced, exactly once, by the record itself.
 // No tolerance gate exists: the residual IS the accruing current block, so a
 // max(250 Wh, 2%) branch would hide exactly the case #128 exists to price —

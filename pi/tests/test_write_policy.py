@@ -319,8 +319,8 @@ class HeartbeatTests(WritePolicyBase):
         self.apply(total_energy=100)
         self.assertEqual(len(self.writes()), 1)
         self.clock.advance(self.IDLE)
-        # The forced reconcile returns byte-identical values; suppression
-        # never skips a due heartbeat.
+        # The scheduled reconcile returns the same readings; suppression
+        # never skips a due heartbeat backed by a fresh observation.
         self.tick(observe=lambda: self.apply(total_energy=100))
         self.assertEqual(len(self.writes()), 2)
         self.assertEqual(self.writes()[1]["total_energy"], 100)
@@ -457,8 +457,8 @@ class ScheduleWindowTests(WritePolicyBase):
         self.feed(self.ON)  # arms, deferred inside the gap
         self.tick()
         self.assertEqual(len(self.writes()), 1)
-        # The heartbeat's forced observation lands first and its write (the
-        # trigger's gap is open by then) carries the window exactly once.
+        # A fresh MQTT observation serves the due heartbeat. The trigger's gap
+        # is open by then, so the write carries the window exactly once.
         self.clock.advance(self.CHARGING - 2)  # t=20
         self.tick(observe=lambda: self.apply("mqtt", state=3, total_energy=101))
         writes = self.writes()
