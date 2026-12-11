@@ -1,10 +1,10 @@
 """History close decisions and the status/flush hooks, with no network I/O."""
 
 import os
+import re
 import sys
 import time
 import unittest
-from configparser import ConfigParser
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -46,12 +46,28 @@ class PredicateTests(unittest.TestCase):
 
 class ShutdownBudgetTests(unittest.TestCase):
     def test_stop_budget_matches_shipped_systemd_unit(self):
-        unit = ConfigParser(interpolation=None)
-        with (Path(__file__).resolve().parents[1] / "chelevse-bridge.service").open() as source:
-            unit.read_file(source)
-        self.assertEqual(
-            unit.getint("Service", "TimeoutStopSec"), status_sink.SHUTDOWN_STOP_SECONDS
-        )
+        unit = Path(__file__).resolve().parents[1] / "chelevse-bridge.service"
+        section = None
+        continued = ""
+        timeouts = []
+        for raw in unit.read_text(encoding="utf-8").split("\n"):
+            line = raw.strip(" \t\r")
+            if line.startswith(("#", ";")):
+                continue
+            line = continued + line
+            if line.endswith("\\"):
+                continued = line[:-1] + " "
+                continue
+            continued = ""
+            if line.startswith("[") and line.endswith("]"):
+                section = line
+            elif section == "[Service]":
+                key, sep, value = line.partition("=")
+                if sep and key.rstrip(" \t") == "TimeoutStopSec":
+                    timeouts.append(value.strip(" \t"))
+        self.assertEqual(len(timeouts), 1, "expected exactly one [Service] TimeoutStopSec")
+        self.assertTrue(re.fullmatch(r"[0-9]+", timeouts[0]), "expected integer seconds")
+        self.assertEqual(int(timeouts[0]), status_sink.SHUTDOWN_STOP_SECONDS)
 
 
 class PublisherTests(unittest.TestCase):
@@ -182,8 +198,13 @@ class PublisherTests(unittest.TestCase):
         days = [DAY, "2026-11-01", "2026-11-02", "2026-11-03"]
         self.db.data["history"].update({day: dict(DAY_DOC) for day in days})
         self.now = datetime(2026, 11, 4, tzinfo=UTC)
+        current = self.now.date().isoformat()
+        self.db.data["history"][current] = dict(DAY_DOC)
+        before = len(self.marker_reads)
         self.observe()
-        self.assertEqual([day for day, _, _ in self.marker_writes()], days[:3])
+        self.assertEqual(self.marker_reads[before:], [current, *days[:2]])
+        self.assertEqual(self.db.data["history"][current], DAY_DOC)
+        self.assertEqual([day for day, _, _ in self.marker_writes()], days[:2])
         self.observe()
         self.assertEqual([day for day, _, _ in self.marker_writes()], days)
 
@@ -693,6 +714,40 @@ class PublisherTests(unittest.TestCase):
         self.observe()
         doc = self.db.data["history"][DAY]
         self.assertEqual(doc["closed_at"], self.now)
+        self.assertEqual(doc["kwh"], doc["closed_kwh"])
+        self.assertIs(doc["reopened"], False)
+
+    def test_forward_replay_reopens_the_next_marked_day_before_flush(self):
+        replay_day = "2026-11-01"
+        self.db.data["history"][replay_day] = dict(DAY_DOC)
+        first_close = datetime(2026, 11, 2, 0, 1, tzinfo=UTC)
+        self.now = first_close
+        self.observe()
+        self.observe()
+        self.assertEqual(self.db.data["history"][replay_day]["closed_at"], first_close)
+        self.assertIs(self.db.data["history"][replay_day]["reopened"], False)
+
+        self.now = datetime(2026, 10, 31, 23, 58, tzinfo=UTC)
+        self.observe()
+        self.assertIs(self.db.data["history"][DAY]["reopened"], True)
+
+        self.now = datetime(2026, 11, 1, 0, 1, tzinfo=UTC)
+        self.observe()
+        self.now += timedelta(minutes=1)
+        self.observe(total=100.1)
+        history = self.sink.tracker.history
+        doc = self.db.data["history"][replay_day]
+        self.assertAlmostEqual(history.pending_for_day(replay_day), 0.1)
+        self.assertEqual(doc["closed_at"], first_close)
+        self.assertEqual(doc["kwh"], doc["closed_kwh"])
+        self.assertIs(doc["reopened"], True)
+
+        self.now = first_close + timedelta(minutes=1)
+        self.sink.drain_history()
+        doc = self.db.data["history"][replay_day]
+        self.assertEqual(history.pending_for_day(replay_day), 0)
+        self.assertEqual(doc["closed_at"], self.now)
+        self.assertAlmostEqual(doc["kwh"], 2.6)
         self.assertEqual(doc["kwh"], doc["closed_kwh"])
         self.assertIs(doc["reopened"], False)
 

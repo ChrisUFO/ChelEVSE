@@ -168,8 +168,10 @@ their payloads; failed or skipped overlaps still hold the marker.
 
 Verify that marker updates do not create a document or change `kwh`, `hours`,
 or `gap_wh`, and that an unchanged, closed meter keeps its timestamp across a
-restart. In a local test with clock rollback, the marked date gets
-`reopened: true` while matching meters can still coexist with buffered energy.
+restart on a different date. In a local test with a multi-day clock rollback,
+check both the rollback destination and a marked date entered again as the
+clock advances. Each marked current date gets `reopened: true`, even if the
+persisted meters still match while new energy is buffered.
 When the date elapses again and is eligible, the new pair clears that flag
 in the same update. A late landed meter change of at least `1e-6` kWh also
 refreshes the pair. Check the `history closed` or `history re-closed` journal

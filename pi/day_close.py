@@ -79,8 +79,8 @@ class DayClosePublisher:
         startup = self._next_day is None
         if startup:
             self._next_day = today - timedelta(days=self.historical_days)
-        if startup or today < self._last_today:
-            # A restarted process can also find a previously closed current day.
+        if today != self._last_today:
+            # A marked day can become current at startup or on either leg of a clock replay.
             self._reopens.setdefault(today, float("-inf"))
         self._last_today = today
         for _ in range(CATCH_UP_DAYS):

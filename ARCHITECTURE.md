@@ -237,11 +237,13 @@ no SDK retry, and 30-second backoff on failure.
 
 A marker-only update conditioned on the snapshot version writes `closed_at`
 (server timestamp), `closed_kwh` (persisted `kwh`), and `reopened: false`
-together. A rollback to a marked day writes `reopened: true` independently
-of any flush. Settlement requires `closed_at`, a usable `closed_kwh` matching
-`kwh` within `1e-6` kWh, and no active `reopened` flag. Only a reopened or
-changed meter needs a new pair once eligible; unchanged markers survive a
-restart. Marker writes do not touch `kwh`, `hours`, or `gap_wh`.
+together. At startup and whenever the Pi-local date changes in either
+direction, the bridge checks the current date first and writes `reopened: true`
+if it was marked, independently of any flush. Settlement requires `closed_at`,
+a usable `closed_kwh` matching `kwh` within `1e-6` kWh, and no active `reopened`
+flag. Only a reopened or changed meter needs a new pair once eligible;
+unchanged prior-day markers survive a restart. Marker writes do not touch
+`kwh`, `hours`, or `gap_wh`.
 It settles the **meter**, not the session archive: late session repair can
 still change covered Wh and the History adjustment without changing the marker.
 
@@ -423,7 +425,7 @@ Rules cannot iterate a list, and per-element checks on the 20/24-entry arrays ex
 | ----- | ------------------------------------------------------ | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Web   | `npm test`                                             | 932 tests    | pure modules, store helpers, router, SW shell, DOM-stub status pulse, settings and schedule screens; no browser or Firebase                                                                                                                                                                                                                                                                                                                                                                                   |
 | Rules | `npm run test:rules`                                   | 54 tests     | emulator `demo-chelevse`; command/auth/schedule/settings/FCM shapes                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| Pi    | `pi/.venv/bin/python -m unittest discover -s pi/tests` | 1413 tests   | bridge parsing, commands, MQTT, schedule, history, sessions (incl. charging intervals, counter provenance, the continuation rule and the cleared-epoch policy with its 10-position matrix and generated-run energy invariant), watchdog, charger health classification/ingest, the one health alert and its watermark, acknowledgement, ACL, the claims pipeline, day/month reconciliation (#161), session-wh repair decisions and the repair CLI (#195, #229, #242, #254, #255, #264, #266); in-memory fakes |
+| Pi    | `pi/.venv/bin/python -m unittest discover -s pi/tests` | 1414 tests   | bridge parsing, commands, MQTT, schedule, history, sessions (incl. charging intervals, counter provenance, the continuation rule and the cleared-epoch policy with its 10-position matrix and generated-run energy invariant), watchdog, charger health classification/ingest, the one health alert and its watermark, acknowledgement, ACL, the claims pipeline, day/month reconciliation (#161), session-wh repair decisions and the repair CLI (#195, #229, #242, #254, #255, #264, #266); in-memory fakes |
 
 - **No CI.** Gates are local and operator-enforced: hooks (Prettier pre-commit/pre-push), full test runs, a reviewed head SHA, and squash merges with `--match-head-commit`.
 - The browser harness under `/tmp/opencode/chelevse-preview` is an ephemeral manual/preview tool; it is not part of the repo and must not be a merge dependency.

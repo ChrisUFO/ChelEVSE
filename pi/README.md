@@ -573,8 +573,9 @@ check attempts at most three marker dates, including reopens, using one-second
 read and update deadlines, no SDK retry, and 30-second per-date backoff.
 
 A snapshot-version-conditional update sets only `closed_at` (server
-timestamp), `closed_kwh` (persisted `kwh`), and `reopened: false`. If the
-clock returns to a marked date, the bridge sets `reopened: true` even if no
+timestamp), `closed_kwh` (persisted `kwh`), and `reopened: false`. At startup
+and each Pi-local date change in either direction, the bridge checks the
+current date first and sets `reopened: true` if it was marked, even if no
 meter flush is due. A day is settled only if it has a `closed_at`, its meter
 agrees with `closed_kwh` (`abs(kwh - closed_kwh) < 1e-6`), and it is not
 reopened. Reopened days and meters changed by a late flush get a fresh pair
