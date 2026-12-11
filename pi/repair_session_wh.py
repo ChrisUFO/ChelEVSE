@@ -141,7 +141,9 @@ which a record that kept charging after it records no interval for — and sets
 `block-outside-span`, one overlapping a stored interval `block-overlaps`, a
 named sequence that is not start-ordered or overlaps itself
 `blocks-unordered`, and a record that has moved `changed` or `missing`; none of
-those is ever written, so a rerun reports `already-corrected`. This is one of
+those is ever written, so a rerun reports `already-corrected`. A document
+carrying `open: true` reads `open` before the shape check: its intervals can
+reconcile even while they are still growing. This is one of
 the two modes that also write `intervals` (the other is `--outage-unticked`);
 every other field stays as it was, and the
 write is conditioned on the classified snapshot's `update_time` exactly as the
@@ -336,6 +338,7 @@ PARTIAL_REFUSALS = (
     PARTIAL_NOT_SHAPE,
 )
 RESTART_REFUSALS = (
+    OPEN,
     RESTART_CORRECTED,
     RESTART_CHANGED,
     RESTART_MISSING,

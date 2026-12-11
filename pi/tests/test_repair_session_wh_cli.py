@@ -1814,7 +1814,7 @@ class RestartDroppedWriteContract(unittest.TestCase):
             self.assertIn(row, out)
         self.assertIn("4 to write", out)
         self.assertIn(
-            "0 skipped (0 already-corrected, 0 changed, 0 missing, "
+            "0 skipped (0 open, 0 already-corrected, 0 changed, 0 missing, "
             "0 block-outside-span, 0 block-overlaps, 0 blocks-unordered)",
             out,
         )
@@ -1901,7 +1901,7 @@ class RestartDroppedWriteContract(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(self.db.writes, first_run)
         self.assertIn(
-            "summary: 0 applied, 0 failed, 4 skipped (4 already-corrected, "
+            "summary: 0 applied, 0 failed, 4 skipped (0 open, 4 already-corrected, "
             "0 changed, 0 missing, 0 block-outside-span, 0 block-overlaps, "
             "0 blocks-unordered)",
             out,
@@ -1911,7 +1911,7 @@ class RestartDroppedWriteContract(unittest.TestCase):
         self.assertIn("already-corrected", out)
         self.assertIn("0 to write", out)
         self.assertIn(
-            "4 skipped (4 already-corrected, 0 changed, 0 missing, "
+            "4 skipped (0 open, 4 already-corrected, 0 changed, 0 missing, "
             "0 block-outside-span, 0 block-overlaps, 0 blocks-unordered)",
             out,
         )
@@ -1989,6 +1989,32 @@ class RestartDroppedWriteContract(unittest.TestCase):
         self.assertIn(
             restart_row("1790000000", "missing", "n/a", "n/a", 1, "-"), out
         )
+
+    def test_an_open_named_document_is_reported_and_never_written(self):
+        doc_id = "1796411787"
+        for apply in (False, True):
+            with self.subTest(mode="apply" if apply else "dry-run"):
+                db = restart_db()
+                db.data["sessions"][doc_id]["open"] = True
+                before = dict(db.data["sessions"][doc_id])
+                argv = ["--restart-dropped", RESTART_TARGETS]
+                if apply:
+                    argv.insert(0, "--apply")
+
+                code, out = run_cli(argv, db, self.key)
+
+                self.assertEqual(code, 0)
+                self.assertIn(
+                    restart_row(doc_id, "open", "25357.210000001603", "25357.21", 1, "-"),
+                    out,
+                )
+                self.assertIn("3 applied, 0 failed" if apply else "3 to write", out)
+                self.assertIn("1 skipped (1 open, 0 already-corrected", out)
+                self.assertEqual(
+                    [write[2] for write in db.writes],
+                    ["1796172049", "1794770213", "1792959192"] if apply else [],
+                )
+                self.assertEqual(db.data["sessions"][doc_id], before)
 
     def test_a_block_outside_the_span_is_refused_not_written(self):
         code, out = run_cli(
