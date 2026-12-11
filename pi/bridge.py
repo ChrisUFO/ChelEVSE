@@ -58,6 +58,7 @@ from write_counter import (  # noqa: E402
     quota_exceeded,
 )
 from history_accumulator import HistoryAccumulator  # noqa: E402
+from day_close import DayClosePublisher  # noqa: E402
 from write_policy import (  # noqa: E402
     WritePolicy,
     WritePolicyConfig,
@@ -270,6 +271,7 @@ SECRET_CONFIG_KEYS = frozenset(
 REDACTED = "***"
 
 _stop = threading.Event()
+_stop_requested_at = None
 
 
 def log(message):
@@ -2879,6 +2881,7 @@ def run(
         arrivals=source.arrival_generation if source is not None else None,
         policy=WritePolicy(write_policy),
         counter=counter,
+        day_close=DayClosePublisher(db, counter=counter, localnow=_localnow),
     )
     if source is not None:
         mqtt_status_args = (sink, snapshots, claims)
@@ -3017,19 +3020,11 @@ def run(
         # lock: join it (bounded) before the history drain takes the same
         # lock, so a last evaluation cannot straddle the drain.
         reconcile_thread.join(timeout=RECONCILE_JOIN_SEC)
-    # The SIGTERM/SIGINT handlers only set the stop event; with the command
-    # loop down, the pending history energy is written before the process
-    # exits (issue #94) -- the drain runs here, off the signal handler and
-    # under the sink's lock, serialized against the still-running daemon
-    # loop threads. A failure is logged by the flush itself; the energy is
-    # lost with the process, bounded by the flush interval (the
-    # unclean-power-loss window).
-    sink.drain_history()
-    # The same exit honesty for the one session record a failed finalize
-    # left pending: the per-tick retry dies with the loops, so this is its
-    # last bounded attempt (#212's writer half). A failure is logged by
-    # the write itself; the record is lost with the process, as above.
-    tracker.drain_session()
+    # With the command loop down, try pending meter and session writes
+    # within the remaining stop budget before checking close.
+    # The sink lock serializes all three with still-running daemon threads.
+    # A failed drain is logged; whatever remains pending is lost on exit.
+    sink.drain_history(started_at=_stop_requested_at)
 
 
 def main():
@@ -3068,6 +3063,9 @@ def main():
     mqtt = mqtt_config_or_exit()
 
     def stop(signum, _frame):
+        global _stop_requested_at
+        if _stop_requested_at is None:
+            _stop_requested_at = time.monotonic()
         log(f"received signal {signum}, stopping")
         _stop.set()
 

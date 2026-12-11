@@ -206,6 +206,53 @@ would make button presses feel slower); batching would not help either, since
 Firestore bills per document written. Per-state table and rationale:
 `pi/README.md` → _Write budget and counter_.
 
+### History accumulator and day close (#94, #282)
+
+The accumulator attributes each meter delta to the Pi-local day and hour of
+observation. A day can close only if it is past, its pending kWh is zero, no
+open interval started on or before it, no outstanding session payload overlaps
+it, and its history document has a usable meter. A charge already active at
+the first ready observation also holds dates from `observation − elapsed`
+until a confirmed stop, without backdating metering. Failed session payloads
+are kept by session ID; one retry per applied complete observation rotates
+through failed IDs. The close check considers every outstanding payload's
+measured intervals and aggregate span.
+
+One sink lock covers applies and flushes. Shutdown makes a best-effort meter
+drain first, then attempts outstanding session payloads once each, oldest
+first, and checks markers last. Meter and session writes disable SDK retries
+and use up to five seconds per RPC, clipped to a shared monotonic deadline
+that reserves the last eight seconds of the 90-second stop window for the
+marker check. The window starts on the stop signal; shutdown work before the
+drain counts against it. Skipped IDs are logged and remain pending for overlap
+checks. Each payload is removed only if its own write succeeds. The first
+complete observation with state after a successful seed enables checks, even
+if idle.
+The first-unprocessed-date pointer starts 90 Pi-local dates back by default
+and enrolls up to three elapsed dates per check, oldest first, including
+after live gaps. Landed flushes re-enroll days; a missing or meterless
+document is retired until a flush lands. Each check attempts at most three
+marker dates, including reopens, with a one-second deadline per read/update,
+no SDK retry, and 30-second backoff on failure.
+
+A marker-only update conditioned on the snapshot version writes `closed_at`
+(server timestamp), `closed_kwh` (persisted `kwh`), and `reopened: false`
+together. At startup and whenever the Pi-local date changes in either
+direction, the bridge checks the current date first and writes `reopened: true`
+if it was marked, independently of any flush. Settlement requires `closed_at`,
+a usable `closed_kwh` matching `kwh` within `1e-6` kWh, and no active `reopened`
+flag. Only a reopened or changed meter needs a new pair once eligible;
+unchanged prior-day markers survive a restart. Marker writes do not touch
+`kwh`, `hours`, or `gap_wh`.
+It settles the **meter**, not the session archive: late session repair can
+still change covered Wh and the History adjustment without changing the marker.
+
+A successful shutdown drain protects pending deltas on a normal stop, but a
+hard kill (SIGKILL) can lose them. One charging flush interval is a loss bound
+only while flushes succeed on schedule, not with idle pending energy or
+repeated failures. The marker cannot recover lost deltas; the durable
+cursor/outbox (#267) will address that case.
+
 ### Status ingestion
 
 - HTTP and MQTT converge on `parse_status`: milliamps → amps, tenths °C → °C, absent sensors → `null`, `uint64` sentinels coerced, curated whitelist. Both feed the same state machine, history and session logic.
@@ -378,7 +425,7 @@ Rules cannot iterate a list, and per-element checks on the 20/24-entry arrays ex
 | ----- | ------------------------------------------------------ | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Web   | `npm test`                                             | 932 tests    | pure modules, store helpers, router, SW shell, DOM-stub status pulse, settings and schedule screens; no browser or Firebase                                                                                                                                                                                                                                                                                                                                                                                   |
 | Rules | `npm run test:rules`                                   | 54 tests     | emulator `demo-chelevse`; command/auth/schedule/settings/FCM shapes                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| Pi    | `pi/.venv/bin/python -m unittest discover -s pi/tests` | 1381 tests   | bridge parsing, commands, MQTT, schedule, history, sessions (incl. charging intervals, counter provenance, the continuation rule and the cleared-epoch policy with its 10-position matrix and generated-run energy invariant), watchdog, charger health classification/ingest, the one health alert and its watermark, acknowledgement, ACL, the claims pipeline, day/month reconciliation (#161), session-wh repair decisions and the repair CLI (#195, #229, #242, #254, #255, #264, #266); in-memory fakes |
+| Pi    | `pi/.venv/bin/python -m unittest discover -s pi/tests` | 1414 tests   | bridge parsing, commands, MQTT, schedule, history, sessions (incl. charging intervals, counter provenance, the continuation rule and the cleared-epoch policy with its 10-position matrix and generated-run energy invariant), watchdog, charger health classification/ingest, the one health alert and its watermark, acknowledgement, ACL, the claims pipeline, day/month reconciliation (#161), session-wh repair decisions and the repair CLI (#195, #229, #242, #254, #255, #264, #266); in-memory fakes |
 
 - **No CI.** Gates are local and operator-enforced: hooks (Prettier pre-commit/pre-push), full test runs, a reviewed head SHA, and squash merges with `--match-head-commit`.
 - The browser harness under `/tmp/opencode/chelevse-preview` is an ephemeral manual/preview tool; it is not part of the repo and must not be a merge dependency.

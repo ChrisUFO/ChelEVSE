@@ -158,7 +158,7 @@ class FakeDocument:
     def reference(self):
         return self
 
-    def get(self):
+    def get(self, *, retry=None, timeout=None):
         if self._db.fail_reads:
             raise RuntimeError("read failed")
         store = self._db.data.get(self.collection, {})
@@ -166,7 +166,7 @@ class FakeDocument:
             return FakeSnapshot(self._db, self.collection, self.id, None, exists=False)
         return FakeSnapshot(self._db, self.collection, self.id, store[self.id])
 
-    def set(self, data, merge=False):
+    def set(self, data, merge=False, *, retry=None, timeout=None):
         """Model ``DocumentReference.set``, including the three merge forms.
 
         ``merge=False`` replaces the document, ``merge=True`` deep-merges maps
@@ -195,7 +195,7 @@ class FakeDocument:
             store[self.id] = _merge_recursive({}, data)
         self._db.bump_version(self.collection, self.id)
 
-    def update(self, data, option=None):
+    def update(self, data, option=None, *, retry=None, timeout=None):
         if self._db.write_error is not None:
             raise self._db.write_error
         if self._db.fail_writes:
@@ -366,7 +366,6 @@ class FakeDB:
 
     def collection(self, name):
         return FakeCollection(self, name)
-
 
 class FakeResponse:
     def __init__(self, status_code=200, payload=None, text=""):

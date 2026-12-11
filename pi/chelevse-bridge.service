@@ -10,6 +10,9 @@ EnvironmentFile=/opt/chelevse/private/bridge.env
 ExecStart=/opt/chelevse/pi/.venv/bin/python /opt/chelevse/pi/bridge.py
 Restart=always
 RestartSec=5
+# The shutdown drain reserves time for marker writes inside this window.
+# Kept in sync with status_sink.SHUTDOWN_STOP_SECONDS by the Pi suite.
+TimeoutStopSec=90
 # User=root: simplest on a single-purpose Pi — avoids permission setup for
 # /opt/chelevse and the service-account key. Tighten if the Pi does more.
 User=root

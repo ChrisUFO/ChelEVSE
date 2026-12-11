@@ -24,7 +24,7 @@ def log(message):
 # history/<day> deltas accumulate in memory and flush as one masked-merge
 # write per day document on: hour rollover, session close, this interval
 # while charging, and shutdown. 300 s is 12 writes/hour while charging and
-# zero while idle; the shutdown drain means stops and restarts lose nothing.
+# zero while idle; a successful shutdown drain preserves pending deltas.
 HISTORY_FLUSH_SEC = 300
 
 
@@ -67,6 +67,9 @@ class HistoryAccumulator:
         # failed flush advances it too -- the retry rides the next flush
         # point instead of spinning on every tick.
         self.timed_from = None
+        # Consumed by the sink after the enclosing tracker update completes.
+        self.last_drained_on = None
+        self.last_landed_days = set()
 
     def observe(self, delta, moment):
         """Attribute one positive delta to the (day, hour) it was observed in.
@@ -119,7 +122,7 @@ class HistoryAccumulator:
         if self.due(self.clock(), charging):
             self.flush("charging interval")
 
-    def flush(self, reason):
+    def flush(self, reason, *, write_timeout=None):
         """Write one masked-merge document per pending day; keep failures.
 
         Returns True when nothing is left pending (nothing was, or every
@@ -128,6 +131,7 @@ class HistoryAccumulator:
         day that succeeded.
         """
         if not self.pending_hours:
+            self.last_drained_on = reason
             return True
         self.timed_from = self.clock()
         by_day = {}
@@ -137,7 +141,8 @@ class HistoryAccumulator:
         landed_kwh = 0.0
         landed_buckets = 0
         landed_days = 0
-        for day in sorted(by_day):
+        days = sorted(by_day)
+        for index, day in enumerate(days):
             hours = by_day[day]
             payload = {
                 "kwh": firestore.Increment(sum(hours.values())),
@@ -154,8 +159,19 @@ class HistoryAccumulator:
             merge = (
                 ["kwh"] + [f"hours.`{hour}`" for hour in sorted(hours)] + ["updated_at"]
             )
+            rpc_options = {}
+            if write_timeout is not None:
+                timeout = write_timeout()
+                if timeout <= 0:
+                    skipped = ", ".join(days[index:])
+                    log(f"shutdown write budget exhausted; unattempted meter days: {skipped}")
+                    drained = False
+                    break
+                rpc_options = {"retry": None, "timeout": timeout}
             try:
-                self.db.collection("history").document(day).set(payload, merge=merge)
+                self.db.collection("history").document(day).set(
+                    payload, merge=merge, **rpc_options
+                )
             except Exception as exc:
                 self.counter.note_failure(exc)
                 log(
@@ -172,6 +188,7 @@ class HistoryAccumulator:
                 landed_kwh += sum(hours.values())
                 landed_buckets += len(hours)
                 landed_days += 1
+                self.last_landed_days.add(day)
         if landed_days:
             # The success counterpart of the failure log above: one line
             # per flush that wrote, so the journal shows the write budget
@@ -181,4 +198,6 @@ class HistoryAccumulator:
                 f"history flush on {reason}: {landed_kwh:.3f} kWh across "
                 f"{landed_buckets} bucket(s), {landed_days} day doc(s)"
             )
+        if drained:
+            self.last_drained_on = reason
         return drained
