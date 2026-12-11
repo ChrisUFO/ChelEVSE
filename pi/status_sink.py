@@ -342,7 +342,7 @@ class StatusSink:
             self._check_day_close()
 
     def drain_history(self):
-        """Flush pending history on shutdown, under the lock like every apply.
+        """Drain pending session and history writes before the final close check.
 
         The status and MQTT loops are daemon threads ``run()`` never joins,
         so an apply can still be mid-flight when the drain fires; every
@@ -352,17 +352,26 @@ class StatusSink:
         concurrent interval flush would double-write pending energy).
         """
         with self._lock:
+            self.tracker.drain_session()
             self.tracker.history.flush("shutdown")
             self._check_day_close()
 
     def _check_day_close(self, *, observed=False):
-        if self._day_close is None or not self._day_close_ready:
-            return
         history = self.tracker.history
-        drained_on = history.last_drained_on
-        if observed or drained_on is not None:
-            self._day_close.check(self.tracker, drained_on=drained_on)
+        if self._day_close is None:
             history.last_drained_on = None
+            history.last_landed_days.clear()
+            return
+        if not self._day_close_ready:
+            return
+        drained_on = history.last_drained_on
+        landed_days = history.last_landed_days
+        if observed or drained_on is not None or landed_days:
+            if self._day_close.check(
+                self.tracker, drained_on=drained_on, landed_days=landed_days
+            ):
+                history.last_drained_on = None
+                landed_days.clear()
 
     def heartbeat_due(self):
         """(due, watermark) for a heartbeat write, under the lock.

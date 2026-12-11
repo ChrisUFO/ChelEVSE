@@ -3020,18 +3020,10 @@ def run(
         # lock, so a last evaluation cannot straddle the drain.
         reconcile_thread.join(timeout=RECONCILE_JOIN_SEC)
     # The SIGTERM/SIGINT handlers only set the stop event; with the command
-    # loop down, the pending history energy is written before the process
-    # exits (issue #94) -- the drain runs here, off the signal handler and
-    # under the sink's lock, serialized against the still-running daemon
-    # loop threads. A failure is logged by the flush itself; the energy is
-    # lost with the process, bounded by the flush interval (the
-    # unclean-power-loss window).
+    # loop down, retry pending session and meter writes before checking close.
+    # The sink lock serializes all three with still-running daemon threads.
+    # A failed drain is logged; whatever remains pending is lost on exit.
     sink.drain_history()
-    # The same exit honesty for the one session record a failed finalize
-    # left pending: the per-tick retry dies with the loops, so this is its
-    # last bounded attempt (#212's writer half). A failure is logged by
-    # the write itself; the record is lost with the process, as above.
-    tracker.drain_session()
 
 
 def main():

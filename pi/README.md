@@ -456,7 +456,7 @@ timestamped line and the loop carries on at its next interval.
 | Loop          | Firestore document                          | Content                                                                                                                                                                                                                                                                                      |
 | ------------- | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Status        | `status/current`                            | Curated `/status` fields on the write policy's cadence (see below)                                                                                                                                                                                                                           |
-| Status        | `history/<date>`                            | `{kwh, hours: {"00"…"23"}, updated_at}`, both counters accumulated from `total_energy` deltas, flushed on the [history flush](#history-flush-issue-94) cadence                                                                                                                               |
+| Status        | `history/<date>`                            | `{kwh, hours: {"00"…"23"}, updated_at}`, accumulated from `total_energy` deltas on the [history flush](#history-flush-issue-94) cadence; `closed_at` and `closed_kwh` mark the settled meter on eligible past days                                                                           |
 | Status        | `sessions/{id}`                             | `{started_at, ended_at, wh, elapsed, counter_close_wh?, intervals?}` per completed plug-in session                                                                                                                                                                                           |
 | Reconcile     | `history/<date>`, `history/_reconciliation` | The sessions-archive reconciler's additive disclosure fields only: `gap_wh` on a divergent day (once, on a `["gap_wh"]` field-path merge that touches nothing else) and the one-time `recon_from` marker (see [Sessions-archive reconciliation](#sessions-archive-reconciliation-issue-212)) |
 | Schedule      | `status/current`                            | `schedule: {in_window, active_rule_id}` from the firmware's plan, published on change as a write-policy trigger (#95)                                                                                                                                                                        |
@@ -546,18 +546,28 @@ and midnight is one write per day document. Flush points:
 
 A failed write keeps the accumulator and retries on the next flush point, so
 energy is never dropped while the bridge is running, and every delta lands in
-its observed hour — including the retry's. An unclean power loss — or a
-shutdown drain whose write fails — can lose at most one flush interval of
-history.
+its observed hour — including the retry's. A hard stop or failed shutdown
+drain can lose pending history. The loss is at most one flush interval while
+charging with successful scheduled flushes, not with idle pending energy or
+repeated flush failures.
 
-The bridge publishes `history/<date>.closed_at` once per existing day document
-after local midnight, once that day has no pending kWh and no open interval
-that started on or before it. A drained flush or an applied status observation
-can trigger the check, so an idle day does not need a new flush. After the
-first complete status observation on startup, the bridge checks the three
-previous local days. A `history closed` journal line names the day, pending
-kWh, and trigger. The server timestamp is written on its own field path and
-is never replaced.
+The bridge closes an existing `history/<date>` after local midnight when
+there is no pending kWh for that day, no open interval starting on or before
+it, and no overlapping session write waiting for retry. The first complete
+applied observation with state after a successful tracker seed enables the
+check; charged-but-idle qualifies. The first check starts with the three
+preceding Pi-local dates. Later checks enroll up to three more elapsed dates
+at a time without skipping older live gaps, and retry held dates. An idle
+day needs no new flush to close.
+
+The marker writes only `closed_at` (server timestamp) and `closed_kwh` (the
+persisted meter reading). A flush rechecks affected past dates; if `kwh`
+differs from `closed_kwh` by at least `1e-6` kWh, the next eligible check
+publishes a new pair. Restarts do not move unchanged markers. The
+`history closed` or `history re-closed` journal line names the date, meter
+reading and trigger; revisions also show the old reading. This settles the
+**meter**, not the session archive. Late session repair can still change
+covered Wh and the History adjustment without moving the marker.
 
 The marker does not recover unflushed deltas lost to a hard kill (SIGKILL).
 Normal stops drain pending history if the writes succeed. The durable

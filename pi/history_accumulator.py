@@ -69,6 +69,7 @@ class HistoryAccumulator:
         self.timed_from = None
         # Consumed by the sink after the enclosing tracker update completes.
         self.last_drained_on = None
+        self.last_landed_days = set()
 
     def observe(self, delta, moment):
         """Attribute one positive delta to the (day, hour) it was observed in.
@@ -175,6 +176,7 @@ class HistoryAccumulator:
                 landed_kwh += sum(hours.values())
                 landed_buckets += len(hours)
                 landed_days += 1
+                self.last_landed_days.add(day)
         if landed_days:
             # The success counterpart of the failure log above: one line
             # per flush that wrote, so the journal shows the write budget

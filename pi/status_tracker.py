@@ -1081,14 +1081,9 @@ class StatusTracker:
     def drain_session(self):
         """Give a still-pending session record one final, bounded attempt.
 
-        The per-tick retry keeps a failed finalize alive only while the
-        loops run; the shutdown path in ``run`` calls this beside the
-        history drain (#94's exit honesty, applied to sessions), so a stop
-        or restart — a deploy's ``systemctl restart`` above all — cannot
-        drop the one record whose write failed in its final window. One
-        attempt, not a loop: a failure is logged by the write itself and
-        the record is lost with the process, exactly the bounded loss the
-        history drain keeps.
+        The sink calls this under its apply lock before the shutdown history
+        drain and day-close check. One attempt, not a loop: a failure is
+        logged by the write itself and the record is lost with the process.
         """
         self._flush_pending_session()
 

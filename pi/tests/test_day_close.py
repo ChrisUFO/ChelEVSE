@@ -4,7 +4,7 @@ import os
 import sys
 import time
 import unittest
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 from zoneinfo import ZoneInfo
@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bridge  # noqa: E402
 import status_tracker  # noqa: E402
 from day_close import DayClosePublisher, closable  # noqa: E402
-from fakes import FakeDB, FakeTransaction  # noqa: E402
+from fakes import FakeDB, FakeDocument, FakeTransaction  # noqa: E402
 from write_counter import WriteCounter  # noqa: E402
 
 
@@ -43,9 +43,10 @@ class PredicateTests(unittest.TestCase):
 
 
 class CloseTransaction(FakeTransaction):
-    def __init__(self, db, lock):
+    def __init__(self, db, lock, now):
         super().__init__(db)
         self.lock = lock
+        self.now = now
 
     def get(self, ref):
         assert self.lock.locked()
@@ -53,9 +54,20 @@ class CloseTransaction(FakeTransaction):
 
     def set(self, ref, data, merge):
         assert self.lock.locked()
-        assert merge == ["closed_at"]
-        assert data == {"closed_at": bridge.firestore.SERVER_TIMESTAMP}
+        assert merge == ["closed_at", "closed_kwh"]
+        assert data == {
+            "closed_at": bridge.firestore.SERVER_TIMESTAMP,
+            "closed_kwh": ref.get().to_dict()["kwh"],
+        }
         super().set(ref, data, merge=merge)
+
+    def _commit(self):
+        assert self.lock.locked()
+        write = self._write
+        super()._commit()
+        if write is not None:
+            ref, _, _ = write
+            ref._db.data["history"][ref.id]["closed_at"] = self.now()
 
 
 class PublisherTests(unittest.TestCase):
@@ -84,7 +96,7 @@ class PublisherTests(unittest.TestCase):
             mock.patch.object(
                 self.db,
                 "transaction",
-                side_effect=lambda: CloseTransaction(self.db, self.sink._lock),
+                side_effect=lambda: CloseTransaction(self.db, self.sink._lock, lambda: self.now),
             )
         )
 
@@ -101,10 +113,10 @@ class PublisherTests(unittest.TestCase):
             ),
         )
 
-    def observe(self, state=2, total=100):
+    def observe(self, state=2, total=100, session=1.0):
         self.boot += 120
         self.sink.apply_status(
-            {"state": state, "total_energy": total, "session_energy": 1.0}, "http"
+            {"state": state, "total_energy": total, "session_energy": session}, "http"
         )
 
     def marker_writes(self):
@@ -123,7 +135,7 @@ class PublisherTests(unittest.TestCase):
     def test_startup_catch_up_is_bounded_and_write_once(self):
         existing = datetime(2026, 10, 31, tzinfo=UTC)
         self.db.data["history"].update({
-            "2026-10-30": {**DAY_DOC, "closed_at": existing},
+            "2026-10-30": {**DAY_DOC, "closed_at": existing, "closed_kwh": 2.5},
             "2026-10-29": dict(DAY_DOC),
             "2026-10-28": dict(DAY_DOC),
         })
@@ -135,13 +147,25 @@ class PublisherTests(unittest.TestCase):
         self.assertNotIn("closed_at", self.db.data["history"]["2026-10-28"])
         self.assertEqual(self.counter.health_fields()["writes_by_kind"]["history"], 2)
         self.assertEqual(len(self.close_logs()), 2)
-        self.assertIn("0.000 kWh pending (startup catch-up)", self.close_logs()[0])
+        self.assertIn("2.5 kWh (startup catch-up)", self.close_logs()[0])
         before = dict(self.db.data["history"])
         self.sink = self.new_sink()
+        self.now += timedelta(hours=1)
         self.observe()
         self.assertEqual(self.db.data["history"], before)
         self.assertEqual(len(self.marker_writes()), 2)
         self.assertEqual(len(self.close_logs()), 2)
+
+    def test_live_gap_enrolls_oldest_three_then_the_rest(self):
+        self.now = datetime(2026, 10, 31, tzinfo=UTC)
+        self.observe()
+        days = [DAY, "2026-11-01", "2026-11-02", "2026-11-03"]
+        self.db.data["history"].update({day: dict(DAY_DOC) for day in days})
+        self.now = datetime(2026, 11, 4, tzinfo=UTC)
+        self.observe()
+        self.assertEqual([day for day, _, _ in self.marker_writes()], days[:3])
+        self.observe()
+        self.assertEqual([day for day, _, _ in self.marker_writes()], days)
 
     def test_idle_midnight_closes_without_flushing_and_preserves_payload(self):
         self.now = datetime(2026, 10, 31, 23, 59, tzinfo=UTC)
@@ -155,10 +179,15 @@ class PublisherTests(unittest.TestCase):
             self.assertEqual(self.transactions.call_count, reads)
             flush.assert_not_called()
         self.assertEqual(self.marker_writes(), [
-            (DAY, {"closed_at": bridge.firestore.SERVER_TIMESTAMP}, ["closed_at"])
+            (
+                DAY,
+                {"closed_at": bridge.firestore.SERVER_TIMESTAMP, "closed_kwh": 2.5},
+                ["closed_at", "closed_kwh"],
+            )
         ])
         doc = dict(self.db.data["history"][DAY])
         doc.pop("closed_at")
+        doc.pop("closed_kwh")
         self.assertEqual(doc, DAY_DOC)
         self.assertIn("status observation", self.close_logs()[0])
 
@@ -229,6 +258,127 @@ class PublisherTests(unittest.TestCase):
         self.observe(total=100.2)
         self.assertEqual(len(self.marker_writes()), 1)
         self.assertIn("session close", self.close_logs()[0])
+
+    def test_failed_straddling_session_holds_close_through_retry(self):
+        self.now = datetime(2026, 10, 31, 23, 58, tzinfo=UTC)
+        self.observe(state=3)
+        self.observe(state=3, total=100.1, session=101)
+        self.now = datetime(2026, 11, 1, 0, 1, tzinfo=UTC)
+        self.observe(state=3, total=100.2, session=201)
+        write = FakeDocument.set
+
+        def fail_session(ref, *args, **kwargs):
+            if ref.collection == "sessions":
+                raise RuntimeError("session-only write failure")
+            return write(ref, *args, **kwargs)
+
+        tracker = self.sink.tracker
+        with mock.patch.object(FakeDocument, "set", fail_session):
+            self.observe(total=100.3, session=201)
+            self.assertIsNone(tracker.open_interval)
+            self.assertTrue(tracker.pending_session["intervals"])
+            self.assertAlmostEqual(self.db.data["history"]["2026-11-01"]["kwh"], 0.2)
+            self.assertEqual(tracker.history.pending_kwh, 0)
+            self.assertFalse(self.marker_writes())
+        self.observe(total=100.3, session=201)
+        self.assertIsNone(tracker.pending_session)
+        self.assertEqual(len(self.marker_writes()), 1)
+        self.assertEqual([write[1] for write in self.db.writes[-2:]], ["sessions", "history"])
+
+    def test_pending_aggregate_holds_close_and_shutdown_retries_under_lock(self):
+        tracker = self.sink.tracker
+        tracker.pending_session = {
+            "_id": "straddler",
+            "started_at": datetime(2026, 10, 31, 23, tzinfo=UTC),
+            "ended_at": self.now,
+            "wh": 500,
+        }
+        with mock.patch.object(tracker, "_flush_pending_session"):
+            self.observe()
+        self.assertFalse(self.marker_writes())
+        retry = tracker._flush_pending_session
+
+        def locked_retry():
+            self.assertTrue(self.sink._lock.locked())
+            self.assertFalse(self.marker_writes())
+            retry()
+
+        with mock.patch.object(tracker, "_flush_pending_session", side_effect=locked_retry):
+            self.sink.drain_history()
+        self.assertIsNone(tracker.pending_session)
+        self.assertEqual(len(self.marker_writes()), 1)
+        self.assertEqual([write[1] for write in self.db.writes[-2:]], ["sessions", "history"])
+
+    def test_backward_clock_growth_recloses_with_new_meter(self):
+        for flush_during_rollback in (True, False):
+            with self.subTest(flush_during_rollback=flush_during_rollback):
+                self.db.data["history"] = {DAY: dict(DAY_DOC)}
+                self.db.writes.clear()
+                self.sink = self.new_sink()
+                self.now = datetime(2026, 11, 1, 0, 1, tzinfo=UTC)
+                self.observe()
+                first = self.db.data["history"][DAY]["closed_at"]
+                self.now = datetime(2026, 10, 31, 23, 59, tzinfo=UTC)
+                self.observe(total=100.1)
+                if flush_during_rollback:
+                    self.sink.drain_history()
+                    self.assertAlmostEqual(self.db.data["history"][DAY]["kwh"], 2.6)
+                    self.assertEqual(self.db.data["history"][DAY]["closed_at"], first)
+                    self.assertEqual(self.db.data["history"][DAY]["closed_kwh"], 2.5)
+                self.now = first + timedelta(minutes=1)
+                if flush_during_rollback:
+                    self.observe(total=100.1)
+                else:
+                    self.sink.drain_history()
+                doc = self.db.data["history"][DAY]
+                self.assertGreater(doc["closed_at"], first)
+                self.assertAlmostEqual(doc["kwh"], 2.6)
+                self.assertAlmostEqual(doc["hours"]["23"], 2.6)
+                self.assertEqual(doc["closed_kwh"], doc["kwh"])
+                self.assertTrue(any(
+                    call.args[0].startswith(f"history re-closed {DAY}: 2.5 -> ")
+                    for call in self.logs.call_args_list
+                ))
+                writes = [write for write in self.db.writes if write[1:3] == ("history", DAY)]
+                self.assertEqual(len(writes), 3)
+                self.assertIsInstance(writes[1][3]["kwh"], bridge.firestore.Increment)
+                self.assertFalse(self.sink.tracker.history.last_landed_days)
+                self.sink = self.new_sink()
+                self.now += timedelta(minutes=1)
+                self.observe(total=100.1)
+                self.assertEqual(self.db.data["history"][DAY], doc)
+                self.assertEqual(len(self.marker_writes()), 2)
+
+    def test_partial_flush_rechecks_landed_prior_day(self):
+        self.observe()
+        tracker = self.sink.tracker
+        first = self.db.data["history"][DAY]["closed_at"]
+        self.now += timedelta(minutes=1)
+        tracker.history.observe(0.1, datetime(2026, 10, 31, 23, 59, tzinfo=UTC))
+        write = FakeDocument.set
+
+        def fail_current_day(ref, *args, **kwargs):
+            if ref.collection == "history" and ref.id == TODAY.isoformat():
+                raise RuntimeError("current-day write failure")
+            return write(ref, *args, **kwargs)
+
+        with self.sink._lock, mock.patch.object(FakeDocument, "set", fail_current_day):
+            tracker.history.observe(0.2, self.now)
+            self.assertIsNone(tracker.history.last_drained_on)
+            self.sink._check_day_close()
+        self.assertAlmostEqual(tracker.history.pending_for_day(TODAY.isoformat()), 0.2)
+        self.assertEqual(tracker.history.pending_for_day(DAY), 0)
+        self.assertFalse(tracker.history.last_landed_days)
+        doc = self.db.data["history"][DAY]
+        self.assertGreater(doc["closed_at"], first)
+        self.assertAlmostEqual(doc["closed_kwh"], 2.6)
+
+    def test_restart_leaves_sub_tolerance_difference_untouched(self):
+        first = datetime(2026, 11, 1, tzinfo=UTC)
+        self.db.data["history"][DAY].update(closed_at=first, closed_kwh=2.5000005)
+        self.observe()
+        self.assertEqual(self.db.data["history"][DAY]["closed_at"], first)
+        self.assertFalse(self.marker_writes())
 
     def test_hour_rollover_drain_checks_after_attribution(self):
         self.now = datetime(2026, 10, 31, 23, 59, tzinfo=UTC)

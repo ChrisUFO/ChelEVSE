@@ -208,21 +208,31 @@ Firestore bills per document written. Per-state table and rationale:
 
 ### History accumulator and day close (#94, #282)
 
-The accumulator keys each meter delta by the Pi-local day and hour of
-observation. The bridge also publishes `history/<day>.closed_at` once: the
-day must be strictly before the current Pi-local day, its pending delta must
-be zero, no open interval may have started on or before it, and its document
-must exist. An unknown input defers the check. The sink checks under the apply
-lock after tracker updates and drained flushes. The first complete status
-observation checks the three previous local days; later observations enroll
-newly elapsed days even when the bridge is idle and no flush runs.
+The accumulator attributes each meter delta to the Pi-local day and hour of
+observation. A day can close only if it is past, its pending kWh is zero, no
+open interval started on or before it, no pending session write overlaps it,
+and its history document exists. Unknown inputs defer the check. One sink
+lock covers status applies, flushes, the shutdown session retry and close
+checks. The first complete applied observation with state after a successful
+tracker seed opens the readiness gate; charged-but-idle qualifies. The first
+check starts with the three local dates immediately before that observation.
+Later checks enroll up to three more elapsed dates at a time, even while idle,
+and retry dates that were held or failed.
 
-A Firestore transaction checks existence and the absence of `closed_at`,
-then sets a server timestamp with `merge=["closed_at"]`. The marker survives
-restarts and is never rewritten; it cannot change `kwh`, `hours`, `gap_wh`,
-or any other field. It does not recover lost deltas: a successful shutdown
-drain protects a normal stop, but a hard kill (SIGKILL) can lose pending
-in-memory energy. The durable cursor/outbox (#267) will address that case.
+A Firestore transaction writes `closed_at` (server timestamp) and `closed_kwh`
+(the persisted `kwh`) together with `merge=["closed_at", "closed_kwh"]`. A
+flush re-enrolls affected past dates. If `abs(kwh - closed_kwh) < 1e-6`, the
+bridge leaves the marker unchanged, including on restart. Otherwise it
+re-closes once eligible; a timestamp without a usable `closed_kwh` does not
+establish settlement. The marker does not write `kwh`, `hours` or `gap_wh`.
+It settles the **meter**, not the session archive: late session repair can
+still change covered Wh and the History adjustment without changing the marker.
+
+A successful shutdown drain protects pending deltas on a normal stop, but a
+hard kill (SIGKILL) can lose them. One charging flush interval is a loss bound
+only while flushes succeed on schedule, not with idle pending energy or
+repeated failures. The marker cannot recover lost deltas; the durable
+cursor/outbox (#267) will address that case.
 
 ### Status ingestion
 
