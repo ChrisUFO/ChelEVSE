@@ -188,6 +188,7 @@ function pricingSpans() {
     periodSessions,
     settings,
     series.some((point) => point.isCurrent),
+    seriesWindowMs,
   );
 }
 
