@@ -627,12 +627,13 @@ export function liveSessionSpan(status) {
 // misprice).
 //
 // tailStart is the latest end among the overlapping spans, or null if none
-// overlap. A positive-energy record priced entirely before liveStart could be
-// a prefix even without overlap.
+// overlap. For the zero-overlap case, keep the close of the latest priceable
+// positive-energy archive ending at or before liveStart.
 function recordedInWindow(sessions, liveStart, liveEnd) {
   let recordedWh = 0;
   let tailStart = null;
-  let hasPossiblePrefix = false;
+  let latestPrefixEnd = -Infinity;
+  let prefixCloseWh = null;
   for (const session of Array.isArray(sessions) ? sessions : []) {
     const spans = sessionCostSpans(session);
     if (!spans) continue;
@@ -649,9 +650,18 @@ function recordedInWindow(sessions, liveStart, liveEnd) {
       recordedWh += (recorded.wh * overlap) / (end - start);
       if (tailStart == null || end > tailStart) tailStart = end;
     }
-    if (hasEnergy && latestEnd <= liveStart) hasPossiblePrefix = true;
+    const archiveEnd = valueMillis(session.ended_at) ?? latestEnd;
+    if (
+      hasEnergy &&
+      latestEnd <= liveStart &&
+      archiveEnd <= liveStart &&
+      archiveEnd > latestPrefixEnd
+    ) {
+      latestPrefixEnd = archiveEnd;
+      prefixCloseWh = toNumber(session.counter_close_wh ?? session.wh);
+    }
   }
-  return { recordedWh, tailStart, hasPossiblePrefix };
+  return { recordedWh, tailStart, prefixCloseWh };
 }
 
 // The live window's contribution to a period's pricing, or null: schedule
@@ -706,15 +716,13 @@ export function liveSessionContribution(status, sessions, settings) {
   if (!span) return null;
   const liveStart = valueMillis(span.started_at);
   const liveEnd = valueMillis(span.ended_at);
-  const { recordedWh, tailStart, hasPossiblePrefix } = recordedInWindow(
-    sessions,
-    liveStart,
-    liveEnd,
-  );
+  const { recordedWh, tailStart, prefixCloseWh } = recordedInWindow(sessions, liveStart, liveEnd);
   if (tailStart == null) {
-    // A timer reset and a replug can look identical here. Keep the archive
-    // priced, but withhold the estimate rather than risk pricing its Wh twice.
-    return hasPossiblePrefix ? null : span;
+    // Reaching the latest archive's close is necessary for a double count, not
+    // proof of continuity. If the reading reaches it, deliberately understate
+    // while continuity is ambiguous. A smaller reading cannot contain that
+    // close, so the whole live span is safe to price.
+    return Number.isFinite(prefixCloseWh) && span.wh >= prefixCloseWh ? null : span;
   }
   const residualWh = span.wh - recordedWh;
   if (residualWh < 0) return null;

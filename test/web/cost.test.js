@@ -1483,23 +1483,69 @@ function recordedPrefix() {
 
 test('zero overlap with a possible prefix prices only the archive, with or without open', () => {
   const settings = nightly();
-  const status = prefixSnapshot(3600);
   // This snapshot could be the same plug-in after a timer reset or a replug
   // with a carried counter; neither a larger reading nor the marker decides.
   const replay = recordedPrefix();
   const peakOnly = session(prefixAt(10), prefixAt(16), 12000);
-  for (const [prefix, wh, cost] of [
-    [replay, 10461, 1.9383],
-    [peakOnly, 12000, 3.6],
+  for (const [prefix, liveWh, archiveWh, cost] of [
+    [replay, 12000, 10461, 1.9383],
+    [replay, 22461, 10461, 1.9383],
+    [peakOnly, 12000, 12000, 3.6],
   ]) {
+    const status = { ...prefixSnapshot(3600), session_energy: liveWh };
     for (const archived of [prefix, { ...prefix, open: true }]) {
       const spans = periodCostSpans(status, [archived], settings, true);
       const totals = sessionBucketCost(spans, prefixDay, 12, settings);
-      assert.equal(totals.wh, wh);
+      assert.equal(totals.wh, archiveWh);
       assert.ok(Math.abs(totals.cost - cost) < 1e-9);
       assert.deepEqual(spans, sessionCostSpans(archived));
     }
   }
+});
+
+test('Day prices today’s live charge beside a larger, unrelated archive from yesterday', () => {
+  const settings = nightly();
+  const status = { ...prefixSnapshot(3600), session_energy: 2000 };
+  const yesterday = session(date(2026, 1, 4, 15), date(2026, 1, 4, 16), 3000);
+  const window = rangeWindow(prefixDay, prefixDay);
+  const spans = periodCostSpans(status, [yesterday], settings, true);
+  const summary = windowCostSummary(spans, window, 2, settings);
+  assert.equal(summary.coveredWh, 2000);
+  assert.equal(summary.cost, 0.6);
+});
+
+test('zero overlap with a live counter equal to the archive close withholds the estimate', () => {
+  const status = { ...prefixSnapshot(3600), session_energy: 10461 };
+  const archived = { ...session(prefixAt(10), prefixAt(17), 12000), counter_close_wh: 10461 };
+  assert.equal(liveSessionContribution(status, [archived], nightly()), null);
+});
+
+test('zero overlap with a live counter one Wh below the archive close prices the live span', () => {
+  const status = { ...prefixSnapshot(3600), session_energy: 10460 };
+  const archived = { ...session(prefixAt(10), prefixAt(17), 10000), counter_close_wh: 10461 };
+  assert.deepEqual(liveSessionContribution(status, [archived], nightly()), liveSessionSpan(status));
+});
+
+test('only the latest priceable positive-energy archive can be a zero-overlap prefix', () => {
+  const status = { ...prefixSnapshot(3600), session_energy: 2000 };
+  const earlier = session(prefixAt(10), prefixAt(12), 1000);
+  const latest = session(prefixAt(13), prefixAt(16), 2001);
+  const zero = session(prefixAt(16), prefixAt(17), 0);
+  const unpriceable = { ...zero, wh: 'x' };
+  for (const archives of [
+    [earlier, latest, zero, unpriceable],
+    [unpriceable, zero, latest, earlier],
+  ]) {
+    assert.deepEqual(liveSessionContribution(status, archives, nightly()), liveSessionSpan(status));
+  }
+  assert.equal(
+    liveSessionContribution(
+      { ...status, session_energy: 2001 },
+      [latest, zero, unpriceable],
+      nightly(),
+    ),
+    null,
+  );
 });
 
 test('zero overlap without a possible prefix still prices the live window', () => {
