@@ -1386,6 +1386,21 @@ class AttributionTests(unittest.TestCase):
         )
         self.assertEqual(parts, {"2026-11-19": 4000.0})
 
+    def test_day_meter_repair_intervals_never_straddle_local_midnight(self):
+        from day_split_repair import build_split
+        from test_day_split_repair import FRESH_FROM, ZONE, fixture
+
+        days, meters, sessions = fixture()
+        plan = build_split(days, meters, sessions, ZONE, FRESH_FROM)
+        self.assertEqual(len(plan.writes), 3)
+        for row in plan.writes.values():
+            for interval in row.intervals:
+                parts = archive_reconcile.attribute_interval(zone=ZONE, **interval)
+                self.assertEqual(
+                    parts,
+                    {interval["started_at"].astimezone(ZONE).date().isoformat(): interval["wh"]},
+                )
+
     def test_a_straddling_interval_splits_by_duration_share(self):
         parts = archive_reconcile.attribute_interval(
             _at(19, 22), _at(20, 2), 4000.0, UTC

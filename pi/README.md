@@ -1696,6 +1696,10 @@ writes `intervals` because the energy it restores is anchored to journalled
 instants, and `--outage-unticked`, which also writes the one interval the
 journalled outage step belongs to.
 
+Its sibling `pi/repair_day_split.py` uses different evidence: the charger's
+lifetime-counter history meters and a closed window of session totals and
+endpoints, not a journal entry or an energy-complete interval list.
+
 In all eight modes, `open: true` takes precedence over every eligibility check.
 The tool reports the document as `open` and never writes it, even with `--apply`.
 
@@ -2684,6 +2688,59 @@ legacy mode files it `reconcile`).
 | Day   | Recorded kWh | Residual today | Residual after |
 | ----- | ------------ | -------------- | -------------- |
 | 7 Dec | 10.052       | +0.725         | ≈ +0.002       |
+
+**Completing the October archive from day meters.**
+
+Dry-run the closed local window in the same timezone as the history meters:
+
+```bash
+pi/.venv/bin/python pi/repair_day_split.py 2026-10-19..2026-10-22
+```
+
+The timezone defaults to `$TZ` or `/etc/localtime`; use `--tz America/Denver`
+if running off the Pi. Each day must have a usable `kwh` and be past the
+verdict deferral window. A contributing `open: true`, missing endpoint, or
+session crossing the window's bounds refuses the window. A whole-window
+shortage at or below the 250 Wh observation floor is `not-short`, even with
+a sizable pro-rata daily residual: 19–22 Nov is only 38.107 Wh short overall.
+
+The split pins observed intervals that reconcile with stored `wh` within
+`max(250 Wh, 2% of wh)` as fixed evidence. Lists marked `day-split` are derived
+again and reported as `settled` if the list is unchanged. A positive meter on
+a day with no contributing session is `unreachable` and does not block splits
+on other days. If all midnight splits are observed and the shortage is only
+on orphan days, or reconciliation would disregard fixed evidence, the
+window reports `fixed-intervals-conflict` and writes nothing.
+
+For remaining sessions the tool pins single-day totals and continuous
+wall-clock shares, then assigns daily remainders to sole unpinned sessions
+oldest day first. If a day is still contested, it pins the earliest session's
+stored balance only if that session has just one share left, then retries
+daily remainders. A proposed total below stored `wh` is refused. If demand
+exceeds stored `wh`, the tool preserves the latest shares and leaves the
+excess unassigned on the earliest day(s). The day table shows the unassigned
+Wh; the session table shows each proposed share's density and exact endpoints.
+
+**Why S3 is not extended.** `1792613313` stores 10,833.34 Wh over 21,121 s,
+or 1846.5 W, in the observed 1841–1847 W band. Even at the 1920 W pilot
+ceiling it could deliver only 11,264.5 Wh in that time. Assigning the
+21 Oct shortfall to S3 would imply 2076.7 W or about 44–45 additional
+charging minutes at observed power. The meters show a conflict but do not
+establish additional charging in S3, so the repair does not extend it.
+
+Expect three midnight-bounded splits, with all session Wh unchanged:
+`1792455533` gets 10501.426627 / 959.637983 Wh, `1792543109` gets
+6288.073457 / 553.343543 Wh, and `1792613313` gets 10785.585000 / 47.755000 Wh.
+20 and 22 Oct match the meters; 21 Oct attributes 11,338.929 Wh and leaves
+1,350.311 Wh for residual pricing (#279). The unreachable 19 Oct residual
+remains about 1.267 kWh. Calculations use raw meter and timestamp precision.
+
+Only after checking the dry run, repeat with `--apply`. Each update is
+conditioned on the session version classified. It writes only `intervals`
+and `intervals_source: "day-split"`; it never changes session energy or
+elapsed time, history, or its write-once `gap_wh` verdicts. A failed update
+stops the run; re-read with a new dry run before retrying the remaining
+splits. Once all splits are applied, a rerun reports `settled` and `0 to write`.
 
 **Is it the only one?** The read-only scan PR #246 wrote for this unit answers
 issue #242's open question, and it stays owner-run: the local attempt found no
