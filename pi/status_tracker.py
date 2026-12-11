@@ -13,7 +13,6 @@ from datetime import datetime, timedelta
 
 from firebase_admin import firestore
 
-from env_config import MQTT_RECONCILE_SEC
 from history_accumulator import HistoryAccumulator
 from parsing import (
     _gap_seconds,
@@ -67,20 +66,12 @@ SESSION_MERGE_MAX_GAP = 48 * 3600
 # split. Flip the constant to "fuse" to change it: the code has no second copy.
 CLEARED_EPOCH_POLICY = "split"
 # The counter step across a block boundary that still reads as one continuous
-# counter: the energy the charger could deliver in one observation window, two
-# reconcile cadences wide (~883 Wh at 25 kW and a 60 s cadence), so a boundary
-# the bridge saw within one cadence on either side of it fits (#229, Half B).
-# The two cadences are the *default* one, deliberately not the configured
-# MQTT_RECONCILE_SEC: this is a constant bound, not a reading of the live
-# observation gap, which is the charger's own MQTT publish stream in MQTT mode
-# and the status poll interval (STATUS_INTERVAL) in HTTP mode. So a reconcile
-# cadence wider than the default only raises the MQTT stream's upper bound, and
-# a restarted-timer block whose creep outgrows this window is then split; a
-# narrower one leaves the bound unchanged. Derive this from the configured
-# cadence if that ever needs matching.
+# counter: ~883 Wh at the plausibility ceiling over 120 s (#229, Half B).
+# This is a fixed vouching limit, not the live observation gap: changing
+# polling must not make missed replugs more likely to fuse.
 # The real carried cases creep 0.05-2.1 Wh across the boundary, and a replug
 # the bridge missed moves the counter far more than a window can deliver.
-BOUNDARY_STEP_WINDOW_S = 2 * MQTT_RECONCILE_SEC
+BOUNDARY_STEP_WINDOW_S = 120.0
 # Consecutive not-charging ticks that must report the vehicle absent before the
 # plug-in boundary is taken. One absent reading is not a disconnect: a charger
 # restarting its pilot, or one corrupt snapshot, reports the car gone while it

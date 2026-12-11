@@ -351,22 +351,19 @@ function heldSpanMarker(elapsed, anchorMs, settings, wantsRate) {
 // (long). Pricing on either list moves real money, so the label only takes the
 // interval path when the two agree within the tolerance below.
 //
-// The one legitimate divergence is the session's first charging tick, which
-// supplies the baseline only. That costs at most one observation gap of energy:
-// the bridge's widest gap is the 60 s cadence of its slowest status observation
-// (the HTTP reconcile today, the 60 s charging heartbeat once the write policy
-// of #93 lands), and at the charger's 48 A ceiling (~11.5 kW) it is
-// 11.5 kW × 60 s ≈ 192 Wh. A 250 Wh floor covers that
-// with margin (2.5× the 10 s HTTP poll's 32 Wh) and keeps a small session's
-// single-poll loss inside the rule; 2% of `wh` then scales it with the session
-// (600 Wh at 30 kWh) so ordinary counter jitter never forces a fallback.
-// Everything larger is a defect, not jitter: the restart orphan in this PR's
-// own fixture is 4 kWh and the reset overshoot 1.9 kWh.
+// The first charging tick supplies the baseline only, so an interval sum may
+// be short by up to one observation gap. The default HTTP reconcile can be
+// 120 s apart even with MQTT available: 48 A × 253 V × 120 s ≈ 405 Wh.
+// Allow 450 Wh with some jitter margin only for a shortfall; a missing first
+// tick cannot explain an overshoot. Keep the overshoot floor in sync with
+// the legacy undercount check in pi/session_wh_repair.py.
+const INTERVAL_SHORTFALL_FLOOR_WH = 450;
 const INTERVAL_ENERGY_FLOOR_WH = 250;
 const INTERVAL_ENERGY_SHARE = 0.02;
 
-function intervalEnergyTolerance(wh) {
-  return Math.max(INTERVAL_ENERGY_FLOOR_WH, INTERVAL_ENERGY_SHARE * wh);
+function intervalEnergyTolerance(wh, gap) {
+  const floor = gap > 0 ? INTERVAL_SHORTFALL_FLOOR_WH : INTERVAL_ENERGY_FLOOR_WH;
+  return Math.max(floor, INTERVAL_ENERGY_SHARE * wh);
 }
 
 // Whether a session's stored intervals can be priced as they are: a non-empty
@@ -383,7 +380,8 @@ export function sessionIntervalsValid(intervals, wh) {
   // instead of pricing a list that nothing can check.
   if (!Number.isFinite(aggregate) || aggregate <= 0) return false;
   const total = intervals.reduce((sum, interval) => sum + Number(interval.wh), 0);
-  return Math.abs(total - aggregate) <= intervalEnergyTolerance(aggregate);
+  const gap = aggregate - total;
+  return Math.abs(gap) <= intervalEnergyTolerance(aggregate, gap);
 }
 
 // Finished session cost: its charging intervals when they are usable *and* add

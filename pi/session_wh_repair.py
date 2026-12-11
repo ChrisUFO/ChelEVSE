@@ -9,11 +9,11 @@ a document's ``wh`` aggregate undercounts an energy-complete interval list —
 the class of documents written before the bridge accumulated every counter
 epoch's per-tick deltas into ``wh`` (status_tracker, #195). The web's
 reconciliation guard (``web/js/cost.js`` ``sessionIntervalsValid``) prices the
-interval list only when it adds up to ``wh`` within ``max(250 Wh, 2%)``, so
+interval list only when the overshoot is within ``max(250 Wh, 2%)``, so
 repairing ``wh`` to the interval sum is what lets those documents price
 exactly instead of pro-rating a bounded undercount.
 
-The decision mirrors that guard's own tolerance, so a repaired document
+The decision mirrors that guard's overshoot tolerance, so a repaired document
 reconciles by construction. Everything else is left alone: a session whose
 intervals are short (a mid-charge restart left energy in the aggregate and in
 no interval) keeps its ``wh``, because the aggregate is the better figure, and
@@ -102,7 +102,7 @@ never written, so a rerun is a no-op.
 
 ``classify_stale_restore`` — the over-count a stale counter restore left (issue
 #266 § 1). The inverse of the legacy undercount: the stored ``wh`` sits *above*
-an energy-complete interval list, past the web band, because a watchdog
+an energy-complete interval list, past the historical repair band, because a watchdog
 gateway restart made the charger restore all its counters from a stale
 checkpoint. The 6.9 kWh the record carries above its intervals is not energy —
 it is a figure the counter had already carried before the restore — so the
@@ -138,9 +138,9 @@ import re
 from datetime import datetime, timezone
 from typing import NamedTuple, Optional
 
-# The web guard's tolerance (INTERVAL_ENERGY_FLOOR_WH / _SHARE in cost.js):
-# the floor covers one observation gap of energy at the charger's ceiling,
-# the share scales it with the session.
+# Historical repair band, still shared by the web guard for overshoots.
+# The web's wider shortfall floor for the newer cadence does not change
+# the evidence thresholds of these legacy repair modes.
 INTERVAL_ENERGY_FLOOR_WH = 250.0
 INTERVAL_ENERGY_SHARE = 0.02
 
@@ -226,7 +226,7 @@ RECORD_START = "started_at"
 
 # The stale-restore mode's verdicts (#266 § 1). The inverse of the legacy
 # under-count: the stored ``wh`` sits ABOVE an energy-complete interval list,
-# past the web band, because the charger restored its counters from a stale
+# past the historical repair band, because the charger restored its counters from a stale
 # checkpoint. ``not-stale-restore`` is the shape refusal — a list that is not
 # usable and start-ordered, or whose sum is not below the stored figure past
 # the band, is not this defect and no write here could repair it.
@@ -265,7 +265,7 @@ def _is_open(document):
 
 
 def energy_tolerance(wh):
-    """The reconciliation band, identical to the web guard's."""
+    """The historical repair band, still the web's overshoot tolerance."""
     return max(INTERVAL_ENERGY_FLOOR_WH, INTERVAL_ENERGY_SHARE * wh)
 
 
@@ -1554,9 +1554,9 @@ def classify_stale_restore(document, original):
 
     The shape is the inverse of the legacy predicate: an empty, unusable or
     unordered interval list, or one whose sum is *not below* the stored figure
-    by more than the web guard's band, is refused. The band is computed from
-    the stored figure — the figure the web prices — exactly as
-    ``web/js/cost.js`` computes it. A corrected record's stored figure is the
+    by more than the historical repair band, is refused. The band is computed
+    from the stored figure and retains the original 250 Wh shortfall floor.
+    A corrected record's stored figure is the
     sum, which reconciles, so the idempotency check has to come first or that
     shape would be refused as not below itself. Nothing outside the write
     state is ever written.

@@ -2,15 +2,16 @@
 """ChelEVSE bridge agent: OpenEVSE charger <-> Firebase Firestore.
 
 Failure-isolated loops (daemon threads; the service never crash-loops):
-  status every STATUS_INTERVAL: GET /status -> merge into status/current
+  status from MQTT snapshots plus periodic GET /status (or HTTP polling
+    alone) -> publish through the status/current write policy
   config every CONFIG_INTERVAL: GET /config -> replace status/config
   schedule every SCHEDULE_INTERVAL: schedule/current -> firmware scheduler,
     GET /schedule/plan -> the active window published on change (issue #95)
   notifications every NOTIFICATIONS_INTERVAL: GET /notifications -> the live
     advisory ring projected into status/notifications, written on change only
     (issue #158; see health.py)
-  claims beside every applied /status observation (plus a claims_version or
-    state transition, debounced): GET /claims/target -> the one authoritative
+  claims on changed facts or outage/recovery edges (debounced), plus a safety
+    poll: GET /claims/target -> the one authoritative
     "why isn't it charging?" projected into status/claims, written on change
     only (issue #159; see claims.py)
   commands every COMMAND_INTERVAL: pending commands/ docs -> charger HTTP API
@@ -143,7 +144,7 @@ from reconcile import (  # noqa: E402
     ChargerDayCounter,
     DayReconciler,
     MonthReconciler,
-    covered_window_sec,
+    sample_freshness_sec,
 )
 from archive_reconcile import (  # noqa: E402
     ArchiveReconciler,
@@ -166,9 +167,8 @@ SCHEDULE_INITIAL_DELAY = 7
 # its first projection carries known gates where the charger allows them instead
 # of a transient "gates closed" document that would be rewritten seconds later.
 NOTIFICATIONS_INITIAL_DELAY = 15
-# The claims loop has no cadence of its own: it is woken by the status loop's
-# trigger (every applied observation is a reconcile tick, #159) and answers a
-# claims_version/state transition at most this often -- a trigger inside the
+# The claims loop wakes for changed claims facts or outage/recovery edges
+# and debounces those wakes -- a trigger inside the
 # window is deferred to its close, not dropped -- so a flapping state cannot
 # turn it into a hot loop against the gateway.
 CLAIMS_DEBOUNCE_SEC = 5.0
@@ -190,24 +190,6 @@ RECONCILE_INITIAL_DELAY = 30
 # Bounded join on shutdown: a tick mid-read when the stop event lands must not
 # straddle the history drain that follows, which takes the same sink lock.
 RECONCILE_JOIN_SEC = 5.0
-# How old the charger sample may be at an evaluation (#161): ONE feed
-# interval, clamped to what the tolerance floor can cover at the
-# charger's ceiling power (reconcile.covered_window_sec -- the enforced
-# floor<->window invariant). In MQTT mode the day counter advances only
-# at the HTTP reconcile cadence while the bridge side advances from
-# every applied snapshot, so the skew grows with the sample's age, and
-# the floor absorbs exactly one interval of it at the charger's ceiling
-# (48 A at the UK band top, 253 V: ~59 s of full power against the 0.2
-# kWh floor): a wider window would admit ages the floor cannot explain,
-# so a single skipped or discarded reconcile while charging at the
-# ceiling would warn about observation skew, not lost energy. A missed
-# feed suppresses one evaluation instead (scheduling jitter skips a
-# tick, never warns). run() resolves the live window from the
-# configured cadence (MQTT reconcile or status poll) and funnels it
-# through the same clamp, so no cadence can widen the window past the
-# coverage bound -- a slower feed simply suppresses evaluations; this
-# default matches the shipped MQTT one.
-RECONCILE_SAMPLE_MAX_AGE_SEC = covered_window_sec(MQTT_RECONCILE_SEC)
 # How often the status/config loops re-check the MQTT connection. The MQTT
 # client itself reconnects in its own network loop; this only bounds how long a
 # fallback or a config-version reaction can take.
@@ -1047,7 +1029,8 @@ def _observe_status(transport, host, auth, *, fresh=False):
     like a status response raises into the caller's outage handling.
     """
     resp = transport.get(
-        f"{host.base}/status", auth=auth, timeout=HTTP_TIMEOUT, fresh=fresh
+        f"{host.base}/status", auth=auth, timeout=HTTP_TIMEOUT, fresh=fresh,
+        allow_redirects=False,
     )
     resp.raise_for_status()
     if not 200 <= resp.status_code < 300:
@@ -1055,10 +1038,9 @@ def _observe_status(transport, host, auth, *, fresh=False):
     payload = resp.json()
     if not isinstance(payload, dict):
         raise ValueError("status response is not a JSON object")
-    fields = parse_status(payload)
-    if not _is_number(fields.get("state")):
+    if not _is_number(payload.get("state")):
         raise ValueError("status response has no numeric state")
-    return fields, payload
+    return parse_status(payload), payload
 
 
 def _transient_status_failure(exc):
@@ -1067,7 +1049,8 @@ def _transient_status_failure(exc):
         return code in (408, 429, 500, 502, 503, 504)
     return isinstance(
         exc,
-        (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError),
+        (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError,
+         requests.exceptions.JSONDecodeError),
     ) and not isinstance(exc, requests.exceptions.SSLError)
 
 
@@ -2341,12 +2324,10 @@ def claims_loop(
 ):
     """Fetch the gateway's claim arbitration; project ``status/claims``.
 
-    One pass is one ``GET /claims/target``. The loop has no polling cadence
-    of its own: ``observations.trigger`` is set by the loops that already
-    observed something claims-relevant (every applied ``/status`` observation
-    is a reconcile tick; a ``claims_version`` move, a ``state``/
-    ``state_label`` transition, or a charger-offline transition the status
-    loop landed is an immediate tick), with ``debounce`` the
+    One pass is one ``GET /claims/target``. Status observation sets
+    ``observations.trigger`` only on a changed claims fact (such as
+    ``claims_version`` or ``state``/``state_label``) or an outage/recovery
+    edge, with ``debounce`` the
     floor between two fetches and ``interval`` the safety cadence that
     refreshes the document even if no trigger ever fires. Not a second
     poller: one loop, woken by the trigger flag. The debounce is
@@ -2587,7 +2568,7 @@ def reconcile_loop(
     interval,
     *,
     initial_delay=0,
-    sample_max_age=RECONCILE_SAMPLE_MAX_AGE_SEC,
+    feed_interval=lambda: MQTT_RECONCILE_SEC,
     month_counter=None,
     month_reconciler=None,
     archive_reconciler=None,
@@ -2636,18 +2617,11 @@ def reconcile_loop(
     predates local midnight (the month's: local month): an unreachable
     charger across a boundary leaves the counter holding the previous
     period's total, which cannot clear or damn the new one. And so does a
-    sample older than ``sample_max_age`` (one feed interval, clamped to the
-    tolerance floor's coverage at ceiling power and resolved by
-    :func:`run`; the same window governs both counters): the feed skipped
-    or dropped a reconcile -- or its configured cadence is slower than the
-    coverage bound -- while the bridge side kept advancing, so the growing
-    gap is observation skew, not lost energy, and the evaluation waits for
-    a fresh sample instead of warning about it. The window never exceeds
-    that coverage (``reconcile.covered_window_sec``, one place), so the two
-    cannot disagree by construction: no admitted sample's ceiling-power
-    skew can outrun the floor. A month evaluation the guards hold is not
-    spent: the once-per-day slot stays open until a comparison actually
-    runs.
+    sample older than one effective feed interval plus jitter. The same
+    freshness bound governs both counters. A fresh sample can still trail
+    the bridge total: if energy delivered since the sample could explain
+    a difference beyond tolerance, it neither warns nor counts as clean.
+    A stale or skewed month sample does not spend the once-per-day slot.
     """
     inactive_logged = False
     month_done_day = None  # the local day the month was last compared for
@@ -2691,6 +2665,7 @@ def reconcile_loop(
             return
         now = _localnow()
         day = now.date().isoformat()
+        sample_max_age = sample_freshness_sec(feed_interval())
 
         # -- the day comparison -------------------------------------------
         day_result = None
@@ -2708,19 +2683,6 @@ def reconcile_loop(
                 # totals would warn about the whole of yesterday; the
                 # evaluation waits for a sample of the day being compared.
                 if (now - charger_observed).total_seconds() <= sample_max_age:
-                    # Same-day but stale: the feed skipped or dropped HTTP
-                    # reconciles (a failed poll advances the next deadline,
-                    # an mqtt_mark discard never notes) or its cadence is
-                    # slower than the coverage bound, while the bridge side
-                    # kept advancing from every applied snapshot. The window
-                    # is one feed interval clamped to the tolerance floor's
-                    # coverage at ceiling power
-                    # (reconcile.covered_window_sec) -- exactly the skew the
-                    # floor can explain -- so a sample older than this is
-                    # already beyond it, and this evaluation waits for a
-                    # fresh sample rather than warning about energy nobody
-                    # lost. The status loop already journals its reconcile
-                    # failures; nothing new to say here.
                     totals = _day_totals(db, sink, day)
                     if totals is not None:
                         day_result = reconciler.evaluate(
@@ -2753,11 +2715,11 @@ def reconcile_loop(
             # the freshness window): it cannot clear or damn the new month.
             return
         if (now - month_observed).total_seconds() > sample_max_age:
-            return  # the same freshness clamp as the day sample, reused
+            return
         month_totals = _month_totals(db, sink, now)
         if month_totals is None:
             return
-        month_reconciler.evaluate(
+        month_result = month_reconciler.evaluate(
             day=f"{now:%Y-%m}",
             now_local=now,
             archive_kwh=month_totals[0],
@@ -2765,7 +2727,8 @@ def reconcile_loop(
             charger_kwh=month_kwh,
             charger_observed_local=month_observed,
         )
-        month_done_day = day  # only a comparison that ran spends the slot
+        if month_result != "skewed":
+            month_done_day = day
 
     def one_tick():
         # Seam A first (#161): the charger-counter ↔ day-doc comparison,
@@ -3008,14 +2971,13 @@ def run(
     # The day reconciler (#161): hourly by default, RECONCILE_INTERVAL=0
     # leaves it out entirely. Started after the sink exists (its gather
     # borrows the sink's apply lock) and joined before the shutdown drain.
-    # The sample freshness window is one interval of the live feed
-    # cadence -- MQTT mode feeds the day counter at the HTTP reconcile
-    # cadence, plain polling at the status cadence -- clamped to the
-    # tolerance floor's coverage at ceiling power
-    # (reconcile.covered_window_sec), so no configured cadence can widen
-    # the window past what the floor can explain.
+    # Period counters ride the HTTP reconcile in MQTT mode, and the status
+    # poll otherwise. Read the source at evaluation time to honor fallback.
     reconcile_conf = reconcile or ReconcileConfig()
-    reconcile_feed_sec = mqtt.reconcile_sec if source is not None else status_interval
+
+    def reconcile_feed_interval():
+        return mqtt.reconcile_sec if _mqtt_transport_state(source, None)[2] else status_interval
+
     reconcile_thread = None
     if reconcile_conf.interval > 0:
         reconcile_thread = threading.Thread(
@@ -3023,7 +2985,7 @@ def run(
             args=(db, sink, day_counters, day_reconciler, reconcile_conf.interval),
             kwargs={
                 "initial_delay": RECONCILE_INITIAL_DELAY,
-                "sample_max_age": covered_window_sec(reconcile_feed_sec),
+                "feed_interval": reconcile_feed_interval,
                 "month_counter": month_counters,
                 "month_reconciler": month_reconciler,
                 "archive_reconciler": archive_reconciler,

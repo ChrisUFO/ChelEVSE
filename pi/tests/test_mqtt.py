@@ -1757,31 +1757,45 @@ class StatusLoopMqttTests(unittest.TestCase):
         self.run_loop(session, polls=7, tick_seconds=10, reconcile=120, interval=30)
         self.assertEqual(times, [0, 30, 60])
 
-    def test_boot_and_plug_checks_coalesce_and_resume_healthy_cadence(self):
-        client = self.connect()
+    def assert_boundary_check_resumes_healthy_cadence(self, deliver_edge, vehicle):
         sink = bridge.StatusSink(self.db, self.tracker, self.notifier)
         times = []
         session = _HookedSession(
             [
                 FakeResponse(200, status_payload(vehicle=0)),
-                FakeResponse(200, status_payload(vehicle=1)),
-                FakeResponse(200, status_payload(vehicle=1)),
+                FakeResponse(200, status_payload(vehicle=vehicle)),
+                FakeResponse(200, status_payload(vehicle=vehicle)),
             ],
             lambda _: times.append(bridge.time.monotonic() - 1000),
         )
 
-        def edges():
+        def edge():
             elapsed = bridge.time.monotonic() - 1000
             if elapsed == 10:
-                client.deliver("openevse/announce/3988", '{"state":"connected"}')
-            elif elapsed == 20:
-                sink.apply_status({"vehicle": 1}, "mqtt", complete=False)
+                deliver_edge(sink)
 
         self.run_loop(
             session, polls=16, tick_seconds=10, reconcile=120, interval=30,
-            on_wait=edges, sink=sink,
+            on_wait=edge, sink=sink,
         )
         self.assertEqual(times, [0, 30, 150])
+
+    def test_boot_announce_advances_next_check_without_a_plug_edge(self):
+        client = self.connect()
+        self.assert_boundary_check_resumes_healthy_cadence(
+            lambda _: client.deliver("openevse/announce/3988", '{"state":"connected"}'),
+            vehicle=0,
+        )
+
+    def test_plug_edge_advances_next_check_without_an_announce(self):
+        self.connect()
+
+        def plug(sink):
+            previous = sink.mqtt_plug_generation()
+            sink.apply_status({"vehicle": 1}, "mqtt", complete=False)
+            self.assertEqual(sink.mqtt_plug_generation(), previous + 1)
+
+        self.assert_boundary_check_resumes_healthy_cadence(plug, vehicle=1)
 
     def test_retry_retakes_both_generation_marks(self):
         client = self.connect()

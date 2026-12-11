@@ -43,32 +43,22 @@ from transport import MAX_AMPS
 # Default cadence of the reconcile loop; RECONCILE_INTERVAL=0 disables it.
 RECONCILE_INTERVAL = 3600.0
 # Two totals closer than this are the same number: metering noise, a flush
-# still pending, observation skew. The 1% arm scales with the day (a 30 kWh
-# day tolerates 0.3 kWh); the floor keeps tiny mornings from comparing
-# noise against noise, and covers one reconcile interval of the MQTT-mode
-# feed gap: the charger side advances only at the HTTP reconcile cadence
-# while the bridge side advances from every applied snapshot, so up to one
-# interval of delivering power sits on one side only. That cover is
-# bounded, not open-ended -- ceiling power x admitted age <= TOLERANCE_KWH
-# -- and the bound is enforced in one place by covered_window_sec() below.
+# still pending, or small observation skew. The 1% arm scales with the day
+# (a 30 kWh day tolerates 0.3 kWh); the floor covers small totals.
 TOLERANCE_KWH = 0.2
 TOLERANCE_FRACTION = 0.01
 # A divergence episode journals one line; it re-arms only when the gap
 # changes direction or grows by at least this much beyond the last journalled
 # gap, so an ongoing known divergence cannot spam the journal hourly.
 REARM_KWH = 1.0
-# The most power the charger can deliver, as the tolerance floor's
-# co-bound: the firmware current ceiling (transport.MAX_AMPS, 48 A) at the
+# The most power the charger can deliver: the firmware current ceiling (48 A) at the
 # top of the UK supply band (230 V +10% = 253 V -- the nominal 240 V would
-# understate the ceiling by ~5% and leave the floor no headroom at the
-# window edge). The floor can only absorb a feed gap while the skew it is
-# asked to cover -- ceiling power x sample age -- stays inside it, so the
-# same ceiling also bounds how old an admitted sample may be.
+# understate the ceiling by ~5%).
 SUPPLY_BAND_MAX_V = 253.0
 CEILING_POWER_KW = MAX_AMPS * SUPPLY_BAND_MAX_V / 1000.0
-# The age at which one ceiling-power skew reaches the floor: the oldest
-# sample any feed cadence may admit (~59 s at 48 A x 253 V).
-MAX_COVERED_AGE_SEC = 3600.0 * TOLERANCE_KWH / CEILING_POWER_KW
+# Allow for a slow/retried HTTP round and scheduler jitter, but keep the
+# grace below another whole feed interval even with short custom cadences.
+SAMPLE_JITTER_SEC = 25.0
 # The warning-authority window (#161 PR-2): a total_day reset observed this
 # close to Pi-local midnight -- on either side, wall clock -- proves the
 # charger's day and the archive's day are the same day in the same time
@@ -83,21 +73,9 @@ UNIT_MISMATCH_FACTOR = 1000.0
 UNIT_MISMATCH_TOLERANCE = 0.05
 
 
-def covered_window_sec(feed_interval_sec):
-    """The sample freshness window for a feed cadence (#161), in one place.
-
-    One feed interval -- but never wider than the tolerance floor's
-    coverage at ceiling power: the enforced form of ``CEILING_POWER_KW x
-    window <= TOLERANCE_KWH``. A cadence slower than MAX_COVERED_AGE_SEC
-    (a raised ``MQTT_RECONCILE_SEC`` or ``STATUS_INTERVAL``) would admit
-    samples whose ceiling-power skew already outruns the floor -- the
-    charger side advances only at the feed cadence while the bridge side
-    advances from every applied snapshot -- so the window stops at the
-    coverage bound instead and evaluations wait for a fresh sample rather
-    than warning about observation skew. bridge.run resolves the live
-    cadence and funnels every window through here.
-    """
-    return min(float(feed_interval_sec), MAX_COVERED_AGE_SEC)
+def sample_freshness_sec(feed_interval_sec):
+    """Allow one effective feed interval plus bounded jitter."""
+    return feed_interval_sec + min(SAMPLE_JITTER_SEC, feed_interval_sec / 2)
 
 
 def within_rollover_window(observed_local):
@@ -482,7 +460,7 @@ class DayReconciler:
         charger_observed_local,
     ):
         """One evaluation. Logs only; returns "clean", "warned", "noted",
-        "rejected" or "held".
+        "rejected", "held" or "skewed".
 
         ``day`` is the Pi-local date string the bridge side was gathered for
         (the month reconciler passes the ``YYYY-MM`` month instead);
@@ -498,6 +476,12 @@ class DayReconciler:
             self._episodes.pop((day, self.PERIOD), None)
             self._last_clean = now_local
             return "clean"
+        # MQTT snapshots can advance the bridge total after the HTTP sample.
+        # If that alone could explain the excess, neither warn nor grant a
+        # clean comparison. A charger-side excess cannot come from this skew.
+        age_sec = (now_local - charger_observed_local).total_seconds()
+        if 0 < gap <= CEILING_POWER_KW * age_sec / 3600:
+            return "skewed"
         # Evaluations only ever name the current period, so episodes from
         # earlier ones cannot still matter: keep exactly the current
         # period's keys bounded.

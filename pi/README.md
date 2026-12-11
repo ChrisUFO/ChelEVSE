@@ -148,7 +148,7 @@ failure logging are unchanged.
 ### MQTT status source (issue #44)
 
 With `MQTT_ENABLED=true` the bridge subscribes to `<MQTT_TOPIC>/#` and applies
-status as the charger publishes it, instead of inferring freshness from a 10 s
+status as the charger publishes it, instead of relying on a 30 s HTTP
 poll — the document itself is written on the [write policy](#write-policy-issue-93)'s
 cadence, not per snapshot. The flag is **off by default**; with it off nothing
 below changes.
@@ -304,7 +304,8 @@ connected)` when the broker was never reached, or `(mqtt connected, <topic>/#
 not subscribed)` when the topics are denied, or `(mqtt connected, gateway announced
 disconnected)` when only the charger is gone), written to
 `status/health.source` together with the transport fields (a link that drops
-while the source stays `http` is rewritten too, as is the first announcement), and a drop resumes the 10 s poll immediately. The broker
+while the source stays `http` is rewritten too, as is the first announcement),
+and a drop returns to the 30 s HTTP cadence. The broker
 link's own failures are logged too — `mqtt connect refused (…)`, `mqtt connect
 failed (…)`, `mqtt subscription denied (…)`, `mqtt announce subscription denied
 (…)`, `mqtt disconnected (…)` — so a wrong `MQTT_PASS` or an ACL-denied
@@ -357,15 +358,25 @@ credentials (it is redacted from `status/config`).
 
 The status loop counts consecutive failed `/status` rounds. A transient
 failure gets one fresh-connection retry after 2 s, without holding the shared
-transport lock. A recovered retry clears the streak. Authentication and
-contract failures count immediately; mutating requests never get this retry.
+transport lock. This includes an undecodable JSON body on an otherwise
+successful reply. A recovered retry clears the streak. Authentication and
+schema failures count immediately; mutating requests never get this retry.
+The status probe refuses redirects; other requests retain their existing
+redirect handling.
 After `WATCHDOG_FAILURES` (default 5) the watchdog writes unhealthy health and
-alerts. `WATCHDOG_ENABLED=false` still disables watchdog health and alerts.
+alerts: allow roughly 10 minutes at the quiet MQTT reconcile cadence or
+2½ minutes in HTTP fallback, plus request/retry latency. `WATCHDOG_ENABLED=false`
+still disables watchdog health and alerts.
 
 1. **Opt in.** `WATCHDOG_AUTO_RESTART` defaults to `false`. If enabled and
    no guard blocks recovery, one diagnostic `GET /status` confirms HTTP is
    reachable. Fresh MQTT data, an auth/contract error, or an unreachable HTTP
-   endpoint cannot justify a restart. The watchdog never restarts over MQTT.
+   endpoint cannot justify a restart. With `http_reachable=false`, the opt-in
+   path can only alert if it reaches a recovery decision; there is no MQTT
+   restart. In practice `restart_evse` is the usable recovery path: the
+   gateway must still serve HTTP while its controller is failing.
+   `restart_gateway` can only be sent after the gateway has already answered
+   a diagnostic probe, so it cannot revive a wedged HTTP endpoint.
 2. **Classify.** HTTP samples decide the domain:
    `rapi_connected`/`evse_connected` false, or `comm_success` frozen while
    `comm_sent` rises, is controller-side (firmware v5.1.5 counters); otherwise
@@ -420,12 +431,12 @@ status/health  { state, reason, http_ok, controller_ok, last_attempt_at,
 section above (present only when MQTT is configured, and merged so they survive
 watchdog writes — the watchdog refreshes them on each of its own writes);
 `reason` is the decision's explanation (e.g. `cooldown after the last attempt
-(600s)`, or `HTTP unreachable; restarting the gateway over MQTT`); `last_action`
-is `restart_gateway`, `restart_evse`, `alert` (no transport could carry a
-restart, never attempted) or `none` (a guard blocked the attempt);
+(1800s)`, or `automatic restart disabled`); `last_action` is `restart_gateway`,
+`restart_evse`, `alert` (alert without an attempt) or `none` (a guard blocked
+the attempt);
 `last_transport` is the path the last attempt used (`"http"`, `null`
 until one exists); `last_result` is the outcome of the last attempt (`HTTP 200`
-/ `MQTT published` / `failed (…)`), or the explanation when no attempt has been
+/ `failed (…)`), or the explanation when no attempt has been
 made. Once an attempt exists, the attempt's fields stay on record for the rest of
 the process — later probe results are carried by `http_ok` and `reason`.
 
@@ -910,9 +921,10 @@ repeated hour merges into one bucket (both `01` hours accumulate under
 day `hours["02"]` is absent. `kwh` stays the day's true total either way, so for a
 day recorded since hourly capture began `sum(hours) == kwh`.
 
-**Accuracy.** A delta lands in the hour the bridge observed it in, so it can be
-misattributed by at most one status interval: 10 s over HTTP, or the reconcile
-interval under MQTT.
+**Accuracy.** A delta lands in the hour the bridge observed it in, so under
+normal operation the uncertainty is one observation gap: 30 s for HTTP
+polling, or the time between MQTT snapshots (with 120 s HTTP reconciliation).
+Failed or discarded observations can extend the gap.
 
 `history/<date>` — not `history/daily/<date>` — because
 Firestore document paths must have an even number of segments, and
@@ -960,19 +972,14 @@ single-line journal entry per (day, episode)** naming both totals, the gap,
 the likely outage window `[last clean evaluation → first divergent
 observation]` (local), and that no history or session data was modified;
 it re-arms only when the gap changes direction or grows by ≥ 1 kWh.
-The floor covers one reconcile interval of the MQTT-mode feed gap: the charger
-side advances only at the HTTP reconcile cadence (60 s) while the bridge
-side advances from every applied snapshot, so up to a minute of delivering
-power can sit on one side only (up to the 0.2 kWh floor at the charger's
-ceiling — 48 A at the UK supply-band top of 253 V). The freshness window is
-sized to that cover **by construction** — one feed interval, clamped to the
-floor's coverage at ceiling power (`reconcile.covered_window_sec`, ~59 s) —
-so the two cannot disagree at any configured cadence: a slower
-`MQTT_RECONCILE_SEC` or `STATUS_INTERVAL` keeps the window at the clamp and
-the evaluation waits for a fresh sample instead of warning about observation
-skew, and the same holds when the feed skips or drops reconciles (a failed
-HTTP poll, an MQTT-snapshot discard) and the latest sample ages past the
-window.
+Both period counters use one effective status interval plus jitter (25 s
+or half the interval, whichever is smaller): 145 s with the default MQTT
+reconcile, 45 s with default HTTP polling or fallback. Samples older than
+that are not evaluated. With MQTT, the bridge total can advance between
+HTTP samples; when a bridge-side excess beyond tolerance could have been
+delivered since the sample at ceiling power (48 A × 253 V), the comparison
+neither warns nor counts as clean. A stale or skewed month sample does not
+use up the day's month comparison.
 
 Warnings need **warning authority** — evidence that both sides measure the
 same period in the same time zone. The day comparison unlocks it only
@@ -1314,7 +1321,8 @@ their own line: `session <label>: <n> unusable interval(s) dropped`.
 
 Because of those cases the web app does not trust the list blindly: it
 prices per interval only when the intervals add up to the session's `wh` within
-`max(250 Wh, 2%)` and otherwise falls back to pro-rating the aggregate. So a
+2% or a floor (450 Wh for a shortfall, 250 Wh for an overshoot), whichever is
+larger, and otherwise falls back to pro-rating the aggregate. So a
 session with intervals _and_ a divergent energy total still shows a correct
 figure — just computed the older way.
 
@@ -2391,7 +2399,8 @@ premise, that a bridge restart and a charger outage left about 6.9 kWh
 unticked, was unsound: the 6.9 kWh is the stale checkpoint's figure, and the
 two intervals are the energy that was actually delivered.
 
-The journal (UTC, the bridge's own timestamps) shows the restore:
+The historical journal (UTC, the bridge's own timestamps) shows the restore
+after a restart over the now-removed MQTT path:
 
 ```
 11-21T19:31:50Z  watchdog: restart_gateway -> mqtt restart device=gateway

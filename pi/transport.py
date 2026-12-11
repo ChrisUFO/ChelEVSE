@@ -116,7 +116,6 @@ class ChargerTransport:
             if endpoint.startswith("/schedule/") and method == "delete":
                 endpoint = "/schedule/{id}"
             self.counts.record(f"HTTP {method.upper()} {endpoint}")
-            kwargs.setdefault("allow_redirects", False)
             return getattr(self._session, method)(url, **kwargs)
 
     def get(self, url, **kwargs):

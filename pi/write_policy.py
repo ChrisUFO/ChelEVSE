@@ -16,9 +16,9 @@ from typing import NamedTuple
 # writes. No write may land sooner than this after the previous one (the
 # worst-case bound: a flapping charger cannot exceed one write per gap).
 WRITE_MIN_GAP_SEC = 30
-# While charging (state 3) the continuous values -- energy, elapsed, power,
-# voltage -- are refreshed at least this often; they never trigger a write
-# themselves. Idle (any other state) liveness cadence.
+# Charging and idle heartbeat write cadences. Continuous values do not
+# trigger writes themselves; new readings arrive from MQTT or the active
+# HTTP polling cadence, independently of the heartbeat.
 CHARGING_HEARTBEAT_SEC = 60
 HEARTBEAT_INTERVAL = 300
 

@@ -552,7 +552,10 @@ sudo journalctl -u chelevse-bridge -n 30 --no-pager
 Expect `mqtt: enabled host=<pi-host>:1883 topic=chelevse …` and
 `status source: mqtt (mqtt connected)`. `status/health` gains
 `source: "mqtt"`, `mqtt_connected: true`; `status/current` keeps updating
-without a 10 s poll (the journal shows one reconcile a minute at most).
+from MQTT snapshots. In steady state, `/status` reconciles every 120 s by
+default; boot/availability and plug edges can bring the next check forward
+to the 30 s status cadence. The hourly `gateway totals` line reports the
+request counts.
 
 If no `config_version` is ever published (topic mismatch, charger-side MQTT off,
 no retained version), the journal shows `config: mqtt subscribed but no
@@ -569,7 +572,8 @@ config_version observed; syncing over HTTP every 600s until one arrives` and
   `/opt/chelevse/private/bridge.env` — the file the unit's `EnvironmentFile`
   and `bridge.py` read — and `sudo systemctl restart chelevse-bridge`, then
   mirror the change into the checkout. Expect `mqtt: disabled (HTTP status
-polling)` and the 10 s/60 s/60 s HTTP cadence; nothing else is redeployed.
+polling)` and the default 30 s/60 s/60 s HTTP status/config/schedule cadence;
+  nothing else is redeployed.
 - Charger: `POST /config {"mqtt_enabled": false}` + gateway restart. Publishing
   stops; the bridge falls back to HTTP on its next tick.
 

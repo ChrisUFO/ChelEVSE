@@ -1384,7 +1384,7 @@ class IntervalTests(unittest.TestCase):
         self.assertAlmostEqual(record["wh"], 9500.0)
 
     def test_a_large_boundary_step_without_provenance_stays_split(self):
-        # The same step with the timer restarted, on a previous document with
+        # A large step with the timer restarted, on a previous document with
         # no ``counter_close_wh`` (#245): only the pre-fix test applies, it
         # needs a grown `elapsed`, and so the two blocks stay two records -- the
         # documented limit of an unwitnessed replug for a legacy record, kept
@@ -1396,13 +1396,15 @@ class IntervalTests(unittest.TestCase):
         self.tick(1, 6000, 7200)  # pause, vehicle still plugged in
         (first,) = self.sessions().values()
         first.pop("counter_close_wh")  # a document written before PR-1
-        self.tick(3, 9000, 0, step=timedelta(minutes=30))  # timer restarted
-        self.tick(3, 9500, 600)
-        self.tick(1, 9500, 900)
+        # 1000 Wh exceeds the fixed 120 s allowance (~883 Wh), but fits
+        # the 240 s allowance that would follow the new reconcile default.
+        self.tick(3, 7000, 0, step=timedelta(minutes=30))  # missed replug
+        self.tick(3, 7500, 600)
+        self.tick(1, 7500, 900)
         self.assertEqual(len(self.sessions()), 2)
         self.assertEqual(
             sorted(record["wh"] for record in self.sessions().values()),
-            [6000.0, 9500.0],
+            [6000.0, 7500.0],
         )
 
     def test_a_booted_trackers_first_tick_is_never_a_vouched_block(self):
@@ -4944,7 +4946,7 @@ class ChargerSessionTests(unittest.TestCase):
                 kwargs = {"timeout": (2, 8), "auth": ("user", "pass")}
                 resp = getattr(transport, method)(url, **kwargs)
                 self.assertEqual(resp.status_code, 200)
-                self.assertEqual(session.calls[-1], (method, url, {**kwargs, "allow_redirects": False}))
+                self.assertEqual(session.calls[-1], (method, url, kwargs))
         self.assertEqual(len(session.calls), 3)
 
 
@@ -5737,6 +5739,7 @@ class WatchdogLoopTests(unittest.TestCase):
         self.assertEqual(self.posts(session), [])
         self.assertEqual(session.pool_resets, ["http://charger/status"])
         self.assertEqual([kwargs["timeout"] for _, _, kwargs in session.calls], [(2, 8)] * 2)
+        self.assertTrue(all(kwargs["allow_redirects"] is False for _, _, kwargs in session.calls))
         self.assertEqual(watchdog.transport.counts.snapshot(), {
             "http: HTTP GET /status": 2, "http: status retry recovered": 1,
         })
@@ -5752,7 +5755,8 @@ class WatchdogLoopTests(unittest.TestCase):
 
     def test_auth_and_contract_failures_count_immediately_without_retry(self):
         for reply in (FakeResponse(401), FakeResponse(403), FakeResponse(404),
-                      FakeResponse(200, []), FakeResponse(200, {}), FakeResponse(200)):
+                      FakeResponse(200, []), FakeResponse(200, {}),
+                      FakeResponse(200, {"state": []}), FakeResponse(200, {"state": {}})):
             with self.subTest(reply=reply):
                 db, session, _, watchdog = self.run_loop(
                     [reply], polls=1,
@@ -5762,6 +5766,18 @@ class WatchdogLoopTests(unittest.TestCase):
                 self.assertEqual(len(session.calls), 1)
                 self.assertEqual(session.pool_resets, [])
                 self.assertEqual(self.health(db)["last_action"], "alert")
+
+    def test_truncated_json_retries_instead_of_reporting_a_contract_failure(self):
+        reply = requests.Response()
+        reply.status_code = 200
+        reply._content = b'{"state":'
+        db, session, _, watchdog = self.run_loop(
+            [reply, FakeResponse(200, _status_payload())], polls=1,
+            config=bridge.WatchdogConfig(threshold=1, auto_restart=True),
+        )
+        self.assertEqual(watchdog.failures, 0)
+        self.assertEqual(self.health(db)["state"], "healthy")
+        self.assertEqual(len(session.calls), 2)
 
     def test_no_escalation_before_the_fifth_failed_round(self):
         db, session, notifier, watchdog = self.run_loop(
