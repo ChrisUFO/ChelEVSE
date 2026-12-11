@@ -346,6 +346,91 @@ class DocumentShape(unittest.TestCase):
         self.assertIsInstance(decision.repaired_wh, float)
 
 
+class OpenDocumentRefusal(unittest.TestCase):
+    """The legacy and named Wh-only modes refuse an eligible open record.
+
+    Its figures are a clean stop's as-of-now state and its interval list grows
+    in place, so even a shape that would otherwise be an exact repair target
+    must be reported as ``open`` and left alone while the plug-in is live.
+    """
+
+    def test_the_legacy_scan_refuses_an_open_document(self):
+        document = session(1000.0, split(3000.0))
+        document["open"] = True
+        for before in (
+            None,
+            parse_before("2026-11-01T23:00:00Z"),
+            parse_before("2026-11-02T23:00:00Z"),
+        ):
+            with self.subTest(before=before):
+                decision = classify_session(document, before)
+                self.assertEqual(decision.classification, OPEN)
+                self.assertIsNone(decision.repaired_wh)
+                self.assertIsNone(repair_wh(document, before))
+
+    def test_the_carried_mode_refuses_an_open_document(self):
+        document = {"wh": 14890.8, "intervals": split(12261.16)}
+        self.assertEqual(
+            classify_carried(document, 14890.8, 2629.64).classification, CARRIED_WRITE
+        )
+        decision = classify_carried(dict(document, open=True), 14890.8, 2629.64)
+        self.assertEqual(decision.classification, OPEN)
+        self.assertIsNone(decision.proposed_wh)
+
+    def test_the_epoch_only_mode_refuses_an_open_document(self):
+        document = {
+            "wh": 15285.94,
+            "intervals": [
+                interval(887.6863),
+                interval(15285.94, start=START + timedelta(hours=1)),
+            ],
+        }
+        self.assertEqual(
+            classify_epoch_only(document, 15285.9, 887.686).classification, EPOCH_WRITE
+        )
+        decision = classify_epoch_only(dict(document, open=True), 15285.9, 887.686)
+        self.assertEqual(decision.classification, OPEN)
+        self.assertIsNone(decision.proposed_wh)
+
+    def test_the_epoch_suffix_mode_refuses_an_open_document(self):
+        document = {
+            "wh": 9211.117,
+            "intervals": [
+                interval(3951.91),
+                interval(9210.577, start=START + timedelta(hours=1)),
+                interval(0.54, start=START + timedelta(hours=2)),
+            ],
+        }
+        self.assertEqual(
+            classify_epoch_suffix(document, 9211.12, 3951.91).classification,
+            SUFFIX_WRITE,
+        )
+        decision = classify_epoch_suffix(dict(document, open=True), 9211.12, 3951.91)
+        self.assertEqual(decision.classification, OPEN)
+        self.assertIsNone(decision.proposed_wh)
+        self.assertEqual(decision.tail, 0)
+
+    def test_the_epoch_partial_mode_refuses_an_open_document(self):
+        document = {
+            "wh": 16368.62,
+            "intervals": [
+                interval(828.364),
+                interval(16368.62, start=START + timedelta(hours=4)),
+            ],
+        }
+        self.assertEqual(
+            classify_epoch_partial(document, 16368.6, 5211.95).classification,
+            PARTIAL_WRITE,
+        )
+        decision = classify_epoch_partial(dict(document, open=True), 16368.6, 5211.95)
+        self.assertEqual(decision.classification, OPEN)
+        self.assertIsNone(decision.proposed_wh)
+
+    def test_a_closed_document_with_the_same_shape_still_repairs(self):
+        document = session(1000.0, split(3000.0))
+        self.assertEqual(classify_session(document).classification, REPAIR)
+
+
 class EraBound(unittest.TestCase):
     """The --before era bound: post-bound documents are never repairs.
 

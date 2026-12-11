@@ -27,10 +27,10 @@ standing policy; this is the one-time cleanup of the pre-#195 documents.
 
 This mode is era-bounded to that charter: only sessions whose `ended_at`
 is strictly before `--before` (default `2026-11-20T18:41:52Z`, the instant
-the Pi restarted onto the #195 bridge) are eligible, and a document with no
-parseable `ended_at` — a live session, or anything the bridge has not
-closed — is skipped with one closed at or after the bound, as `after-bound`,
-never written. The bound is the second fence, not the only one: sessions
+the Pi restarted onto the #195 bridge) are eligible. A snapshot carrying
+`open: true` is refused as `open` before the bound is checked. A document
+with no parseable `ended_at` or one closed at or after the bound is skipped
+as `after-bound`, never written. The bound is not the only fence: sessions
 closed by the post-fix bridge reconcile by construction (the first fence),
 but the same-plug-in "reset-to-exactly-0" resume documented in
 ARCHITECTURE §4 legitimately has an interval list that exceeds `wh` — there
@@ -301,19 +301,27 @@ SESSIONS = "sessions"
 # The default era bound: the instant the Pi restarted onto the #195 bridge.
 # Documents closed strictly before it are the tool's charter (the pre-#195
 # undercounts, same-day pre-fix closes included); documents closed at or
-# after it — or still open — are after-bound and never written, which keeps
-# the tool off the post-#195 reset-to-exactly-0 resume corner
+# after it or with no parseable end are after-bound unless explicitly marked
+# open, which is refused first. This keeps the tool off the post-fix reset corner
 # (ARCHITECTURE §4) where wh is the better figure.
 DEFAULT_BEFORE = "2026-11-20T18:41:52Z"
 
 # The named modes' skip breakdowns, in the report's verdict order.
+CARRIED_REFUSALS = (
+    OPEN,
+    CARRIED_CORRECTED,
+    CARRIED_CHANGED,
+    CARRIED_MISSING,
+)
 EPOCH_REFUSALS = (
+    OPEN,
     EPOCH_CORRECTED,
     EPOCH_CHANGED,
     EPOCH_MISSING,
     EPOCH_NOT_EPOCH_ONLY,
 )
 SUFFIX_REFUSALS = (
+    OPEN,
     SUFFIX_CORRECTED,
     SUFFIX_CHANGED,
     SUFFIX_MISSING,
@@ -321,6 +329,7 @@ SUFFIX_REFUSALS = (
     SUFFIX_AMBIGUOUS,
 )
 PARTIAL_REFUSALS = (
+    OPEN,
     PARTIAL_CORRECTED,
     PARTIAL_CHANGED,
     PARTIAL_MISSING,
@@ -807,6 +816,7 @@ def print_summary(rows):
     skipped = ", ".join(
         f"{counts.get(name, 0)} {name}"
         for name in (
+            OPEN,
             RECONCILE,
             AFTER_BOUND,
             INTERVALS_SHORT,
@@ -937,8 +947,7 @@ def print_carried_summary(rows):
     for _, decision in rows:
         counts[decision.classification] = counts.get(decision.classification, 0) + 1
     skipped = ", ".join(
-        f"{counts.get(name, 0)} {name}"
-        for name in (CARRIED_CORRECTED, CARRIED_CHANGED, CARRIED_MISSING)
+        f"{counts.get(name, 0)} {name}" for name in CARRIED_REFUSALS
     )
     print(
         f"summary: {counts.get(CARRIED_WRITE, 0)} to write, "
@@ -1017,8 +1026,7 @@ def print_carried_outcome(rows, applied, failed):
     for _, decision in rows:
         counts[decision.classification] = counts.get(decision.classification, 0) + 1
     skipped = ", ".join(
-        f"{counts.get(name, 0)} {name}"
-        for name in (CARRIED_CORRECTED, CARRIED_CHANGED, CARRIED_MISSING)
+        f"{counts.get(name, 0)} {name}" for name in CARRIED_REFUSALS
     )
     print(
         f"summary: {applied} applied, {failed} failed, "
