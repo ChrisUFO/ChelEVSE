@@ -1503,16 +1503,60 @@ test('zero overlap with a possible prefix prices only the archive, with or witho
   }
 });
 
-test('Day prices today’s live charge beside a larger, unrelated archive from yesterday', () => {
+function resetEpochArchive() {
+  return {
+    ...session(prefixAt(10), prefixAt(16), 6000),
+    intervals: [
+      session(prefixAt(10), prefixAt(12), 5000),
+      session(prefixAt(13), prefixAt(16), 1000),
+    ],
+  };
+}
+
+for (const [label, fields] of [
+  ['no close', {}],
+  ['verified 1000 Wh close', { counter_close_wh: 1000 }],
+  ['malformed close', { counter_close_wh: 'x' }],
+]) {
+  test(`zero-overlap reset across epochs with ${label} prices only the archive`, () => {
+    const settings = nightly();
+    const status = { ...prefixSnapshot(3600), session_energy: 2000 };
+    const archived = { ...resetEpochArchive(), ...fields };
+    const window = rangeWindow(prefixDay, prefixDay);
+    const spans = periodCostSpans(status, [archived], settings, true, window);
+    const totals = sessionBucketCost(spans, prefixDay, 7, settings);
+    assert.equal(totals.wh, 6000);
+    assert.ok(Math.abs(totals.cost - 1.8) < 1e-9);
+    assert.deepEqual(spans, sessionCostSpans(archived));
+  });
+}
+
+test('a zero-energy archive with no close does not suppress the live charge', () => {
   const settings = nightly();
   const status = { ...prefixSnapshot(3600), session_energy: 2000 };
-  const yesterday = session(date(2026, 1, 4, 15), date(2026, 1, 4, 16), 3000);
+  const zero = session(prefixAt(16), prefixAt(17), 0);
   const window = rangeWindow(prefixDay, prefixDay);
-  const spans = periodCostSpans(status, [yesterday], settings, true);
+  const spans = periodCostSpans(status, [zero], settings, true, window);
   const summary = windowCostSummary(spans, window, 2, settings);
   assert.equal(summary.coveredWh, 2000);
   assert.equal(summary.cost, 0.6);
 });
+
+for (const [label, archiveWh] of [
+  ['larger', 3000],
+  ['smaller', 1000],
+]) {
+  test(`Day prices today’s live charge beside a ${label}, unrelated archive from yesterday`, () => {
+    const settings = nightly();
+    const status = { ...prefixSnapshot(3600), session_energy: 2000 };
+    const yesterday = session(date(2026, 1, 4, 15), date(2026, 1, 4, 16), archiveWh);
+    const window = rangeWindow(prefixDay, prefixDay);
+    const spans = periodCostSpans(status, [yesterday], settings, true, window);
+    const summary = windowCostSummary(spans, window, 2, settings);
+    assert.equal(summary.coveredWh, 2000);
+    assert.equal(summary.cost, 0.6);
+  });
+}
 
 test('zero overlap with a live counter equal to the archive close withholds the estimate', () => {
   const status = { ...prefixSnapshot(3600), session_energy: 10461 };
@@ -1529,7 +1573,7 @@ test('zero overlap with a live counter one Wh below the archive close prices the
 test('only the latest priceable positive-energy archive can be a zero-overlap prefix', () => {
   const status = { ...prefixSnapshot(3600), session_energy: 2000 };
   const earlier = session(prefixAt(10), prefixAt(12), 1000);
-  const latest = session(prefixAt(13), prefixAt(16), 2001);
+  const latest = { ...session(prefixAt(13), prefixAt(16), 2000), counter_close_wh: 2001 };
   const zero = session(prefixAt(16), prefixAt(17), 0);
   const unpriceable = { ...zero, wh: 'x' };
   for (const archives of [

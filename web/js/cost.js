@@ -627,24 +627,34 @@ export function liveSessionSpan(status) {
 // misprice).
 //
 // tailStart is the latest end among the overlapping spans, or null if none
-// overlap. For the zero-overlap case, keep the close of the latest priceable
-// positive-energy archive ending at or before liveStart.
-function recordedInWindow(sessions, liveStart, liveEnd) {
+// overlap. For the zero-overlap case, keep the latest priceable positive-energy
+// archive ending at or before liveStart, and whether its spans price energy
+// in the viewed window (or anywhere when the caller supplies no view bounds).
+function recordedInWindow(sessions, liveStart, liveEnd, pricingWindow) {
   let recordedWh = 0;
   let tailStart = null;
   let latestPrefixEnd = -Infinity;
-  let prefixCloseWh = null;
+  let prefix = null;
   for (const session of Array.isArray(sessions) ? sessions : []) {
     const spans = sessionCostSpans(session);
     if (!spans) continue;
     let latestEnd = -Infinity;
     let hasEnergy = false;
+    let pricesEnergy = false;
     for (const recorded of spans) {
       const start = valueMillis(recorded.started_at);
       const end = valueMillis(recorded.ended_at);
       if (start == null || end == null || end <= start) continue;
       latestEnd = Math.max(latestEnd, end);
-      if (recorded.wh > 0) hasEnergy = true;
+      if (recorded.wh > 0) {
+        hasEnergy = true;
+        if (
+          !pricingWindow ||
+          Math.min(end, pricingWindow.end) > Math.max(start, pricingWindow.start)
+        ) {
+          pricesEnergy = true;
+        }
+      }
       if (!(start < liveEnd && end > liveStart)) continue;
       const overlap = Math.min(end, liveEnd) - Math.max(start, liveStart);
       recordedWh += (recorded.wh * overlap) / (end - start);
@@ -658,10 +668,13 @@ function recordedInWindow(sessions, liveStart, liveEnd) {
       archiveEnd > latestPrefixEnd
     ) {
       latestPrefixEnd = archiveEnd;
-      prefixCloseWh = toNumber(session.counter_close_wh ?? session.wh);
+      const rawClose = session.counter_close_wh;
+      const closeWh =
+        typeof rawClose === 'number' || typeof rawClose === 'string' ? toNumber(rawClose) : NaN;
+      prefix = { closeWh, pricesEnergy };
     }
   }
-  return { recordedWh, tailStart, prefixCloseWh };
+  return { recordedWh, tailStart, prefix };
 }
 
 // The live window's contribution to a period's pricing, or null: schedule
@@ -709,20 +722,27 @@ function recordedInWindow(sessions, liveStart, liveEnd) {
 // statusCostLabel spreads the whole reading uniformly across the full window.
 // On a zero-idle tail the two figures agree exactly; the reconciliation
 // target is the Status tab's.
-export function liveSessionContribution(status, sessions, settings) {
+export function liveSessionContribution(status, sessions, settings, pricingWindow = null) {
   const normalized = costSettings(settings);
   if (!hasRateSchedule(normalized)) return null;
   const span = liveSessionSpan(status);
   if (!span) return null;
   const liveStart = valueMillis(span.started_at);
   const liveEnd = valueMillis(span.ended_at);
-  const { recordedWh, tailStart, prefixCloseWh } = recordedInWindow(sessions, liveStart, liveEnd);
+  const { recordedWh, tailStart, prefix } = recordedInWindow(
+    sessions,
+    liveStart,
+    liveEnd,
+    pricingWindow,
+  );
   if (tailStart == null) {
-    // Reaching the latest archive's close is necessary for a double count, not
-    // proof of continuity. If the reading reaches it, deliberately understate
-    // while continuity is ambiguous. A smaller reading cannot contain that
-    // close, so the whole live span is safe to price.
-    return Number.isFinite(prefixCloseWh) && span.wh >= prefixCloseWh ? null : span;
+    if (!prefix) return span;
+    const { closeWh, pricesEnergy } = prefix;
+    // A verified close is a threshold, not proof of continuity. Without one,
+    // stored Wh may span counter epochs; only guard against duplicating energy
+    // this view already prices.
+    const withhold = Number.isFinite(closeWh) && closeWh >= 0 ? span.wh >= closeWh : pricesEnergy;
+    return withhold ? null : span;
   }
   const residualWh = span.wh - recordedWh;
   if (residualWh < 0) return null;
@@ -739,14 +759,14 @@ export function liveSessionContribution(status, sessions, settings) {
 // span model is the only path. Sessions whose spans are unusable contribute
 // nothing (sessionCostSpans' null), exactly as the window pass has always
 // skipped them.
-export function periodCostSpans(status, sessions, settings, live = false) {
+export function periodCostSpans(status, sessions, settings, live = false, pricingWindow = null) {
   const spans = [];
   for (const session of Array.isArray(sessions) ? sessions : []) {
     const sessionSpans = sessionCostSpans(session);
     if (sessionSpans) spans.push(...sessionSpans);
   }
   if (live) {
-    const contribution = liveSessionContribution(status, sessions, settings);
+    const contribution = liveSessionContribution(status, sessions, settings, pricingWindow);
     if (contribution) spans.push(contribution);
   }
   return spans;
