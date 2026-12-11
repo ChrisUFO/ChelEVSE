@@ -160,10 +160,11 @@ Also run these in-memory boundary replays:
   no eligible day sample. Expect the November 20 month slot to stay unspent
   until that date returns `clean`, then run once.
 - `test_clock_replay_keeps_two_dates_held_independently`: both November dates
-  are held, then November 21 returns `clean` while the month sample is stale.
-  On replay to November 20 the month sample is fresh again, but its slot stays
-  unspent until November 20 clears its own hold. Expect one month comparison
-  on that release tick.
+  are held. At 00:00:10 on November 21 the day sample is rejected but the
+  month sample is still fresh; expect no month comparison. November 21 then
+  returns `clean` while the month sample is stale. On replay to November 20
+  the month sample is fresh again, but its slot stays unspent until November 20
+  clears its own hold. Expect one month comparison on that release tick.
 
 Independently, the day-close marker certifies that the **recorded meter**
 is settled (no pending meter delta or overlapping open or pending session

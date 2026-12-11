@@ -1666,16 +1666,27 @@ class MonthKnownGoodTests(MonthLoopBase):
         self.seed_history(5.0, day="2026-11-21")
         hold_at = _at(23, 59, 45)
         other_hold_at = _at(0, 0, 5, day=21)
+        other_probe_at = _at(0, 0, 10, day=21)
         other_release_at = _at(0, 1, day=21)
         replay_at = _at(23, 59, 55)
         release_at = _at(23, 59, 58)
         repeat_at = _at(23, 59, 59)
+        sample_max_age = 30
         self.now = hold_at
         self.note_month(10.08)
         self.note(5.23)
         self.seed_pending(0.04)
 
-        ticks = iter((other_hold_at, other_release_at, replay_at, release_at, repeat_at))
+        ticks = iter(
+            (
+                other_hold_at,
+                other_probe_at,
+                other_release_at,
+                replay_at,
+                release_at,
+                repeat_at,
+            )
+        )
 
         def advance():
             tick = next(ticks, None)
@@ -1684,6 +1695,14 @@ class MonthKnownGoodTests(MonthLoopBase):
             self.now = tick
             if tick in (other_hold_at, other_release_at, release_at):
                 self.note(5.23)
+            if tick == other_probe_at:
+                self.note(400.0)
+                self.assertFalse(self.counter.latest()[2])
+                _, month_observed, month_usable, _ = self.month_counter.latest()
+                self.assertTrue(month_usable)
+                self.assertLessEqual(
+                    (tick - month_observed).total_seconds(), sample_max_age
+                )
             if tick == other_hold_at:
                 self.assert_no_writes()
                 self.seed_pending(0.04)
@@ -1705,9 +1724,8 @@ class MonthKnownGoodTests(MonthLoopBase):
                 self.month_reconciler, "evaluate", wraps=self.month_reconciler.evaluate
             ) as month_evaluate,
         ):
-            # The month sample is fresh on both hold ticks, stale on the
-            # second date's clean, then fresh again when the clock replays.
-            self.run_loop(6, on_wait=advance, sample_max_age=30)
+            # The month sample goes stale only on the second date's clean.
+            self.run_loop(7, on_wait=advance, sample_max_age=sample_max_age)
 
         self.assertEqual(
             day_passes,
