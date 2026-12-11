@@ -1930,6 +1930,7 @@ test('lagging current meter never credits a live charge, but the same day can af
     }
   }
 
+  showHistoryStatus(statusAt(1, noon.getTime(), 7200, 5400));
   const final = { id, exists: true, kwh: 5, hours: { 10: 5 }, fromCache: false };
   const loadDay = (now, fromCache = false) => {
     applyHistory(periodById('day'), { ...final, fromCache }, null, noon, [session], now);
@@ -1948,6 +1949,54 @@ test('lagging current meter never credits a live charge, but the same day can af
     element('history-cost-coverage').textContent,
     'meter credit for excess session energy — 0.40 kWh × USD 0.30 = USD 0.12',
   );
+});
+
+test('a pre-midnight live observation defers the credit until a fresh non-overlapping snapshot', async () => {
+  resetHistory();
+  enterHistory();
+  await switchTo('day');
+  const anchor = new Date(2026, 10, 24, 12);
+  const observed = new Date(2026, 10, 24, 23, 58);
+  const read = new Date(2026, 10, 25, 0, 5);
+  const freshRead = new Date(2026, 10, 25, 0, 6);
+  const doc = { id: '2026-11-24', exists: true, kwh: 1.5, fromCache: false };
+  const session = { wh: 2000, started_at: new Date(2026, 10, 24, 22), ended_at: observed };
+  const settings = { ...nightly(), currency: 'USD' };
+  const loadDay = (status, now) => {
+    showHistoryStatus(status);
+    applyHistory(periodById('day'), doc, null, anchor, [session], now);
+    showHistorySettings(settings);
+  };
+
+  const caption = element('history-cost-coverage');
+  const cost = element('history-cost');
+  for (const [source, status] of [
+    ['legacy', statusAt(3, observed.getTime(), 240, 2000)],
+    [
+      'observed',
+      statusAt(3, read.getTime(), 240, 2000, {
+        pricing_observed_at: { toMillis: () => observed.getTime() },
+      }),
+    ],
+  ]) {
+    loadDay(status, read);
+    assert.equal(caption.textContent, '', source);
+    assert.equal(caption.hidden, true, source);
+    assert.equal(cost.textContent, 'USD 0.60', source);
+  }
+
+  loadDay(
+    statusAt(3, freshRead.getTime(), 240, 1000, {
+      pricing_observed_at: { toMillis: () => new Date(2026, 10, 25, 0, 4).getTime() },
+    }),
+    freshRead,
+  );
+  assert.equal(caption.hidden, false);
+  assert.equal(
+    caption.textContent,
+    'meter credit for excess session energy — 0.50 kWh × USD 0.30 = USD 0.15',
+  );
+  assert.equal(cost.textContent, 'USD 0.45');
 });
 
 test('a live charge crossing midnight defers the prior day even on its paged Day view', async () => {

@@ -745,7 +745,8 @@ function recordedWh(kwh) {
 }
 
 // The bridge rolls over on an observation and normally flushes within 300 s
-// while charging (pi/history_accumulator.py).
+// while charging (pi/history_accumulator.py). Metering v2 should replace this
+// client-clock grace with a bridge-published day-close watermark.
 const METER_FLUSH_GRACE_MS = 300_000;
 
 function settledMeterDifference(spans, window, { days = [], now, live } = {}) {
@@ -761,10 +762,9 @@ function settledMeterDifference(spans, window, { days = [], now, live } = {}) {
     if (!meterWh) continue;
     const day = rangeWindow(doc.id, doc.id);
     if (!day || day.start < window.start || day.end > window.end || day.end > latestEnd) continue;
-    // Defer an open overlap even if it outlasts the bridge's trailing
-    // reconciliation window or its live tail could not be priced. A sample
-    // from before midnight alone does not establish an open charge today.
-    if (live?.ended_at >= today && spanShare(live, day)) continue;
+    // Use the raw live span even when its tail cannot be priced. The observation
+    // at the span's end counts, including at the start of this half-open day.
+    if (live && live.started_at < day.end && live.ended_at >= day.start) continue;
     recorded += meterWh;
     for (const span of pricedSpans) {
       if (!span || typeof span !== 'object') continue;
