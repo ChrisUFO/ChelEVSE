@@ -1503,6 +1503,43 @@ test('zero overlap with a possible prefix prices only the archive, with or witho
   }
 });
 
+test('a zero-growth resume extending the document end does not disqualify a priced prefix', () => {
+  const settings = nightly();
+  const at = (h, m, s) => prefixAt(h, m).getTime() + s * 1000;
+  // Replayed through the bridge's in-memory tracker: the 12:20:01 stop
+  // adds no energy or intervals but advances the document end past 12:10:01.
+  const archived = {
+    ...session(at(11, 0, 2), at(12, 20, 1), 6000),
+    counter_close_wh: 6000,
+    intervals: [session(at(11, 0, 1), at(12, 0, 1), 6000)],
+  };
+  const status = liveStatus(3, at(12, 30, 1), 1200, 7000);
+  const window = rangeWindow(prefixDay, prefixDay);
+  const spans = periodCostSpans(status, [archived], settings, true, window);
+  const totals = windowCostSummary(spans, window, 7, settings);
+  // Actual energy is 7 kWh, but the unchanged raw-close guard withholds
+  // the ambiguous 7 kWh estimate rather than inferring a 1 kWh residual.
+  assert.deepEqual([totals.coveredWh, totals.cost?.toFixed(2)], [6000, '1.80']);
+  assert.deepEqual(spans, sessionCostSpans(archived));
+});
+
+test('a priced prefix ending exactly at live start qualifies despite a 1 ms envelope overhang', () => {
+  const settings = nightly();
+  const prefix = recordedPrefix();
+  const archived = { ...prefix, ended_at: prefix.ended_at.getTime() + 1 };
+  const status = prefixSnapshot(7200);
+  const spans = periodCostSpans(status, [archived], settings, true);
+  const totals = sessionBucketCost(spans, prefixDay, 12, settings);
+  assert.deepEqual([totals.wh, totals.cost?.toFixed(2)], [10461, '1.94']);
+  assert.deepEqual(spans, sessionCostSpans(archived));
+});
+
+test('a priced span starting exactly at live end neither overlaps nor forms a prefix', () => {
+  const status = prefixSnapshot(3600);
+  const archived = { ...session(prefixAt(18), prefixAt(19), 2000), counter_close_wh: 2000 };
+  assert.deepEqual(liveSessionContribution(status, [archived], nightly()), liveSessionSpan(status));
+});
+
 function resetEpochArchive() {
   return {
     ...session(prefixAt(10), prefixAt(16), 6000),
@@ -1540,6 +1577,20 @@ test('a zero-energy archive with no close does not suppress the live charge', ()
   const summary = windowCostSummary(spans, window, 2, settings);
   assert.equal(summary.coveredWh, 2000);
   assert.equal(summary.cost, 0.6);
+});
+
+test('a zero-energy aggregate at the snapshot does not settle a positive live charge', () => {
+  const settings = nightly();
+  const status = { ...prefixSnapshot(3600), session_energy: 2000 };
+  const zero = session(prefixAt(17), prefixAt(18), 0);
+  const window = rangeWindow(prefixDay, prefixDay);
+  const spans = periodCostSpans(status, [zero], settings, true, window);
+  assert.deepEqual(windowCostSummary(spans, window, 2, settings), {
+    coveredWh: 2000,
+    recordedWh: 2000,
+    cost: 0.6,
+  });
+  assert.deepEqual(spans, [...sessionCostSpans(zero), liveSessionSpan(status)]);
 });
 
 for (const [label, archiveWh] of [

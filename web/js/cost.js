@@ -611,7 +611,7 @@ export function liveSessionSpan(status) {
 // The recorded side of the residual derivation: the energy the merged payload
 // already prices inside the live window, and where that pricing ends.
 //
-// `recorded` is every span of `sessions` — read through the same
+// `recorded` is every positive-energy span of `sessions` — read through the same
 // sessionCostSpans the bucket pricing reads, on both of its paths
 // (reconciling intervals and the whole-span fallback) — that overlaps the
 // window under the settle predicate's own half-open test
@@ -627,9 +627,10 @@ export function liveSessionSpan(status) {
 // misprice).
 //
 // tailStart is the latest end among the overlapping spans, or null if none
-// overlap. For the zero-overlap case, keep the latest priceable positive-energy
-// archive ending at or before liveStart, and whether its spans price energy
-// in the viewed window (or anywhere when the caller supplies no view bounds).
+// overlap. For the zero-overlap case, select the latest prefix by its last
+// priced end at or before liveStart. A zero-growth stop can extend the document
+// end without extending its priced intervals. Also track whether the prefix
+// prices energy in the viewed window (or anywhere without view bounds).
 function recordedInWindow(sessions, liveStart, liveEnd, pricingWindow) {
   let recordedWh = 0;
   let tailStart = null;
@@ -639,35 +640,26 @@ function recordedInWindow(sessions, liveStart, liveEnd, pricingWindow) {
     const spans = sessionCostSpans(session);
     if (!spans) continue;
     let latestEnd = -Infinity;
-    let hasEnergy = false;
     let pricesEnergy = false;
     for (const recorded of spans) {
+      if (recorded.wh <= 0) continue;
       const start = valueMillis(recorded.started_at);
       const end = valueMillis(recorded.ended_at);
       if (start == null || end == null || end <= start) continue;
       latestEnd = Math.max(latestEnd, end);
-      if (recorded.wh > 0) {
-        hasEnergy = true;
-        if (
-          !pricingWindow ||
-          Math.min(end, pricingWindow.end) > Math.max(start, pricingWindow.start)
-        ) {
-          pricesEnergy = true;
-        }
+      if (
+        !pricingWindow ||
+        Math.min(end, pricingWindow.end) > Math.max(start, pricingWindow.start)
+      ) {
+        pricesEnergy = true;
       }
       if (!(start < liveEnd && end > liveStart)) continue;
       const overlap = Math.min(end, liveEnd) - Math.max(start, liveStart);
       recordedWh += (recorded.wh * overlap) / (end - start);
       if (tailStart == null || end > tailStart) tailStart = end;
     }
-    const archiveEnd = valueMillis(session.ended_at) ?? latestEnd;
-    if (
-      hasEnergy &&
-      latestEnd <= liveStart &&
-      archiveEnd <= liveStart &&
-      archiveEnd > latestPrefixEnd
-    ) {
-      latestPrefixEnd = archiveEnd;
+    if (latestEnd <= liveStart && latestEnd > latestPrefixEnd) {
+      latestPrefixEnd = latestEnd;
       prefix = { closeWh: session.counter_close_wh, pricesEnergy };
     }
   }
