@@ -2085,7 +2085,7 @@ class RestartDroppedRepair(unittest.TestCase):
         self.assertEqual(decision.intervals[0]["wh"], 10461.0)
         self.assertEqual(len(decision.intervals), 4)
 
-    def test_an_open_record_is_refused_before_its_shape_is_judged(self):
+    def test_an_open_record_is_refused_even_when_eligible(self):
         document = restart_1796411787()
         blocks = [
             restart_block(
@@ -2096,6 +2096,26 @@ class RestartDroppedRepair(unittest.TestCase):
         ]
         self.assertEqual(
             classify_restart_dropped(document, blocks).classification, RESTART_WRITE
+        )
+
+        document["open"] = True
+        decision = classify_restart_dropped(document, blocks)
+        self.assertEqual(decision.classification, OPEN)
+        self.assertIsNone(decision.proposed_wh)
+        self.assertIsNone(decision.intervals)
+
+    def test_an_open_record_takes_precedence_over_a_shape_refusal(self):
+        document = restart_1796411787()
+        document["wh"] += 1000
+        blocks = [
+            restart_block(
+                utc(2026, 12, 4, 19, 16, 22),
+                utc(2026, 12, 5, 0, 52, 51),
+                10461,
+            )
+        ]
+        self.assertEqual(
+            classify_restart_dropped(document, blocks).classification, RESTART_CHANGED
         )
 
         document["open"] = True
