@@ -197,10 +197,14 @@ live session and the whole history immediately.
   overlapping sessions (including any live contribution) at their scheduled rates. For settled
   days with usable meter readings, it prices the remaining difference at the period's blended
   rate: an addition for energy the sessions cannot explain, or a credit when sessions account for
-  more energy than the meter recorded. The difference is still priced into the period total if
+  more energy than the meter recorded. A server read settles a day when the bridge has published
+  `closed_at`, the meter still matches `closed_kwh`, and the day is not `reopened`. There is no
+  browser-clock grace. The marker certifies the recorded meter, not charger agreement or complete
+  session attribution. The difference is still priced into the period total if
   either its kWh or money label rounds to zero (such as `USD 0.00`); only the line is hidden.
   Reconciliation is shown at the screen's display resolution, not as exact Wh equality across a
-  period that includes unsettled days. Today has no meter adjustment. The line under **Cost**
+  period that includes unsettled days. Unsettled day bars and their Day summaries show priced
+  session costs as provisional, without a meter adjustment. The line under **Cost**
   shows the settled quantity and its price, not when that energy was drawn. If no session energy
   can supply a rate, History shows the meter total without a cost. Day's hourly bars still price
   their own recorded buckets; **One rate** is unchanged.

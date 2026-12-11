@@ -99,12 +99,12 @@ test('a pending control survives more than twenty newer RAPI docs', () => {
   assert.equal(RAPI_LIMIT, 20);
 });
 
-test("the history range read carries each day's kWh total and no pricing payload", () => {
+test("the history range read carries each day's meter and marker but not hours", () => {
   // fetchHistory needs a live Firestore `db`, so its document projection — the
   // seam #114's schedule-pricing tests bypassed by injecting day docs straight
   // into the pure series helpers — is pinned from source (the sw-shell
   // pattern). #123 made every range period session-priced, so the projection's
-  // whole job is the day documents' kWh totals: `hours` on a range point is
+  // whole job is the day documents' kWh totals and close markers: `hours` on a range point is
   // dead carry (#125), the exact payload a maintainer could re-wire into the
   // double-counted bucket pricing the design removed. Whitespace is flattened
   // first so a reformat cannot loosen the pin.
@@ -117,12 +117,13 @@ test("the history range read carries each day's kWh total and no pricing payload
   assert.match(body, /docs: snap\.docs\.map\(\(d\) => \{/);
   assert.match(body, /id: d\.id,/);
   assert.match(body, /kwh: data\.kwh,/);
+  assert.match(body, /\.\.\.historyCloseMarker\(data\),/);
   const projectionStart = body.indexOf('return {');
   assert.ok(projectionStart >= 0, 'fetchHistory returns its projection');
   assert.doesNotMatch(body.slice(projectionStart), /hours/);
 });
 
-test("the Day period's single-document read keeps its hours normalization", () => {
+test("the Day period's read carries the same marker and keeps its hours normalization", () => {
   // #120's rule lives on exactly one read now: the Day period's day document,
   // whose `hours` map still prices its hour bars. The map rides along only
   // when the stored value is a non-array object — a day recorded before hourly
@@ -135,10 +136,20 @@ test("the Day period's single-document read keeps its hours normalization", () =
   const end = source.indexOf('\n}\n', start);
   assert.ok(end > start, 'store.js closes fetchHistoryDay');
   const body = source.slice(start, end + 2).replace(/\s+/g, ' ');
+  assert.match(body, /\.\.\.historyCloseMarker\(data\),/);
   assert.match(
     body,
     /hours: exists && hours && typeof hours === 'object' && !Array\.isArray\(hours\) \? hours : null,/,
   );
+});
+
+test('the shared history marker projection converts only the timestamp to milliseconds', () => {
+  const source = readFileSync(new URL('../../web/js/store.js', import.meta.url), 'utf8');
+  const body = source.match(/function historyCloseMarker\(data\) \{([^]*?)\n\}/)?.[1];
+  assert.ok(body);
+  assert.match(body, /closed_at: data\.closed_at\?\.toMillis\?\.\(\)/);
+  assert.match(body, /closed_kwh: data\.closed_kwh/);
+  assert.match(body, /reopened: data\.reopened/);
 });
 
 // ---------- the range read's paging loop, executed ----------

@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { closedDay } from '../fixtures/history.js';
 
 import {
   CHART_VIEW_W,
@@ -1666,22 +1667,16 @@ test('a day whose energy has no covering session is disclosed, never priced free
   const sessions = [
     { wh: 3000, started_at: new Date(2026, 9, 12, 2, 0), ended_at: new Date(2026, 9, 12, 3, 0) },
   ];
-  const points = periodSeries(
-    'week',
-    [
-      { id: '2026-10-12', kwh: 3, hours: { '02': 3 } },
-      // A lost session (bridge crash): recorded energy, nothing behind it.
-      { id: '2026-10-15', kwh: 4.2, hours: { '02': 4.2 } },
-    ],
-    today,
-  );
+  // The second day has a lost session: recorded energy, nothing behind it.
+  const days = [closedDay('2026-10-12', 3), closedDay('2026-10-15', 4.2)];
+  const points = periodSeries('week', days, today);
   const bounds = periodBounds('week', today);
   const summary = windowCostSummary(
     spansOf(...sessions),
     rangeWindow(bounds.startId, bounds.endId),
     sumSeries(points),
     NIGHTLY,
-    { days: points, now: today },
+    { days },
   );
   // The week can price the otherwise untimed 4.2 kWh at its blended rate.
   assert.ok(Math.abs(summary.cost - 0.72) < 1e-9);
@@ -1908,7 +1903,7 @@ test("the Day period's summary prices the session basis; its bars stay display",
     window,
     2,
     NIGHTLY,
-    { days: [{ id: '2026-10-18', kwh: 2 }], now: new Date(2026, 9, 19, 12) },
+    { days: [closedDay('2026-10-18', 2)] },
   );
   assert.equal(
     meterAdjustmentLabel(partial, NIGHTLY.currency),
@@ -1923,8 +1918,8 @@ test('year month points price from the sessions attributed into them', () => {
     { wh: 1000, started_at: new Date(2026, 9, 2, 3, 0), ended_at: new Date(2026, 9, 2, 4, 0) },
   ];
   const days = [
-    { id: '2026-10-02', kwh: 1, hours: { 12: 1 } },
-    { id: '2026-05-06', kwh: 2 }, // no covering session inside May
+    closedDay('2026-10-02', 1),
+    closedDay('2026-05-06', 2), // no covering session inside May
   ];
   const points = periodSeries('year', days, today);
   const bounds = periodBounds('year', today);
@@ -1933,7 +1928,7 @@ test('year month points price from the sessions attributed into them', () => {
     rangeWindow(bounds.startId, bounds.endId),
     sumSeries(points),
     NIGHTLY,
-    { days, now: today },
+    { days },
   );
   // Year can price May’s untimed 2 kWh at October’s observed rate.
   assert.ok(Math.abs(summary.cost - 0.3) < 1e-9);
@@ -1988,7 +1983,10 @@ test('an all-unpriceable bar hides its figure instead of pricing it free', () =>
   const end = source.indexOf('\n}\n', start);
   assert.ok(end > start, 'screens/history.js closes seriesCost');
   const body = source.slice(start, end + 2);
-  assert.match(body, /totals\?\.cost == null\) return null/);
+  assert.match(body, /summaryCostLabel\(bucketTotals\(point\)\)/);
+  const labelStart = source.indexOf('function summaryCostLabel(');
+  const labelEnd = source.indexOf('\n}\n', labelStart);
+  assert.match(source.slice(labelStart, labelEnd), /summary\?\.cost == null\) return null/);
   // #210: the summary is the one window pass, pinned at the wiring level so a
   // reintroduced per-bucket-kind summary branch fails here.
   const summaryStart = source.indexOf('function renderSummary()');

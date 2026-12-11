@@ -156,8 +156,10 @@ function pricingSpans() {
   );
 }
 
-function pricingMeters() {
-  return { ...periodMeters, live: liveSessionSpan(liveStatus) };
+function summaryCostLabel(summary, markProvisional = true) {
+  if (summary?.cost == null) return null;
+  const cost = fmtMoney(summary.cost, settings.currency);
+  return markProvisional && summary.provisional ? `${cost} (provisional)` : cost;
 }
 
 // Hour bars price timed meter buckets; day and month bars price spans and
@@ -168,13 +170,7 @@ function seriesCost(point) {
     const cost = hourCost(point.dayId, point.id, point.kwh, settings);
     return cost == null ? null : fmtMoney(cost, settings.currency);
   }
-  const totals = bucketTotals(point);
-  if (totals?.cost == null) return null;
-  const cost = fmtMoney(totals.cost, settings.currency);
-  // Only a visible gap not accounted for by settlement makes the cost provisional.
-  const gapWh = totals.recordedWh - totals.coveredWh - (totals.adjustment?.wh ?? 0);
-  const provisional = totals.recordedWh > 0 && fmtK(Math.abs(gapWh) / 1000) !== '0.00';
-  return provisional ? `${cost} (provisional)` : cost;
+  return summaryCostLabel(bucketTotals(point));
 }
 
 // Cache each bucket’s cost for both the chart and the selection readout.
@@ -194,7 +190,7 @@ function bucketTotals(point) {
       settings,
       status: liveStatus,
       spans: pricingSpans(),
-      meters: pricingMeters(),
+      meters: periodMeters ?? undefined,
       buckets: new Map(),
     };
   }
@@ -356,7 +352,7 @@ function renderSummary() {
           seriesWindowMs,
           isDay ? dayTotal : sumSeries(series),
           settings,
-          pricingMeters(),
+          periodMeters ?? undefined,
         )
       : null;
   const total = summary
@@ -380,11 +376,7 @@ function renderSummary() {
     return;
   }
   setText($('history-total'), fmtK(total));
-  const cost = summary
-    ? summary.cost == null
-      ? null
-      : fmtMoney(summary.cost, settings.currency)
-    : aggregateCostLabel(total, settings);
+  const cost = summary ? summaryCostLabel(summary, isDay) : aggregateCostLabel(total, settings);
   const disclosure = meterAdjustmentLabel(summary, settings?.currency);
   if (summary && !cost) $('history-window-note').hidden = true;
   $('history-cost-cell').hidden = !cost;
@@ -926,11 +918,10 @@ export function applyHistory(descriptor, result, failure, anchor, sessions = [],
   const kwh = Number(result.kwh);
   dayTotal = day && Number.isFinite(kwh) && kwh > 0 ? kwh : null;
   historyServer = historyState === 'fresh' || historyState === 'empty';
-  // Keep the read's clock with the meters: a retained or cached payload must
-  // not acquire a settled adjustment just because midnight passed since it loaded.
+  // A cached marker may have been invalidated by a later write.
   periodMeters = result.fromCache
     ? null
-    : { now, days: day ? (result.exists ? [result] : []) : result.docs };
+    : { days: day ? (result.exists ? [result] : []) : result.docs };
   if (!series.some((point) => point.id === selectedId)) {
     // Prefer the slot the series marks as current (today, this month, the hour
     // in progress), else the newest slot — which is what a paged window, whose

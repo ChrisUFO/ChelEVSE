@@ -744,34 +744,35 @@ function recordedWh(kwh) {
   return Number.isFinite(total) && total > 0 ? total * 1000 : 0;
 }
 
-// The bridge rolls over on an observation and normally flushes within 300 s
-// while charging (pi/history_accumulator.py). Metering v2 should replace this
-// client-clock grace with a bridge-published day-close watermark.
-const METER_FLUSH_GRACE_MS = 300_000;
-
-function settledMeterDifference(spans, window, { days = [], now, live } = {}) {
-  if (!days.length || !Number.isFinite(now?.getTime())) return null;
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  const latestEnd = Math.min(today, now.getTime() - METER_FLUSH_GRACE_MS);
+// The bridge certifies the recorded meter, not session attribution or charger
+// agreement. A live span can cross a closed day (including in another browser
+// zone); its priced energy counts as coverage, but overlap cannot veto the marker.
+function settledMeterDifference(spans, window, { days = [] } = {}) {
   const pricedSpans = Array.isArray(spans) ? spans : [];
   let recorded = 0;
   let covered = 0;
+  let complete = true;
   for (const doc of days) {
     if (!doc) continue;
     const meterWh = recordedWh(doc.kwh);
     if (!meterWh) continue;
     const day = rangeWindow(doc.id, doc.id);
-    if (!day || day.start < window.start || day.end > window.end || day.end > latestEnd) continue;
-    // Use the raw live span even when its tail cannot be priced. The observation
-    // at the span's end counts, including at the start of this half-open day.
-    if (live && live.started_at < day.end && live.ended_at >= day.start) continue;
+    if (!day || day.start < window.start || day.end > window.end) continue;
+    if (
+      !Number.isFinite(doc.closed_at) ||
+      !(Number.isFinite(doc.closed_kwh) && Math.abs(doc.kwh - doc.closed_kwh) < 1e-6) ||
+      doc.reopened
+    ) {
+      complete = false;
+      continue;
+    }
     recorded += meterWh;
     for (const span of pricedSpans) {
       if (!span || typeof span !== 'object') continue;
       covered += spanShare(span, day)?.wh ?? 0;
     }
   }
-  return recorded > 0 ? { recorded, covered } : null;
+  return recorded > 0 ? { recorded, covered, complete } : null;
 }
 
 // Price the already merged session spans first. The settled meter difference
@@ -800,6 +801,7 @@ function meteredWindowCost(spans, window, recordedKwh, settings, meters) {
   summary.cost = totals.cost;
   if (!recorded) return summary;
   const settled = settledMeterDifference(spans, window, meters);
+  summary.provisional = !settled?.complete;
   if (!settled) return summary;
   const residualWh = settled.recorded - settled.covered;
   if (residualWh === 0) return summary;

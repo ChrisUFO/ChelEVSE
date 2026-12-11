@@ -333,7 +333,7 @@ export async function readScheduleBaseline() {
 // documentId() range is a date range. The SDK resolves an offline read with
 // cached docs (often empty) instead of rejecting, so `fromCache` travels with
 // the result: the screen must not read a cached empty range as "no history".
-// Range summaries and bars use only the recorded kWh from the day document.
+// Range summaries and bars use the recorded kWh and its close marker.
 // The hourly map is read by the Day period alone.
 export async function fetchHistory(startId, endId) {
   const snap = await getDocs(
@@ -349,9 +349,18 @@ export async function fetchHistory(startId, endId) {
       return {
         id: d.id,
         kwh: data.kwh,
+        ...historyCloseMarker(data),
       };
     }),
     fromCache: Boolean(snap.metadata && snap.metadata.fromCache),
+  };
+}
+
+function historyCloseMarker(data) {
+  return {
+    closed_at: data.closed_at?.toMillis?.(),
+    closed_kwh: data.closed_kwh,
+    reopened: data.reopened,
   };
 }
 
@@ -379,6 +388,7 @@ export async function fetchHistoryDay(dayId) {
     id: dayId,
     exists,
     kwh: exists && Number.isFinite(kwh) ? kwh : 0,
+    ...historyCloseMarker(data),
     hours: exists && hours && typeof hours === 'object' && !Array.isArray(hours) ? hours : null,
     fromCache: Boolean(snap && snap.metadata && snap.metadata.fromCache),
   };
