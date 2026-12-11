@@ -842,10 +842,11 @@ test('December Month shows a 28 Wh adjustment only when its price rounds to a ce
   assert.equal(element('history-cost-coverage').hidden, true);
   assert.equal(element('history-cost-coverage').textContent, '');
   const window = rangeWindow('2026-12-01', '2026-12-11');
-  assert.equal(
-    windowCostSummary(sessions, window, 209.225, settings, { days: docs, now: today }).cost,
-    windowCostSummary(sessions, window, 209.225, settings).cost,
-  );
+  const summary = windowCostSummary(sessions, window, 209.225, settings, {
+    days: docs,
+    now: today,
+  });
+  assert.ok(Math.abs(summary.cost - 209.225 * 0.1127) < 1e-12);
 
   showHistorySettings({ ...nightly({ rate: 0.4 }), currency: 'USD' });
   assert.equal(element('history-cost').textContent, 'USD 83.69');
@@ -855,6 +856,46 @@ test('December Month shows a 28 Wh adjustment only when its price rounds to a ce
     'metered, not attributable to a recorded session — 0.03 kWh × USD 0.40 = USD 0.01',
   );
 });
+
+for (const [direction, coveredWh, kwh, rate, expected] of [
+  ['debit', 1020, 1.046, 0.11, 'USD 0.12'],
+  ['credit', 1050, 1.01, 0.1, 'USD 0.10'],
+]) {
+  test(`a hidden sub-cent ${direction} keeps the Day summary and hour in agreement`, async () => {
+    resetHistory();
+    enterHistory();
+    const anchor = new Date(2026, 11, 10, 12);
+    const now = new Date(2026, 11, 11, 12);
+    const doc = { id: '2026-12-10', kwh };
+    const session = {
+      wh: coveredWh,
+      started_at: new Date(2026, 11, 10, 1),
+      ended_at: new Date(2026, 11, 10, 2),
+    };
+    const settings = { ...nightly({ rate }), currency: 'USD' };
+
+    await switchTo('day');
+    applyHistory(
+      periodById('day'),
+      { ...doc, exists: true, hours: { '01': kwh }, fromCache: false },
+      null,
+      anchor,
+      [session],
+      now,
+    );
+    showHistorySettings(settings);
+    assert.ok(drawnBars()[1].getAttribute('aria-label').endsWith(expected));
+    assert.equal(element('history-cost').textContent, expected);
+    assert.equal(element('history-cost-coverage').hidden, true);
+
+    await switchTo('month');
+    applyHistory(periodById('month'), { docs: [doc], fromCache: false }, null, now, [session], now);
+    showHistorySettings(settings);
+    keydown('history-chart', 'ArrowLeft');
+    assert.equal(element('history-cost-coverage').hidden, true);
+    assert.equal(element('chart-cost').textContent, expected);
+  });
+}
 
 test('a week with no priced energy keeps its meter total and hides its cost', () => {
   resetHistory();

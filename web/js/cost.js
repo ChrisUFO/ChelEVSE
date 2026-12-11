@@ -782,9 +782,9 @@ export function windowCostSummary(spans, window, recordedKwh, settings, meters) 
   return meteredWindowCost(spans, window, recordedKwh, normalized, meters);
 }
 
-// The summary carries the priced and recorded Wh and the cost. A settled
-// difference is either priced in adjustment or tracked as unitemisedWh when
-// deliberately left out, so callers can tell it apart from an unsettled gap.
+// The summary carries the priced and recorded Wh and the cost. Any nonzero
+// settled difference is included in cost and recorded in adjustment; hideLabel
+// controls only its disclosure, not the arithmetic or settlement.
 function meteredWindowCost(spans, window, recordedKwh, settings, meters) {
   const recorded = recordedWh(recordedKwh);
   const totals = window && spansTotals(spans, window, settings);
@@ -802,27 +802,22 @@ function meteredWindowCost(spans, window, recordedKwh, settings, meters) {
   const settled = settledMeterDifference(spans, window, meters);
   if (!settled) return summary;
   const residualWh = settled.recorded - settled.covered;
+  if (residualWh === 0) return summary;
+  const rate = totals.cost / (coveredWh / 1000);
   const cost = totals.cost * (residualWh / coveredWh);
-  // Ignore whole-Wh matches. The line is only worth showing when both
-  // energy and money survive their own display resolution.
-  if (
+  // Itemise only differences that survive both display resolutions.
+  const hideLabel =
     Math.round(settled.recorded) === Math.round(settled.covered) ||
     (Math.abs(residualWh) / 1000).toFixed(2) === '0.00' ||
-    Math.abs(cost) < 0.005
-  ) {
-    summary.unitemisedWh = residualWh;
-    return summary;
-  }
-
-  const rate = totals.cost / (coveredWh / 1000);
-  summary.adjustment = { wh: residualWh, rate, cost };
+    Math.abs(cost) < 0.005;
+  summary.adjustment = { wh: residualWh, rate, cost, hideLabel };
   summary.cost += cost;
   return summary;
 }
 
 export function meterAdjustmentLabel(summary, currency) {
   const adjustment = summary?.adjustment;
-  if (!adjustment) return null;
+  if (!adjustment || adjustment.hideLabel) return null;
   const { wh, rate, cost } = adjustment;
   const reason =
     wh < 0

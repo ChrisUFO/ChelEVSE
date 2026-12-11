@@ -197,14 +197,13 @@ live session and the whole history immediately.
   overlapping sessions (including any live contribution) at their scheduled rates. For settled
   days with usable meter readings, it prices the remaining difference at the period's blended
   rate: an addition for energy the sessions cannot explain, or a credit when sessions account for
-  more energy than the meter recorded. A difference adds neither money nor a line if it rounds to
-  zero in either its kWh label or its money label (such as `USD 0.00`). For settled days with
-  priced sessions, the figures agree at the screen's display resolution, not to the exact Wh:
-  small daily differences aren't itemised, so the Year view's priced energy plus the adjustment can
-  be 20 Wh short of a recorded 899.6 kWh while the displayed figures agree. Today has no meter
-  adjustment. The line under **Cost** shows the settled quantity and its price, not when that energy
-  was drawn. If no session energy can supply a rate, History shows the meter total without a cost.
-  Day's hourly bars still price their own recorded buckets; **One rate** is unchanged.
+  more energy than the meter recorded. The difference is still priced into the period total if
+  either its kWh or money label rounds to zero (such as `USD 0.00`); only the line is hidden.
+  Reconciliation is shown at the screen's display resolution, not as exact Wh equality across a
+  period that includes unsettled days. Today has no meter adjustment. The line under **Cost**
+  shows the settled quantity and its price, not when that energy was drawn. If no session energy
+  can supply a rate, History shows the meter total without a cost. Day's hourly bars still price
+  their own recorded buckets; **One rate** is unchanged.
 - The plan banner flags dates or hours outside every rate row and what they cost (the flat rate,
   or 0.00 if none is stored). A separate note appears only when the _viewed_ period itself contains
   time outside every row, for example `Part of this month prices at your flat rate USD 0.12.`

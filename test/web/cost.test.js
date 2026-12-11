@@ -51,7 +51,7 @@ test('meter adjustment uses the energy-weighted window rate, not the flat fallba
   assert.equal(Math.round((summary.cost / summary.adjustment.rate) * 1000), 5267);
 });
 
-test('sub-resolution meter differences of either sign and an exact match add nothing', () => {
+test('sub-resolution meter differences change the total without a label', () => {
   const day = '2026-10-19';
   const window = rangeWindow(day, day);
   const spans = [session(date(2026, 10, 19, 4), date(2026, 10, 19, 5), 1000)];
@@ -62,7 +62,9 @@ test('sub-resolution meter differences of either sign and an exact match add not
       days: [{ id: day, kwh }],
       now: date(2026, 10, 20, 12),
     });
-    assert.equal(summary.cost, 2, `${kwh} kWh`);
+    assert.ok(Math.abs(summary.cost - kwh * 2) < 1e-12, `${kwh} kWh`);
+    if (kwh === 1) assert.equal(summary.adjustment, undefined);
+    else assert.ok(summary.adjustment.hideLabel);
     assert.equal(meterAdjustmentLabel(summary, 'GBP'), null);
   }
 });
