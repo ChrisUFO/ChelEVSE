@@ -9,6 +9,7 @@ facts, and the pending-queue capacity constants.
 
 import queue
 import threading
+import time
 from datetime import date, timedelta
 from time import monotonic
 
@@ -41,10 +42,10 @@ def _localnow():
 
 OFFLINE = {"charger_online": False, "updated_at": firestore.SERVER_TIMESTAMP}
 # Telemetry capacity of the apply queue: only the newest field set of an
-# unchanged state matters, so repeated telemetry collapses into one record.
+# unchanged state and vehicle value matters, so repeated telemetry collapses.
 MQTT_PENDING_SNAPSHOTS = 4
-# On top of that, every state change is kept in order: it is the edge the session
-# record runs on, so it must never be evicted as if it were redundant telemetry.
+# On top of that, keep charge-state and plug edges in order, rather than
+# evicting a session transition or confirmation edge as redundant telemetry.
 # This bounds a pathological burst of transitions while the worker is stuck;
 # exceeding it is logged loudly.
 MQTT_PENDING_EDGES = 32
@@ -70,6 +71,9 @@ TEMP_FIELDS = ("temp1", "temp2", "temp3")
 # parsed observation), and dropped at this same boundary so no write of any
 # flavour carries them either.
 PERIOD_COUNTER_FIELDS = ("total_day", "total_month")
+
+EDGE_RECHECK_SEC = 30
+EDGE_RECHECKS = 2
 
 SHUTDOWN_STOP_SECONDS = 90
 SHUTDOWN_WRITE_TIMEOUT = 5
@@ -135,7 +139,7 @@ class StatusSink:
         # The HTTP poll and the MQTT worker can apply at the same time; the
         # tracker's state machine is not thread-safe on its own.
         self._lock = threading.Lock()
-        # MQTT applies so far. An HTTP response fetched before this mark
+        # State-bearing MQTT applies so far. An HTTP response fetched before this mark
         # describes the charger *before* those applies, so it is dropped rather
         # than allowed to rewind the state machine and re-fire an edge.
         self._mqtt_applies = 0
@@ -147,11 +151,58 @@ class StatusSink:
         # exists when it applies, so it always applies and only advances the
         # watermark.
         self._reconciled_arrival = -1
+        self._outage_arrival = -1
+        self._uptime = self._vehicle = None
+        self._edge_rechecks = {}
 
     def mqtt_generation(self):
-        """MQTT apply count; take it before an HTTP GET, pass it to the apply."""
+        """State-bearing MQTT apply count for ordering an in-flight HTTP GET."""
         with self._lock:
             return self._mqtt_applies
+
+    def period_samples(self, day, month):
+        """Read both counters without interleaving with the apply callback."""
+        with self._lock:
+            return (
+                (day.latest(), day.apply_id),
+                (month.latest(), month.apply_id) if month is not None else (None, None),
+            )
+
+    def take_edge_recheck(self, now, mqtt_ready):
+        """Spend one due round before I/O, even if its HTTP reply won't apply."""
+        with self._lock:
+            if not mqtt_ready:
+                self._edge_rechecks.clear()  # The faster HTTP fallback covers it.
+            due = False
+            for edge, (rounds, deadline) in tuple(self._edge_rechecks.items()):
+                if now >= deadline:
+                    due = True
+                    if rounds == 1:
+                        del self._edge_rechecks[edge]
+                    else:
+                        self._edge_rechecks[edge] = (rounds - 1, now + EDGE_RECHECK_SEC)
+            return due
+
+    def _observe_edge(self, vehicle, uptime, source, confirm_edges, vehicle_fresh):
+        boot = False
+        plug = self._vehicle == 0 and vehicle == 1
+        if _is_number(uptime) and uptime >= 0:
+            boot = self._uptime is not None and uptime < self._uptime
+            self._uptime = uptime
+        if vehicle in (0, 1):
+            self._vehicle = vehicle
+        # Applied HTTP settles both old edges; fresh vehicle evidence only
+        # settles (or supersedes) a plug. New edges get their own budgets.
+        if source == "http":
+            self._edge_rechecks.clear()
+        elif vehicle_fresh and vehicle in (0, 1):
+            self._edge_rechecks.pop("plug", None)
+        if confirm_edges and (boot or plug):
+            budget = (EDGE_RECHECKS, time.monotonic() + EDGE_RECHECK_SEC)
+            if boot:
+                self._edge_rechecks["boot"] = budget
+            if plug:
+                self._edge_rechecks["plug"] = budget
 
     def apply_status(
         self,
@@ -165,6 +216,9 @@ class StatusSink:
         status_fresh=True,
         observed_at=None,
         after_apply=None,
+        uptime=None,
+        confirm_edges=False,
+        vehicle_fresh=False,
     ):
         """Merge one parsed status snapshot and run the derived edge logic.
 
@@ -176,9 +230,9 @@ class StatusSink:
         clear witness and the counter a block may latch as its opening, and so
         whether the block can open the cleared-epoch branch. ``mqtt_mark`` is the
         ``mqtt_generation()`` taken before an HTTP fetch:
-        if an MQTT snapshot applied since, the HTTP result is discarded and
+        if a state-bearing MQTT snapshot applied since, the HTTP result is discarded and
         False is returned. ``arrival`` is the MQTT arrival sequence the data
-        stands for -- the ``arrival_generation()`` taken before an HTTP GET, or
+        stands for -- the ``status_arrival_generation()`` taken before an HTTP GET, or
         the arrival carried by a queued MQTT snapshot: a queued snapshot no
         newer than the last reconciled arrival is discarded, and an applied HTTP
         reply records its arrival as that watermark, so records flushed before
@@ -194,14 +248,22 @@ class StatusSink:
         snapshot. It may take the MQTT source's lock; the source never takes
         this one while holding its own.
 
-        ``status_fresh`` is false for an MQTT liveness-only replay: it cannot
-        satisfy a heartbeat. ``observed_at`` is the observation's monotonic
+        The edge checker reads raw HTTP ``uptime`` and parsed ``vehicle``
+        after applying; neither a recheck-only round nor fallback HTTP sets
+        ``confirm_edges``. ``vehicle_fresh`` is MQTT evidence, not a cached
+        merge from a previous observation.
+
+        ``status_fresh`` is false for MQTT liveness alone: it can end a
+        landed outage but cannot apply fields, satisfy a heartbeat or change
+        status ordering. ``observed_at`` is the observation's monotonic
         time, not the time its queued apply eventually runs. ``after_apply``
         receives the original fields and their local observation time under
         the lock, after a successful apply but before another observation
         can advance the tracker. The meter uses that same pre-I/O timestamp.
         """
         with self._lock:
+            if source == "mqtt" and not status_fresh:
+                return self._recover_mqtt_outage(arrival)
             if mqtt_mark is not None and mqtt_mark != self._mqtt_applies:
                 return False
             # Only a *record* can predate a reconcile reply: it carries the
@@ -224,10 +286,14 @@ class StatusSink:
             self._apply(
                 fields, source, complete, counter_fresh, status_fresh, observed_at, observed_local
             )
-            if source == "mqtt":
+            if source == "mqtt" and status_fresh:
                 self._mqtt_applies += 1
-            elif arrival is not None:
+            elif source == "http" and arrival is not None:
                 self._reconciled_arrival = arrival
+            if status_fresh:
+                self._observe_edge(
+                    fields.get("vehicle"), uptime, source, confirm_edges, vehicle_fresh
+                )
             if after_apply is not None:
                 after_apply(fields, observed_local)
             return True
@@ -243,7 +309,8 @@ class StatusSink:
         already-offline charger is not one.
         """
         with self._lock:
-            return self._apply_offline(reason)
+            arrival = self.arrivals() if self.arrivals is not None else -1
+            return self._apply_offline(reason, arrival)
 
     def apply_offline_if_no_snapshot(self, expected_arrival, reason):
         """Flag offline only while no MQTT snapshot arrived since ``expected``.
@@ -265,9 +332,9 @@ class StatusSink:
         with self._lock:
             if self.arrivals() != expected_arrival:
                 return None
-            return self._apply_offline(reason)
+            return self._apply_offline(reason, expected_arrival)
 
-    def _apply_offline(self, reason):
+    def _apply_offline(self, reason, arrival):
         """The offline transition; the caller holds the apply lock.
 
         Returns True when this call landed the transition (the tracker was not
@@ -279,6 +346,7 @@ class StatusSink:
         # Write the state before notifying so a slow push cannot leave the
         # app showing a stale online status.
         self.counter.counted("status", self.status_doc.set, OFFLINE, merge=True)
+        self._outage_arrival = arrival
         # The outage edge writes immediately, outside the policy's rate limit
         # (issue #93 keeps it intact: rare, and the one write that must not
         # wait). The accumulated view and the suppression baseline still have
@@ -292,6 +360,23 @@ class StatusSink:
             log(f"charger offline ({reason})")
             self.notifier.enqueue("Charger offline")
         return edge
+
+    def _recover_mqtt_outage(self, arrival):
+        if (
+            self.tracker.charger_online is not False
+            or arrival is None
+            or arrival <= self._outage_arrival
+        ):
+            return False
+        # A temperature burst proves reachability, not a new status sample.
+        # Merge only the outage flag; no tracker history or heartbeat credit.
+        online = {"charger_online": True, "updated_at": firestore.SERVER_TIMESTAMP}
+        self.counter.counted("status", self.status_doc.set, online, merge=True)
+        self.tracker.charger_online = True
+        self._accumulate(online)
+        self.policy.note_external(online)
+        log("charger online (mqtt)")
+        return True
 
     def maybe_seed(self):
         """Retry the stored baseline under the same lock as the applies."""
@@ -638,11 +723,9 @@ _enqueue_lock = threading.Lock()
 def enqueue_latest(snapshots, snapshot):
     """Queue a delivered snapshot for the apply worker without losing an edge.
 
-    Only the newest field set of an unchanged ``state`` is worth writing, so a
-    snapshot that repeats the queued state replaces it. A snapshot that changes
-    ``state`` is an edge — the start or stop of a charging session — so it is kept
-    in order behind the queued ones instead of being discarded while the worker is
-    busy.
+    Only the newest telemetry at an unchanged ``state`` and ``vehicle`` is
+    worth applying. Changes to either value are kept in order behind the
+    queued snapshots so a busy worker can still see both kinds of edges.
 
     The bound reserves room for the edges: coalescing removes repeated telemetry
     only, and the queue holds ``MQTT_PENDING_SNAPSHOTS`` telemetry slots plus
@@ -677,11 +760,30 @@ def enqueue_latest(snapshots, snapshot):
 
 
 def _coalesce(pending):
-    """Collapse repeated telemetry; keep every state change, in order."""
+    """Collapse repeated telemetry; keep edges and explicit vehicle witnesses."""
     kept = []
+    liveness = None
     for record in pending:
-        if kept and kept[-1].fields.get("state") == record.fields.get("state"):
+        if not record.status_fresh:
+            if liveness is None or record.arrival > liveness.arrival:
+                liveness = record
+            continue
+        if (
+            kept
+            and (not kept[-1].vehicle_fresh or record.vehicle_fresh)
+            and all(
+                kept[-1].fields.get(key) == record.fields.get(key)
+                for key in ("state", "vehicle")
+            )
+        ):
+            # Never transfer the witness to a later arrival: HTTP may have
+            # put its watermark between the explicit report and cached data.
             kept[-1] = record
         else:
             kept.append(record)
+    if liveness is not None:
+        # Newer mapped status already proves liveness; otherwise keep one
+        # record at the tail, without letting it replace a status observation.
+        if not kept or liveness.arrival > kept[-1].arrival:
+            kept.append(liveness)
     return kept

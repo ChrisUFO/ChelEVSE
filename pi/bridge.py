@@ -191,23 +191,8 @@ RECONCILE_INITIAL_DELAY = 30
 # Bounded join on shutdown: a tick mid-read when the stop event lands must not
 # straddle the history drain that follows, which takes the same sink lock.
 RECONCILE_JOIN_SEC = 5.0
-# How old the charger sample may be at an evaluation (#161): ONE feed
-# interval, clamped to what the tolerance floor can cover at the
-# charger's ceiling power (reconcile.covered_window_sec -- the enforced
-# floor<->window invariant). In MQTT mode the day counter advances only
-# at the HTTP reconcile cadence while the bridge side advances from
-# every applied snapshot, so the skew grows with the sample's age, and
-# the floor absorbs exactly one interval of it at the charger's ceiling
-# (48 A at the UK band top, 253 V: ~59 s of full power against the 0.2
-# kWh floor): a wider window would admit ages the floor cannot explain,
-# so a single skipped or discarded reconcile while charging at the
-# ceiling would warn about observation skew, not lost energy. A missed
-# feed suppresses one evaluation instead (scheduling jitter skips a
-# tick, never warns). run() resolves the live window from the
-# configured cadence (MQTT reconcile or status poll) and funnels it
-# through the same clamp, so no cadence can widen the window past the
-# coverage bound -- a slower feed simply suppresses evaluations; this
-# default matches the shipped MQTT one.
+# Default freshness follows the shipped MQTT feed; run() resolves it
+# from the configured MQTT or HTTP cadence.
 RECONCILE_SAMPLE_MAX_AGE_SEC = covered_window_sec(MQTT_RECONCILE_SEC)
 # How often the status/config loops re-check the MQTT connection. The MQTT
 # client itself reconnects in its own network loop; this only bounds how long a
@@ -422,7 +407,7 @@ def settings_loop(db, host, bootstrap, interval, initial_delay=0):
 
 
 def mqtt_status_loop(sink, snapshots, claims=None):
-    """Apply debounced MQTT snapshots as they arrive (state updates only).
+    """Apply debounced MQTT status and liveness as they arrive.
 
     Runs on its own thread so a Firestore write never blocks paho's network
     loop. Every snapshot is parsed here with the same ``parse_status`` the HTTP
@@ -449,7 +434,7 @@ def mqtt_status_loop(sink, snapshots, claims=None):
         except queue.Empty:
             continue
         try:
-            fields = parse_snapshot(record.fields)
+            fields = parse_snapshot(record.fields) if record.status_fresh else {}
             complete = bool(record.complete) and _is_number(fields.get("state"))
             applied = sink.apply_status(
                 fields,
@@ -459,10 +444,12 @@ def mqtt_status_loop(sink, snapshots, claims=None):
                 counter_fresh=record.counter_fresh,
                 status_fresh=record.status_fresh,
                 observed_at=record.observed_at,
+                confirm_edges=True,
+                vehicle_fresh=record.vehicle_fresh,
             )
-            if not applied:
+            if not applied and record.status_fresh:
                 log("mqtt snapshot dropped (a reconcile applied a newer view)")
-            elif claims is not None and claims.note_status(fields):
+            elif applied and claims is not None and claims.note_status(fields):
                 claims.wake()
         except Exception as exc:
             log(f"mqtt status apply failed ({exc.__class__.__name__}: {exc})")
@@ -1033,7 +1020,7 @@ def _poll_marks(sink, mqtt):
     """
     if mqtt is None:
         return None, None
-    return sink.mqtt_generation(), mqtt.arrival_generation()
+    return sink.mqtt_generation(), mqtt.status_arrival_generation()
 
 
 def _observe_status(transport, host, auth, *, fresh=False):
@@ -1123,7 +1110,8 @@ def _escalate_reconcile_failure(
 
 
 def _apply_http_status(
-    sink, mqtt, fields, payload, mqtt_mark, mqtt_arrivals, after_apply=None
+    sink, mqtt, fields, payload, mqtt_mark, mqtt_arrivals, after_apply=None,
+    *, confirm_edges=False,
 ):
     """Apply one fresh HTTP observation through the sink's locked merge.
 
@@ -1132,10 +1120,9 @@ def _apply_http_status(
     is parsed. Freshness and seed are one compare-and-merge in the source,
     and the apply is one locked decision with it, so a reply a flush or an
     apply overtook can neither rewind the snapshot nor be applied. Returns
-    whether the observation applied; an MQTT snapshot that applied (or a
-    flush that queued one) while this poll was in flight makes the reply
-    predate it — applying it would rewind the tracker and re-fire a
-    transition (a stale state=3 after an MQTT stop) — so it is discarded.
+    whether the observation applied; a state-bearing MQTT flush or apply
+    in flight invalidates the reply so it cannot rewind the tracker and
+    re-fire a transition (a stale state=3 after an MQTT stop).
     """
     seed_snapshot = (
         (lambda: mqtt.seed_if_current(mqtt_arrivals, payload))
@@ -1149,6 +1136,8 @@ def _apply_http_status(
         seed=seed_snapshot,
         arrival=mqtt_arrivals,
         after_apply=after_apply,
+        uptime=payload.get("uptime"),
+        confirm_edges=confirm_edges,
     ):
         log("status reconcile discarded (mqtt advanced during the poll)")
         return False
@@ -1206,6 +1195,8 @@ def status_loop(
     before; an HTTP failure while MQTT is connected is logged and feeds the
     watchdog, but only marks the charger offline after repeated failures with no
     MQTT snapshot in between (an idle charger is silent by design).
+    A boot and a plug edge each get up to two confirmation rounds. They
+    share a request when both are due and don't delay the regular cadence.
 
     The loop is also the write-policy scheduler's tick (issue #93): each pass
     resolves a deferred trigger or a forced write. A due heartbeat can publish
@@ -1248,6 +1239,7 @@ def status_loop(
     reconcile_failures = 0
 
     def note_period_counters(fields, observed):
+        apply_id = object()
         if day_counters is not None:
             day_counters.note(
                 fields.get("total_day"),
@@ -1255,9 +1247,12 @@ def status_loop(
                 bridge_observed_kwh=sink.tracker.history.observed_for_day(
                     observed.date().isoformat()
                 ),
+                apply_id=apply_id,
             )
         if month_counters is not None:
-            month_counters.note(fields.get("total_month"), observed_local=observed)
+            month_counters.note(
+                fields.get("total_month"), observed_local=observed, apply_id=apply_id,
+            )
 
     after_apply = (
         note_period_counters
@@ -1304,10 +1299,13 @@ def status_loop(
             reconcile_failures = 0
             next_poll = now
         heartbeat, watermark = sink.heartbeat_due()
-        if mqtt is None or now >= next_poll:
-            next_poll = _next_status_deadline(
-                now, mqtt_ready, interval, reconcile_interval
-            )
+        regular_poll = mqtt is None or now >= next_poll
+        edge_recheck = mqtt is not None and sink.take_edge_recheck(now, mqtt_ready)
+        if regular_poll or edge_recheck:
+            if regular_poll:
+                next_poll = _next_status_deadline(
+                    now, mqtt_ready, interval, reconcile_interval
+                )
             sink.maybe_seed()
             marks = _poll_marks(sink, mqtt)
             try:
@@ -1367,7 +1365,8 @@ def status_loop(
                 mqtt_mark, mqtt_arrivals = marks
                 try:
                     applied = _apply_http_status(
-                        sink, mqtt, fields, payload, mqtt_mark, mqtt_arrivals, after_apply
+                        sink, mqtt, fields, payload, mqtt_mark, mqtt_arrivals, after_apply,
+                        confirm_edges=mqtt_ready and regular_poll,
                     )
                 finally:
                     # Link success is independent of the Firestore projection.
@@ -2626,29 +2625,54 @@ def reconcile_loop(
     predates local midnight (the month's: local month): an unreachable
     charger across a boundary leaves the counter holding the previous
     period's total, which cannot clear or damn the new one. And so does a
-    sample older than ``sample_max_age`` (one feed interval, clamped to the
-    tolerance floor's coverage at ceiling power and resolved by
-    :func:`run`; the same window governs both counters): the feed skipped
-    or dropped a reconcile -- or its configured cadence is slower than the
-    coverage bound -- while the bridge side kept advancing, so the growing
-    gap is observation skew, not lost energy, and the evaluation waits for
-    a fresh sample instead of warning about it. The window never exceeds
-    that coverage (``reconcile.covered_window_sec``, one place). Even an
+    sample older than ``sample_max_age`` (one feed interval, bounded by
+    ``reconcile.covered_window_sec`` and shared by both counters). Even an
     admitted sample can hide a gap if the bridge grew after it: the day
     reconciler checks the bridge total at the sample's apply before it calls
-    a day clean. A skew hold keeps that date's month slot open until a day
-    comparison for the same date returns a non-skew verdict.
+    a day clean, or to distinguish actual day divergence from post-sample
+    growth. A skew hold keeps the month slot open until a newer, eligible
+    day/month pair yields a non-skew verdict. A regular tick that hits stale
+    data, a period boundary or a skew hold gets one recovery tick on new,
+    eligible samples for all owed comparisons, without fetching status or
+    running the archive seam again.
     """
     inactive_logged = False
     month_done_day = None  # the local day the month was last compared for
-    skew_held_days = set()
+    held_month_samples = {}
+    owed_day = owed_month = False
+    regular = True
+    deadline = 0.0
+    tick_samples = None
+    recovery = None
     if initial_delay:
         # Offset from the pollers; only the first iteration is delayed, and
         # the first evaluation needs an applied observation behind it.
         _stop.wait(initial_delay)
 
-    def seam_a_tick():
-        nonlocal inactive_logged, month_done_day
+    def in_period(observed, now, *, month=False):
+        if month:
+            return (observed.year, observed.month) == (now.year, now.month)
+        return observed.date() == now.date()
+
+    def eligible(sample, now, *, month=False):
+        return (
+            sample is not None
+            and sample[2]
+            and in_period(sample[1], now, month=month)
+            and (now - sample[1]).total_seconds() <= sample_max_age
+        )
+
+    def paired(samples):
+        (day_sample, day_id), (month_sample, month_id) = samples
+        return (
+            day_sample is not None
+            and month_sample is not None
+            and day_sample[1] == month_sample[1]
+            and day_id is month_id
+        )
+
+    def seam_a_tick(compare_day, now, samples):
+        nonlocal inactive_logged, month_done_day, owed_day, owed_month
 
         if not counter.fed:
             # No status observation has applied yet (a startup race): stay
@@ -2680,60 +2704,40 @@ def reconcile_loop(
                 )
                 inactive_logged = True
             return
-        now = _localnow()
+        (day_sample, _), (month_sample, _) = samples
         day = now.date().isoformat()
 
         # -- the day comparison -------------------------------------------
         day_result = None
-        sample = counter.latest()
-        if sample is not None and sample[2]:
+        charger_observed = None
+        if compare_day and day_sample is not None and day_sample[2]:
             # A usable sample: None or a just-rejected one means comparing
             # it would reconcile corruption.
-            charger_kwh, charger_observed, _, bridge_checkpoint = sample
-            if charger_observed.date() == now.date():
-                # A sample predating local midnight: the charger was
-                # unreachable across the rollover (overnight outage or
-                # restart loop) while the bridge kept running, so
-                # ``total_day`` still measures yesterday and never expires
-                # on its own. Comparing it against the new day's fresh
-                # totals would warn about the whole of yesterday; the
-                # evaluation waits for a sample of the day being compared.
-                if (now - charger_observed).total_seconds() <= sample_max_age:
-                    # Same-day but stale: the feed skipped or dropped HTTP
-                    # reconciles (a failed poll advances the next deadline,
-                    # an mqtt_mark discard never notes) or its cadence is
-                    # slower than the coverage bound, while the bridge side
-                    # kept advancing from every applied snapshot. The window
-                    # is one feed interval clamped to the tolerance floor's
-                    # coverage at ceiling power
-                    # (reconcile.covered_window_sec) -- exactly the skew the
-                    # floor can explain -- so a sample older than this is
-                    # already beyond it, and this evaluation waits for a
-                    # fresh sample rather than warning about energy nobody
-                    # lost. The status loop already journals its reconcile
-                    # failures; nothing new to say here.
-                    totals = _day_totals(db, sink, day)
-                    if totals is not None:
-                        day_result = reconciler.evaluate(
-                            day=day,
-                            now_local=now,
-                            archive_kwh=totals[0],
-                            pending_kwh=totals[1],
-                            charger_kwh=charger_kwh,
-                            charger_observed_local=charger_observed,
-                            bridge_growth_kwh=totals[2] - bridge_checkpoint,
-                        )
+            charger_kwh, charger_observed, _, bridge_checkpoint = day_sample
+            if not eligible(day_sample, now):
+                # Old-period totals cannot be compared, even if still fresh.
+                owed_day = True
+            else:
+                totals = _day_totals(db, sink, day)
+                if totals is not None:
+                    day_result = reconciler.evaluate(
+                        day=day,
+                        now_local=now,
+                        archive_kwh=totals[0],
+                        pending_kwh=totals[1],
+                        charger_kwh=charger_kwh,
+                        charger_observed_local=charger_observed,
+                        bridge_growth_kwh=totals[2] - bridge_checkpoint,
+                    )
 
         # -- the month comparison (once per local day) --------------------
         if day_result is DayVerdict.HELD_FOR_SKEW:
-            skew_held_days.add(day)
-        elif day_result is not None:
-            skew_held_days.discard(day)
-        if (
-            month_counter is None
-            or month_reconciler is None
-            or day in skew_held_days
-        ):
+            owed_day = True
+        if month_counter is None or month_reconciler is None:
+            return
+        if day_result is DayVerdict.HELD_FOR_SKEW:
+            held_month_samples[day] = charger_observed
+            owed_month = month_done_day != day and month_counter.present
             return
         if day_result == "clean":
             # The month's authority gate (#161): one clean day comparison
@@ -2743,21 +2747,27 @@ def reconcile_loop(
             return
         if not month_counter.present:
             return  # no total_month at all: a firmware the day line covers
-        month_sample = month_counter.latest()
+        held_at = held_month_samples.get(day)
         if month_sample is None or not month_sample[2]:
+            if held_at is not None:
+                owed_day = owed_month = True
             return
         month_kwh, month_observed = month_sample[0], month_sample[1]
-        if (month_observed.year, month_observed.month) != (now.year, now.month):
-            # The sample measures the previous local month (the tick sits
-            # just past the month line with a sample from before it, inside
-            # the freshness window): it cannot clear or damn the new month.
+        if not eligible(month_sample, now, month=True):
+            owed_month = True
+            owed_day |= held_at is not None
             return
-        if (now - month_observed).total_seconds() > sample_max_age:
-            return  # the same freshness clamp as the day sample, reused
+        if held_at is not None and (
+            day_result in (None, "rejected")
+            or not paired(samples)
+            or month_observed <= held_at
+        ):
+            owed_day = owed_month = True
+            return
         month_totals = _month_totals(db, sink, now)
         if month_totals is None:
             return
-        month_reconciler.evaluate(
+        month_result = month_reconciler.evaluate(
             day=f"{now:%Y-%m}",
             now_local=now,
             archive_kwh=month_totals[0],
@@ -2765,19 +2775,63 @@ def reconcile_loop(
             charger_kwh=month_kwh,
             charger_observed_local=month_observed,
         )
-        month_done_day = day  # only a comparison that ran spends the slot
+        if month_result is DayVerdict.HELD_FOR_SKEW:
+            held_month_samples[day] = month_observed
+            owed_day = owed_month = True
+        else:
+            held_month_samples.pop(day, None)
+            month_done_day = day
 
     def one_tick():
-        # Seam A first (#161): the charger-counter ↔ day-doc comparison,
-        # exactly as it was. Seam B (#212) follows on the same cadence:
-        # the day-doc ↔ sessions-archive verdicts, after seam A, reading
-        # only apart from its own disclosure writes -- never on the status
-        # path, and even while the counter seams sit inactive.
-        seam_a_tick()
-        if archive_reconciler is not None:
+        nonlocal deadline, owed_day, owed_month, tick_samples
+        compare_day = regular or owed_day
+        owed_day = owed_month = False
+        if regular:
+            deadline = time.monotonic() + interval
+            tick_samples = sink.period_samples(counter, month_counter)
+            now, samples = _localnow(), tick_samples
+        else:
+            now, samples = recovery
+        seam_a_tick(compare_day, now, samples)
+        # Seam B stays on the regular cadence, even if seam A is inactive.
+        if regular and archive_reconciler is not None:
             archive_reconciler.tick(_localnow(), sink)
 
-    run_loop("reconcile", one_tick, lambda: _stop.wait(interval))
+    def wait():
+        nonlocal regular, recovery
+        if regular and (owed_day or owed_month):
+            # Watch the in-memory samples only while owed. Status is still
+            # fed by the existing scheduler; a discarded reply can't wake
+            # this pass, and even another miss can't rearm it.
+            while not _stop.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                samples = sink.period_samples(counter, month_counter)
+                now = _localnow()
+                (day_sample, _), (month_sample, _) = samples
+                held_at = held_month_samples.get(now.date().isoformat())
+                if (
+                    (not owed_day or (
+                        samples[0] != tick_samples[0] and eligible(day_sample, now)
+                    ))
+                    and (not owed_month or (
+                        samples[1] != tick_samples[1] and eligible(month_sample, now, month=True)
+                    ))
+                    and (not (owed_day and owed_month) or paired(samples))
+                    and (held_at is None or not owed_month or month_sample[1] > held_at)
+                    and time.monotonic() < deadline
+                ):
+                    recovery = now, samples
+                    regular = False
+                    return
+                _stop.wait(min(MQTT_TICK_SEC, remaining))
+        regular = True
+        remaining = deadline - time.monotonic()
+        if remaining > 0 and not _stop.is_set():
+            _stop.wait(remaining)
+
+    run_loop("reconcile", one_tick, wait)
 
 
 def run(
@@ -3011,10 +3065,8 @@ def run(
     # borrows the sink's apply lock) and joined before the shutdown drain.
     # The sample freshness window is one interval of the live feed
     # cadence -- MQTT mode feeds the day counter at the HTTP reconcile
-    # cadence, plain polling at the status cadence -- clamped to the
-    # tolerance floor's coverage at ceiling power
-    # (reconcile.covered_window_sec), so no configured cadence can widen
-    # the window past what the floor can explain.
+    # cadence, plain polling at the status cadence -- up to the hard age
+    # cap (reconcile.covered_window_sec).
     reconcile_conf = reconcile or ReconcileConfig()
     reconcile_feed_sec = mqtt.reconcile_sec if source is not None else status_interval
     reconcile_thread = None

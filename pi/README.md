@@ -76,7 +76,7 @@ real environment variables take precedence.
 | `MQTT_PORT`                       | `1883`                | Broker port                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `MQTT_USER` / `MQTT_PASS`         | unset                 | Broker credentials; keep the password in `private/bridge.env` only                                                                                                                                                                                                                                                                                                                                                        |
 | `MQTT_TOPIC`                      | `chelevse`            | Base topic the charger publishes to (`mqtt_topic` in the charger config)                                                                                                                                                                                                                                                                                                                                                  |
-| `MQTT_RECONCILE_SEC`              | `60`                  | Seconds between HTTP `/status` rounds while MQTT is healthy                                                                                                                                                                                                                                                                                                                                                               |
+| `MQTT_RECONCILE_SEC`              | `120`                 | Seconds between HTTP `/status` rounds while MQTT is healthy                                                                                                                                                                                                                                                                                                                                                               |
 | `MQTT_CLIENT_ID`                  | `chelevse-bridge`     | MQTT client id                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `MQTT_ANNOUNCE_TOPIC`             | `openevse/announce/#` | Broker filter carrying the gateway's announce/Last Will (see the watchdog)                                                                                                                                                                                                                                                                                                                                                |
 
@@ -187,7 +187,10 @@ carries no temperature field. A temp delivery is still **liveness**: an idle
 charger may publish nothing but a sensor change for minutes, so a temp-only
 burst debounces and flushes with nothing merged, advancing the arrival
 generation the outage classifier reads as proof the charger is publishing (a
-temp-only publish between failed reconciles refuses an outage escalation). The
+temp-only publish between failed reconciles refuses an outage escalation).
+A flush newer than a landed outage can clear `charger_online: false` and
+wake claims without replaying cached status, advancing HTTP ordering, or
+counting as a fresh heartbeat. The
 retained `claim`, `limit` and `boost` documents
 are **ingested as claims evidence** (#159): each delivery is decoded and handed
 to the claims holder, parsed defensively (malformed → ignored), and used for
@@ -217,8 +220,17 @@ so a Stop pressed after a bridge restart with the charger's HTTP wedged still
 labels `stopped`.
 
 **Cadence.** While the broker is connected **and the subscription is granted**,
-`/status` is fetched once every `MQTT_RECONCILE_SEC` (60 s) and merged into the
-snapshot.
+`/status` is fetched once every `MQTT_RECONCILE_SEC` (120 s by default) and
+merged into the snapshot. A decrease in applied HTTP `uptime` or a `vehicle`
+transition from 0 to 1 can each add at most two confirmation rounds, 30 s
+apart. Neither refills the other's budget. One request covers any due
+confirmation rounds; when it is also the regular poll, it can still detect
+new edges. An applied HTTP reply settles old edges; a fresh MQTT `vehicle`
+report can settle or supersede only a plug edge (no MQTT uptime). Rechecks
+spend budget even when a reply is discarded. A recheck-only request cannot
+arm further rechecks or move the regular polling deadline.
+Temperature-only MQTT flushes still count for outage detection, but do not
+invalidate HTTP replies or replay cached fields into the status view.
 A [heartbeat](#write-policy-issue-93) uses fresh, unpublished MQTT data or
 waits for the next scheduled successful HTTP observation. A broker that accepts the connection and then
 denies `<MQTT_TOPIC>/#` delivers nothing, which looks exactly like an idle
@@ -363,8 +375,9 @@ schema failures count immediately; mutating requests never get this retry.
 The status probe refuses redirects; other requests retain their existing
 redirect handling.
 After `WATCHDOG_FAILURES` (default 5) the watchdog writes unhealthy health and
-alerts: allow roughly five minutes at the quiet MQTT reconcile cadence or
-50 seconds in HTTP fallback, plus request/retry latency. `WATCHDOG_ENABLED=false`
+alerts: at the default 120 s quiet MQTT cadence, allow roughly 8–10 minutes
+from fault onset, depending on poll phase, or up to 50 seconds in HTTP
+fallback, plus request/retry latency. `WATCHDOG_ENABLED=false`
 still disables watchdog health and alerts.
 
 1. **Opt in.** `WATCHDOG_AUTO_RESTART` defaults to `false`. If enabled and
@@ -412,8 +425,8 @@ on the status outage edge.
 
 The journal emits hourly `gateway totals` with cumulative seconds in each
 status mode, HTTP requests by method and endpoint, accepted MQTT publishes by
-topic, recovered retries, and watchdog decisions. Compare deltas between
-summaries for the per-mode requests per minute.
+topic, recovered retries, and watchdog decisions. For the cadence comparison,
+use the [idle and charging request budget procedure](../docs/VALIDATION.md#gateway-request-budget-277).
 
 `status/health` is written on every transition and every attempt — not on every
 tick, so a healthy bridge writes it once:
@@ -968,7 +981,7 @@ day recorded since hourly capture began `sum(hours) == kwh`.
 
 **Accuracy.** A delta lands in the hour the bridge observed it in, so under
 normal operation the uncertainty is one observation gap: 10 s for HTTP
-polling, or the time between MQTT snapshots (with 60 s HTTP reconciliation).
+polling, or the time between MQTT snapshots (with 120 s HTTP reconciliation by default).
 Failed or discarded observations can extend the gap.
 
 `history/<date>` — not `history/daily/<date>` — because
@@ -1017,18 +1030,20 @@ single-line journal entry per (day, episode)** naming both totals, the gap,
 the likely outage window `[last clean evaluation → first divergent
 observation]` (local), and that no history or session data was modified;
 it re-arms only when the gap changes direction or grows by ≥ 1 kWh.
-The floor covers one reconcile interval of the MQTT-mode feed gap: the charger
-side advances only at the HTTP reconcile cadence (60 s) while the bridge
-side advances from every applied snapshot, so up to a minute of delivering
-power can sit on one side only (up to the 0.2 kWh floor at the charger's
-ceiling — 48 A at the UK supply-band top of 253 V). The freshness window is
-sized to that cover **by construction** — one feed interval, clamped to the
-floor's coverage at ceiling power (`reconcile.covered_window_sec`, ~59 s). A slower
-`MQTT_RECONCILE_SEC` or `STATUS_INTERVAL` keeps the window at the clamp and
-the evaluation waits for a fresh sample instead of warning about observation
-skew, and the same holds when the feed skips or drops reconciles (a failed
-HTTP poll, an MQTT-snapshot discard) and the latest sample ages past the
-window.
+The day and month freshness window is one configured feed interval (120 s
+for healthy MQTT by default, 10 s for HTTP-only), capped at 240 s by
+`reconcile.covered_window_sec`. If a failed or discarded poll leaves the
+sample outside that window, the comparison skips. A regular tick gets one
+recovery pass for a stale or previous-period sample or a skew hold. The
+freshness gate still applies; if both comparisons are owed, recovery waits
+for a new eligible pair from a single reply. No extra `/status` request or
+archive pass runs. A
+bridge-high gap outside tolerance can be held if it fits the energy the
+charger could deliver since sampling at its ceiling (48 A at 253 V). On
+the day side, if the bridge was already materially ahead at the sample's
+checkpoint, the normal divergence path still applies. A held month slot
+stays open until a newer eligible day/month pair from the same applied
+reply can be compared without a skew hold or day rejection.
 
 An in-window sample can still look clean because the bridge grew after it.
 For each accepted `/status` reply, the sink captures one local observation
@@ -1041,8 +1056,7 @@ Before recording a clean day it subtracts growth after that checkpoint from
 archive plus pending, including growth already flushed. If the charger was
 ahead beyond tolerance at that instant, the verdict is `held`: it neither
 clears the episode nor consumes the once-per-day month slot, and waits for
-a sample that includes the growth. A current gap outside tolerance still
-follows the existing warning rules.
+a sample that includes the growth.
 
 The day-close marker certifies settlement of the **recorded meter** only:
 no pending meter delta and no overlapping open or pending session write.

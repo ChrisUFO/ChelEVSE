@@ -269,7 +269,8 @@ class Snapshot(NamedTuple):
     legacy two-reading veto rather than fusing across a boundary.
     ``status_fresh`` distinguishes a mapped status update from a replay
     delivered only to signal liveness. ``observed_at`` timestamps the flush
-    so queueing doesn't make an old sample look newly observed.
+    so queueing doesn't make an old sample look newly observed. ``vehicle_fresh``
+    distinguishes a vehicle topic from the cached vehicle value.
     """
 
     fields: dict
@@ -278,6 +279,7 @@ class Snapshot(NamedTuple):
     counter_fresh: bool = True
     status_fresh: bool = True
     observed_at: float | None = None
+    vehicle_fresh: bool = False
 
 
 class MqttSource:
@@ -323,6 +325,7 @@ class MqttSource:
         self.config_version = None
         self.messages = 0
         self.snapshots = 0
+        self._status_arrival = 0
         # True once the snapshot carries a /status seed: only then is a
         # snapshot a complete observation the state machine may run on.
         self.seeded = False
@@ -553,13 +556,14 @@ class MqttSource:
     # -- seeding and flushing ---------------------------------------------
 
     def arrival_generation(self):
-        """Snapshots delivered so far (``flush`` advances it before delivery).
-
-        An HTTP reconcile takes this before its GET: a value that moved means
-        newer MQTT data exists, even when the apply worker has not run yet.
-        """
+        """All flushes, including liveness-only bursts, for outage decisions."""
         with self._lock:
             return self.snapshots
+
+    def status_arrival_generation(self):
+        """Arrival of the last state-bearing flush, even if it is still queued."""
+        with self._lock:
+            return self._status_arrival
 
     def seed(self, payload):
         """Merge a ``/status`` reply into the snapshot (HTTP-only fields too).
@@ -581,7 +585,7 @@ class MqttSource:
             self.seeded = True
 
     def seed_if_current(self, expected_generation, payload):
-        """Seed only if no snapshot arrived since ``expected_generation``.
+        """Seed only if no state-bearing snapshot overtook the HTTP request.
 
         The comparison, the merge and the ``seeded`` flag are one critical
         section. Checking the arrival generation and then calling ``seed`` would
@@ -593,7 +597,7 @@ class MqttSource:
         if not isinstance(payload, dict):
             return False
         with self._lock:
-            if self.snapshots != expected_generation:
+            if self._status_arrival != expected_generation:
                 return False
             self.snapshot.update(payload)
             self.seeded = True
@@ -619,6 +623,8 @@ class MqttSource:
                 return
             self.snapshot.update(pending)
             self.snapshots += 1
+            if pending:
+                self._status_arrival = self.snapshots
             # Whether *this* delivery carried the charger's counter, or the
             # merged snapshot merely replays the cached one (a liveness-only
             # temp burst). Frozen with the record like the other transport
@@ -630,6 +636,7 @@ class MqttSource:
                 "session_energy" in pending,
                 bool(pending),
                 time.monotonic(),
+                vehicle_fresh="vehicle" in pending,
             )
         if self.on_status is not None:
             self.on_status(record)
