@@ -1074,13 +1074,13 @@ That number is an interval-attribution statement, not a statement about
 what the `$` in History covers: the two coincide only when every
 overlapping session's intervals account for its `wh` (the web's
 `sessionIntervalsValid` band); a session that falls back to its aggregate
-`wh` moves the pricing pass and this interval basis apart, which is why the
-History caption states the pass's coverage — or nothing — and never this
-arithmetic (#271).
+`wh` moves the pricing pass and this interval basis apart. History uses
+recorded day meters for energy and reconciles settled readings against the
+spans it priced, as described in [History period cost](../ARCHITECTURE.md#cost-semantics).
 It is written once, only when nonzero, as a `["gap_wh"]` field-path merge
 that cannot create, touch or clear `kwh`, `hours` or any other field.
-Exactly zero writes nothing. `gap_wh` is three-state, and the states are
-the read contract: a **number** is the raw gap, **null** marks a day that
+Exactly zero writes nothing. For bridge diagnostics, a `gap_wh` **number**
+is the raw gap, **null** marks a day that
 cannot be verdicted honestly (see the precision rule below), and
 **absence** for a day at or after `recon_from` means evaluated clean. Both
 writes are counted in the write counter's `history` kind — one write per
@@ -1089,7 +1089,8 @@ writes per tick.
 
 A marker document (`history/_reconciliation`) carries `recon_from`, the
 date verdicts start: days before it are legacy/unknown, and a day at or
-after it with no `gap_wh` is clean. On a fresh install the marker is set to
+after it with no `gap_wh` is clean. `gap_wh` and this marker are legacy
+bridge-side metadata with no web consumer. On a fresh install the marker is set to
 2026-10-19 (preceding 2026-10-20) and one bounded first-run backfill
 verdicts the trailing ~60 days from it — one day-document range query plus
 one sessions range read — so the known intervals-short days (Oct 22/31,
@@ -1125,11 +1126,11 @@ discloses on the days it can attribute exactly.
 **Fault localization — which layer lost the energy.** The two seams
 bracket the archive between the charger's meters and the sessions store:
 
-| Charger-counter seam (above) | Sessions seam (`gap_wh`) | The loss is in…                                                                                                                                  | Start with                                                                                                                                                                                                                                                                      |
-| ---------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| diverges                     | clean                    | the observation/day-doc layer: the history feed or the charger-counter comparison lost energy while the sessions archive agrees with the day doc | the [#161 runbook](../docs/RECONCILIATION.md) — outage window, counter lines, hand compare                                                                                                                                                                                      |
-| clean                        | diverges                 | the sessions archive: the day doc holds energy the session's intervals lost (the restart/intervals-short class; `wh` may still be whole)         | the day's `sessions/{id}` documents: read `intervals` against `wh`; `gap_wh` is the interval-basis disclosure, not the History caption's source — that caption's number is the pricing pass's own coverage, and a verdict the pass contradicts renders no caption at all (#271) |
-| diverges                     | diverges                 | layered — the observation loss is upstream of the sessions store                                                                                 | seam A first: resolve the day-doc divergence, then re-read the verdicts                                                                                                                                                                                                         |
+| Charger-counter seam (above) | Sessions seam (`gap_wh`) | The loss is in…                                                                                                                                  | Start with                                                                                                                                                       |
+| ---------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| diverges                     | clean                    | the observation/day-doc layer: the history feed or the charger-counter comparison lost energy while the sessions archive agrees with the day doc | the [#161 runbook](../docs/RECONCILIATION.md) — outage window, counter lines, hand compare                                                                       |
+| clean                        | diverges                 | the sessions archive: the day doc holds energy the session's intervals lost (the restart/intervals-short class; `wh` may still be whole)         | the day's `sessions/{id}` documents: read `intervals` against `wh`. Use `gap_wh` only as a bridge interval-basis diagnostic, not as an input to History pricing. |
+| diverges                     | diverges                 | layered — the observation loss is upstream of the sessions store                                                                                 | seam A first: resolve the day-doc divergence, then re-read the verdicts                                                                                          |
 
 ### Charging sessions
 
@@ -1856,20 +1857,14 @@ counter restore, and that mode writes **5335.279** instead.
 3. Re-run the dry run: every id must now report `already-corrected` and the
    summary `0 to write`. That is the idempotency check, and the proof no row
    will be written twice.
-4. Check History: 24 Nov falls by about 11.1 kWh — 1795512899 reads 246.6 Wh
-   where it read 11390.1. What is left there and in the day follows the
-   sessions archive's own basis: under a rate schedule a day prints the energy
-   its sessions attribute to it, pro-rated overnight intervals included. That
-   is not the charger's own day counter, which read about 2.25 kWh and which
-   the archive never matched. Day verdicts do not move — they use the
-   per-tick basis (`gap_wh`), which never saw the over-count — so only the
-   session-attributed figures change. Whether 24 Nov's History summary voices
-   a coverage caption follows the usual rule (#271): a settled window lets the
-   day verdicts choose the wording, a ≥10 Wh positive `gap_wh` rendering the
-   `priced X of Y kWh` sentence with X the pricing pass's own coverage, while
-   any window holding a day they cannot vouch for falls back to the H.3a
-   compare — where the shortfall now fires, because the sessions attribute
-   less energy than the day document holds.
+4. Check History: session energy attributed to 24 Nov falls by about 11.1 kWh
+   — 1795512899 reads 246.6 Wh where it read 11390.1. The day bar still prints
+   the recorded day meter; this repair changes session records, not meter
+   readings. The settled Day summary now shows the positive meter adjustment
+   (see H.3a in [Validation](../docs/VALIDATION.md)) because the priced
+   sessions account for less energy than the day document holds. The
+   bridge-side `gap_wh` verdicts use the per-tick basis, which never saw the
+   over-count, and do not drive the History line.
 
 **The epoch-only under-count (#242) — `--epoch-only`.** The inverse defect:
 the stored `wh` holds only the **later** counter epoch's cumulative while the

@@ -17,6 +17,7 @@ import {
   hourCost,
   liveSessionContribution,
   liveSessionSpan,
+  meterAdjustmentLabel,
   periodCostSpans,
   rangeWindow,
   sessionBucketCost,
@@ -32,6 +33,97 @@ import { costForInterval, costForIntervals, costForSession } from '../../web/js/
 import { fmtCost, fmtMoney } from '../../web/js/format.js';
 
 const HOUR_MS = 60 * 60 * 1000;
+
+test('meter adjustment uses the energy-weighted window rate, not the flat fallback', () => {
+  const day = '2026-10-19';
+  const spans = [
+    session(date(2026, 10, 19, 4), date(2026, 10, 19, 5), 1000),
+    session(date(2026, 10, 19, 7), date(2026, 10, 19, 8), 3000),
+  ];
+  const summary = windowCostSummary(spans, rangeWindow(day, day), 5.267, nightly(), {
+    days: [{ id: day, kwh: 5.267 }],
+    now: date(2026, 10, 20, 12),
+  });
+  assert.equal(summary.coveredWh, 4000);
+  assert.equal(summary.adjustment.wh, 1267);
+  assert.ok(Math.abs(summary.adjustment.rate - 0.25) < 1e-9);
+  assert.ok(Math.abs(summary.adjustment.cost - 0.31675) < 1e-9);
+  assert.equal(Math.round((summary.cost / summary.adjustment.rate) * 1000), 5267);
+});
+
+test('sub-resolution meter differences of either sign and an exact match add nothing', () => {
+  const day = '2026-10-19';
+  const window = rangeWindow(day, day);
+  const spans = [session(date(2026, 10, 19, 4), date(2026, 10, 19, 5), 1000)];
+  for (const kwh of [0.996, 0.9996, 1, 1.0004, 1.004]) {
+    const summary = windowCostSummary(spans, window, kwh, nightly(), {
+      days: [{ id: day, kwh }],
+      now: date(2026, 10, 20, 12),
+    });
+    assert.equal(summary.cost, 0.1, `${kwh} kWh`);
+    assert.equal(meterAdjustmentLabel(summary, 'GBP'), null);
+  }
+});
+
+test('meter residual excludes an already priced live tail beside an archived prefix', () => {
+  const day = '2026-10-19';
+  const window = rangeWindow(day, day);
+  const archived = session(date(2026, 10, 19, 5), date(2026, 10, 19, 6), 1000);
+  const status = liveStatus(3, date(2026, 10, 19, 7).getTime(), 7200, 3000);
+  const settings = nightly();
+  const spans = periodCostSpans(status, [archived], settings, true, window);
+  assert.deepEqual(
+    spans.map((span) => span.wh),
+    [1000, 2000],
+  );
+  const summary = windowCostSummary(spans, window, 3, settings, {
+    days: [{ id: day, kwh: 3 }],
+    now: date(2026, 10, 20, 12),
+  });
+  assert.equal(summary.coveredWh, 3000);
+  assert.equal(meterAdjustmentLabel(summary, 'GBP'), null);
+  assert.ok(Math.abs(summary.cost - 0.7) < 1e-9); // £0.10 prefix + £0.60 tail.
+});
+
+test('a settled window preserves span costs when meters are absent, zero or unusable', () => {
+  const id = '2026-10-19';
+  const spans = [session(date(2026, 10, 19, 10), date(2026, 10, 19, 12), 3998)];
+  const now = date(2026, 10, 20, 12);
+  const window = rangeWindow(id, id);
+  for (const kwh of [undefined, 0, 'unknown']) {
+    const meters = { days: kwh === undefined ? [] : [{ id, kwh }], now };
+    const summary = windowCostSummary(spans, window, kwh, nightly(), meters);
+    assert.equal(summary.recordedWh, 0);
+    assert.ok(Math.abs(summary.cost - 1.1994) < 1e-9);
+    assert.equal(meterAdjustmentLabel(summary, 'GBP'), null);
+  }
+});
+
+test('a mixed window adjusts settled readings only, not an overnight live overlap or a missing day', () => {
+  const now = date(2026, 10, 21, 1);
+  const live = liveSessionSpan(liveStatus(3, now.getTime(), 7200, 1000));
+  const spans = [
+    session(date(2026, 10, 18, 10), date(2026, 10, 18, 11), 1000),
+    session(date(2026, 10, 19, 10), date(2026, 10, 19, 11), 1000),
+    live,
+  ];
+  const days = [
+    { id: '2026-10-18', kwh: 1.5 },
+    { id: '2026-10-19', kwh: 0 },
+    { id: '2026-10-20', kwh: 0.25 },
+    { id: '2026-10-21', kwh: 0.1 },
+  ];
+  const summary = windowCostSummary(
+    spans,
+    rangeWindow('2026-10-18', '2026-10-21'),
+    1.85,
+    nightly(),
+    { days, now, live },
+  );
+  assert.equal(summary.coveredWh, 3000);
+  assert.equal(summary.adjustment.wh, 500);
+  assert.ok(Math.abs(summary.cost - (0.8 * 3.5) / 3) < 1e-9);
+});
 
 // Month is 1-based here so the fixtures read like the stored documents.
 function date(year, month, day, hours = 0, minutes = 0) {
@@ -1104,12 +1196,12 @@ test('a session attributes its exact intervals across local midnights', () => {
   // off-peak block on 6 January — each day prices its own block.
   const fifth = sessionBucketCost(spansOf(item), '2026-01-05', 3, nightly());
   assert.ok(Math.abs(fifth.cost - 0.9) < 1e-9);
-  assert.ok(Math.abs(fifth.wh - 3000) < 1e-9);
-  assert.equal(fifth.covered, true);
+  assert.ok(Math.abs(fifth.coveredWh - 3000) < 1e-9);
+  assert.equal(fifth.adjustment, undefined);
   const sixth = sessionBucketCost(spansOf(item), '2026-01-06', 2, nightly());
   assert.ok(Math.abs(sixth.cost - 0.2) < 1e-9);
-  assert.ok(Math.abs(sixth.wh - 2000) < 1e-9);
-  assert.equal(sixth.covered, true);
+  assert.ok(Math.abs(sixth.coveredWh - 2000) < 1e-9);
+  assert.equal(sixth.adjustment, undefined);
   // The reconciliation the period summary leans on: the two days sum to
   // exactly the session's own label figure.
   assert.ok(Math.abs(fifth.cost + sixth.cost - costForIntervals(item.intervals, nightly())) < 1e-9);
@@ -1122,10 +1214,10 @@ test('an interval-less session pro-rates its span across the midnight it spans',
   const overnight = session(date(2026, 1, 5, 22, 0), date(2026, 1, 6, 2, 0), 4000);
   const fifth = sessionBucketCost([overnight], '2026-01-05', 2, nightly());
   assert.ok(Math.abs(fifth.cost - 0.6) < 1e-9);
-  assert.ok(Math.abs(fifth.wh - 2000) < 1e-9);
+  assert.ok(Math.abs(fifth.coveredWh - 2000) < 1e-9);
   const sixth = sessionBucketCost([overnight], '2026-01-06', 2, nightly());
   assert.ok(Math.abs(sixth.cost - 0.2) < 1e-9);
-  assert.ok(Math.abs(sixth.wh - 2000) < 1e-9);
+  assert.ok(Math.abs(sixth.coveredWh - 2000) < 1e-9);
   // And the two days reconcile with the span-priced label figure.
   assert.ok(Math.abs(fifth.cost + sixth.cost - costForSession(overnight, nightly())) < 1e-9);
 });
@@ -1136,13 +1228,13 @@ test('a session straddling the range edges attributes only its in-range energy',
   const straddler = session(date(2026, 1, 4, 22, 0), date(2026, 1, 5, 2, 0), 4000);
   const inside = sessionBucketCost([straddler], '2026-01-05', 2, nightly());
   assert.ok(Math.abs(inside.cost - 0.2) < 1e-9);
-  assert.ok(Math.abs(inside.wh - 2000) < 1e-9);
+  assert.ok(Math.abs(inside.coveredWh - 2000) < 1e-9);
   const outside = sessionBucketCost([straddler], '2026-01-04', 2, nightly());
   assert.ok(Math.abs(outside.cost - 0.6) < 1e-9);
   // A session running past the range's last midnight is cut the same way.
   const tail = session(date(2026, 1, 11, 23, 0), date(2026, 1, 12, 1, 0), 2000);
   const last = sessionBucketCost([tail], '2026-01-11', 1, nightly());
-  assert.ok(Math.abs(last.wh - 1000) < 1e-9);
+  assert.ok(Math.abs(last.coveredWh - 1000) < 1e-9);
   assert.ok(Math.abs(last.cost - 0.3) < 1e-9);
 });
 
@@ -1152,10 +1244,10 @@ test('DST-shifted spans attribute by real duration and still reconcile', () => {
   // 00:00–06:00 land on 1 November inside the off-peak window.
   const fall = session(date(2026, 10, 31, 22, 0), date(2026, 11, 1, 6, 0), 9000);
   const halloween = sessionBucketCost([fall], '2026-10-31', 2, nightly());
-  assert.ok(Math.abs(halloween.wh - 2000) < 1e-9);
+  assert.ok(Math.abs(halloween.coveredWh - 2000) < 1e-9);
   assert.ok(Math.abs(halloween.cost - 0.6) < 1e-9);
   const november = sessionBucketCost([fall], '2026-11-01', 7, nightly());
-  assert.ok(Math.abs(november.wh - 7000) < 1e-9);
+  assert.ok(Math.abs(november.coveredWh - 7000) < 1e-9);
   assert.ok(Math.abs(november.cost - 0.7) < 1e-9);
   assert.ok(Math.abs(halloween.cost + november.cost - costForSession(fall, nightly())) < 1e-9);
   // Spring-forward night (2026-03-08 in Denver is 23 h): 22:00→06:00 is 7 real
@@ -1164,10 +1256,10 @@ test('DST-shifted spans attribute by real duration and still reconcile', () => {
   const offPeak = nightly({ end: '03:00' });
   const spring = session(date(2026, 3, 7, 22, 0), date(2026, 3, 8, 6, 0), 7000);
   const march7 = sessionBucketCost([spring], '2026-03-07', 2, offPeak);
-  assert.ok(Math.abs(march7.wh - 2000) < 1e-9);
+  assert.ok(Math.abs(march7.coveredWh - 2000) < 1e-9);
   assert.ok(Math.abs(march7.cost - 0.6) < 1e-9);
   const march8 = sessionBucketCost([spring], '2026-03-08', 5, offPeak);
-  assert.ok(Math.abs(march8.wh - 5000) < 1e-9);
+  assert.ok(Math.abs(march8.coveredWh - 5000) < 1e-9);
   assert.ok(Math.abs(march8.cost - 1.1) < 1e-9);
   assert.ok(Math.abs(march7.cost + march8.cost - costForSession(spring, offPeak)) < 1e-9);
 });
@@ -1176,10 +1268,10 @@ test('month buckets slice at local month boundaries, including the year rollover
   // 23:00→01:00 across 31 January: an hour of fallback, an hour of window.
   const crossing = session(date(2026, 1, 31, 23, 0), date(2026, 2, 1, 1, 0), 2000);
   const january = sessionBucketCost([crossing], '2026-01', 1, nightly());
-  assert.ok(Math.abs(january.wh - 1000) < 1e-9);
+  assert.ok(Math.abs(january.coveredWh - 1000) < 1e-9);
   assert.ok(Math.abs(january.cost - 0.3) < 1e-9);
   const february = sessionBucketCost([crossing], '2026-02', 1, nightly());
-  assert.ok(Math.abs(february.wh - 1000) < 1e-9);
+  assert.ok(Math.abs(february.coveredWh - 1000) < 1e-9);
   assert.ok(Math.abs(february.cost - 0.1) < 1e-9);
   // The same shape across New Year prices 1 January's early hours.
   const newYear = session(date(2025, 12, 31, 23, 0), date(2026, 1, 1, 1, 0), 2000);
@@ -1199,62 +1291,36 @@ test('a month bucket attributes the energy the month window prices', () => {
   const spans = spansOf(...sessions);
   // January: its own session off-peak (0.20) and the crossing session's hour
   // before midnight at the base (0.30) — 3 kWh.
-  const january = sessionBucketCost(spans, '2026-01', 2.5, settings);
-  assert.ok(Math.abs(january.wh - 3000) < 1e-9);
-  assert.ok(Math.abs(january.cost - 0.5) < 1e-9);
-  assert.equal(january.covered, true);
-  const summary = windowCostSummary(spans, rangeWindow('2026-01-01', '2026-01-31'), 2.5, settings);
-  assert.ok(Math.abs(summary.coveredWh - january.wh) < 1e-9);
+  const meters = {
+    days: [
+      { id: '2026-01-05', kwh: 2 },
+      { id: '2026-01-31', kwh: 0.5 },
+    ],
+    now: date(2026, 2, 1, 12),
+  };
+  const january = sessionBucketCost(spans, '2026-01', 2.5, settings, meters);
+  assert.ok(Math.abs(january.coveredWh - 3000) < 1e-9);
+  assert.ok(Math.abs(january.cost - (0.5 * 2.5) / 3) < 1e-9);
+  assert.equal(january.adjustment.wh, -500);
+  const summary = windowCostSummary(
+    spans,
+    rangeWindow('2026-01-01', '2026-01-31'),
+    2.5,
+    settings,
+    meters,
+  );
+  assert.ok(Math.abs(summary.coveredWh - january.coveredWh) < 1e-9);
   assert.ok(Math.abs(summary.cost - january.cost) < 1e-9);
   // February keeps only the crossing session's early hour.
   const february = sessionBucketCost(spans, '2026-02', 1, settings);
-  assert.ok(Math.abs(february.wh - 1000) < 1e-9);
+  assert.ok(Math.abs(february.coveredWh - 1000) < 1e-9);
   assert.ok(Math.abs(february.cost - 0.1) < 1e-9);
-  // A month no span reaches attributes nothing, whatever its day documents
-  // recorded: `covered` is false, so the bar's $ hides, and `wh` is 0 — the
-  // signal the History screen reads to keep the recorded kWh on the bar
-  // instead of printing 0.00 beside energy the document says was drawn.
+  // A month with no priceable energy keeps its recorded kWh but has no cost.
   assert.deepEqual(sessionBucketCost(spans, '2026-03', 4.2, settings), {
-    cost: 0,
-    wh: 0,
-    covered: false,
+    cost: null,
+    coveredWh: 0,
+    recordedWh: 4200,
   });
-});
-
-test('coverage measures attributed session Wh against the recorded kWh', () => {
-  const settings = nightly();
-  const inside = session(date(2026, 1, 5, 1, 0), date(2026, 1, 5, 2, 0), 2000);
-  // Recorded energy with no covering session is disclosed, never priced free.
-  const none = sessionBucketCost([], '2026-01-05', 4.2, settings);
-  assert.deepEqual(none, { cost: 0, wh: 0, covered: false });
-  const full = sessionBucketCost([inside], '2026-01-05', 2, settings);
-  assert.equal(full.covered, true);
-  // The interval reconciliation's tolerance is the coverage tolerance too:
-  // 40 Wh short of 4 kWh is inside the 250 Wh floor…
-  const jitter = session(date(2026, 1, 5, 1, 0), date(2026, 1, 5, 2, 0), 3960);
-  assert.equal(sessionBucketCost([jitter], '2026-01-05', 4, settings).covered, true);
-  // …300 Wh short is not…
-  const lost = session(date(2026, 1, 5, 1, 0), date(2026, 1, 5, 2, 0), 3700);
-  const partial = sessionBucketCost([lost], '2026-01-05', 4, settings);
-  assert.equal(partial.covered, false);
-  assert.ok(Math.abs(partial.cost - 0.37) < 1e-9);
-  // …and 2% scales it on a big bucket (600 Wh at 30 kWh).
-  const bigMonth = session(date(2026, 1, 5, 1, 0), date(2026, 1, 5, 2, 0), 29500);
-  assert.equal(sessionBucketCost([bigMonth], '2026-01', 30, settings).covered, true);
-  assert.equal(
-    sessionBucketCost([{ ...bigMonth, wh: 29300 }], '2026-01', 30, settings).covered,
-    false,
-  );
-  // A zero-energy bucket is covered by nothing at all…
-  assert.equal(sessionBucketCost([], '2026-01-05', 0, settings).covered, true);
-  // …and a zero-energy session covers no recorded energy either.
-  const zero = session(date(2026, 1, 5, 1, 0), date(2026, 1, 5, 2, 0), 0);
-  const zeroOnly = sessionBucketCost([zero], '2026-01-05', 2, settings);
-  assert.deepEqual(zeroOnly, { cost: 0, wh: 0, covered: false });
-  // An unusable recorded total says nothing to compare: the session figure
-  // stands, covered (the series always carries a number here; this is the
-  // defensive shape).
-  assert.equal(sessionBucketCost([inside], '2026-01-05', 'nope', settings).covered, true);
 });
 
 test('unusable rows, ids and flat settings attribute nothing', () => {
@@ -1266,8 +1332,8 @@ test('unusable rows, ids and flat settings attribute nothing', () => {
     2,
     settings,
   );
-  assert.deepEqual(junk, { cost: 0, wh: 0, covered: false });
-  assert.equal(sessionBucketCost(null, '2026-01-05', 2, settings).wh, 0);
+  assert.deepEqual(junk, { cost: null, coveredWh: 0, recordedWh: 2000 });
+  assert.equal(sessionBucketCost(null, '2026-01-05', 2, settings).coveredWh, 0);
   // Malformed bucket ids price nothing; a day-shaped id never reads as a
   // month, and a rolling-over month id is no month at all.
   assert.equal(sessionBucketCost([], 'nope', 2, settings), null);
@@ -1299,8 +1365,14 @@ test('a week of mixed sessions sums to exactly their per-session figures', () =>
     session(date(2026, 1, 8, 11, 0), date(2026, 1, 8, 13, 0), 4000),
   ];
   let buckets = 0;
-  for (const id of ['2026-01-05', '2026-01-06', '2026-01-07', '2026-01-08', '2026-01-09']) {
-    buckets += sessionBucketCost(spansOf(...sessions), id, 0, settings).cost;
+  for (const [day, kwh] of [
+    [5, 5],
+    [6, 4],
+    [7, 2],
+    [8, 4],
+    [9, 0],
+  ]) {
+    buckets += sessionBucketCost(spansOf(...sessions), `2026-01-0${day}`, kwh, settings).cost;
   }
   const labels =
     costForIntervals(sessions[0].intervals, settings) +
@@ -1354,12 +1426,12 @@ test('a live contribution prices into buckets by its own window', () => {
   assert.ok(contribution);
   const totals = sessionBucketCost([contribution], '2026-01-05', 2, settings);
   assert.ok(Math.abs(totals.cost - 0.2) < 1e-9);
-  assert.ok(Math.abs(totals.wh - 2000) < 1e-9);
+  assert.ok(Math.abs(totals.coveredWh - 2000) < 1e-9);
   // The live Wh covers the accruing day total.
-  assert.equal(totals.covered, true);
+  assert.equal(totals.adjustment, undefined);
   assert.equal(statusCostLabel(liveStatus(3, at, 7200, 2000), settings), 'GBP 0.20');
   // Other days see none of it.
-  assert.equal(sessionBucketCost([contribution], '2026-01-04', 2, settings).wh, 0);
+  assert.equal(sessionBucketCost([contribution], '2026-01-04', 2, settings).coveredWh, 0);
   // Flat configs never price a live contribution: the day total already
   // accrues under the one rate, so flat output stays byte-identical.
   assert.equal(liveSessionContribution(liveStatus(3, at, 7200, 2000), [], FLAT), null);
@@ -1377,13 +1449,13 @@ test('a midnight-spanning live charge attributes to both local days', () => {
   const at = date(2026, 1, 6, 2, 0).getTime();
   const contribution = liveSessionContribution(liveStatus(3, at, 14400, 4000), [], settings);
   const fifth = sessionBucketCost([contribution], '2026-01-05', 2, settings);
-  assert.ok(Math.abs(fifth.wh - 2000) < 1e-9);
+  assert.ok(Math.abs(fifth.coveredWh - 2000) < 1e-9);
   assert.ok(Math.abs(fifth.cost - 0.6) < 1e-9);
-  assert.equal(fifth.covered, true);
+  assert.equal(fifth.adjustment, undefined);
   const sixth = sessionBucketCost([contribution], '2026-01-06', 2, settings);
-  assert.ok(Math.abs(sixth.wh - 2000) < 1e-9);
+  assert.ok(Math.abs(sixth.coveredWh - 2000) < 1e-9);
   assert.ok(Math.abs(sixth.cost - 0.2) < 1e-9);
-  assert.equal(sixth.covered, true);
+  assert.equal(sixth.adjustment, undefined);
   assert.equal(statusCostLabel(liveStatus(3, at, 14400, 4000), settings), 'GBP 0.80');
   assert.ok(Math.abs(fifth.cost + sixth.cost - 0.8) < 1e-9);
 });
@@ -1459,7 +1531,7 @@ test('a settled live charge prices exactly once across the transition', () => {
   const merged = periodCostSpans(status, [recorded], settings, true);
   const totals = sessionBucketCost(merged, '2026-01-05', 2, settings);
   assert.ok(Math.abs(totals.cost - 0.2) < 1e-9);
-  assert.ok(Math.abs(totals.wh - 2000) < 1e-9);
+  assert.ok(Math.abs(totals.coveredWh - 2000) < 1e-9);
   // And without the recording — mid-charge — the contribution alone carries
   // the same figure, so the settled number is the one the estimate promised.
   const live = periodCostSpans(status, [], settings, true);
@@ -1495,8 +1567,8 @@ test('zero overlap with a possible prefix prices only the archive, with or witho
     const status = { ...prefixSnapshot(3600), session_energy: liveWh };
     for (const archived of [prefix, { ...prefix, open: true }]) {
       const spans = periodCostSpans(status, [archived], settings, true);
-      const totals = sessionBucketCost(spans, prefixDay, 12, settings);
-      assert.equal(totals.wh, archiveWh);
+      const totals = sessionBucketCost(spans, prefixDay, archiveWh / 1000, settings);
+      assert.equal(totals.coveredWh, archiveWh);
       assert.ok(Math.abs(totals.cost - cost) < 1e-9);
       assert.deepEqual(spans, sessionCostSpans(archived));
     }
@@ -1530,7 +1602,7 @@ test('a priced prefix ending exactly at live start qualifies despite a 1 ms enve
   const status = prefixSnapshot(7200);
   const spans = periodCostSpans(status, [archived], settings, true);
   const totals = sessionBucketCost(spans, prefixDay, 12, settings);
-  assert.deepEqual([totals.wh, totals.cost?.toFixed(2)], [10461, '1.94']);
+  assert.deepEqual([totals.coveredWh, totals.cost?.toFixed(2)], [10461, '1.94']);
   assert.deepEqual(spans, sessionCostSpans(archived));
 });
 
@@ -1563,7 +1635,7 @@ for (const [label, fields] of [
     const window = rangeWindow(prefixDay, prefixDay);
     const spans = periodCostSpans(status, [archived], settings, true, window);
     const totals = sessionBucketCost(spans, prefixDay, 7, settings);
-    assert.deepEqual([totals.wh, totals.cost.toFixed(2)], [6000, '1.80']);
+    assert.deepEqual([totals.coveredWh, totals.cost.toFixed(2)], [6000, '1.80']);
     assert.deepEqual(spans, sessionCostSpans(archived));
   });
 }
@@ -1649,7 +1721,7 @@ test('zero overlap without a possible prefix still prices the live window', () =
   const spans = periodCostSpans(status, [], settings, true);
   assert.deepEqual(spans, [liveSessionSpan(status)]);
   const totals = sessionBucketCost(spans, prefixDay, 12, settings);
-  assert.equal(totals.wh, 12000);
+  assert.equal(totals.coveredWh, 12000);
   assert.ok(Math.abs(totals.cost - 3.6) < 1e-9);
 });
 
@@ -1665,7 +1737,7 @@ test('normal elapsed still prices the residual over the archived intervals or ag
     const spans = periodCostSpans(status, [archived], settings, true);
     assert.deepEqual(spans, [...sessionCostSpans(archived), tail]);
     const totals = sessionBucketCost(spans, prefixDay, 12, settings);
-    assert.equal(totals.wh, 12000);
+    assert.equal(totals.coveredWh, 12000);
     assert.ok(Math.abs(totals.cost - cost) < 1e-9);
   }
 });
@@ -1748,8 +1820,8 @@ test('a pause-resumed block contributes its residual tail, exactly the Status fi
   // the record and never the pre-#128 hide.
   const merged = sessionBucketCost([recorded, tail], '2026-01-05', 4, settings);
   assert.ok(Math.abs(merged.cost - 0.8) < 1e-9);
-  assert.ok(Math.abs(merged.wh - 4000) < 1e-9);
-  assert.equal(merged.covered, true);
+  assert.ok(Math.abs(merged.coveredWh - 4000) < 1e-9);
+  assert.equal(merged.adjustment, undefined);
   // The settle race, both orders, prices the same figure exactly once:
   // status-first — the estimate alone, before any record merged —…
   const live = [liveSessionContribution(status, [], settings)].filter(Boolean);
@@ -1794,14 +1866,14 @@ test('a residual tail crossing local midnight attributes to both days exactly', 
   });
   const fifth = sessionBucketCost([recorded, tail], '2026-01-05', 2, settings);
   // The record's hour at the base plus the tail's 23:00–00:00 slice.
-  assert.ok(Math.abs(fifth.wh - 2000) < 1e-9);
+  assert.ok(Math.abs(fifth.coveredWh - 2000) < 1e-9);
   assert.ok(Math.abs(fifth.cost - 0.6) < 1e-9);
-  assert.equal(fifth.covered, true);
+  assert.equal(fifth.adjustment, undefined);
   const sixth = sessionBucketCost([recorded, tail], '2026-01-06', 2, settings);
   // The tail's off-peak hours after midnight.
-  assert.ok(Math.abs(sixth.wh - 2000) < 1e-9);
+  assert.ok(Math.abs(sixth.coveredWh - 2000) < 1e-9);
   assert.ok(Math.abs(sixth.cost - 0.2) < 1e-9);
-  assert.equal(sixth.covered, true);
+  assert.equal(sixth.adjustment, undefined);
   assert.ok(Math.abs(fifth.cost + sixth.cost - 0.8) < 1e-9);
 });
 
@@ -1831,12 +1903,12 @@ test('a straddling record clips at the window edge, never subtracts its whole wh
   // day slices span their own hours (Jan 4 the 22:00–00:00 base slice, Jan 5
   // the 00:00–02:00 off-peak slice), beside the tail's 1750 Wh off-peak.
   const fourth = sessionBucketCost([merged, tail], '2026-01-04', 1.5, settings);
-  assert.ok(Math.abs(fourth.wh - 1500) < 1e-9);
+  assert.ok(Math.abs(fourth.coveredWh - 1500) < 1e-9);
   assert.ok(Math.abs(fourth.cost - 0.45) < 1e-9);
   const fifth = sessionBucketCost([merged, tail], '2026-01-05', 3.25, settings);
-  assert.ok(Math.abs(fifth.wh - 3250) < 1e-9);
+  assert.ok(Math.abs(fifth.coveredWh - 3250) < 1e-9);
   assert.ok(Math.abs(fifth.cost - 0.325) < 1e-9);
-  assert.equal(fifth.covered, true);
+  assert.equal(fifth.adjustment, undefined);
 });
 
 test('interior idle in a merged record prices nothing in the residual', () => {
@@ -1864,9 +1936,9 @@ test('interior idle in a merged record prices nothing in the residual', () => {
   });
   const totals = sessionBucketCost(spansOf(recorded, tail), '2026-01-05', 3, settings);
   // The window's own energy sums exactly: 750 + 375 recorded, 1875 residual.
-  assert.ok(Math.abs(totals.wh - 3000) < 1e-9);
+  assert.ok(Math.abs(totals.coveredWh - 3000) < 1e-9);
   assert.ok(Math.abs(totals.cost - 0.75) < 1e-9);
-  assert.equal(totals.covered, true);
+  assert.equal(totals.adjustment, undefined);
   // Documented divergence bound: the Status figure spreads the same 3 kWh
   // uniformly over the whole window (1.5 kWh off-peak, 1.5 at the base =
   // GBP 0.60); the two attributions differ only in where the residual's
@@ -1904,7 +1976,7 @@ test('a counter-reset overshoot gates the residual before any bucket sees it', (
   const totals = sessionBucketCost(merged, '2026-01-05', 2, settings);
   assert.notEqual(totals, null);
   assert.ok(Math.abs(totals.cost - 0.3) < 1e-9);
-  assert.ok(Math.abs(totals.wh - 3000) < 1e-9);
+  assert.ok(Math.abs(totals.coveredWh - 3000) < 1e-9);
 });
 
 test('overlapping recorded documents hide the residual, never add it', () => {
@@ -1922,7 +1994,7 @@ test('overlapping recorded documents hide the residual, never add it', () => {
   assert.equal(liveSessionContribution(status, docs, settings), null);
   const totals = sessionBucketCost(docs, '2026-01-05', 2, settings);
   assert.ok(Math.abs(totals.cost - 0.3) < 1e-9);
-  assert.ok(Math.abs(totals.wh - 3000) < 1e-9);
+  assert.ok(Math.abs(totals.coveredWh - 3000) < 1e-9);
 });
 
 test('a zero-residual resume keeps its tail and the bar covered', () => {
@@ -1946,7 +2018,7 @@ test('a zero-residual resume keeps its tail and the bar covered', () => {
   // The figure is unchanged — a 0-Wh tail prices 0.00 — and stays covered.
   assert.ok(Math.abs(withTail.cost - withoutTail.cost) < 1e-9);
   assert.ok(Math.abs(withTail.cost - 0.2) < 1e-9);
-  assert.equal(withTail.covered, true);
+  assert.equal(withTail.adjustment, undefined);
 });
 
 test('a restart orphan subtracts on the fallback whole span the bucket prices', () => {
@@ -1970,7 +2042,7 @@ test('a restart orphan subtracts on the fallback whole span the bucket prices', 
     wh: 500,
   });
   const totals = sessionBucketCost([orphan, tail], '2026-01-05', 3.5, settings);
-  assert.ok(Math.abs(totals.wh - 3500) < 1e-9);
+  assert.ok(Math.abs(totals.coveredWh - 3500) < 1e-9);
   assert.ok(
     Math.abs(
       totals.cost -
@@ -1978,7 +2050,7 @@ test('a restart orphan subtracts on the fallback whole span the bucket prices', 
           costForInterval(500, date(2026, 1, 5, 3, 0).getTime(), at, settings)),
     ) < 1e-9,
   );
-  assert.equal(totals.covered, true);
+  assert.equal(totals.adjustment, undefined);
 });
 
 test('records at either window edge do not overlap, but only the prior one can be a prefix', () => {
@@ -2111,6 +2183,13 @@ function liveArchive() {
   ];
 }
 
+const liveArchiveDayWh = {
+  '2026-10-19': (11461 * 20520) / 22380,
+  '2026-10-20': (11461 * 1860) / 22380 + (6841 * 19320) / 22920,
+  '2026-10-21': (6841 * 3600) / 22920 + (10833 * 35520) / 39120,
+  '2026-10-22': (10833 * 3600) / 39120 + 1796,
+};
+
 test('the live archive attributes across its local midnights exactly once', () => {
   const sessions = liveArchive();
   const settings = octoberRate();
@@ -2119,21 +2198,15 @@ test('the live archive attributes across its local midnights exactly once', () =
   //   1792543109  Oct 20 18:38 → Oct 21 01:00   (span, 19320 s |  3600 s of 22920 s)
   //   1792613313  Oct 21 14:08 → Oct 22 01:00   (interval, 35520 s | 3600 s of 39120 s)
   //   1792698073  Oct 22 13:41 → Oct 22 14:39   (interval, all Oct 22)
-  const expected = {
-    '2026-10-19': (11461 * 20520) / 22380,
-    '2026-10-20': (11461 * 1860) / 22380 + (6841 * 19320) / 22920,
-    '2026-10-21': (6841 * 3600) / 22920 + (10833 * 35520) / 39120,
-    '2026-10-22': (10833 * 3600) / 39120 + 1796,
-  };
-  for (const [id, wh] of Object.entries(expected)) {
+  for (const [id, wh] of Object.entries(liveArchiveDayWh)) {
     // spansOf: the re-typed parameter is the span list, so the pin executes
     // the production input shape (the raw documents coincide with it only
     // because each interval-bearing fixture carries one interval identical to
     // its whole span).
     const bucket = sessionBucketCost(spansOf(...sessions), id, wh / 1000, settings);
-    assert.ok(Math.abs(bucket.wh - wh) < 1e-6, `${id} wh ${bucket.wh} != ${wh}`);
+    assert.ok(Math.abs(bucket.coveredWh - wh) < 1e-6, `${id} wh ${bucket.coveredWh} != ${wh}`);
     assert.ok(Math.abs(bucket.cost - (wh / 1000) * 0.15303) < 1e-9, id);
-    assert.equal(bucket.covered, true, id);
+    assert.equal(bucket.adjustment, undefined, id);
   }
 });
 
@@ -2152,7 +2225,12 @@ test('the live archive week reconciles with the sessions list figures', () => {
   ]) {
     // The span list, as above: the reconciliation the week performs is against
     // the same span basis the screen's summary prices.
-    week += sessionBucketCost(spansOf(...sessions), id, 0, settings).cost;
+    week += sessionBucketCost(
+      spansOf(...sessions),
+      id,
+      (liveArchiveDayWh[id] ?? 0) / 1000,
+      settings,
+    ).cost;
   }
   const list = sessions.reduce(
     (sum, item) =>

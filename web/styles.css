@@ -1227,13 +1227,9 @@ input[type='range']::-moz-range-thumb {
      than splitting it after "kW". */
   white-space: nowrap;
 }
-/* The #194 coverage caption: which energy the $ above it prices. A small muted
-   line in the same subordinate register the Status tab's .cost-fallback uses,
-   grouped with the figure (never a grid row of its own) so the money keeps the
-   display role alone and the pair still pins to the cell's bottom as one
-   figure-with-caption block. With the caption hidden — every fully covered
-   period — the block is the figure alone and the cell renders exactly as
-   before. */
+/* The settled meter adjustment states the signed energy difference and its
+   price at the period's blended rate. With no adjustment or cost, the line
+   is hidden; when shown it stays grouped with the cost figure. */
 .summary-figure {
   display: grid;
   gap: 3px;

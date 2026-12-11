@@ -467,15 +467,10 @@ export function sessionsRange(bounds) {
 // the hours map itself; every range period aligns an array of daily documents to
 // its days.
 // A point's `kwh` is the recorded figure — the day document's own total, an
-// hour's own bucket — never a priced one: what a bar prints under a rate
-// schedule is decided in the History screen, where the period's sessions and
-// settings live (it attributes each day and month bucket's energy beside this
-// figure); this module has neither and stays pure over documents.
-// A month bucket sums its daily documents by the local YYYY-MM prefix — kWh is
-// all the point carries, because a Year bar's $ comes from the period's
-// overlapping sessions, never from day documents; days without a document are
-// genuine zero points, not gaps, and the current month is partial because only
-// recorded days exist.
+// hour's own bucket — never a priced one. The screen prices the spans and
+// settled meter differences separately. A month bucket sums its daily
+// documents by local YYYY-MM; days without a document draw as zero, and the
+// current month includes only the dates through today.
 //
 // `anchor` is the window the chart draws; `now` is the clock, and a bucket is
 // current only when it is now's own bucket (today's day, the hour in progress,
@@ -537,11 +532,8 @@ export function dayLabel(id) {
   return `${WEEKDAYS[date.getDay()]} ${date.getDate()} ${MONTHS[date.getMonth()]}`;
 }
 
-// Align Firestore docs to the requested day ids; absent/malformed days are 0.
-// A point carries its kWh total alone: a range period's $ comes from the
-// period's overlapping sessions (#123), so no pricing input rides on the
-// point — `hours` prices only the Day period's own bars, and a day with no
-// document is a genuine zero like any other, not a gap to disclose.
+// Align Firestore docs to the requested day ids; absent/malformed days draw
+// as zero. This is the display series, not evidence of a settled meter.
 export function historySeries(ids, docs) {
   const byId = new Map();
   for (const doc of docs || []) {
