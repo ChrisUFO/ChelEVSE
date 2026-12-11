@@ -1418,12 +1418,10 @@ test('the settle guard drops a contribution a recorded session already prices', 
     ended_at: at,
     wh: 1500,
   });
-  // An unrelated earlier charge — ended before this one started — does not
-  // settle anything, and neither does an interval-bearing session whose
-  // charging blocks all lie outside the live window: both leave today's
-  // full-window span, byte-identical to a fresh charge's.
+  // A wholly earlier record could be a committed prefix despite zero overlap.
+  // A gapped record with a block after the snapshot is not such a prefix.
   const earlier = session(date(2026, 1, 4, 22, 0), date(2026, 1, 5, 0, 30), 2000);
-  assert.deepEqual(liveSessionContribution(status, [earlier], settings), liveSessionSpan(status));
+  assert.equal(liveSessionContribution(status, [earlier], settings), null);
   const gapped = {
     ...session(date(2026, 1, 4, 22, 0), date(2026, 1, 5, 4, 0), 2000),
     intervals: [
@@ -1468,6 +1466,69 @@ test('a settled live charge prices exactly once across the transition', () => {
   assert.ok(Math.abs(sessionBucketCost(live, '2026-01-05', 2, settings).cost - 0.2) < 1e-9);
 });
 
+const prefixDay = '2026-01-05';
+const prefixAt = (h, m = 0) => date(2026, 1, 5, h, m);
+const prefixSnapshot = (elapsed) => liveStatus(3, prefixAt(18).getTime(), elapsed, 12000);
+
+function recordedPrefix() {
+  return {
+    ...session(prefixAt(0, 30), prefixAt(16), 10461),
+    counter_close_wh: 10461,
+    intervals: [
+      session(prefixAt(0, 30), prefixAt(5, 30), 6000),
+      session(prefixAt(13), prefixAt(16), 4461),
+    ],
+  };
+}
+
+test('zero overlap with a possible prefix prices only the archive, with or without open', () => {
+  const settings = nightly();
+  const status = prefixSnapshot(3600);
+  // This snapshot could be the same plug-in after a timer reset or a replug
+  // with a carried counter; neither a larger reading nor the marker decides.
+  const replay = recordedPrefix();
+  const peakOnly = session(prefixAt(10), prefixAt(16), 12000);
+  for (const [prefix, wh, cost] of [
+    [replay, 10461, 1.9383],
+    [peakOnly, 12000, 3.6],
+  ]) {
+    for (const archived of [prefix, { ...prefix, open: true }]) {
+      const spans = periodCostSpans(status, [archived], settings, true);
+      const totals = sessionBucketCost(spans, prefixDay, 12, settings);
+      assert.equal(totals.wh, wh);
+      assert.ok(Math.abs(totals.cost - cost) < 1e-9);
+      assert.deepEqual(spans, sessionCostSpans(archived));
+    }
+  }
+});
+
+test('zero overlap without a possible prefix still prices the live window', () => {
+  const settings = nightly();
+  const status = prefixSnapshot(3600);
+  const spans = periodCostSpans(status, [], settings, true);
+  assert.deepEqual(spans, [liveSessionSpan(status)]);
+  const totals = sessionBucketCost(spans, prefixDay, 12, settings);
+  assert.equal(totals.wh, 12000);
+  assert.ok(Math.abs(totals.cost - 3.6) < 1e-9);
+});
+
+test('normal elapsed still prices the residual over the archived intervals or aggregate', () => {
+  const settings = nightly();
+  const status = prefixSnapshot(63000);
+  const prefix = recordedPrefix();
+  const tail = { started_at: prefixAt(16).getTime(), ended_at: prefixAt(18).getTime(), wh: 1539 };
+  for (const [archived, cost] of [
+    [{ ...prefix, open: true }, 2.4],
+    [{ ...prefix, intervals: undefined }, 2.857606451612903],
+  ]) {
+    const spans = periodCostSpans(status, [archived], settings, true);
+    assert.deepEqual(spans, [...sessionCostSpans(archived), tail]);
+    const totals = sessionBucketCost(spans, prefixDay, 12, settings);
+    assert.equal(totals.wh, 12000);
+    assert.ok(Math.abs(totals.cost - cost) < 1e-9);
+  }
+});
+
 // ---------- the one span list (#210) ----------
 
 test('periodCostSpans is the only pricing input: spans, sessions, live alike', () => {
@@ -1486,10 +1547,11 @@ test('periodCostSpans is the only pricing input: spans, sessions, live alike', (
   };
   assert.deepEqual(periodCostSpans(null, [recorded], settings), recorded.intervals);
   assert.deepEqual(periodCostSpans(status, [recorded], settings, false), recorded.intervals);
-  // With `live` the contribution joins the list as one span object — a
-  // concatenation, never a pseudo-session shape riding the sessions array.
-  assert.deepEqual(periodCostSpans(status, [recorded], settings, true), [
-    ...recorded.intervals,
+  // A future record isn't a prefix. The live contribution joins as another
+  // span, never a pseudo-session shape riding the sessions array.
+  const future = session(date(2026, 1, 5, 4, 0), date(2026, 1, 5, 5, 0), 1000);
+  assert.deepEqual(periodCostSpans(status, [future], settings, true), [
+    ...spansOf(future),
     liveSessionSpan(status),
   ]);
   // A settled charge contributes no span at all, and unusable sessions are
@@ -1778,20 +1840,14 @@ test('a restart orphan subtracts on the fallback whole span the bucket prices', 
   assert.equal(totals.covered, true);
 });
 
-test('records touching the window edge do not overlap it (half-open)', () => {
+test('records at either window edge do not overlap, but only the prior one can be a prefix', () => {
   const settings = nightly();
-  // Overlap is the settle predicate's own half-open test: a record ending at
-  // the window's start, or starting at its end, prices none of it — touching
-  // is not overlapping — so the contribution is the full window, exactly as
-  // with an empty payload (the fresh plug-in, byte-identical).
   const at = date(2026, 1, 5, 3, 0).getTime();
   const status = liveStatus(3, at, 7200, 2000);
-  const touching = [
-    session(date(2026, 1, 4, 22, 0), date(2026, 1, 5, 1, 0), 2000),
-    session(date(2026, 1, 5, 3, 0), date(2026, 1, 5, 4, 0), 2000),
-  ];
-  assert.deepEqual(liveSessionContribution(status, touching, settings), liveSessionSpan(status));
-  assert.deepEqual(liveSessionContribution(status, [], settings), liveSessionSpan(status));
+  const prior = session(date(2026, 1, 4, 22, 0), date(2026, 1, 5, 1, 0), 2000);
+  const future = session(date(2026, 1, 5, 3, 0), date(2026, 1, 5, 4, 0), 2000);
+  assert.equal(liveSessionContribution(status, [prior, future], settings), null);
+  assert.deepEqual(liveSessionContribution(status, [future], settings), liveSessionSpan(status));
 });
 
 test('the residual subtracts exactly the spans the bucket prices', () => {

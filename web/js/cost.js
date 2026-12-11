@@ -626,26 +626,32 @@ export function liveSessionSpan(status) {
 // residual negative and hide a tail the record does not price (a quiet
 // misprice).
 //
-// Returns `{recordedWh, tailStart}`; tailStart — the latest end among the
-// overlapping spans, the instant the record stops pricing — is null when
-// nothing overlaps (a fresh plug-in, or records entirely outside the window).
+// tailStart is the latest end among the overlapping spans, or null if none
+// overlap. A positive-energy record priced entirely before liveStart could be
+// a prefix even without overlap.
 function recordedInWindow(sessions, liveStart, liveEnd) {
   let recordedWh = 0;
   let tailStart = null;
+  let hasPossiblePrefix = false;
   for (const session of Array.isArray(sessions) ? sessions : []) {
     const spans = sessionCostSpans(session);
     if (!spans) continue;
+    let latestEnd = -Infinity;
+    let hasEnergy = false;
     for (const recorded of spans) {
       const start = valueMillis(recorded.started_at);
       const end = valueMillis(recorded.ended_at);
       if (start == null || end == null || end <= start) continue;
+      latestEnd = Math.max(latestEnd, end);
+      if (recorded.wh > 0) hasEnergy = true;
       if (!(start < liveEnd && end > liveStart)) continue;
       const overlap = Math.min(end, liveEnd) - Math.max(start, liveStart);
       recordedWh += (recorded.wh * overlap) / (end - start);
       if (tailStart == null || end > tailStart) tailStart = end;
     }
+    if (hasEnergy && latestEnd <= liveStart) hasPossiblePrefix = true;
   }
-  return { recordedWh, tailStart };
+  return { recordedWh, tailStart, hasPossiblePrefix };
 }
 
 // The live window's contribution to a period's pricing, or null: schedule
@@ -658,17 +664,16 @@ function recordedInWindow(sessions, liveStart, liveEnd) {
 // prices by, and its Wh counts toward the bucket's coverage, so a
 // live-covered today shows its bar $.
 //
-// With nothing recorded inside the window this is the whole live span,
-// byte-identical to #126's fresh-charge contribution. Once a recorded span
-// overlaps it, the whole-window estimate would double-price the slice the
-// record already prices, so what returns is the residual tail (#128):
+// With no overlap or possible prefix this is the whole live span. An
+// overlapping record already prices part of that estimate, so return only
+// the residual tail:
 // `session_energy` (already Wh — no kWh conversion; costForInterval does
 // that) minus the recorded energy clipped to the window, as one span over
 // [tailStart, liveEnd] — the TAIL only, never a general complement, because
 // interior idle gaps drew nothing and the current block's energy must not
 // spread backwards across hours-old rate boundaries.
 //
-// Exactly two gates hide the contribution before any bucket sees it:
+// With overlap, two gates hide the contribution before any bucket sees it:
 //   - residual < 0 — the records price more energy inside the window than the
 //     meter read: an in-block counter reset's overshoot, a foreign overlap,
 //     or an overlapping-documents defect. The negative span must be gated
@@ -701,8 +706,16 @@ export function liveSessionContribution(status, sessions, settings) {
   if (!span) return null;
   const liveStart = valueMillis(span.started_at);
   const liveEnd = valueMillis(span.ended_at);
-  const { recordedWh, tailStart } = recordedInWindow(sessions, liveStart, liveEnd);
-  if (tailStart == null) return span;
+  const { recordedWh, tailStart, hasPossiblePrefix } = recordedInWindow(
+    sessions,
+    liveStart,
+    liveEnd,
+  );
+  if (tailStart == null) {
+    // A timer reset and a replug can look identical here. Keep the archive
+    // priced, but withhold the estimate rather than risk pricing its Wh twice.
+    return hasPossiblePrefix ? null : span;
+  }
   const residualWh = span.wh - recordedWh;
   if (residualWh < 0) return null;
   if (tailStart >= liveEnd) return null;
