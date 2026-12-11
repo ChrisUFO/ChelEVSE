@@ -171,7 +171,7 @@ function seriesCost(point) {
   const totals = bucketTotals(point);
   if (totals?.cost == null) return null;
   const cost = fmtMoney(totals.cost, settings.currency);
-  // A visible meter gap left after settlement still pairs kWh with a partial cost.
+  // Only a visible gap not accounted for by settlement makes the cost provisional.
   const gapWh = totals.recordedWh - totals.coveredWh - (totals.adjustment?.wh ?? 0);
   const provisional = totals.recordedWh > 0 && fmtK(Math.abs(gapWh) / 1000) !== '0.00';
   return provisional ? `${cost} (provisional)` : cost;
