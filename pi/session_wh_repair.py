@@ -102,7 +102,7 @@ never written, so a rerun is a no-op.
 
 ``classify_stale_restore`` — the over-count a stale counter restore left (issue
 #266 § 1). The inverse of the legacy undercount: the stored ``wh`` sits *above*
-an energy-complete interval list, past the web band, because a watchdog
+an energy-complete interval list, past the historical repair band, because a watchdog
 gateway restart made the charger restore all its counters from a stale
 checkpoint. The 6.9 kWh the record carries above its intervals is not energy —
 it is a figure the counter had already carried before the restore — so the
@@ -225,7 +225,7 @@ RECORD_START = "started_at"
 
 # The stale-restore mode's verdicts (#266 § 1). The inverse of the legacy
 # under-count: the stored ``wh`` sits ABOVE an energy-complete interval list,
-# past the web band, because the charger restored its counters from a stale
+# past the historical repair band, because the charger restored its counters from a stale
 # checkpoint. ``not-stale-restore`` is the shape refusal — a list that is not
 # usable and start-ordered, or whose sum is not below the stored figure past
 # the band, is not this defect and no write here could repair it.
@@ -1579,9 +1579,8 @@ def classify_stale_restore(document, original):
 
     The shape is the inverse of the legacy predicate: an empty, unusable or
     unordered interval list, or one whose sum is *not below* the stored figure
-    by more than the web guard's band, is refused. The band is computed from
-    the stored figure — the figure the web prices — exactly as
-    ``web/js/cost.js`` computes it. A corrected record's stored figure is the
+    by more than the historical repair band (max(250 Wh, 2% of stored Wh)),
+    is refused. A corrected record's stored figure is the
     sum, which reconciles, so the idempotency check has to come first or that
     shape would be refused as not below itself. Nothing outside the write
     state is ever written.

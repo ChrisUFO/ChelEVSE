@@ -116,6 +116,16 @@ function writeMillis(data) {
   return updated && typeof updated.toMillis === 'function' ? updated.toMillis() : null;
 }
 
+// Feed the existing pricer the measurement time without changing the status
+// write time used by liveness and the session clock. Older bridges omit it.
+export function statusForPricing(data) {
+  const observed = data?.pricing_observed_at;
+  if (typeof observed?.toMillis !== 'function' || !Number.isFinite(observed.toMillis())) {
+    return data;
+  }
+  return { ...data, updated_at: observed };
+}
+
 // Identity of the status write behind a document. The bridge merges schedule
 // state into status/current without touching these fields, so a changed key is
 // the signal that the charger reported a genuinely new status write.

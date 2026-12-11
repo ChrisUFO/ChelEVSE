@@ -151,7 +151,7 @@ epoch modes' is.
 
 **The stale-restore mode — `--stale-restore ID=ORIGINAL` (#266 § 1).** The
 inverse of the legacy mode: the stored `wh` sits *above* an energy-complete
-interval list, past the web band, because a watchdog gateway restart made the
+interval list, past the historical repair band, because a watchdog gateway restart made the
 charger restore all its counters from a stale checkpoint. `sessions/1795281665`
 reads 12261.16 against a list summing 5335.279 (1.729 + 5333.55); the 6.9 kWh
 above the list is a figure the counter had already carried before the restore,
@@ -160,7 +160,7 @@ premise. Each target names the record and ORIGINAL, the stored figure the
 operator reads for it (here the 12261.16 `--carried` wrote; the journal's own
 last line holds the pre-carried 14890.8). A write is proposed only while the
 document is still that shape (a usable, start-ordered list whose sum sits below
-the stored figure by more than the web band computed from it) and the stored
+the stored figure by more than `max(250 Wh, 2% of stored Wh)`) and the stored
 `wh` still equals ORIGINAL at journal precision, and the write is the exact
 interval sum. A list inside the band, above the stored figure, or unusable is
 `not-stale-restore`, a moved figure `changed`, a named id with no document
@@ -403,7 +403,8 @@ def parse_args(argv):
             "charging blocks in start order and sets wh to the merged list's "
             "sum. Stale-restore mode (#266): for each --stale-restore target, "
             "sets wh to the exact interval sum when the stored figure sits "
-            "above an energy-complete list past the web band. "
+            "above an energy-complete list past the historical repair band "
+            "(max(250 Wh, 2% of stored Wh)). "
             "Outage-unticked mode (#266): for each --outage-unticked target, "
             "adds the journalled outage step to the stored figure and to the "
             "one interval that carries it. Dry-run by default; --apply writes "
@@ -537,7 +538,8 @@ def parse_args(argv):
         default=[],
         help=(
             "repair a named record whose stored wh sits above an "
-            "energy-complete interval list, past the web band, because a "
+            "energy-complete interval list, past the historical repair band "
+            "(max(250 Wh, 2% of stored Wh)), because a "
             "watchdog gateway restart made the charger restore its counters "
             "from a stale checkpoint (#266). ID is the session id and ORIGINAL "
             "the stored wh the operator reads for it (the journal's own last "

@@ -53,7 +53,7 @@ real environment variables take precedence.
 | `CHARGER_HOST`                    | `192.168.0.145`       | Bootstrap charger address; the app's Charger connection value overrides it at runtime (below)                                                                                                                                                                                                                                                                                                                             |
 | `CHARGER_USER` / `CHARGER_PASS`   | unset                 | HTTP Basic auth if set on the charger (blank username is valid)                                                                                                                                                                                                                                                                                                                                                           |
 | `FIREBASE_SERVICE_ACCOUNT`        | —                     | Path to the service-account key (**required**; relative paths resolve from the repo root)                                                                                                                                                                                                                                                                                                                                 |
-| `STATUS_INTERVAL`                 | `10`                  | Seconds between charger status polls                                                                                                                                                                                                                                                                                                                                                                                      |
+| `STATUS_INTERVAL`                 | `10`                  | Seconds between `/status` rounds without usable MQTT                                                                                                                                                                                                                                                                                                                                                                      |
 | `CONFIG_INTERVAL`                 | `60`                  | Seconds between charger config polls                                                                                                                                                                                                                                                                                                                                                                                      |
 | `SCHEDULE_INTERVAL`               | `60`                  | Seconds between schedule/plan polls and sync checks                                                                                                                                                                                                                                                                                                                                                                       |
 | `SCHEDULE_RECONCILE_INTERVAL`     | `300`                 | Seconds between full `/schedule` reconciles even when the desired digest is unchanged                                                                                                                                                                                                                                                                                                                                     |
@@ -65,17 +65,18 @@ real environment variables take precedence.
 | `HEARTBEAT_INTERVAL`              | `300`                 | Seconds between `status/current` heartbeat writes while idle                                                                                                                                                                                                                                                                                                                                                              |
 | `HISTORY_FLUSH_SEC`               | `300`                 | Seconds between `history/<date>` flush writes while charging (rollover, session close and shutdown flush too)                                                                                                                                                                                                                                                                                                             |
 | `RECONCILE_INTERVAL`              | `3600`                | Seconds between reconciliation passes: `history/<date>` vs the charger's `total_day`, the month's documents vs `total_month` (once per local day), and the sessions archive vs the day documents (per-day `gap_wh` verdicts) (`0` disables the loop; the first two read only — see [Day reconciliation](#day-reconciliation-issue-161) and [Sessions-archive reconciliation](#sessions-archive-reconciliation-issue-212)) |
-| `WATCHDOG_ENABLED`                | `true`                | Probe, restart and alert when `/status` keeps failing (see below)                                                                                                                                                                                                                                                                                                                                                         |
-| `WATCHDOG_FAILURES`               | `3`                   | Consecutive failed `/status` polls before the charger is treated as unhealthy                                                                                                                                                                                                                                                                                                                                             |
-| `WATCHDOG_COOLDOWN_SEC`           | `600`                 | Minimum seconds between restart attempts                                                                                                                                                                                                                                                                                                                                                                                  |
-| `WATCHDOG_MAX_PER_HOUR`           | `3`                   | Hard cap on restart attempts in a trailing hour                                                                                                                                                                                                                                                                                                                                                                           |
+| `WATCHDOG_ENABLED`                | `true`                | Detect and report unhealthy `/status` checks                                                                                                                                                                                                                                                                                                                                                                              |
+| `WATCHDOG_FAILURES`               | `5`                   | Consecutive failed `/status` rounds before watchdog escalation                                                                                                                                                                                                                                                                                                                                                            |
+| `WATCHDOG_AUTO_RESTART`           | `false`               | Allow bounded, HTTP-confirmed restart attempts                                                                                                                                                                                                                                                                                                                                                                            |
+| `WATCHDOG_COOLDOWN_SEC`           | `1800`                | Minimum seconds between restart attempts; smaller values are clamped                                                                                                                                                                                                                                                                                                                                                      |
+| `WATCHDOG_MAX_PER_HOUR`           | `1`                   | Maximum attempts per trailing hour; larger values are clamped                                                                                                                                                                                                                                                                                                                                                             |
 | `WATCHDOG_RESTART_WHILE_CHARGING` | `false`               | Allow a restart while the last known state is charging                                                                                                                                                                                                                                                                                                                                                                    |
 | `MQTT_ENABLED`                    | `false`               | Ingest status from the charger's MQTT topics (see below); HTTP stays the fallback                                                                                                                                                                                                                                                                                                                                         |
 | `MQTT_HOST`                       | —                     | Broker host (required when `MQTT_ENABLED=true`)                                                                                                                                                                                                                                                                                                                                                                           |
 | `MQTT_PORT`                       | `1883`                | Broker port                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `MQTT_USER` / `MQTT_PASS`         | unset                 | Broker credentials; keep the password in `private/bridge.env` only                                                                                                                                                                                                                                                                                                                                                        |
 | `MQTT_TOPIC`                      | `chelevse`            | Base topic the charger publishes to (`mqtt_topic` in the charger config)                                                                                                                                                                                                                                                                                                                                                  |
-| `MQTT_RECONCILE_SEC`              | `60`                  | Seconds between HTTP `/status` reconciles while MQTT is connected                                                                                                                                                                                                                                                                                                                                                         |
+| `MQTT_RECONCILE_SEC`              | `60`                  | Seconds between HTTP `/status` rounds while MQTT is healthy                                                                                                                                                                                                                                                                                                                                                               |
 | `MQTT_CLIENT_ID`                  | `chelevse-bridge`     | MQTT client id                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `MQTT_ANNOUNCE_TOPIC`             | `openevse/announce/#` | Broker filter carrying the gateway's announce/Last Will (see the watchdog)                                                                                                                                                                                                                                                                                                                                                |
 
@@ -131,7 +132,7 @@ Every poll loop shares one `requests.Session` (`ChargerTransport` in
 `pool_maxsize=2`). The ESP32 gateway is the constrained side of the link, so
 the bridge holds at most two keep-alive connections instead of one per loop.
 `requests.Session` is not documented as thread-safe, so every call is made
-under a lock. The lock is not free: `HTTP_TIMEOUT` (5 s) is the connect/read
+under a lock. The lock is not free: `HTTP_TIMEOUT` (2 s connect, 8 s read) is the
 timeout passed to each request, and Requests applies it per socket operation
 rather than as a deadline for the whole call. DNS resolution is not covered by
 it, and a slow or trickling response can keep the call — and the lock — held
@@ -147,7 +148,7 @@ failure logging are unchanged.
 ### MQTT status source (issue #44)
 
 With `MQTT_ENABLED=true` the bridge subscribes to `<MQTT_TOPIC>/#` and applies
-status as the charger publishes it, instead of inferring freshness from a 10 s
+status as the charger publishes it, instead of relying on a 10 s HTTP
 poll — the document itself is written on the [write policy](#write-policy-issue-93)'s
 cadence, not per snapshot. The flag is **off by default**; with it off nothing
 below changes.
@@ -217,11 +218,11 @@ labels `stopped`.
 
 **Cadence.** While the broker is connected **and the subscription is granted**,
 `/status` is fetched once every `MQTT_RECONCILE_SEC` (60 s) and merged into the
-snapshot — reconciliation only — plus once per charging heartbeat, whose
-forced observation refreshes the published values on the
-[write policy](#write-policy-issue-93)'s cadence. A broker that accepts the connection and then
+snapshot.
+A [heartbeat](#write-policy-issue-93) uses fresh, unpublished MQTT data or
+waits for the next scheduled successful HTTP observation. A broker that accepts the connection and then
 denies `<MQTT_TOPIC>/#` delivers nothing, which looks exactly like an idle
-charger: the bridge keeps HTTP as the status source at its usual 10 s cadence,
+charger: the bridge keeps HTTP as the status source at the 10 s cadence,
 logs the degraded source once (`status source: http (mqtt connected,
 <topic>/# not subscribed)`) and writes `source: "http"` with
 `mqtt_connected: true` to `status/health`. `/config` follows the same
@@ -240,8 +241,8 @@ logs `config: mqtt subscribed but no config_version observed; …` once. A faile
 retry is owed with a bounded backoff (5 s, doubling to 60 s); only a _new_
 `config_version` — including the retained value republished on a reconnect —
 re-arms the event and retries immediately. The schedule loop is unchanged. While
-the broker is disconnected — or the flag is off — the bridge polls exactly as
-before: 10 s status, 60 s config, 60 s schedule.
+the broker is disconnected — or the flag is off — the defaults are
+10 s status, 60 s config, 60 s schedule.
 
 **Merged snapshots.** A burst carries only the fields that changed, so a burst is
 buffered for ~500 ms and merged into a snapshot seeded from the last `/status`
@@ -256,7 +257,7 @@ complete — it was flushed from a seeded source and carries a numeric `state`.
 Completeness is a **flush-time** fact carried with the snapshot, so a seed that
 lands while it waits in the queue does not promote it. Without that gate a
 bridge that restarted while the charger's HTTP was wedged would read the first
-`amp` update as "charging stopped". The 60 s reconcile refreshes both the seed
+`amp` update as "charging stopped". The scheduled reconcile refreshes both the seed
 and the authoritative document.
 
 **Apply queue.** Flushes are handed to the apply worker through a bounded queue
@@ -302,7 +303,8 @@ connected)` when the broker was never reached, or `(mqtt connected, <topic>/#
 not subscribed)` when the topics are denied, or `(mqtt connected, gateway announced
 disconnected)` when only the charger is gone), written to
 `status/health.source` together with the transport fields (a link that drops
-while the source stays `http` is rewritten too, as is the first announcement), and a drop resumes the 10 s poll immediately. The broker
+while the source stays `http` is rewritten too, as is the first announcement),
+and a drop resumes the 10 s HTTP cadence immediately. The broker
 link's own failures are logged too — `mqtt connect refused (…)`, `mqtt connect
 failed (…)`, `mqtt subscription denied (…)`, `mqtt announce subscription denied
 (…)`, `mqtt disconnected (…)` — so a wrong `MQTT_PASS` or an ACL-denied
@@ -353,47 +355,46 @@ credentials (it is redacted from `status/config`).
 
 ### Watchdog (charger health)
 
-The status loop counts consecutive `/status` failures. After `WATCHDOG_FAILURES`
-(default 3, ≈ 30 s at the 10 s poll — under MQTT the reconcile is the only
-`/status` poll, so the same three failures take ≈ 3 min) the charger is
-**unhealthy** and the bridge tries a bounded recovery instead of only logging
-`charger offline`:
+The status loop counts consecutive failed `/status` rounds. A transient
+failure gets one fresh-connection retry after 2 s, without holding the shared
+transport lock. This includes an undecodable JSON body on an otherwise
+successful reply. A recovered retry clears the streak. Authentication and
+schema failures count immediately; mutating requests never get this retry.
+The status probe refuses redirects; other requests retain their existing
+redirect handling.
+After `WATCHDOG_FAILURES` (default 5) the watchdog writes unhealthy health and
+alerts: allow roughly five minutes at the quiet MQTT reconcile cadence or
+50 seconds in HTTP fallback, plus request/retry latency. `WATCHDOG_ENABLED=false`
+still disables watchdog health and alerts.
 
-1. **Probe.** One extra `GET /status`. Only a usable reply means the gateway can
-   be reached over HTTP. A timeout, connection error, auth failure or non-2xx
-   reply means it cannot (mains off, Wi-Fi dropped, wrong credentials) — but
-   that alone no longer ends the attempt: with `MQTT_ENABLED=true` and a ready
-   MQTT link the restart goes out over MQTT instead. When **neither** transport
-   can carry one, **no restart is attempted**: the watchdog alerts only, with
-   `Recovery failed — power cycle may be required`.
-2. **Classify.** The last two successful `/status` samples decide the domain:
+1. **Opt in.** `WATCHDOG_AUTO_RESTART` defaults to `false`. If enabled and
+   no guard blocks recovery, one diagnostic `GET /status` confirms HTTP is
+   reachable. Fresh MQTT data, an auth/contract error, or an unreachable HTTP
+   endpoint cannot justify a restart. With `http_reachable=false`, the opt-in
+   path can only alert if it reaches a recovery decision; there is no MQTT
+   restart. In practice `restart_evse` is the usable recovery path: the
+   gateway must still serve HTTP while its controller is failing.
+   `restart_gateway` can only be sent after the gateway has already answered
+   a diagnostic probe, so it cannot revive a wedged HTTP endpoint.
+2. **Classify.** HTTP samples decide the domain:
    `rapi_connected`/`evse_connected` false, or `comm_success` frozen while
    `comm_sent` rises, is controller-side (firmware v5.1.5 counters); otherwise
    it is gateway-side (a healthy controller behind a failing HTTP server).
    Missing fields are treated as healthy — the watchdog never invents a
    controller fault it cannot see. This stays on the HTTP replies: MQTT
-   publishes no `comm_*` or `rapi_connected`, so the Last Will supplements the
-   classification, never replaces it.
+   publishes no `comm_*` or `rapi_connected`.
 3. **Restart.** `POST /restart` with `{"device": "gateway"}` or
-   `{"device": "evse"}` through the shared session, or — only when the probe
-   could not reach HTTP and MQTT is ready — a QoS 0 publish of the same JSON
-   document on `<MQTT_TOPIC>/restart` through the MQTT source. Exactly one
-   transport is used per attempt (a published MQTT restart is never also posted
-   over HTTP). Each attempt logs its inputs (`failures`, `http_ok`,
-   `controller_ok`, `charging`, `mqtt_ready`) and its outcome; `status/health`
-   records `last_transport` (`"http"`/`"mqtt"`) beside `last_action`. A publish
-   the client rejects is recorded as `failed (…)` and still spends the attempt
-   and its cooldown; a publish it accepts is fire-and-forget (QoS 0).
-4. **Guards.** At most `WATCHDOG_MAX_PER_HOUR` (3) attempts in a trailing hour,
-   at least `WATCHDOG_COOLDOWN_SEC` (600 s) between attempts, and no restart
+   `{"device": "evse"}` through the shared session, without retry. Each
+   attempt is logged, recorded in `status/health`, and spends the allowance
+   and cooldown even if the POST fails.
+4. **Guards.** At most one attempt in a trailing hour, at least 1800 s
+   between attempts, and no restart
    while the last known state is charging unless
    `WATCHDOG_RESTART_WHILE_CHARGING=true`. A stale "charging" state keeps
    blocking, because with no successful poll there is no fresher one. The
-   guards are transport-independent: a blocked restart publishes nothing.
+   old cap/cooldown environment settings cannot weaken these guards.
 5. **Recover.** A successful `/status` poll clears the streak and pushes
-   `Charger recovered`. A published restart is fire-and-forget, so that next
-   successful probe (the 60 s reconcile while MQTT carries status) is what
-   proves recovery and clears the health state.
+   `Charger recovered`. A restart response alone does not prove recovery.
 
 **The Last Will as an availability input (issue #45).** The source subscribes to
 `MQTT_ANNOUNCE_TOPIC` (`openevse/announce/#`, or any filter ending in `/#` — a
@@ -401,28 +402,18 @@ filter without that suffix is matched exactly), whose retained payload flips to
 `{"state": "disconnected"}` when the broker's keepalive expires. A gateway that
 announced `disconnected` is treated as unavailable even though our broker link
 is intact: `status/health.mqtt_connected` becomes `false` (with
-`mqtt_announced: false` and `mqtt_last_lwt_at`), status falls back to the 10 s
-HTTP poll, and an HTTP outage in that state is **alert-only** — publishing a
-restart to a gateway that is not on the broker would not reach it. The first
-`{"state": "connected"}` after a reconnect clears the flag and MQTT becomes a
-restart transport again. Unknown is not disconnected: until an announcement
-arrives the watchdog infers no outage, and a ready MQTT link (connected, status
-subscription granted) remains a restart transport — only `mqtt_announced: false`
-withdraws it. A denied or mis-set announce filter therefore still allows MQTT
-restarts; it is the outage inference that stays on HTTP.
+`mqtt_announced: false` and `mqtt_last_lwt_at`) and status falls back to the
+10 s HTTP cadence. `{"state": "connected"}` clears the flag and allows
+MQTT status to resume. No announcement is not a disconnect.
 
-While unhealthy the bridge makes one probe per tick in addition to the failed
-poll; a restart attempt is recorded only when the probe (and the guards) allow
-one. Pushes are edge-only: one per unhealthy episode — the restart body, the
-alert-only `Recovery failed — power cycle may be required` when neither HTTP nor
-MQTT can carry a restart, or `Charger unresponsive — restart blocked (…)` when a
-guard stopped the attempt (charging guard, cooldown, hourly cap; the charging
-body names `WATCHDOG_RESTART_WHILE_CHARGING`) — then one when the episode still
-has not recovered after an attempt (`Recovery failed — power cycle may be
-required`, also raised when the hour's allowance is spent), and one on recovery.
-A blocked entry never claims a failure, because nothing was attempted. The
-existing `Charger offline` push still fires on the first failed poll of an
-outage, so one outage can produce two pushes.
+Pushes are edge-only: one per unhealthy episode, one if an attempted recovery
+fails, and one on recovery. The separate `Charger offline` push still fires
+on the status outage edge.
+
+The journal emits hourly `gateway totals` with cumulative seconds in each
+status mode, HTTP requests by method and endpoint, accepted MQTT publishes by
+topic, recovered retries, and watchdog decisions. Compare deltas between
+summaries for the per-mode requests per minute.
 
 `status/health` is written on every transition and every attempt — not on every
 tick, so a healthy bridge writes it once:
@@ -439,31 +430,23 @@ status/health  { state, reason, http_ok, controller_ok, last_attempt_at,
 section above (present only when MQTT is configured, and merged so they survive
 watchdog writes — the watchdog refreshes them on each of its own writes);
 `reason` is the decision's explanation (e.g. `cooldown after the last attempt
-(600s)`, or `HTTP unreachable; restarting the gateway over MQTT`); `last_action`
-is `restart_gateway`, `restart_evse`, `alert` (no transport could carry a
-restart, never attempted) or `none` (a guard blocked the attempt);
-`last_transport` is the path the last attempt used (`"http"`/`"mqtt"`, `null`
+(1800s)`, or `automatic restart disabled`); `last_action` is `restart_gateway`,
+`restart_evse`, `alert` (alert without an attempt) or `none` (a guard blocked
+the attempt);
+`last_transport` is the path the last attempt used (`"http"`, `null`
 until one exists); `last_result` is the outcome of the last attempt (`HTTP 200`
-/ `MQTT published` / `failed (…)`), or the explanation when no attempt has been
+/ `failed (…)`), or the explanation when no attempt has been
 made. Once an attempt exists, the attempt's fields stay on record for the rest of
 the process — later probe results are carried by `http_ok` and `reason`.
 
-**When a physical power cycle is still required.** A gateway that answers
-nothing over HTTP **and** is gone from the broker (its Last Will fired, or the
-bridge's MQTT link is down) cannot be restarted from the Pi; the watchdog alerts
-`Recovery failed — power cycle may be required` without attempting anything. A
-controller that does not come back after `{"device": "evse"}` needs hands-on
-attention too. If `status/health.http_ok` stays `false` and `mqtt_connected` is
-`false`, check the charger's power and its LAN association before assuming a
-firmware problem. The hourly cap bounds restart attempts only when some
-transport can reach the gateway; a device with no reachable transport gets the
-edge alert and is probed once per status tick until it recovers or the watchdog
-is disabled, so no restart allowance is consumed.
+**When a physical power cycle may be required.** A gateway that answers
+nothing over HTTP will not be restarted by the watchdog. If `http_ok` and
+`mqtt_connected` both stay `false`, check the charger's power and network
+before assuming a firmware problem.
 
-**Disabling.** `WATCHDOG_ENABLED=false` stops all probes, restarts, health writes
-and watchdog pushes, and the failure counter is not kept; `status/health` is then
-left exactly as it was (possibly stale). Offline and health notifications are
-unaffected.
+**Disabling.** `WATCHDOG_ENABLED=false` stops watchdog probes, restarts, health
+writes and pushes; the failure streak is not kept. Status polling, MQTT
+transport health and the separate offline notification are unaffected.
 
 ## What the bridge writes
 
@@ -512,25 +495,22 @@ guards are unchanged). The cadence, by field kind:
   worst-case bound: a flapping charger cannot exceed one write per 30 s.
 - **Continuous values** — `session_energy`, `total_energy`, `elapsed`, `power`,
   `voltage` — never trigger a write. They move constantly while
-  charging, so they are carried by the heartbeats: at least one write per
-  `CHARGING_HEARTBEAT_SEC` (60 s) while charging, one per `HEARTBEAT_INTERVAL`
+  charging, so heartbeats carry them when fresh data is available, after
+  `CHARGING_HEARTBEAT_SEC` (60 s) while charging or `HEARTBEAT_INTERVAL`
   (300 s) otherwise. No write ever originates from `elapsed` alone — the app
   interpolates it locally from the write anchor.
 - **A heartbeat is a full curated payload, never a timestamp-only bump.** When
-  due, the scheduler first forces a fresh observation through the existing
-  HTTP reconcile path (`GET /status` → `parse_status` → `apply_status` with
-  the mqtt-mark/arrival/seed guards) and publishes what that observation
-  applied. If nothing fresh landed — the charger did not answer and MQTT
-  stayed silent — there is no write: a fresh `updated_at` on stale values
-  would corrupt the app's live-cost interval `[updated_at − elapsed,
-updated_at]`. Under HTTP-only mode the status poll is the observation and
-  the heartbeat just publishes.
+  due, the scheduler can publish recent MQTT data that no status write has
+  used yet, or wait for the next scheduled successful HTTP poll. It never
+  starts a request or republishes stale readings as a heartbeat.
+  `updated_at` is the server write time for liveness; `pricing_observed_at`
+  preserves the observed energy/timer anchor for live Status and History pricing.
 - **A completed command forces an immediate write** bypassing both cadences
   and the rate limit: the app holds its session clock until a _status_ write
   lands, so the command document's own write is not a substitute. A failed
   command forces nothing — the app clears its held clock only when the send
   itself fails on the device, so a bridge-reported failure leaves the clock
-  frozen until the next heartbeat write (≤60 s while charging), where it
+  frozen until the next status write backed by fresh data, where it
   self-clears.
 - **No-op suppression:** a due trigger whose payload equals the last written
   payload (ignoring `updated_at`) writes nothing. A due heartbeat always
@@ -821,14 +801,11 @@ charger being offline is also `unknown`: the loop reads the tracker's online
 fact beside its own fetch, so a stale arbitration never reads as current.
 
 **Cadence.** The claims loop (`bridge.claims_loop`) has no polling interval of
-its own — it is woken by a trigger the other loops set: every applied `/status`
-observation (the reconcile tick, HTTP or heartbeat-forced), a `claims_version`
-move in an observed `/status` reply, a `state`/`state_label` transition
-arriving over either transport, or a charger-offline transition the status loop
-landed (under MQTT that answers a stop — or an outage, once its
-two-failed-reconcile landing fires — within the 5 s debounce plus one 1 s tick
-instead of the 60 s reconcile / 300 s safety cadence — a trigger landing inside
-the window is deferred to its close, never dropped for the reconcile). A 300 s
+its own — a `claims_version` change in an applied `/status` reply, a
+`state`/`state_label` or effective vehicle connectedness change over either
+transport, or a real outage or
+recovery edge wakes it. Unchanged `/status` replies do not. A trigger landing
+inside the debounce window is deferred to its close. A 300 s
 safety cadence refreshes the document even if no trigger ever fires. One `GET
 /claims/target` per fetched tick, debounced ≥ 5 s.
 
@@ -946,9 +923,10 @@ repeated hour merges into one bucket (both `01` hours accumulate under
 day `hours["02"]` is absent. `kwh` stays the day's true total either way, so for a
 day recorded since hourly capture began `sum(hours) == kwh`.
 
-**Accuracy.** A delta lands in the hour the bridge observed it in, so it can be
-misattributed by at most one status interval: 10 s over HTTP, or the reconcile
-interval under MQTT.
+**Accuracy.** A delta lands in the hour the bridge observed it in, so under
+normal operation the uncertainty is one observation gap: 10 s for HTTP
+polling, or the time between MQTT snapshots (with 60 s HTTP reconciliation).
+Failed or discarded observations can extend the gap.
 
 `history/<date>` — not `history/daily/<date>` — because
 Firestore document paths must have an even number of segments, and
@@ -1391,9 +1369,8 @@ watched the plug-in from its first charging tick to this close and the block's
 `wh` already covers the plug-in (the per-tick accumulation, or a counter the
 charger carried into the block at no more than the charger could deliver in one
 observation window), that vouching replaces the timer and vehicle half of the
-test. The window is fixed at twice the _default_ reconcile cadence (120 s,
-~883 Wh at this charger's cabinet limit) whatever `MQTT_RECONCILE_SEC` is set
-to: it is a constant bound, not a reading of the live poll, because the
+test. The window is fixed at 120 s (~883 Wh at this charger's cabinet limit),
+independent of polling cadence: it is not a reading of the live poll, because the
 tracker's gap is the charger's own MQTT publish stream — or the status interval
 without MQTT. A reconcile cadence wider than the default therefore raises only
 the MQTT stream's upper bound, and can leave a restarted-timer block split when
@@ -1719,6 +1696,10 @@ field of the documents it selects — except `--restart-dropped`, which also
 writes `intervals` because the energy it restores is anchored to journalled
 instants, and `--outage-unticked`, which also writes the one interval the
 journalled outage step belongs to.
+
+Its sibling `pi/repair_day_split.py` uses different evidence: the charger's
+lifetime-counter history meters and a closed window of session totals and
+endpoints, not a journal entry or an energy-complete interval list.
 
 In all eight modes, `open: true` takes precedence over every eligibility check.
 The tool reports the document as `open` and never writes it, even with `--apply`.
@@ -2418,7 +2399,7 @@ summary: 4 to write, 0 skipped (0 open, 0 already-corrected, 0 changed, 0 missin
 
 **A stale counter restore's over-count (#266 § 1) — `--stale-restore`.** The
 inverse of the legacy under-count: the stored `wh` sits **above** an
-energy-complete interval list, past the web band, and the energy above the list
+energy-complete interval list, past the historical repair band, and the energy above the list
 is not energy at all. On 21 Nov 2026 the watchdog restarted the charger gateway
 and the charger restored _all_ its energy counters from a checkpoint about
 9.5 hours old. `sessions/1795281665` closed at **14890.8 Wh** — 9557 Wh of
@@ -2429,7 +2410,8 @@ premise, that a bridge restart and a charger outage left about 6.9 kWh
 unticked, was unsound: the 6.9 kWh is the stale checkpoint's figure, and the
 two intervals are the energy that was actually delivered.
 
-The journal (UTC, the bridge's own timestamps) shows the restore:
+The historical journal (UTC, the bridge's own timestamps) shows the restore
+after a restart over the now-removed MQTT path:
 
 ```
 11-21T19:31:50Z  watchdog: restart_gateway -> mqtt restart device=gateway
@@ -2478,8 +2460,8 @@ other named mode**: one invocation repairs one kind of defect.
   journal's own `%g` precision.
 - The document must be the inverse of the legacy shape: a non-empty, usable,
   non-overlapping list in start order whose sum sits **strictly below** the
-  stored `wh` by more than `max(250 Wh, 2%·stored wh)` — the excess and band
-  `web/js/cost.js` itself computes, from the stored figure. A list inside the
+  stored `wh` by more than the historical repair band,
+  `max(250 Wh, 2% of stored Wh)`. A list inside the
   band, above the stored figure, empty, unusable or unordered is
   `not-stale-restore`: that is not this over-count and no write here could
   repair it.
@@ -2701,6 +2683,59 @@ legacy mode files it `reconcile`).
 | Day   | Recorded kWh | Residual today | Residual after |
 | ----- | ------------ | -------------- | -------------- |
 | 7 Dec | 10.052       | +0.725         | ≈ +0.002       |
+
+**Completing the October archive from day meters.**
+
+Dry-run the closed local window in the same timezone as the history meters:
+
+```bash
+pi/.venv/bin/python pi/repair_day_split.py 2026-10-19..2026-10-22
+```
+
+The timezone defaults to `$TZ` or `/etc/localtime`; use `--tz America/Denver`
+if running off the Pi. Each day must have a usable `kwh` and be past the
+verdict deferral window. A contributing `open: true`, missing endpoint, or
+session crossing the window's bounds refuses the window. A whole-window
+shortage at or below the 250 Wh observation floor is `not-short`, even with
+a sizable pro-rata daily residual: 19–22 Nov is only 38.107 Wh short overall.
+
+The split pins observed intervals that reconcile with stored `wh` within
+`max(250 Wh, 2% of wh)` as fixed evidence. Lists marked `day-split` are derived
+again and reported as `settled` if the list is unchanged. A positive meter on
+a day with no contributing session is `unreachable` and does not block splits
+on other days. If all midnight splits are observed and the shortage is only
+on orphan days, or reconciliation would disregard fixed evidence, the
+window reports `fixed-intervals-conflict` and writes nothing.
+
+For remaining sessions the tool pins single-day totals and continuous
+wall-clock shares, then assigns daily remainders to sole unpinned sessions
+oldest day first. If a day is still contested, it pins the earliest session's
+stored balance only if that session has just one share left, then retries
+daily remainders. A proposed total below stored `wh` is refused. If demand
+exceeds stored `wh`, the tool preserves the latest shares and leaves the
+excess unassigned on the earliest day(s). The day table shows the unassigned
+Wh; the session table shows each proposed share's density and exact endpoints.
+
+**Why S3 is not extended.** `1792613313` stores 10,833.34 Wh over 21,121 s,
+or 1846.5 W, in the observed 1841–1847 W band. Even at the 1920 W pilot
+ceiling it could deliver only 11,264.5 Wh in that time. Assigning the
+21 Oct shortfall to S3 would imply 2076.7 W or about 44–45 additional
+charging minutes at observed power. The meters show a conflict but do not
+establish additional charging in S3, so the repair does not extend it.
+
+Expect three midnight-bounded splits, with all session Wh unchanged:
+`1792455533` gets 10501.426627 / 959.637983 Wh, `1792543109` gets
+6288.073457 / 553.343543 Wh, and `1792613313` gets 10785.585000 / 47.755000 Wh.
+20 and 22 Oct match the meters; 21 Oct attributes 11,338.929 Wh and leaves
+1,350.311 Wh for residual pricing (#279). The unreachable 19 Oct residual
+remains about 1.267 kWh. Calculations use raw meter and timestamp precision.
+
+Only after checking the dry run, repeat with `--apply`. Each update is
+conditioned on the session version classified. It writes only `intervals`
+and `intervals_source: "day-split"`; it never changes session energy or
+elapsed time, history, or its write-once `gap_wh` verdicts. A failed update
+stops the run; re-read with a new dry run before retrying the remaining
+splits. Once all splits are applied, a rerun reports `settled` and `0 to write`.
 
 **Is it the only one?** The read-only scan PR #246 wrote for this unit answers
 issue #242's open question, and it stays owner-run: the local attempt found no

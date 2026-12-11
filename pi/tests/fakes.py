@@ -390,6 +390,14 @@ class FakeSession:
     def __init__(self, responses=None):
         self.responses = list(responses or [])
         self.calls = []
+        self.pool_resets = []
+
+    def get_adapter(self, url):
+        self.pool_resets.append(url)
+        return self
+
+    def close(self):
+        pass
 
     def _call(self, method, url, **kwargs):
         self.calls.append((method, url, kwargs))

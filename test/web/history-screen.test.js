@@ -1162,7 +1162,7 @@ test("a mid-charge week carries the live estimate in today's bar and the summary
   assert.equal(element('history-total').textContent, '1.00');
 
   // A re-delivery of the same write cannot slide the figure: the window is
-  // anchored to the write's own updated_at, never a render clock.
+  // anchored to the legacy fixture's timestamp fallback, never a render clock.
   showHistoryStatus(charging);
   assert.equal(element('history-cost').textContent, fmtMoney(0.3, 'GBP'));
 
