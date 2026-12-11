@@ -2726,12 +2726,13 @@ session crossing the window's bounds refuses the window. A whole-window
 shortage at or below the 250 Wh observation floor is `not-short`, even with
 a sizable pro-rata daily residual: 19–22 Nov is only 38.107 Wh short overall.
 
-The split pins usable intervals that reconcile with stored `wh` within
-`max(250 Wh, 2% of wh)` as fixed evidence, including splits saved by an earlier
-run. It never rewrites those intervals. A window that would require
-disregarding that evidence is refused as `fixed-intervals-conflict`; a
-shortage on a day with no sessions cannot justify replacing observed
-intervals on other days.
+The split pins observed intervals that reconcile with stored `wh` within
+`max(250 Wh, 2% of wh)` as fixed evidence. Lists marked `day-split` are derived
+again and reported as `settled` if the list is unchanged. A positive meter on
+a day with no contributing session is `unreachable` and does not block splits
+on other days. If all midnight splits are observed and the shortage is only
+on orphan days, or reconciliation would disregard fixed evidence, the
+window reports `fixed-intervals-conflict` and writes nothing.
 
 For remaining sessions the tool pins single-day totals and continuous
 wall-clock shares, then assigns daily remainders to sole unpinned sessions

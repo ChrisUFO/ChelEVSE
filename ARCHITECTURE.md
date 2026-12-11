@@ -98,9 +98,10 @@ Data flow, in one line: charger → bridge → Firestore → PWA, and PWA → Fi
 can write `intervals_source: "day-split"` on a closed legacy session when
 day meters derived from `total_energy` support a midnight-bounded attribution.
 It writes only `intervals` and `intervals_source`, preserving `wh` and
-`elapsed`. Usable intervals that reconcile with stored energy are fixed
-evidence, not rewrite candidates. The tool never rewrites history or seam B's
-write-once `gap_wh`.
+`elapsed`. Usable observed intervals that reconcile with stored energy are
+fixed evidence, not rewrite candidates. A `day-split` list is re-derived and
+left alone if unchanged. The tool never rewrites history or seam B's write-once
+`gap_wh`.
 
 ### Rate schedule (`settings/current.rates`)
 

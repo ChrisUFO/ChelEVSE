@@ -9,7 +9,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from archive_reconcile import TRAILING_WINDOW_DAYS
-from day_split_repair import build_split, parse_window
+from day_split_repair import DAY_SPLIT_SOURCE, build_split, parse_window
 from repair_session_wh import (
     _named_snapshots,
     _raw_figure,
@@ -90,14 +90,15 @@ def print_report(plan):
                     for field in ("started_at", "ended_at")
                 )
                 print(f"  {start} -> {end}: {_energy(entry['wh'])} Wh")
-    print(f"\nsummary: {len(writes)} to write")
+    unreachable = sum(row.classification == "unreachable" for row in plan.days.values())
+    print(f"\nsummary: {len(writes)} to write, {unreachable} unreachable")
 
 
 def apply_repairs(db, snapshots, writes):
     applied = failed = 0
     for key, row in writes.items():
         snapshot = snapshots[key]
-        payload = {"intervals": list(row.intervals), "intervals_source": "day-split"}
+        payload = {"intervals": list(row.intervals), "intervals_source": DAY_SPLIT_SOURCE}
         try:
             if snapshot.update_time is None:
                 raise RuntimeError("no snapshot version to condition the write on")

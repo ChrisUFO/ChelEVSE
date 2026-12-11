@@ -101,13 +101,18 @@ class DaySplitTests(unittest.TestCase):
             dict(started_at=midnight, ended_at=doc["ended_at"], wh=200),
         ]
         for stored in (1000, 1100):  # Both totals reconcile within the observation band.
-            with self.subTest(stored=stored):
-                doc["wh"] = stored
-                plan = build_split(days, meters, {"observed": doc}, ZONE, FRESH_FROM)
-                self.assertEqual(plan.classification, "fixed-intervals-conflict")
-                self.assertTrue(plan.blocked)
-                self.assertFalse(plan.writes)
-                self.assertEqual([plan.days[day].remainder for day in days], [0, 0, 500])
+            for source in ({}, {"intervals_source": "observed"}):
+                with self.subTest(stored=stored, source=source):
+                    observed = {**doc, **source, "wh": stored}
+                    plan = build_split(days, meters, {"observed": observed}, ZONE, FRESH_FROM)
+                    self.assertEqual(plan.classification, "fixed-intervals-conflict")
+                    self.assertTrue(plan.blocked)
+                    self.assertFalse(plan.writes)
+                    self.assertEqual(plan.days[days[-1]].classification, "unreachable")
+                    self.assertEqual([plan.days[day].remainder for day in days], [0, 0, 500])
+        derived = {**doc, "intervals_source": "day-split"}
+        plan = build_split(days, meters, {"derived": derived}, ZONE, FRESH_FROM)
+        self.assertEqual([entry["wh"] for entry in plan.writes["derived"].intervals], [500, 500])
 
     def test_shortage_floor_is_inclusive(self):
         days = parse_window("2026-10-19..2026-10-20")

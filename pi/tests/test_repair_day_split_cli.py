@@ -7,7 +7,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import date
 from unittest.mock import patch
 
-from test_day_split_repair import NOV, OCT, S1, S2, S3, fixture
+from test_day_split_repair import NOV, OCT, S1, S2, S3, document, fixture
 
 import repair_day_split as cli
 
@@ -111,6 +111,46 @@ class RepairDaySplitCliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("0 to write", output)
         self.assertTrue(all(len(db.sessions[key].updates) == 1 for key in (S1, S2, S3)))
+
+    def test_orphan_day_does_not_strand_an_unrelated_split_after_partial_apply(self):
+        window = "2026-10-19..2026-10-23"
+        for first_source in ("day-split", "observed"):
+            with self.subTest(first_source=first_source):
+                db = Database(OCT)
+                db.history = Collection(
+                    (day.isoformat(), Reference(day.isoformat(), {"kwh": 0.5}))
+                    for day in cli.parse_window(window)
+                )
+                first = Reference("first", document("2026-10-20T05:00", "2026-10-20T07:00", 1000, None))
+                second = Reference("second", document("2026-10-22T05:00", "2026-10-22T07:00", 1000, None))
+                db.sessions = Collection(first=first, second=second)
+                second.fail_once = True
+
+                code, output = run(db, window, "--apply")
+                self.assertEqual(code, 1)
+                self.assertIn("2 to write, 1 unreachable", output)
+                self.assertIn("1 applied, 1 failed", output)
+                self.assertEqual(first.data["intervals_source"], "day-split")
+                if first_source == "observed":
+                    first.data["intervals_source"] = first_source
+
+                code, output = run(db, window)
+                self.assertEqual(code, 0)
+                self.assertIn("1 to write, 1 unreachable", output)
+                self.assertRegex(output, r"(?m)^first .* settled$")
+                code, output = run(db, window, "--apply")
+                self.assertEqual(code, 0)
+                self.assertIn("1 applied, 0 failed", output)
+                self.assertEqual(len(first.updates), 1)
+                self.assertEqual([entry["wh"] for entry in second.data["intervals"]], [500, 500])
+
+                code, output = run(db, window)
+                self.assertEqual(code, 0)
+                self.assertIn("window: repair (meter minus stored: 500.000000 Wh)", output)
+                self.assertEqual(output.count("0.000 complete"), 4)
+                self.assertRegex(output, r"2026-10-23 +500\.000 +0\.000 +500\.000 unreachable")
+                self.assertIn("0 to write, 1 unreachable", output)
+                self.assertRegex(output, r"(?m)^second .* settled$")
 
     def test_retry_after_partial_apply(self):
         keys = (S1, S2, S3)

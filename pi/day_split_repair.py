@@ -26,6 +26,7 @@ from session_wh_repair import (
 # not any meter, polling, or web pricing tolerance.
 ROUND_OFF_WH = 1e-8
 ONE_DAY = timedelta(days=1)
+DAY_SPLIT_SOURCE = "day-split"
 
 
 @dataclass(frozen=True)
@@ -164,12 +165,17 @@ def classify_session(document, spans, shares):
     )
     density = tuple(shares[day] * 3600 / _seconds(span) for day, span in spans.items())
     total = math.fsum(entry["wh"] for entry in intervals)
-    return replace(row, classification="split", density_w=density,
+    settled = (
+        document.get("intervals_source") == DAY_SPLIT_SOURCE
+        and document.get("intervals") == list(intervals)
+    )
+    return replace(row, classification="settled" if settled else "split", density_w=density,
                    proposed_wh=total, intervals=intervals)
 
 
 def _fixed_shares(document, row, spans):
-    if (row.interval_sum is None
+    if (document.get("intervals_source") == DAY_SPLIT_SOURCE
+            or row.interval_sum is None
             or abs(row.interval_sum - row.stored_wh) > energy_tolerance(row.stored_wh)):
         return None
     # Attribute each observed interval by its own overlap, not the session's
@@ -280,13 +286,9 @@ def build_split(days, meters, documents, zone, fresh_from):
     for key in spans:
         if key not in fixed:
             rows[key] = classify_session(documents[key], spans[key], shares[key])
-    has_fixed_split = any(len(spans[key]) > 1 for key in fixed)
     for day in days:
         fixed_wh = math.fsum(shares[key][day] for key in contributors[day] if key in fixed)
         fixed_conflict |= _zero_noise(fixed_wh - day_rows[day].meter) > 0
-        # A shortage on a day no session touches cannot justify a rewrite of
-        # already reconciled splits elsewhere in the window.
-        fixed_conflict |= has_fixed_split and not contributors[day] and day_rows[day].meter > 0
         pinned = math.fsum(
             shares[key].get(day, 0.0) for key in contributors[day] if key != takers.get(day)
         )
@@ -317,6 +319,16 @@ def build_split(days, meters, documents, zone, fresh_from):
         )
     if shortage <= INTERVAL_ENERGY_FLOOR_WH:
         return SplitPlan("not-short", day_rows, rows, shortage)
-    if fixed_conflict:
+    # Preserve the refusal when all splits are observed and the only deficit
+    # is on orphan days. An orphan must not veto unrelated split candidates.
+    cross_day = {key for key in spans if len(spans[key]) > 1}
+    disjoint_observed_shortage = (
+        bool(cross_day) and cross_day <= fixed
+        and all(not contributors[day] or row.classification == "complete"
+                for day, row in day_rows.items())
+        and any(not contributors[day] and row.classification == "unreachable"
+                for day, row in day_rows.items())
+    )
+    if fixed_conflict or disjoint_observed_shortage:
         return SplitPlan("fixed-intervals-conflict", day_rows, rows, shortage, blocked=True)
     return SplitPlan("repair", day_rows, rows, shortage)
