@@ -156,6 +156,12 @@ function pricingSpans() {
   );
 }
 
+function pricingMeters() {
+  // Use the observed live span, not its priced tail (which can be deduplicated
+  // against the archive) or the browser clock's notion of the current bucket.
+  return periodMeters ? { ...periodMeters, liveSpan: liveSessionSpan(liveStatus) } : undefined;
+}
+
 function summaryCostLabel(summary, markProvisional = true) {
   if (summary?.cost == null) return null;
   const cost = fmtMoney(summary.cost, settings.currency);
@@ -190,7 +196,7 @@ function bucketTotals(point) {
       settings,
       status: liveStatus,
       spans: pricingSpans(),
-      meters: periodMeters ?? undefined,
+      meters: pricingMeters(),
       buckets: new Map(),
     };
   }
@@ -352,7 +358,7 @@ function renderSummary() {
           seriesWindowMs,
           isDay ? dayTotal : sumSeries(series),
           settings,
-          periodMeters ?? undefined,
+          pricingMeters(),
         )
       : null;
   const total = summary

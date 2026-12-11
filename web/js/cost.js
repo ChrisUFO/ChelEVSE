@@ -744,10 +744,12 @@ function recordedWh(kwh) {
   return Number.isFinite(total) && total > 0 ? total * 1000 : 0;
 }
 
-// The bridge certifies the recorded meter, not session attribution or charger
-// agreement. A live span can cross a closed day (including in another browser
-// zone); its priced energy counts as coverage, but overlap cannot veto the marker.
-function settledMeterDifference(spans, window, { days = [] } = {}) {
+// The bridge can publish charging status before it writes `reopened`. Keep an
+// overlapped day provisional while the observed span is live: even a matching
+// marker in the retained payload may be about to be invalidated. History's
+// charging→stopped re-read refreshes the payload; the day settles again only
+// if the server-backed marker still matches and the day isn't reopened.
+function settledMeterDifference(spans, window, { days = [], liveSpan } = {}) {
   const pricedSpans = Array.isArray(spans) ? spans : [];
   let recorded = 0;
   let covered = 0;
@@ -761,7 +763,8 @@ function settledMeterDifference(spans, window, { days = [] } = {}) {
     if (
       !Number.isFinite(doc.closed_at) ||
       !(Number.isFinite(doc.closed_kwh) && Math.abs(doc.kwh - doc.closed_kwh) < 1e-6) ||
-      doc.reopened
+      doc.reopened ||
+      (liveSpan && spanShare(liveSpan, day))
     ) {
       complete = false;
       continue;

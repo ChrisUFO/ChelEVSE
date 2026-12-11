@@ -2118,47 +2118,64 @@ test('lagging current meter never credits a live charge, but a server-backed clo
   );
 });
 
-test('an overlapping pre-midnight live observation cannot veto the close marker', async () => {
-  resetHistory();
-  enterHistory();
-  await switchTo('day');
-  const anchor = new Date(2026, 10, 24, 12);
-  const observed = new Date(2026, 10, 24, 23, 58);
-  const read = new Date(2026, 10, 25, 0, 5);
-  const doc = { id: '2026-11-24', exists: true, kwh: 1.5, fromCache: false };
-  const session = { wh: 2000, started_at: new Date(2026, 10, 24, 22), ended_at: observed };
-  const settings = { ...nightly(), currency: 'USD' };
-  const loadDay = (status, day) => {
-    showHistoryStatus(status);
-    applyHistory(periodById('day'), day, null, anchor, [session], read);
-    showHistorySettings(settings);
-  };
+for (const source of ['legacy', 'pricing observation']) {
+  test(`a retained close becomes provisional on live overlap (${source})`, async () => {
+    resetHistory();
+    enterHistory();
+    await switchTo('day');
+    const anchor = new Date(2026, 10, 24, 12);
+    const observed = new Date(2026, 10, 24, 23, 58);
+    const read = new Date(2026, 10, 25, 0, 5);
+    const doc = { ...closedDay('2026-11-24', 1.5), exists: true, fromCache: false };
+    const session = { wh: 2000, started_at: new Date(2026, 10, 24, 22), ended_at: observed };
+    const settings = { ...nightly(), currency: 'USD' };
+    const loadDay = (day) => {
+      applyHistory(periodById('day'), day, null, anchor, [session], read);
+      showHistorySettings(settings);
+    };
 
-  const caption = element('history-cost-coverage');
-  const cost = element('history-cost');
-  for (const [source, status] of [
-    ['legacy', statusAt(3, observed.getTime(), 240, 2000)],
-    [
-      'observed',
-      statusAt(3, read.getTime(), 240, 2000, {
-        pricing_observed_at: { toMillis: () => observed.getTime() },
-      }),
-    ],
-  ]) {
-    loadDay(status, doc);
-    assert.equal(caption.textContent, '', source);
-    assert.equal(caption.hidden, true, source);
-    assert.equal(cost.textContent, 'USD 0.60 (provisional)', source);
-    loadDay(status, { ...doc, ...closedDay(doc.id, doc.kwh) });
-    assert.equal(caption.hidden, false, source);
-    assert.equal(
-      caption.textContent,
-      'meter credit for excess session energy — 0.50 kWh × USD 0.30 = USD 0.15',
-      source,
-    );
-    assert.equal(cost.textContent, 'USD 0.45', source);
-  }
-});
+    const caption = element('history-cost-coverage');
+    const cost = element('history-cost');
+    const expectSettled = () => {
+      assert.equal(cost.textContent, 'USD 0.45');
+      assert.equal(caption.hidden, false);
+      assert.equal(
+        caption.textContent,
+        'meter credit for excess session energy — 0.50 kWh × USD 0.30 = USD 0.15',
+      );
+    };
+    const expectProvisional = () => {
+      assert.equal(cost.textContent, 'USD 0.60 (provisional)');
+      assert.equal(caption.hidden, true);
+      assert.equal(caption.textContent, '');
+    };
+
+    loadDay(doc);
+    expectSettled();
+    // A live span wholly after this day leaves its credit alone.
+    showHistoryStatus(statusAt(3, read.getTime(), 240, 2000));
+    expectSettled();
+    // The status push is the only update: the on-screen marker still matches.
+    const status =
+      source === 'legacy'
+        ? statusAt(3, observed.getTime(), 240, 2000)
+        : statusAt(3, read.getTime(), 240, 2000, {
+            pricing_observed_at: { toMillis: () => observed.getTime() },
+          });
+    showHistoryStatus(status);
+    expectProvisional();
+    loadDay({ ...doc, reopened: true });
+    expectProvisional();
+
+    showHistoryStatus(statusAt(1, read.getTime(), 240, 2000));
+    assert.match(element('chart-empty-title').textContent, /Loading/);
+    await readFailed();
+    loadDay({ ...doc, reopened: true });
+    expectProvisional();
+    loadDay({ ...doc, reopened: false });
+    expectSettled();
+  });
+}
 
 test('a prior day without a close stays provisional with a live charge crossing midnight', async () => {
   resetHistory();
