@@ -72,7 +72,6 @@ class WritePolicy:
         self.last_written = None
         self.triggered = False
         self.forced = False
-        self._next_heartbeat_poll = 0.0
 
     def heartbeat_period(self, state):
         """Seconds between heartbeat writes for the current charging state."""
@@ -86,20 +85,6 @@ class WritePolicy:
             self.last_write_at is None
             or now - self.last_write_at >= self.heartbeat_period(state)
         )
-
-    def heartbeat_poll_due(self, now, state):
-        """True when a heartbeat may force an HTTP reconcile now.
-
-        Paced once per period: a failing forced reconcile (charger
-        unreachable) must keep the reconcile cadence instead of re-polling on
-        every 1 s tick -- two failures a second apart would flag an outage an
-        idle-but-silent charger does not deserve.
-        """
-        return now >= self._next_heartbeat_poll and self.heartbeat_due(now, state)
-
-    def note_heartbeat_poll(self, now, state):
-        """Mark one heartbeat-driven poll as attempted (paces the next)."""
-        self._next_heartbeat_poll = now + self.heartbeat_period(state)
 
     def note_trigger(self, reason):
         """Arm a discrete trigger; ``reason`` names it for the journal/tests.

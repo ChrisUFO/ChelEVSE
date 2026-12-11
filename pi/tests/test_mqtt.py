@@ -40,7 +40,7 @@ class _RecordingWatchdog:
     def record_success(self, _payload):
         self.successes += 1
 
-    def observe_failure(self, _charging):
+    def observe_failure(self, _charging, **_kwargs):
         self.failures += 1
 
 
@@ -700,7 +700,7 @@ class MqttConfigTests(unittest.TestCase):
         self.assertFalse(config.enabled)
         self.assertEqual(config.topic, "chelevse")
         self.assertEqual(config.port, 1883)
-        self.assertEqual(config.reconcile_sec, 60)
+        self.assertEqual(config.reconcile_sec, 120)
         self.assertEqual(config.client_id, "chelevse-bridge")
         self.assertEqual(config.announce_topic, "openevse/announce/#")
         self.assertEqual(config, bridge.MqttConfig())
@@ -1668,9 +1668,23 @@ class StatusLoopMqttTests(unittest.TestCase):
         sink=None,
         interval=10,
         claims_holder=None,
+        tick_seconds=1,
+        on_retry=None,
     ):
         transport = bridge.ChargerTransport(session)
-        with mock.patch.object(bridge, "_stop", _StopAfter(polls, on_wait)):
+        now = 1000
+
+        def wait():
+            nonlocal now
+            now += tick_seconds
+            if on_wait is not None:
+                on_wait()
+
+        with (
+            mock.patch.object(bridge, "_stop", _StopAfter(polls, wait)),
+            mock.patch.object(bridge.time, "monotonic", lambda: now),
+            mock.patch.object(bridge, "_wait_status_retry", side_effect=on_retry, return_value=False),
+        ):
             bridge.status_loop(
                 self.db,
                 bridge.ChargerHost("charger"),
@@ -1699,13 +1713,120 @@ class StatusLoopMqttTests(unittest.TestCase):
             if waits["n"] == 2:
                 client.drop()  # broker connection lost mid-run
 
-        self.run_loop(session, polls=4, on_wait=on_wait)
-        # One seed/reconcile poll while MQTT is healthy, one immediately after
-        # the fallback; no 10 s polling in between.
+        self.run_loop(session, polls=4, on_wait=on_wait, interval=30, tick_seconds=10)
+        # One seed poll at t=0 and one fallback poll at t=30. The drop at
+        # t=20 pulls in the deadline but doesn't stack a request.
         self.assertEqual(len(session.calls), 2)
         health = self.db.data["status"]["health"]
         self.assertEqual(health["source"], "http")
         self.assertFalse(health["mqtt_connected"])
+
+    def test_healthy_mqtt_reconciles_every_120_seconds(self):
+        self.connect()
+        times = []
+        session = _HookedSession(
+            [FakeResponse(200, status_payload())] * 3,
+            lambda _: times.append(bridge.time.monotonic() - 1000),
+        )
+        self.run_loop(session, polls=25, tick_seconds=10, reconcile=120, interval=30)
+        self.assertEqual(times, [0, 120, 240])
+
+    def test_request_metrics_distinguish_endpoint_and_status_mode(self):
+        self.connect()
+        session = FakeSession()
+        transport = bridge.ChargerTransport(session)
+        self.source.on_publish = lambda topic: transport.counts.record(f"MQTT publish {topic}")
+        transport.get("http://charger/status", timeout=(2, 8))
+        transport.counts.set_mode("mqtt")
+        transport.get("http://charger/status", timeout=(2, 8))
+        transport.get("http://charger/config", timeout=(2, 8))
+        self.source.publish("rapi/in/$FS", "", qos=0)
+        self.assertEqual(transport.counts.snapshot(), {
+            "http: HTTP GET /status": 1,
+            "mqtt: HTTP GET /status": 1,
+            "mqtt: HTTP GET /config": 1,
+            "mqtt: MQTT publish rapi/in": 1,
+        })
+
+    def test_unavailable_mqtt_polls_every_30_seconds(self):
+        times = []
+        session = _HookedSession(
+            [FakeResponse(200, status_payload())] * 3,
+            lambda _: times.append(bridge.time.monotonic() - 1000),
+        )
+        self.run_loop(session, polls=7, tick_seconds=10, reconcile=120, interval=30)
+        self.assertEqual(times, [0, 30, 60])
+
+    def test_boot_and_plug_checks_coalesce_and_resume_healthy_cadence(self):
+        client = self.connect()
+        sink = bridge.StatusSink(self.db, self.tracker, self.notifier)
+        times = []
+        session = _HookedSession(
+            [
+                FakeResponse(200, status_payload(vehicle=0)),
+                FakeResponse(200, status_payload(vehicle=1)),
+                FakeResponse(200, status_payload(vehicle=1)),
+            ],
+            lambda _: times.append(bridge.time.monotonic() - 1000),
+        )
+
+        def edges():
+            elapsed = bridge.time.monotonic() - 1000
+            if elapsed == 10:
+                client.deliver("openevse/announce/3988", '{"state":"connected"}')
+            elif elapsed == 20:
+                sink.apply_status({"vehicle": 1}, "mqtt", complete=False)
+
+        self.run_loop(
+            session, polls=16, tick_seconds=10, reconcile=120, interval=30,
+            on_wait=edges, sink=sink,
+        )
+        self.assertEqual(times, [0, 30, 150])
+
+    def test_retry_retakes_both_generation_marks(self):
+        client = self.connect()
+        sink = bridge.StatusSink(self.db, self.tracker, self.notifier)
+        session = FakeSession([
+            requests.ReadTimeout(),
+            FakeResponse(200, status_payload(state=1, comm_sent=99)),
+        ])
+
+        def new_mqtt_snapshot():
+            client.deliver("chelevse/state", 3)
+            self.source.flush()
+            sink.apply_status({"state": 3}, "mqtt")
+            return False
+
+        self.run_loop(session, polls=1, sink=sink, on_retry=new_mqtt_snapshot)
+        self.assertEqual(self.tracker.state, 1)
+        self.assertEqual(self.source.snapshot["comm_sent"], 99)
+        self.assertEqual(self.watchdog.successes, 1)
+        self.assertEqual(self.watchdog.failures, 0)
+
+    def test_fresh_mqtt_during_diagnostic_blocks_an_opted_in_restart(self):
+        client = self.connect()
+        probes = []
+
+        def answer(_):
+            probes.append(None)
+            if len(probes) == 3:
+                client.deliver("chelevse/state", 1)
+                self.source.flush()
+
+        session = _HookedSession(
+            [requests.ReadTimeout(), requests.ReadTimeout(), FakeResponse(200, status_payload())],
+            answer,
+        )
+        self.watchdog = bridge.Watchdog(
+            self.db, bridge.ChargerHost("charger"), None,
+            bridge.ChargerTransport(session), self.notifier,
+            bridge.WatchdogConfig(threshold=1, auto_restart=True), mqtt=self.source,
+        )
+        self.run_loop(session, polls=1)
+        self.assertEqual(len(session.calls), 3)
+        self.assertTrue(all(method == "get" for method, _, _ in session.calls))
+        self.assertEqual(client.published, [])
+        self.assertEqual(self.notifier.bodies, [bridge.WATCHDOG_ALERT_MQTT_FRESH])
 
     def test_every_reconcile_applies_while_mqtt_is_quiet(self):
         # A granted subscription that publishes nothing (an idle charger)
@@ -1873,8 +1994,8 @@ class StatusLoopMqttTests(unittest.TestCase):
 
     def test_http_failure_without_mqtt_traffic_flags_offline(self):
         self.connect()
-        session = FakeSession([requests.ConnectionError("gone")] * 3)
-        self.run_loop(session, polls=2, reconcile=0)
+        session = FakeSession([requests.ConnectionError("gone")] * 4)
+        self.run_loop(session, polls=2, reconcile=0, interval=0)
         self.assertFalse(self.tracker.charger_online)
         self.assertEqual(self.notifier.bodies, ["Charger offline"])
         self.assertFalse(self.db.data["status"]["current"]["charger_online"])
@@ -2072,7 +2193,7 @@ class StatusLoopMqttTests(unittest.TestCase):
         # charger is still connected, and writing charger_online: false would
         # push a false alert.
         self.connect()
-        session = FakeSession([requests.ConnectionError("idle blip")])
+        session = FakeSession([requests.ConnectionError("idle blip")] * 2)
         logs = []
         with mock.patch.object(bridge, "log", logs.append):
             self.run_loop(session, polls=1, reconcile=0)
@@ -2088,8 +2209,8 @@ class StatusLoopMqttTests(unittest.TestCase):
 
     def test_repeated_failed_reconciles_do_flag_the_outage(self):
         self.connect()
-        session = FakeSession([requests.ConnectionError("gone")] * 3)
-        self.run_loop(session, polls=2, reconcile=0)
+        session = FakeSession([requests.ConnectionError("gone")] * 4)
+        self.run_loop(session, polls=2, reconcile=0, interval=0)
         self.assertFalse(self.tracker.charger_online)
         self.assertEqual(self.notifier.bodies, ["Charger offline"])
 
@@ -2098,7 +2219,7 @@ class StatusLoopMqttTests(unittest.TestCase):
         # no transition landed, so the claims loop is not woken either.
         self.connect()
         holder = claims.ClaimsObservations()
-        session = FakeSession([requests.ConnectionError("idle blip")])
+        session = FakeSession([requests.ConnectionError("idle blip")] * 2)
         self.run_loop(session, polls=1, reconcile=0, claims_holder=holder)
         self.assertFalse(holder.trigger.is_set())
 
@@ -2109,8 +2230,8 @@ class StatusLoopMqttTests(unittest.TestCase):
         # charger for up to the 300 s safety cadence (#159).
         self.connect()
         holder = claims.ClaimsObservations()
-        session = FakeSession([requests.ConnectionError("gone")] * 3)
-        self.run_loop(session, polls=2, reconcile=0, claims_holder=holder)
+        session = FakeSession([requests.ConnectionError("gone")] * 4)
+        self.run_loop(session, polls=2, reconcile=0, interval=0, claims_holder=holder)
         self.assertFalse(self.tracker.charger_online)  # the transition landed
         self.assertTrue(holder.trigger.is_set())
 
@@ -2124,7 +2245,7 @@ class StatusLoopMqttTests(unittest.TestCase):
         # is left visible to the test.
         self.connect()
         holder = claims.ClaimsObservations()
-        session = FakeSession([requests.ConnectionError("gone")] * 3)
+        session = FakeSession([requests.ConnectionError("gone")] * 6)
         waits = []
 
         def on_wait():
@@ -2136,6 +2257,7 @@ class StatusLoopMqttTests(unittest.TestCase):
             session,
             polls=3,
             reconcile=0,
+            interval=0,
             claims_holder=holder,
             on_wait=on_wait,
         )
@@ -2162,10 +2284,10 @@ class StatusLoopMqttTests(unittest.TestCase):
         sink = bridge.StatusSink(
             self.db, self.tracker, self.notifier, arrivals=arrival_hook
         )
-        session = FakeSession([requests.ConnectionError("gone")] * 3)
+        session = FakeSession([requests.ConnectionError("gone")] * 6)
         logs = []
         with mock.patch.object(bridge, "log", logs.append):
-            self.run_loop(session, polls=3, reconcile=0, sink=sink)
+            self.run_loop(session, polls=3, reconcile=0, interval=0, sink=sink)
         self.assertNotEqual(self.tracker.charger_online, False)
         self.assertEqual(self.notifier.bodies, [])
         self.assertNotIn(
@@ -2200,10 +2322,10 @@ class StatusLoopMqttTests(unittest.TestCase):
         sink = bridge.StatusSink(
             self.db, self.tracker, self.notifier, arrivals=arrival_hook
         )
-        session = FakeSession([requests.ConnectionError("gone")] * 3)
+        session = FakeSession([requests.ConnectionError("gone")] * 6)
         logs = []
         with mock.patch.object(bridge, "log", logs.append):
-            self.run_loop(session, polls=3, reconcile=0, sink=sink)
+            self.run_loop(session, polls=3, reconcile=0, interval=0, sink=sink)
         self.assertNotEqual(self.tracker.charger_online, False)
         self.assertEqual(self.notifier.bodies, [])
         self.assertNotIn(
@@ -2614,7 +2736,7 @@ class RunWiringTests(unittest.TestCase):
         source.start.assert_called_once_with()
         source.stop.assert_called_once_with()
         self.assertEqual(calls["status_loop"][0][8], source)
-        self.assertEqual(calls["status_loop"][0][9], 60)
+        self.assertEqual(calls["status_loop"][0][9], 120)
         self.assertEqual(calls["config_loop"][0][6], source)
         worker = [args for name, args in threads if name == "mqtt_status_loop"]
         self.assertEqual(len(worker), 1)

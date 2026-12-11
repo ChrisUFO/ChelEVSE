@@ -4941,10 +4941,10 @@ class ChargerSessionTests(unittest.TestCase):
         for method in ("get", "post", "delete"):
             with self.subTest(method=method):
                 url = f"http://charger/{method}"
-                kwargs = {"timeout": 5, "auth": ("user", "pass")}
+                kwargs = {"timeout": (2, 8), "auth": ("user", "pass")}
                 resp = getattr(transport, method)(url, **kwargs)
                 self.assertEqual(resp.status_code, 200)
-                self.assertEqual(session.calls[-1], (method, url, kwargs))
+                self.assertEqual(session.calls[-1], (method, url, {**kwargs, "allow_redirects": False}))
         self.assertEqual(len(session.calls), 3)
 
 
@@ -5219,7 +5219,7 @@ class WatchdogConfigTests(unittest.TestCase):
             return bridge.watchdog_config()
 
     def test_defaults(self):
-        self.assertEqual(self.parse(), bridge.WatchdogConfig(True, 3, 600.0, 3, False))
+        self.assertEqual(self.parse(), bridge.WatchdogConfig(True, 5, 1800.0, 1, False, False))
 
     def test_overrides(self):
         config = self.parse(
@@ -5228,8 +5228,9 @@ class WatchdogConfigTests(unittest.TestCase):
             WATCHDOG_COOLDOWN_SEC="120",
             WATCHDOG_MAX_PER_HOUR="2",
             WATCHDOG_RESTART_WHILE_CHARGING="yes",
+            WATCHDOG_AUTO_RESTART="yes",
         )
-        self.assertEqual(config, bridge.WatchdogConfig(False, 5, 120.0, 2, True))
+        self.assertEqual(config, bridge.WatchdogConfig(False, 5, 1800.0, 1, True, True))
 
     def test_bad_numbers_fail_loudly(self):
         for env in (
@@ -5247,6 +5248,8 @@ class WatchdogConfigTests(unittest.TestCase):
             self.parse(WATCHDOG_ENABLED="maybe")
         with self.assertRaises(ValueError):
             self.parse(WATCHDOG_RESTART_WHILE_CHARGING="2")
+        with self.assertRaises(ValueError):
+            self.parse(WATCHDOG_AUTO_RESTART="maybe")
 
     def test_non_finite_numbers_fail_loudly(self):
         for name in (
@@ -5264,13 +5267,13 @@ class WatchdogConfigTests(unittest.TestCase):
 
     def test_finite_numbers_still_parse(self):
         config = self.parse(
-            WATCHDOG_COOLDOWN_SEC="0.5",
+            WATCHDOG_COOLDOWN_SEC="3600.5",
             WATCHDOG_FAILURES="1",
             WATCHDOG_MAX_PER_HOUR="24",
         )
-        self.assertEqual(config, bridge.WatchdogConfig(True, 1, 0.5, 24, False))
-        # Zero is documented as "no cooldown" and must stay accepted.
-        self.assertEqual(self.parse(WATCHDOG_COOLDOWN_SEC="0").cooldown, 0.0)
+        self.assertEqual(config, bridge.WatchdogConfig(True, 1, 3600.5, 1, False))
+        # Old env overrides are accepted but cannot weaken the guard.
+        self.assertEqual(self.parse(WATCHDOG_COOLDOWN_SEC="0").cooldown, 1800.0)
 
 
 class WatchdogConfigExitTests(unittest.TestCase):
@@ -5314,7 +5317,7 @@ class WatchdogConfigExitTests(unittest.TestCase):
         ):
             self.assertEqual(
                 bridge.watchdog_config_or_exit(),
-                bridge.WatchdogConfig(True, 5, 600.0, 3, False),
+                bridge.WatchdogConfig(),
             )
 
 
@@ -5339,6 +5342,7 @@ class RecoveryDecisionTests(unittest.TestCase):
             "restart_while_charging": False,
             "enabled": True,
             "mqtt_ready": False,
+            "auto_restart": True,
         }
         inputs.update(overrides)
         return bridge.recovery_decision(**inputs)
@@ -5367,20 +5371,19 @@ class RecoveryDecisionTests(unittest.TestCase):
         self.assertEqual(decision["transport"], None)
         self.assertEqual(decision["alert"], bridge.WATCHDOG_ALERT_FAILED)
 
-    def test_http_dead_with_mqtt_ready_restarts_the_gateway_over_mqtt(self):
+    def test_http_dead_with_mqtt_ready_alerts_instead_of_restarting(self):
         decision = self.decide(http_reachable=False, mqtt_ready=True)
-        self.assertEqual(decision["action"], "restart_gateway")
-        self.assertEqual(decision["transport"], "mqtt")
-        self.assertIn("MQTT", decision["reason"])
-        self.assertEqual(decision["alert"], bridge.WATCHDOG_ALERT_RESTART)
+        self.assertEqual(decision["action"], "alert")
+        self.assertIsNone(decision["transport"])
+        self.assertEqual(decision["alert"], bridge.WATCHDOG_ALERT_HTTP_ONLY)
 
-    def test_http_dead_with_mqtt_ready_and_a_bad_controller_restarts_the_evse(self):
+    def test_stale_controller_fault_cannot_trigger_an_mqtt_restart(self):
         decision = self.decide(
             http_reachable=False, mqtt_ready=True, controller_ok=False
         )
-        self.assertEqual(decision["action"], "restart_evse")
-        self.assertEqual(decision["transport"], "mqtt")
-        self.assertEqual(decision["alert"], bridge.WATCHDOG_ALERT_RESTART_EVSE)
+        self.assertEqual(decision["action"], "alert")
+        self.assertIsNone(decision["transport"])
+        self.assertEqual(decision["alert"], bridge.WATCHDOG_ALERT_HTTP_ONLY)
 
     def test_mqtt_ready_does_not_change_the_http_transport(self):
         # A ready link is only the fallback: an answering HTTP server keeps the
@@ -5608,12 +5611,12 @@ class _Clock:
         self.now += timedelta(seconds=seconds)
 
 
-class _WatchdogSession:
+class _WatchdogSession(FakeSession):
     """Scripted session: each call pops a response or raises a queued error."""
 
     def __init__(self, script):
+        super().__init__()
         self.script = list(script)
-        self.calls = []
 
     def _call(self, method, url, **kwargs):
         self.calls.append((method, url, kwargs))
@@ -5667,10 +5670,14 @@ class WatchdogLoopTests(unittest.TestCase):
     START = datetime(2026, 10, 20, 12, tzinfo=UTC)
     OUTAGE = requests.ConnectionError("charger unreachable")
 
-    def run_loop(self, script, polls, config=None, data=None, step=10, mqtt=None):
+    def run_loop(self, script, polls, config=None, data=None, step=10, mqtt=None, on_retry=None):
         db = FakeDB(data)
         clock = _Clock(self.START)
-        session = _WatchdogSession(script)
+        # OUTAGE denotes an entire failed status round in the legacy matrix.
+        # Explicit exceptions denote individual attempts (or diagnostic probes).
+        session = _WatchdogSession(
+            [attempt for item in script for attempt in ((item, item) if item is self.OUTAGE else (item,))]
+        )
         transport = bridge.ChargerTransport(session)
         notifier = _RecordingNotifier()
         tracker = bridge.StatusTracker(db)
@@ -5680,7 +5687,7 @@ class WatchdogLoopTests(unittest.TestCase):
             None,
             transport,
             notifier,
-            config or bridge.WatchdogConfig(),
+            config or bridge.WatchdogConfig(threshold=3, auto_restart=True),
             clock,
             mqtt,
         )
@@ -5688,6 +5695,11 @@ class WatchdogLoopTests(unittest.TestCase):
         with (
             mock.patch.object(bridge, "_stop", stop),
             mock.patch.object(bridge, "_utcnow", clock),
+            mock.patch.object(
+                bridge, "_wait_status_retry",
+                side_effect=None if on_retry is None else lambda: on_retry(transport),
+                return_value=False,
+            ),
         ):
             bridge.status_loop(
                 db,
@@ -5708,16 +5720,81 @@ class WatchdogLoopTests(unittest.TestCase):
     def health(self, db):
         return db.data["status"]["health"]
 
-    def test_three_failures_restart_the_gateway_once(self):
+    def test_transient_then_success_recovers_without_counting_a_failed_round(self):
+        def on_retry(transport):
+            self.assertTrue(transport._lock.acquire(blocking=False))
+            transport._lock.release()
+            return False
+
+        db, session, _, watchdog = self.run_loop(
+            [requests.ReadTimeout(), FakeResponse(200, _status_payload())],
+            polls=1,
+            config=bridge.WatchdogConfig(threshold=1, auto_restart=True),
+            on_retry=on_retry,
+        )
+        self.assertEqual(watchdog.failures, 0)
+        self.assertEqual(self.health(db)["state"], "healthy")
+        self.assertEqual(self.posts(session), [])
+        self.assertEqual(session.pool_resets, ["http://charger/status"])
+        self.assertEqual([kwargs["timeout"] for _, _, kwargs in session.calls], [(2, 8)] * 2)
+        self.assertEqual(watchdog.transport.counts.snapshot(), {
+            "http: HTTP GET /status": 2, "http: status retry recovered": 1,
+        })
+
+    def test_two_transients_count_one_failed_round(self):
+        db, session, _, watchdog = self.run_loop(
+            [FakeResponse(503), requests.ReadTimeout()], polls=1,
+            config=bridge.WatchdogConfig(),
+        )
+        self.assertEqual(len(session.calls), 2)
+        self.assertEqual(watchdog.failures, 1)
+        self.assertEqual(self.health_writes(db), [])
+
+    def test_auth_and_contract_failures_count_immediately_without_retry(self):
+        for reply in (FakeResponse(401), FakeResponse(403), FakeResponse(404),
+                      FakeResponse(200, []), FakeResponse(200, {}), FakeResponse(200)):
+            with self.subTest(reply=reply):
+                db, session, _, watchdog = self.run_loop(
+                    [reply], polls=1,
+                    config=bridge.WatchdogConfig(threshold=1, auto_restart=True),
+                )
+                self.assertEqual(watchdog.failures, 1)
+                self.assertEqual(len(session.calls), 1)
+                self.assertEqual(session.pool_resets, [])
+                self.assertEqual(self.health(db)["last_action"], "alert")
+
+    def test_no_escalation_before_the_fifth_failed_round(self):
         db, session, notifier, watchdog = self.run_loop(
-            [
-                self.OUTAGE,
-                self.OUTAGE,
-                self.OUTAGE,
+            [self.OUTAGE] * 4, polls=4, config=bridge.WatchdogConfig(),
+        )
+        self.assertEqual(len(session.calls), 8)
+        self.assertEqual(watchdog.failures, 4)
+        self.assertEqual(self.health_writes(db), [])
+        self.assertEqual(notifier.bodies, ["Charger offline"])
+
+    def test_a_mutating_command_is_not_retried(self):
+        session = FakeSession([requests.ReadTimeout(), FakeResponse(200)])
+        transport = bridge.ChargerTransport(session)
+        with self.assertRaises(requests.ReadTimeout):
+            bridge.apply_command(transport, _host(), None, {"type": "pause"})
+        self.assertEqual(len(session.calls), 1)
+        self.assertEqual(session.calls[0][:2], ("post", "http://charger/override"))
+        self.assertEqual(session.calls[0][2]["timeout"], (2, 8))
+
+    def test_retry_wait_is_interruptible_and_two_seconds(self):
+        with mock.patch.object(bridge, "_stop") as stop:
+            stop.wait.return_value = True
+            self.assertTrue(bridge._wait_status_retry())
+        stop.wait.assert_called_once_with(2)
+
+    def test_five_failed_rounds_with_opt_in_restart_the_gateway_once(self):
+        db, session, notifier, watchdog = self.run_loop(
+            [self.OUTAGE] * 5 + [
                 FakeResponse(200, _status_payload()),
                 FakeResponse(200),
             ],
-            polls=3,
+            polls=5,
+            config=bridge.WatchdogConfig(auto_restart=True),
         )
         posts = self.posts(session)
         self.assertEqual(len(posts), 1)
@@ -5735,13 +5812,13 @@ class WatchdogLoopTests(unittest.TestCase):
         self.assertEqual(health["reason"], "HTTP answered but the gateway was failing")
         self.assertTrue(health["http_ok"])
         self.assertTrue(health["controller_ok"])
-        self.assertEqual(health["last_attempt_at"], self.START + timedelta(seconds=20))
+        self.assertEqual(health["last_attempt_at"], self.START + timedelta(seconds=40))
         self.assertEqual(health["attempts_last_hour"], 1)
         self.assertEqual(health["last_action"], "restart_gateway")
         self.assertEqual(health["last_result"], "HTTP 200")
-        self.assertEqual(watchdog.failures, 3)
+        self.assertEqual(watchdog.failures, 5)
 
-    def test_a_further_failure_inside_the_cooldown_does_not_restart(self):
+    def test_a_further_failure_inside_the_hour_does_not_restart(self):
         db, session, notifier, watchdog = self.run_loop(
             [
                 self.OUTAGE,
@@ -5757,7 +5834,7 @@ class WatchdogLoopTests(unittest.TestCase):
         self.assertEqual(len(self.posts(session)), 1)
         self.assertEqual(
             notifier.bodies,
-            ["Charger offline", bridge.WATCHDOG_ALERT_RESTART],
+            ["Charger offline", bridge.WATCHDOG_ALERT_RESTART, bridge.WATCHDOG_ALERT_FAILED],
         )
         self.assertEqual(watchdog.failures, 4)
         self.assertEqual(watchdog.last_attempt_at, self.START + timedelta(seconds=20))
@@ -5843,7 +5920,7 @@ class WatchdogLoopTests(unittest.TestCase):
 
     def test_http_dead_alerts_without_touching_the_gateway(self):
         db, session, notifier, watchdog = self.run_loop(
-            [self.OUTAGE, self.OUTAGE, self.OUTAGE, self.OUTAGE], polls=3
+            [self.OUTAGE] * 3 + [requests.ConnectTimeout()], polls=3
         )
         self.assertEqual(self.posts(session), [])
         self.assertEqual(
@@ -5870,7 +5947,7 @@ class WatchdogLoopTests(unittest.TestCase):
                 FakeResponse(200, _status_payload()),
             ],
             polls=4,
-            config=bridge.WatchdogConfig(cooldown=0, max_per_hour=1),
+            config=bridge.WatchdogConfig(threshold=3, auto_restart=True),
         )
         self.assertEqual(len(self.posts(session)), 1)
         self.assertEqual(
@@ -5895,12 +5972,10 @@ class WatchdogLoopTests(unittest.TestCase):
                 FakeResponse(200, _status_payload()),
                 FakeResponse(200),
                 self.OUTAGE,
-                FakeResponse(200, _status_payload()),
                 self.OUTAGE,
-                FakeResponse(200, _status_payload()),
             ],
             polls=6,
-            config=bridge.WatchdogConfig(max_per_hour=1),
+            config=bridge.WatchdogConfig(threshold=3, auto_restart=True),
         )
         self.assertEqual(len(self.posts(session)), 1)
         self.assertEqual(
@@ -5931,7 +6006,8 @@ class WatchdogLoopTests(unittest.TestCase):
             "charging in progress; WATCHDOG_RESTART_WHILE_CHARGING is off",
         )
         self.assertEqual(health["state"], "unhealthy")
-        self.assertTrue(health["http_ok"])
+        # A blocked restart needs no diagnostic request.
+        self.assertFalse(health["http_ok"])
         # Nothing was attempted, so the guard's reason is the last result and no
         # attempt fields are claimed.
         self.assertEqual(health["last_result"], health["reason"])
@@ -5956,7 +6032,7 @@ class WatchdogLoopTests(unittest.TestCase):
             ],
             polls=3,
             data={"status": {"current": {"state": 3}}},
-            config=bridge.WatchdogConfig(restart_while_charging=True),
+            config=bridge.WatchdogConfig(threshold=3, auto_restart=True, restart_while_charging=True),
         )
         self.assertEqual(len(self.posts(session)), 1)
 
@@ -5976,7 +6052,7 @@ class WatchdogLoopTests(unittest.TestCase):
                 FakeResponse(200, _status_payload()),
             ],
             polls=8,
-            config=bridge.WatchdogConfig(cooldown=0, max_per_hour=1),
+            config=bridge.WatchdogConfig(threshold=3, auto_restart=True),
         )
         self.assertEqual(len(self.posts(session)), 1)
         self.assertEqual(
@@ -6012,6 +6088,8 @@ class WatchdogLoopTests(unittest.TestCase):
                 FakeResponse(200, _status_payload()),
             ],
             polls=8,
+            config=bridge.WatchdogConfig(threshold=3, auto_restart=True, cooldown=7200),
+            step=1000,
         )
         self.assertEqual(len(self.posts(session)), 1)
         self.assertEqual(notifier.bodies[-1], bridge.WATCHDOG_ALERT_BLOCKED_COOLDOWN)
@@ -6069,7 +6147,6 @@ class WatchdogLoopTests(unittest.TestCase):
                 self.OUTAGE,
                 FakeResponse(200, _status_payload()),
                 FakeResponse(200),
-                self.OUTAGE,
                 self.OUTAGE,
                 FakeResponse(200, _status_payload()),
             ],
@@ -6134,30 +6211,28 @@ class WatchdogLoopTests(unittest.TestCase):
         self.assertTrue(db.data["status"]["current"]["charger_online"])
         self.assertNotIn("health", db.data["status"])
 
-    # -- MQTT restart fallback (issue #45) --------------------------------
+    # MQTT reachability only affects alert wording, never restart routing.
 
-    def test_http_dead_with_mqtt_ready_restarts_once_over_mqtt(self):
+    def test_http_dead_with_mqtt_ready_alerts_without_restarting(self):
         mqtt = _FakeMqtt()
         db, session, notifier, watchdog = self.run_loop(
             [self.OUTAGE, self.OUTAGE, self.OUTAGE, self.OUTAGE],
             polls=3,
             mqtt=mqtt,
         )
-        # No HTTP restart at all: the MQTT publish is the only attempt.
         self.assertEqual(self.posts(session), [])
-        self.assertEqual(mqtt.published, [("restart", '{"device": "gateway"}', 0)])
+        self.assertEqual(mqtt.published, [])
         self.assertEqual(
             notifier.bodies,
-            ["Charger offline", bridge.WATCHDOG_ALERT_RESTART],
+            ["Charger offline", bridge.WATCHDOG_ALERT_HTTP_ONLY],
         )
         health = self.health(db)
         self.assertEqual(health["state"], "unhealthy")
-        self.assertEqual(health["last_action"], "restart_gateway")
-        self.assertEqual(health["last_transport"], "mqtt")
-        self.assertEqual(health["last_result"], "MQTT published")
-        self.assertEqual(health["last_attempt_at"], self.START + timedelta(seconds=20))
-        self.assertEqual(health["attempts_last_hour"], 1)
-        self.assertEqual(watchdog.last_transport, "mqtt")
+        self.assertEqual(health["last_action"], "alert")
+        self.assertIsNone(health["last_transport"])
+        self.assertIsNone(health["last_attempt_at"])
+        self.assertEqual(health["attempts_last_hour"], 0)
+        self.assertIsNone(watchdog.last_transport)
 
     def test_an_lwt_disconnect_makes_the_outage_alert_only(self):
         mqtt = _FakeMqtt(announced=False)
@@ -6180,17 +6255,17 @@ class WatchdogLoopTests(unittest.TestCase):
         self.assertFalse(health["mqtt_connected"])
         self.assertFalse(health["mqtt_announced"])
 
-    def test_an_announced_connected_gateway_keeps_the_mqtt_path(self):
+    def test_an_announced_connected_gateway_is_not_restart_evidence(self):
         mqtt = _FakeMqtt(announced=True)
         db, session, notifier, _ = self.run_loop(
             [self.OUTAGE, self.OUTAGE, self.OUTAGE, self.OUTAGE],
             polls=3,
             mqtt=mqtt,
         )
-        self.assertEqual(mqtt.published, [("restart", '{"device": "gateway"}', 0)])
-        self.assertEqual(notifier.bodies[-1], bridge.WATCHDOG_ALERT_RESTART)
+        self.assertEqual(mqtt.published, [])
+        self.assertEqual(notifier.bodies[-1], bridge.WATCHDOG_ALERT_HTTP_ONLY)
 
-    def test_the_charging_guard_blocks_an_mqtt_restart(self):
+    def test_the_charging_guard_applies_even_with_mqtt_ready(self):
         db, session, notifier, _ = self.run_loop(
             [self.OUTAGE, self.OUTAGE, self.OUTAGE, self.OUTAGE],
             polls=3,
@@ -6205,28 +6280,26 @@ class WatchdogLoopTests(unittest.TestCase):
             notifier.bodies, ["Charger offline", bridge.WATCHDOG_ALERT_BLOCKED_CHARGING]
         )
 
-    def test_the_hourly_cap_bounds_mqtt_restarts(self):
+    def test_repeated_http_failures_with_mqtt_ready_are_alert_only(self):
         mqtt = _FakeMqtt()
         db, session, notifier, _ = self.run_loop(
             [self.OUTAGE] * 10,
             polls=4,
-            config=bridge.WatchdogConfig(cooldown=0, max_per_hour=1),
             mqtt=mqtt,
         )
-        self.assertEqual(mqtt.published, [("restart", '{"device": "gateway"}', 0)])
+        self.assertEqual(mqtt.published, [])
         self.assertEqual(
             notifier.bodies,
             [
                 "Charger offline",
-                bridge.WATCHDOG_ALERT_RESTART,
-                bridge.WATCHDOG_ALERT_FAILED,
+                bridge.WATCHDOG_ALERT_HTTP_ONLY,
             ],
         )
         health = self.health(db)
-        self.assertEqual(health["attempts_last_hour"], 1)
-        self.assertIn("hourly cap", health["reason"])
+        self.assertEqual(health["attempts_last_hour"], 0)
+        self.assertIn("unreachable over HTTP", health["reason"])
 
-    def test_a_controller_fault_restarts_the_evse_over_mqtt(self):
+    def test_a_cached_controller_fault_does_not_restart_the_evse_over_mqtt(self):
         mqtt = _FakeMqtt()
         db, session, notifier, _ = self.run_loop(
             [
@@ -6240,56 +6313,59 @@ class WatchdogLoopTests(unittest.TestCase):
             mqtt=mqtt,
         )
         self.assertEqual(self.posts(session), [])
-        self.assertEqual(mqtt.published, [("restart", '{"device": "evse"}', 0)])
-        self.assertEqual(notifier.bodies[-1], bridge.WATCHDOG_ALERT_RESTART_EVSE)
+        self.assertEqual(mqtt.published, [])
+        self.assertEqual(notifier.bodies[-1], bridge.WATCHDOG_ALERT_HTTP_ONLY)
         health = self.health(db)
         self.assertFalse(health["controller_ok"])
-        self.assertEqual(health["last_action"], "restart_evse")
-        self.assertEqual(health["last_transport"], "mqtt")
+        self.assertEqual(health["last_action"], "alert")
+        self.assertIsNone(health["last_transport"])
 
-    def test_a_refused_publish_is_recorded_and_counts(self):
+    def test_auto_restart_false_never_probes_or_tries_either_restart_transport(self):
         mqtt = _FakeMqtt()
-        mqtt.refuse = "publish restart rejected (rc 4)"
         db, session, notifier, watchdog = self.run_loop(
-            [self.OUTAGE, self.OUTAGE, self.OUTAGE, self.OUTAGE],
-            polls=3,
+            [self.OUTAGE] * 5,
+            polls=5,
             mqtt=mqtt,
+            config=bridge.WatchdogConfig(),
         )
         self.assertEqual(self.posts(session), [])
+        self.assertEqual(mqtt.published, [])
+        self.assertEqual(len(session.calls), 10)
         health = self.health(db)
-        self.assertTrue(health["last_result"].startswith("failed ("))
-        self.assertEqual(health["last_transport"], "mqtt")
-        self.assertEqual(health["attempts_last_hour"], 1)
-        # The failed publish still spends the cooldown.
-        self.assertEqual(watchdog.last_attempt_at, self.START + timedelta(seconds=20))
+        self.assertEqual(health["last_action"], "alert")
+        self.assertEqual(health["attempts_last_hour"], 0)
+        self.assertEqual(notifier.bodies[-1], bridge.WATCHDOG_ALERT_DISABLED)
+        self.assertEqual(watchdog.failures, 5)
+        self.assertEqual(watchdog.transport.counts.snapshot(), {
+            "http: HTTP GET /status": 10,
+            "http: watchdog alert no restart": 1,
+        })
 
-    def test_recovery_after_an_mqtt_restart_keeps_the_transport_on_record(self):
+    def test_recovery_after_an_http_only_outage_preserves_alert_history(self):
         mqtt = _FakeMqtt()
         db, session, notifier, _ = self.run_loop(
             [
                 self.OUTAGE,
                 self.OUTAGE,
                 self.OUTAGE,
-                self.OUTAGE,
+                requests.ConnectTimeout(),
                 FakeResponse(200, _status_payload()),
             ],
             polls=4,
             mqtt=mqtt,
         )
-        # The restart is proved by the next successful probe (the reconcile
-        # poll), not by the publish.
         self.assertEqual(
             notifier.bodies,
             [
                 "Charger offline",
-                bridge.WATCHDOG_ALERT_RESTART,
+                bridge.WATCHDOG_ALERT_HTTP_ONLY,
                 bridge.WATCHDOG_ALERT_RECOVERED,
             ],
         )
         health = self.health(db)
         self.assertEqual(health["state"], "healthy")
-        self.assertEqual(health["last_action"], "restart_gateway")
-        self.assertEqual(health["last_transport"], "mqtt")
+        self.assertEqual(health["last_action"], "alert")
+        self.assertIsNone(health["last_transport"])
 
 
 class ChargerHostGrammarTests(unittest.TestCase):
@@ -6694,33 +6770,38 @@ class HostSwapTests(unittest.TestCase):
         db = FakeDB()
         clock = _Clock(self.START)
         outage = requests.ConnectionError("charger unreachable")
-        session = _WatchdogSession([outage] * 3)
+        session = _WatchdogSession([outage] * 6)
         transport = bridge.ChargerTransport(session)
         notifier = _RecordingNotifier()
         tracker = bridge.StatusTracker(db)
         watchdog = bridge.Watchdog(
-            db, host, None, transport, notifier, bridge.WatchdogConfig(), clock
+            db, host, None, transport, notifier,
+            bridge.WatchdogConfig(threshold=3, auto_restart=True),
+            clock,
         )
 
         def swap():
             host.set("192.168.1.50")
             clock.advance(10)
 
-        with mock.patch.object(bridge, "_stop", _StopAfter(3, swap)):
+        with (
+            mock.patch.object(bridge, "_stop", _StopAfter(3, swap)),
+            mock.patch.object(bridge, "_wait_status_retry", return_value=False),
+        ):
             bridge.status_loop(
                 db, host, None, transport, 10, tracker, notifier, watchdog
             )
         urls = [call[1] for call in session.calls]
-        self.assertEqual(urls[0], "http://charger/status")
+        self.assertEqual(urls[:2], ["http://charger/status"] * 2)
         self.assertTrue(
-            all(url.startswith("http://192.168.1.50/") for url in urls[1:]), urls
+            all(url.startswith("http://192.168.1.50/") for url in urls[2:]), urls
         )
         self.assertIn("http://192.168.1.50/restart", urls)
 
     def test_an_unreachable_swapped_host_keeps_the_loop_cycling(self):
         host = _host()
         outage = requests.ConnectionError("No route to host")
-        session = FakeSession([FakeResponse(200, _status_payload()), outage, outage])
+        session = FakeSession([FakeResponse(200, _status_payload())] + [outage] * 4)
         db = FakeDB()
         tracker = bridge.StatusTracker(db)
         notifier = _RecordingNotifier()
@@ -6734,13 +6815,14 @@ class HostSwapTests(unittest.TestCase):
                 bridge, "_stop", _StopAfter(3, lambda: host.set("192.168.1.50"))
             ),
             mock.patch.object(bridge, "log", logs.append),
+            mock.patch.object(bridge, "_wait_status_retry", return_value=False),
         ):
             bridge.status_loop(
                 db, host, None, transport, 10, tracker, notifier, watchdog
             )
-        # Three polls: the first on the old address, then two on an address the
-        # charger does not answer -- the loop got to its third tick and logged.
-        self.assertEqual(len(session.calls), 3)
+        # Three rounds: the first on the old address, then two attempts each
+        # on an address the charger does not answer.
+        self.assertEqual(len(session.calls), 5)
         self.assertEqual(session.calls[1][1], "http://192.168.1.50/status")
         self.assertTrue(any("charger offline" in line for line in logs), logs)
         self.assertFalse(any("status loop error" in line for line in logs), logs)

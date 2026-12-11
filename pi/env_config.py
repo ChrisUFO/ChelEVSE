@@ -36,7 +36,8 @@ def cfg(name, default=None):
 DEFAULT_MQTT_TOPIC = "chelevse"
 DEFAULT_MQTT_CLIENT_ID = "chelevse-bridge"
 # Status reconciliation over HTTP while MQTT is healthy (staleness cover).
-MQTT_RECONCILE_SEC = 60
+MQTT_RECONCILE_SEC = 120
+STATUS_INTERVAL_SEC = 30
 _TRUE_ENV = frozenset({"1", "true", "yes", "on"})
 _FALSE_ENV = frozenset({"0", "false", "no", "off"})
 
@@ -45,10 +46,11 @@ class WatchdogConfig(NamedTuple):
     """Validated watchdog settings; ``watchdog_config()`` fills them from env."""
 
     enabled: bool = True
-    threshold: int = 3
-    cooldown: float = 600.0
-    max_per_hour: int = 3
+    threshold: int = 5
+    cooldown: float = 1800.0
+    max_per_hour: int = 1
     restart_while_charging: bool = False
+    auto_restart: bool = False
 
 
 def _env_bool(name, default):
@@ -84,9 +86,10 @@ def _env_finite(name, default, parse):
 
 def watchdog_config():
     """Watchdog settings from the environment; bad values raise ValueError."""
-    threshold = _env_finite("WATCHDOG_FAILURES", 3, int)
-    cooldown = _env_finite("WATCHDOG_COOLDOWN_SEC", 600.0, float)
-    max_per_hour = _env_finite("WATCHDOG_MAX_PER_HOUR", 3, int)
+    defaults = WatchdogConfig()
+    threshold = _env_finite("WATCHDOG_FAILURES", defaults.threshold, int)
+    cooldown = _env_finite("WATCHDOG_COOLDOWN_SEC", defaults.cooldown, float)
+    max_per_hour = _env_finite("WATCHDOG_MAX_PER_HOUR", defaults.max_per_hour, int)
     if threshold < 1:
         raise ValueError("WATCHDOG_FAILURES must be at least 1.")
     if cooldown < 0:
@@ -96,9 +99,10 @@ def watchdog_config():
     return WatchdogConfig(
         enabled=_env_bool("WATCHDOG_ENABLED", True),
         threshold=threshold,
-        cooldown=cooldown,
-        max_per_hour=max_per_hour,
+        cooldown=max(cooldown, defaults.cooldown),
+        max_per_hour=min(max_per_hour, defaults.max_per_hour),
         restart_while_charging=_env_bool("WATCHDOG_RESTART_WHILE_CHARGING", False),
+        auto_restart=_env_bool("WATCHDOG_AUTO_RESTART", defaults.auto_restart),
     )
 
 

@@ -94,9 +94,8 @@ class WritePolicyBase(unittest.TestCase):
     def tick(self, observe=None):
         """One scheduler pass, exactly what the status loop does per tick.
 
-        ``observe`` stands in for the heartbeat's forced HTTP observation: it
-        runs between the due decision and the publish, like the loop's forced
-        reconcile, and only when the heartbeat is due.
+        ``observe`` stands in for a scheduled observation arriving on the tick
+        that serves a due heartbeat.
         """
         due, watermark = self.sink.heartbeat_due()
         if due and observe is not None:
@@ -229,15 +228,13 @@ class HeartbeatTests(WritePolicyBase):
             self.clock.advance(1)
             self.apply("mqtt", total_energy=100 + second / 360)
             self.tick()
-        self.assertEqual(len(self.writes()), 1)  # nothing until the heartbeat
-        self.clock.advance(1)
-        self.tick(observe=lambda: self.apply(total_energy=100 + 1 / 360))
         self.assertEqual(len(self.writes()), 2)
+        self.assertEqual(self.writes()[-1]["total_energy"], 100 + self.IDLE / 360)
 
     def test_the_heartbeat_payload_is_complete_never_timestamp_only(self):
         self.apply(state=3, session_energy=500, elapsed=50)
         self.clock.advance(self.CHARGING)
-        # The heartbeat's forced reconcile returns a full /status payload. The
+        # The scheduled reconcile returns a full /status payload. The
         # reply carries temp1 (the health gate's feed); the write must not.
         self.tick(
             observe=lambda: self.apply(
@@ -574,16 +571,36 @@ class DiscardGuardTests(WritePolicyBase):
         self.assertEqual([write["total_energy"] for write in self.writes()], [100])
 
 
-class HeartbeatPollPacingTests(WritePolicyBase):
-    def test_a_failing_forced_reconcile_keeps_the_reconcile_cadence(self):
-        # The pacing that keeps a due-but-failing heartbeat from re-polling
-        # on every 1 s tick (which would flag a false outage).
-        self.assertTrue(self.sink.heartbeat_poll_due())
-        self.sink.note_heartbeat_poll()
-        self.clock.advance(self.GAP)
-        self.assertFalse(self.sink.heartbeat_poll_due())
-        self.clock.advance(self.IDLE - self.GAP)
-        self.assertTrue(self.sink.heartbeat_poll_due())
+class HeartbeatFreshnessTests(WritePolicyBase):
+    def test_an_unpublished_mqtt_observation_can_still_be_too_old(self):
+        self.apply(total_energy=100)
+        self.clock.advance(1)
+        self.apply("mqtt", total_energy=101)
+        self.clock.advance(self.IDLE + 1)
+        self.tick()
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_a_liveness_only_mqtt_replay_does_not_supply_a_heartbeat(self):
+        self.apply(total_energy=100)
+        self.clock.advance(self.IDLE)
+        self.sink.apply_status(
+            bridge.parse_status(status_payload(total_energy=100)),
+            "mqtt",
+            status_fresh=False,
+        )
+        self.tick()
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_queue_delay_does_not_make_an_old_mqtt_sample_fresh(self):
+        self.apply(total_energy=100)
+        self.clock.advance(self.IDLE + 1)
+        self.sink.apply_status(
+            bridge.parse_status(status_payload(total_energy=101)),
+            "mqtt",
+            observed_at=0,
+        )
+        self.tick()
+        self.assertEqual(len(self.writes()), 1)
 
 
 class _ForcingSink:
@@ -642,6 +659,7 @@ class _QuietMqtt:
     connected = True
     subscribed = True
     announced = None
+    announce_messages = 0
     last_lwt_at = None
     snapshots = 0
     subscription = "chelevse/#"
@@ -660,7 +678,7 @@ class _QuietMqtt:
 
 
 class SchedulerLoopTests(unittest.TestCase):
-    """status_loop as the scheduler tick: heartbeats force the observation."""
+    """status_loop serves heartbeats without forcing observations."""
 
     def setUp(self):
         self.notifier = _RecordingNotifier()
@@ -708,10 +726,7 @@ class SchedulerLoopTests(unittest.TestCase):
             if write[1] == "status" and write[2] == "current"
         ]
 
-    def test_a_charging_heartbeat_forces_the_reconcile_and_publishes(self):
-        # MQTT mode: the reconcile interval (3600 s) would never fire again,
-        # yet the 10 s charging heartbeat forces a fresh GET ahead of it and
-        # publishes the full payload every period.
+    def test_a_due_heartbeat_without_fresh_data_does_not_get_or_write(self):
         db, session = self.run_loop(
             {"status": {"current": {"state": 3}}},
             [
@@ -726,12 +741,9 @@ class SchedulerLoopTests(unittest.TestCase):
             on_wait=lambda: self.clock.advance(11),
             mqtt=_QuietMqtt(),
         )
-        # The first poll is the startup reconcile; the second is the
-        # heartbeat's forced observation, not the 3600 s cadence.
-        self.assertEqual(len(session.calls), 2)
+        self.assertEqual(len(session.calls), 1)
         writes = self.current_writes(db)
-        self.assertEqual([write["total_energy"] for write in writes], [100, 110])
-        self.assertEqual(writes[-1]["session_energy"], 20)
+        self.assertEqual([write["total_energy"] for write in writes], [100])
 
     def test_http_only_heartbeats_publish_what_the_poll_applied(self):
         db, session = self.run_loop(

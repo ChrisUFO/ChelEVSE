@@ -395,6 +395,7 @@ class ClaimsObservations:
     def __init__(self):
         self._lock = threading.Lock()
         self.trigger = threading.Event()
+        self._offline = False
         self._facts = {
             "vehicle": None,
             "state": None,
@@ -408,6 +409,11 @@ class ClaimsObservations:
         """Ask the claims loop to fetch now (set its trigger event)."""
         self.trigger.set()
 
+    def note_outage(self):
+        """Remember a landed offline edge until a status observation returns."""
+        with self._lock:
+            self._offline = True
+
     def note_status(self, fields, payload=None):
         """Record one applied observation; True when the claims loop wakes.
 
@@ -416,15 +422,14 @@ class ClaimsObservations:
         ``payload`` is the raw ``/status`` reply when there is one, and is the
         only source of ``claims_version`` (older firmware omits it, which
         simply leaves the fact unknown). Returns True when this observation
-        moved a claims-relevant fact: the ``claims_version`` counter or a
-        ``state``/``state_label`` transition -- the two immediacy triggers.
+        moved a claims-relevant fact or ended a recorded outage.
         """
         fields = fields if isinstance(fields, dict) else {}
         payload = payload if isinstance(payload, dict) else {}
         with self._lock:
             facts = self._facts
             updates = {}
-            wake = False
+            wake, self._offline = self._offline, False
             for key in ("vehicle", "state", "state_label"):
                 if key in fields:
                     if fields[key] != facts[key] and key != "vehicle":

@@ -13,6 +13,9 @@ import json
 import math
 import re
 import threading
+import time
+from collections import Counter
+from urllib.parse import urlsplit
 
 import requests
 
@@ -43,6 +46,46 @@ COMMAND_TYPES = frozenset({"pause", "resume", "set_current", "rapi", "ack_notifi
 # rejects.
 NOTIFICATION_ID_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z0-9_]+)*\Z")
 NOTIFICATION_ID_MAX = 64
+
+
+class GatewayCounts:
+    """Process-local request and decision counters, journaled once an hour."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._counts = Counter()
+        self._mode = "http"
+        self._mode_since = self._last_summary = time.monotonic()
+        self._mode_seconds = Counter()
+
+    def set_mode(self, mode):
+        with self._lock:
+            if self._mode != mode:
+                now = time.monotonic()
+                self._mode_seconds[self._mode] += now - self._mode_since
+                self._mode, self._mode_since = mode, now
+
+    def record(self, label):
+        with self._lock:
+            self._counts[f"{self._mode}: {label}"] += 1
+
+    def snapshot(self):
+        with self._lock:
+            return dict(self._counts)
+
+    def maybe_summary(self):
+        now = time.monotonic()
+        with self._lock:
+            if now - self._last_summary < 3600:
+                return
+            self._last_summary = now
+            counts = dict(self._counts)
+            seconds = self._mode_seconds.copy()
+            seconds[self._mode] += now - self._mode_since
+        elapsed = {mode: round(duration, 1) for mode, duration in seconds.items()}
+        log(f"gateway totals: mode_seconds={elapsed} counts={json.dumps(counts, sort_keys=True)}")
+
+
 class ChargerTransport:
     """The process's one charger Session, serialised by a lock.
 
@@ -61,18 +104,29 @@ class ChargerTransport:
     def __init__(self, session):
         self._session = session
         self._lock = threading.Lock()
+        self.counts = GatewayCounts()
+
+    def _request(self, method, url, *, fresh=False, **kwargs):
+        with self._lock:
+            if fresh:
+                # Clearing the adapter pool under the request lock guarantees
+                # the retry cannot borrow a stale keep-alive connection.
+                self._session.get_adapter(url).close()
+            endpoint = urlsplit(url).path
+            if endpoint.startswith("/schedule/") and method == "delete":
+                endpoint = "/schedule/{id}"
+            self.counts.record(f"HTTP {method.upper()} {endpoint}")
+            kwargs.setdefault("allow_redirects", False)
+            return getattr(self._session, method)(url, **kwargs)
 
     def get(self, url, **kwargs):
-        with self._lock:
-            return self._session.get(url, **kwargs)
+        return self._request("get", url, **kwargs)
 
     def post(self, url, **kwargs):
-        with self._lock:
-            return self._session.post(url, **kwargs)
+        return self._request("post", url, **kwargs)
 
     def delete(self, url, **kwargs):
-        with self._lock:
-            return self._session.delete(url, **kwargs)
+        return self._request("delete", url, **kwargs)
 
 
 def _http_reason(resp):

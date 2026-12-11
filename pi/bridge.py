@@ -74,6 +74,7 @@ from charger_host import (  # noqa: E402
 )
 from env_config import (  # noqa: E402
     MQTT_RECONCILE_SEC,
+    STATUS_INTERVAL_SEC,
     HistoryConfig,
     MqttConfig,
     ReconcileConfig,
@@ -235,6 +236,10 @@ COMMAND_ACK_MEMORY = 256
 # many attempts per trailing hour and at least a cooldown after each one, so a
 # charger that stays unreachable (or is simply powered off) is never looped on.
 WATCHDOG_WINDOW = 3600
+STATUS_RETRY_SEC = 2
+WATCHDOG_ALERT_DISABLED = "Charger status checks failing — automatic restart disabled"
+WATCHDOG_ALERT_HTTP_ONLY = "Charger unreachable over HTTP — no automatic MQTT restart"
+WATCHDOG_ALERT_MQTT_FRESH = "Charger status checks failing — MQTT is still reporting"
 WATCHDOG_ALERT_RESTART = "Charger gateway unresponsive — restart attempted"
 WATCHDOG_ALERT_RESTART_EVSE = "Charger controller unresponsive — restart attempted"
 WATCHDOG_ALERT_RECOVERED = "Charger recovered"
@@ -432,7 +437,7 @@ def mqtt_status_loop(sink, snapshots, claims=None):
 
     ``claims`` (optional) is the run's claims holder: an applied snapshot that
     transitions ``state``/``state_label`` wakes the claims loop immediately
-    (#159) -- under MQTT the 60 s reconcile is too slow to answer "why did it
+    (#159) -- the HTTP reconcile is too slow to answer "why did it
     stop?" -- while unchanged telemetry never does. The retained claim-family
     documents this loop's source ingests are evidence and never wake it.
     """
@@ -450,6 +455,8 @@ def mqtt_status_loop(sink, snapshots, claims=None):
                 complete=complete,
                 arrival=record.arrival,
                 counter_fresh=record.counter_fresh,
+                status_fresh=record.status_fresh,
+                observed_at=record.observed_at,
             )
             if not applied:
                 log("mqtt snapshot dropped (a reconcile applied a newer view)")
@@ -471,7 +478,7 @@ def attempts_within(now, attempts, window):
 def _decision(action, reason, alert=None, transport=None):
     """One watchdog decision; ``alert`` is the push body when one is due.
 
-    ``transport`` names the path a restart action used (``"http"``/``"mqtt"``);
+    ``transport`` names the path a restart action used (``"http"``);
     it is ``None`` for an alert or a guard-blocked ``none``.
     """
     return {"action": action, "reason": reason, "alert": alert, "transport": transport}
@@ -493,6 +500,9 @@ def recovery_decision(
     restart_while_charging,
     enabled,
     mqtt_ready=False,
+    auto_restart=False,
+    mqtt_fresh=False,
+    restart_eligible=True,
 ):
     """Decide what the watchdog does about the current failure streak.
 
@@ -509,11 +519,8 @@ def recovery_decision(
     guard-blocked ``none`` carries a body naming the guard, so a blocked episode
     never reads as a failed restart.
 
-    Reachability is "at least one transport can restart": HTTP answering (the
-    normal path) or, when it is not, a ready MQTT link — the firmware accepts
-    ``restart`` over MQTT, so a wedged HTTP server no longer means hands-on
-    recovery. Both down is alert-only. The transport is chosen only for a
-    restart action; every guard is transport-independent.
+    Only an opted-in, HTTP-confirmed recovery can restart a device. A ready
+    MQTT link does not turn HTTP failure into evidence for an MQTT restart.
     """
     if not enabled:
         return _decision("none", "watchdog disabled")
@@ -521,14 +528,15 @@ def recovery_decision(
         return _decision(
             "none", f"{consecutive_failures}/{threshold} consecutive failures"
         )
-    if not http_reachable and not mqtt_ready:
-        # Neither transport can carry a restart: a gateway that answers nothing
-        # and has dropped off the broker (or whose Last Will fired) needs a
-        # human to power-cycle it.
+    if mqtt_fresh:
+        return _decision("alert", "fresh MQTT observation", WATCHDOG_ALERT_MQTT_FRESH)
+    if not auto_restart:
+        return _decision("alert", "automatic restart disabled", WATCHDOG_ALERT_DISABLED)
+    if not restart_eligible:
         return _decision(
             "alert",
-            "charger unreachable over HTTP and MQTT",
-            WATCHDOG_ALERT_FAILED,
+            "status authentication or contract failure",
+            "Charger status checks rejected — check credentials or firmware compatibility",
         )
     if charging and not restart_while_charging:
         return _decision(
@@ -550,20 +558,20 @@ def recovery_decision(
                 f"cooldown after the last attempt ({cooldown:g}s)",
                 WATCHDOG_ALERT_BLOCKED_COOLDOWN,
             )
-    transport = "http" if http_reachable else "mqtt"
+    if not http_reachable:
+        if mqtt_ready:
+            return _decision("alert", "charger unreachable over HTTP", WATCHDOG_ALERT_HTTP_ONLY)
+        return _decision("alert", "charger unreachable over HTTP and MQTT", WATCHDOG_ALERT_FAILED)
     if controller_ok:
-        reason = (
-            "HTTP answered but the gateway was failing"
-            if http_reachable
-            else "HTTP unreachable; restarting the gateway over MQTT"
+        return _decision(
+            "restart_gateway",
+            "HTTP answered but the gateway was failing",
+            WATCHDOG_ALERT_RESTART,
+            "http",
         )
-        return _decision("restart_gateway", reason, WATCHDOG_ALERT_RESTART, transport)
-    reason = (
-        "controller is not answering"
-        if http_reachable
-        else "HTTP unreachable; controller was not answering; restarting it over MQTT"
+    return _decision(
+        "restart_evse", "controller is not answering", WATCHDOG_ALERT_RESTART_EVSE, "http"
     )
-    return _decision("restart_evse", reason, WATCHDOG_ALERT_RESTART_EVSE, transport)
 
 
 def _counter_delta(before, after):
@@ -610,11 +618,8 @@ class Watchdog:
     the edge notifications (one per unhealthy episode, one on recovery, one when
     a restart did not bring the charger back or the allowance is spent).
 
-    ``mqtt`` (an ``MqttSource``) adds the MQTT restart path: a ready link lets a
-    restart go out when HTTP cannot answer, and the gateway's Last Will counts
-    as its being unavailable even while our broker link stays up. The HTTP
-    probe is still the only source of controller classification — ``comm_*``
-    and ``rapi_connected`` are not published over MQTT.
+    The opt-in recovery probe is the only source of controller classification:
+    ``comm_*`` and ``rapi_connected`` are not published over MQTT.
     """
 
     def __init__(
@@ -675,20 +680,14 @@ class Watchdog:
         (conservative), and the next successful poll clears the streak.
         """
         try:
-            resp = self.transport.get(
-                f"{self.host.base}/status", auth=self.auth, timeout=HTTP_TIMEOUT
-            )
-            resp.raise_for_status()
-            payload = resp.json()
-            if not isinstance(payload, dict):
-                raise ValueError("status response is not a JSON object")
+            _, payload = _observe_status(self.transport, self.host, self.auth)
         except (requests.RequestException, ValueError) as exc:
             log(f"watchdog: probe failed ({_offline_reason(exc)})")
             return False, None
         return True, payload
 
     def _mqtt_ready(self):
-        """True when an MQTT restart would reach the charger.
+        """True when the link and gateway announcement allow MQTT status.
 
         The link and its subscription must be granted, and the gateway must not
         have announced ``disconnected``: a Last Will means the charger is gone
@@ -699,7 +698,9 @@ class Watchdog:
             return False
         return bool(mqtt.mqtt_ready and mqtt.announced is not False)
 
-    def _decide(self, now, charging, http_ok, controller_ok, mqtt_ready):
+    def _decide(
+        self, now, charging, http_ok, controller_ok, mqtt_fresh, restart_eligible
+    ):
         return recovery_decision(
             now=now,
             consecutive_failures=self.failures,
@@ -714,7 +715,10 @@ class Watchdog:
             cooldown=self.config.cooldown,
             restart_while_charging=self.config.restart_while_charging,
             enabled=self.config.enabled,
-            mqtt_ready=mqtt_ready,
+            mqtt_ready=self._mqtt_ready(),
+            auto_restart=self.config.auto_restart,
+            mqtt_fresh=mqtt_fresh,
+            restart_eligible=restart_eligible,
         )
 
     def _restart(self, device):
@@ -731,38 +735,19 @@ class Watchdog:
             return f"failed ({exc})"
         return f"HTTP {resp.status_code}"
 
-    def _restart_mqtt(self, device):
-        """Publish ``<base>/restart`` for one device; return a short result.
-
-        Fire-and-forget at QoS 0 (the issue's default): the firmware restarts on
-        receipt and drops the connection, so a grant would not survive to prove
-        anything. The caller waits for the next successful probe before clearing
-        health, which is the real proof.
-        """
-        try:
-            self.mqtt.publish("restart", json.dumps({"device": device}), qos=0)
-        except MqttPublishError as exc:
-            return f"failed ({exc})"
-        return "MQTT published"
-
-    def _attempt(self, action, now, http_ok, controller_ok, charging, transport):
+    def _attempt(self, action, http_ok, controller_ok, charging, transport):
         """Send one restart and record its outcome."""
         device = "evse" if action == "restart_evse" else "gateway"
         inputs = (
             f"failures={self.failures} http_ok={http_ok} "
             f"controller_ok={controller_ok} charging={charging}"
         )
-        if transport == "mqtt":
-            log(
-                f"watchdog: {action} -> mqtt restart device={device} "
-                f"({inputs} mqtt_ready=True)"
-            )
-            self.last_result = self._restart_mqtt(device)
-        else:
-            log(f"watchdog: {action} -> POST /restart device={device} ({inputs})")
-            self.last_result = self._restart(device)
+        log(f"watchdog: {action} -> POST /restart device={device} ({inputs})")
+        self.last_result = self._restart(device)
+        # Start the guard from the attempt, not the potentially slow probe.
+        now = self.clock()
         self.last_attempt_at = now
-        self.attempts.append(now)
+        self.attempts = attempts_within(now, self.attempts, WATCHDOG_WINDOW) + [now]
         self.last_action = action
         self.last_transport = transport
         self.episode_attempts += 1
@@ -773,6 +758,9 @@ class Watchdog:
         return len(recent) >= self.config.max_per_hour
 
     def _log_decision(self, decision):
+        self.transport.counts.record(
+            f"watchdog {decision['action']} {decision['transport'] or 'no restart'}"
+        )
         key = (decision["action"], decision["reason"])
         if key != self.last_decision:
             self.last_decision = key
@@ -834,8 +822,10 @@ class Watchdog:
             log("watchdog: charger recovered")
             self.notifier.enqueue(WATCHDOG_ALERT_RECOVERED)
 
-    def observe_failure(self, charging):
-        """Count one failed poll; act once the streak reaches the threshold.
+    def observe_failure(
+        self, charging, *, mqtt_fresh=lambda: False, restart_eligible=True
+    ):
+        """Count one failed round; act once the streak reaches the threshold.
 
         ``charging`` is the last known charging state: with no successful poll
         there is no fresher one, and a stale "charging" must keep blocking a
@@ -847,12 +837,22 @@ class Watchdog:
         if self.failures < self.config.threshold:
             return
         now = self.clock()
-        http_ok, payload = self._probe()
-        if payload is not None:
-            self._remember(payload)
+        http_ok = False
         controller_ok = self._controller_ok()
         mqtt_ready = self._mqtt_ready()
-        decision = self._decide(now, charging, http_ok, controller_ok, mqtt_ready)
+        # First check whether a restart could be allowed, without spending a
+        # diagnostic GET on an alert-only or guard-blocked round.
+        decision = self._decide(
+            now, charging, True, controller_ok, mqtt_fresh(), restart_eligible
+        )
+        if decision["action"] in WATCHDOG_RESTART_ACTIONS:
+            http_ok, payload = self._probe()
+            if payload is not None:
+                self._remember(payload)
+                controller_ok = self._controller_ok()
+            decision = self._decide(
+                now, charging, http_ok, controller_ok, mqtt_fresh(), restart_eligible
+            )
         action = decision["action"]
         entered = self.state != "unhealthy"
         if entered:
@@ -871,7 +871,7 @@ class Watchdog:
         changed = entered
         if action in WATCHDOG_RESTART_ACTIONS:
             self._attempt(
-                action, now, http_ok, controller_ok, charging, decision["transport"]
+                action, http_ok, controller_ok, charging, decision["transport"]
             )
             changed = True
         elif action == "alert":
@@ -967,7 +967,7 @@ def _mqtt_transport_state(mqtt, transport_state):
     # broker that accepts the connection and then denies ``<topic>/#``
     # delivers nothing, which looks exactly like an idle charger. Until the
     # SUBACK grants it the HTTP poll is the source, and a denial keeps it
-    # there (logged once per source change) with the 10 s cadence.
+    # there (logged once per source change) at the fallback cadence.
     mqtt_ready = mqtt.mqtt_ready and announced is not False
     current = "mqtt" if mqtt_ready else "http"
     # The triplet, not just the source: a link that drops while the source
@@ -1011,43 +1011,6 @@ def _announce_status_source(
     )
 
 
-def _due_heartbeat(sink):
-    """Resolve the write-policy heartbeat for this tick.
-
-    A due heartbeat forces a fresh HTTP observation before any publish: a
-    heartbeat is a full curated payload, never a republish of stale values.
-    The forced poll is paced once per heartbeat period so a failing one
-    keeps the reconcile cadence. Returns ``(heartbeat, watermark,
-    force_poll)``.
-    """
-    heartbeat, watermark = sink.heartbeat_due()
-    return heartbeat, watermark, heartbeat and sink.heartbeat_poll_due()
-
-
-def _pace_heartbeat_poll(sink, heartbeat):
-    """Pace the heartbeat's forced poll a full period out.
-
-    This poll serves the heartbeat, forced or not: pace the next heartbeat
-    poll a full period out so a failing reconcile keeps the reconcile
-    cadence (two failures a second apart would flag an outage an idle
-    charger does not deserve).
-    """
-    if heartbeat:
-        sink.note_heartbeat_poll()
-
-
-def _status_poll_due(mqtt, now, next_poll, force_poll):
-    """Whether this tick polls the charger.
-
-    Without MQTT the wait interval is the cadence (unchanged): every tick
-    polls, and the heartbeat then just publishes what the poll applied.
-    With MQTT the loop ticks every second and polls when reconciliation is
-    due, the source just changed, or a heartbeat needs its fresh
-    observation.
-    """
-    return mqtt is None or now >= next_poll or force_poll
-
-
 def _next_status_deadline(now, mqtt_ready, interval, reconcile_interval):
     """The next poll deadline, computed to be set before the poll body.
 
@@ -1059,7 +1022,7 @@ def _next_status_deadline(now, mqtt_ready, interval, reconcile_interval):
 
 
 def _poll_marks(sink, mqtt):
-    """Generation marks bracketing one HTTP poll (both None without MQTT).
+    """MQTT generation marks bracketing one HTTP attempt.
 
     MQTT applies that land while the GET is in flight make this response
     stale: it was generated before them. A flush that is only queued has
@@ -1067,23 +1030,49 @@ def _poll_marks(sink, mqtt):
     is what catches that race.
     """
     if mqtt is None:
-        return None, None
-    return sink.mqtt_generation(), mqtt.arrival_generation()
+        return None, None, 0, 0
+    return (
+        sink.mqtt_generation(),
+        mqtt.arrival_generation(),
+        sink.mqtt_plug_generation(),
+        mqtt.announce_messages,
+    )
 
 
-def _observe_status(transport, host, auth):
+def _observe_status(transport, host, auth, *, fresh=False):
     """Fetch and parse one /status observation from the charger.
 
     Returns ``(fields, payload)`` — the raw payload rides along because the
     MQTT seed and the watchdog read it. Anything but a JSON object shaped
     like a status response raises into the caller's outage handling.
     """
-    resp = transport.get(f"{host.base}/status", auth=auth, timeout=HTTP_TIMEOUT)
+    resp = transport.get(
+        f"{host.base}/status", auth=auth, timeout=HTTP_TIMEOUT, fresh=fresh
+    )
     resp.raise_for_status()
+    if not 200 <= resp.status_code < 300:
+        raise ValueError(f"unexpected status response HTTP {resp.status_code}")
     payload = resp.json()
     if not isinstance(payload, dict):
         raise ValueError("status response is not a JSON object")
-    return parse_status(payload), payload
+    fields = parse_status(payload)
+    if not _is_number(fields.get("state")):
+        raise ValueError("status response has no numeric state")
+    return fields, payload
+
+
+def _transient_status_failure(exc):
+    if isinstance(exc, requests.HTTPError):
+        code = exc.response.status_code if exc.response is not None else None
+        return code in (408, 429, 500, 502, 503, 504)
+    return isinstance(
+        exc,
+        (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError),
+    ) and not isinstance(exc, requests.exceptions.SSLError)
+
+
+def _wait_status_retry():
+    return _stop.wait(STATUS_RETRY_SEC)
 
 
 def _snapshot_arrived(mqtt, mqtt_ready, mqtt_snapshots):
@@ -1130,6 +1119,7 @@ def _escalate_reconcile_failure(
         )
         return True
     if landed and claims is not None:
+        claims.note_outage()
         claims.wake()
     return False
 
@@ -1167,9 +1157,8 @@ def _apply_http_status(sink, mqtt, fields, payload, mqtt_mark, mqtt_arrivals):
 def _publish_due_heartbeat(sink, heartbeat, watermark):
     """Publish the heartbeat, but only from a fresher observation.
 
-    Publishes only when the poll (or an MQTT apply that landed during it)
-    produced an observation newer than the watermark; a failed poll never
-    stamps stale values fresh.
+    A scheduled poll or an unconsumed MQTT observation can serve the write;
+    the heartbeat itself never causes a request.
     """
     if heartbeat:
         sink.publish_heartbeat(watermark)
@@ -1218,10 +1207,8 @@ def status_loop(
     MQTT snapshot in between (an idle charger is silent by design).
 
     The loop is also the write-policy scheduler's tick (issue #93): each pass
-    resolves a deferred trigger or a forced write, and a due heartbeat forces a
-    fresh HTTP observation (ahead of the reconcile cadence in MQTT mode) before
-    publishing the full curated payload. Without MQTT every tick already polls,
-    so the heartbeat just publishes what the poll applied.
+    resolves a deferred trigger or a forced write. A due heartbeat can publish
+    fresh MQTT data or use the next scheduled HTTP observation.
 
     ``observations`` is the run's :class:`health.LiveObservations`: every applied
     HTTP observation hands the health projection the controller state, the sensor
@@ -1229,14 +1216,13 @@ def status_loop(
     no second charger GET, and no new field on ``status/current`` (D6).
 
     ``claims`` is the run's :class:`claims.ClaimsObservations`: every applied
-    HTTP observation is a reconcile tick for the claims loop too (#159) -- the
-    holder records the reply's ``claims_version`` and the state, then wakes the
-    claims loop, which fetches ``/claims/target`` debounced. A charger-offline
-    transition landed by this loop's failure branches wakes it the same way,
+    HTTP observation feeds the claims loop too (#159) -- the holder records
+    ``claims_version`` and state and only wakes the fetch on a changed fact.
+    A charger-offline transition landed by the failure branches wakes it too,
     so ``status/claims`` never asserts a confident reason over a charger the
     tracker has flagged offline (the offline fact folds into
     ``reason: "unknown"``; ``reachable`` tracks the endpoint, not the
-    tracker). No new poller: the claims fetch rides this loop's cadence.
+    tracker).
 
     ``day_counters`` is the run's :class:`reconcile.ChargerDayCounter`: every
     applied HTTP observation also hands the day reconciler its ``total_day``
@@ -1255,16 +1241,22 @@ def status_loop(
     source = None
     transport_state = None
     next_poll = 0.0
+    last_poll = None
+    confirmed_boundary = 0
+    boot_pending = False
+    boot_announcement = 0
     mqtt_snapshots = 0
     # Consecutive failed reconciles with no MQTT snapshot in between: one
     # failure next to a silent idle charger is not outage evidence.
     reconcile_failures = 0
 
     def one_tick():
-        nonlocal source, transport_state, next_poll
+        nonlocal source, transport_state, next_poll, last_poll
+        nonlocal confirmed_boundary, boot_pending, boot_announcement
         nonlocal mqtt_snapshots, reconcile_failures
 
         now = time.monotonic()
+        transport.counts.maybe_summary()
         (
             announced,
             mqtt_connected,
@@ -1282,8 +1274,9 @@ def status_loop(
                 ),
             )
             source = current
-            if mqtt_ready:
-                mqtt_snapshots = mqtt.snapshots
+            transport.counts.set_mode(source)
+            if mqtt_ready and (previous is None or previous[0] != "mqtt"):
+                boot_pending = True
             _announce_status_source(
                 db,
                 mqtt,
@@ -1295,18 +1288,48 @@ def status_loop(
                 mqtt_ready,
             )
             reconcile_failures = 0
-            next_poll = now
-        heartbeat, watermark, force_poll = _due_heartbeat(sink)
-        if _status_poll_due(mqtt, now, next_poll, force_poll):
-            _pace_heartbeat_poll(sink, heartbeat)
+        if mqtt_ready and announced and mqtt.announce_messages != boot_announcement:
+            boot_pending = True
+            boot_announcement = mqtt.announce_messages
+        boundary = sink.mqtt_plug_generation() if mqtt is not None else 0
+        boundary_pending = boot_pending or boundary != confirmed_boundary
+        if last_poll is not None and (not mqtt_ready or boundary_pending):
+            next_poll = min(next_poll, last_poll + interval)
+        heartbeat, watermark = sink.heartbeat_due()
+        if mqtt is None or now >= next_poll:
+            last_poll = now
             next_poll = _next_status_deadline(
-                now, mqtt_ready, interval, reconcile_interval
+                now, mqtt_ready and not boundary_pending, interval, reconcile_interval
             )
             sink.maybe_seed()
-            mqtt_mark, mqtt_arrivals = _poll_marks(sink, mqtt)
+            marks = _poll_marks(sink, mqtt)
             try:
-                fields, payload = _observe_status(transport, host, auth)
+                try:
+                    fields, payload = _observe_status(transport, host, auth)
+                except (requests.RequestException, ValueError) as first:
+                    if not _transient_status_failure(first):
+                        raise
+                    if _wait_status_retry():
+                        return
+                    marks = _poll_marks(sink, mqtt)
+                    fields, payload = _observe_status(transport, host, auth, fresh=True)
+                    transport.counts.record("status retry recovered")
             except (requests.RequestException, ValueError) as exc:
+                snapshots_before_round = mqtt_snapshots
+
+                def mqtt_fresh():
+                    return _snapshot_arrived(
+                        mqtt,
+                        mqtt is not None and mqtt.mqtt_ready and mqtt.announced is not False,
+                        snapshots_before_round,
+                    )
+
+                watchdog.observe_failure(
+                    tracker.state == 3,
+                    mqtt_fresh=mqtt_fresh,
+                    restart_eligible=_transient_status_failure(exc),
+                )
+                _, _, mqtt_ready, _, _ = _mqtt_transport_state(mqtt, transport_state)
                 if _snapshot_arrived(mqtt, mqtt_ready, mqtt_snapshots):
                     log(f"status reconcile failed ({_offline_reason(exc)})")
                     # Compare the next failure against this check, not the
@@ -1331,24 +1354,30 @@ def status_loop(
                         # reason over a charger the tracker just flagged
                         # offline, not wait out the safety cadence (#159).
                         # The debounce bounds the extra fetch.
+                        claims.note_outage()
                         claims.wake()
-                # Only a successful HTTP poll clears the streak, so a
-                # failure still means what it always meant to the watchdog.
-                watchdog.observe_failure(tracker.state == 3)
             else:
-                if _apply_http_status(
-                    sink, mqtt, fields, payload, mqtt_mark, mqtt_arrivals
-                ):
+                mqtt_mark, mqtt_arrivals, polled_boundary, polled_announcement = marks
+                try:
+                    applied = _apply_http_status(
+                        sink, mqtt, fields, payload, mqtt_mark, mqtt_arrivals
+                    )
+                finally:
+                    # Link success is independent of the Firestore projection.
+                    watchdog.record_success(payload)
+                if applied:
                     if mqtt is not None:
                         mqtt_snapshots = mqtt.snapshots
+                    boot_pending = False
+                    confirmed_boundary = polled_boundary
+                    boot_announcement = polled_announcement
+                    next_poll = _next_status_deadline(
+                        now, mqtt_ready, interval, reconcile_interval
+                    )
                     reconcile_failures = 0
                     if observations is not None:
                         observations.note_status(fields, parse_fault_counters(payload))
-                    if claims is not None:
-                        # This applied observation is one reconcile tick for
-                        # the claims loop: hand it the reply's claims_version
-                        # and state, then wake the fetch (#159).
-                        claims.note_status(fields, payload)
+                    if claims is not None and claims.note_status(fields, payload):
                         claims.wake()
                     if day_counters is not None:
                         # The day reconciler's charger side (#161): the same
@@ -1360,14 +1389,15 @@ def status_loop(
                         # The month reconciler's charger side (#161 PR-2):
                         # the same reply's total_month, same family.
                         month_counters.note(fields.get("total_month"))
-                watchdog.record_success(payload)
         _publish_due_heartbeat(sink, heartbeat, watermark)
         _status_scheduler_tick(sink)
 
     run_loop(
         "status",
         one_tick,
-        lambda: _stop.wait(interval if mqtt is None else MQTT_TICK_SEC),
+        lambda: _stop.wait(
+            max(0, next_poll - time.monotonic()) if mqtt is None else MQTT_TICK_SEC
+        ),
     )
 
 
@@ -2856,9 +2886,9 @@ def run(
             on_config_version=lambda _version: config_event.set(),
             on_evidence=claims.note_evidence,
             log=log,
+            on_publish=lambda topic: transport.counts.record(f"MQTT publish {topic}"),
         )
-    # Built after the source: the outage decision needs its arrival sequence,
-    # and the watchdog needs the link/LWT state for its restart transport.
+    # Built after the source: the watchdog needs its link and presence for health.
     watchdog = Watchdog(
         db,
         host,
@@ -3033,7 +3063,7 @@ def main():
     user = cfg("CHARGER_USER")
     auth = (user, cfg("CHARGER_PASS", "")) if user is not None else None  # blank OK
     try:
-        status_interval = float(cfg("STATUS_INTERVAL") or 10)
+        status_interval = float(cfg("STATUS_INTERVAL") or STATUS_INTERVAL_SEC)
         config_interval = float(cfg("CONFIG_INTERVAL") or 60)
         schedule_interval = float(cfg("SCHEDULE_INTERVAL") or 60)
         reconcile_interval = float(cfg("SCHEDULE_RECONCILE_INTERVAL") or 300)
@@ -3084,6 +3114,7 @@ def main():
     )
     log(
         f"watchdog: enabled={watchdog.enabled} failures={watchdog.threshold} "
+        f"auto_restart={watchdog.auto_restart} "
         f"cooldown={watchdog.cooldown:g}s cap={watchdog.max_per_hour}/h "
         f"restart_while_charging={watchdog.restart_while_charging}"
     )
