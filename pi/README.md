@@ -219,11 +219,13 @@ labels `stopped`.
 **Cadence.** While the broker is connected **and the subscription is granted**,
 `/status` is fetched once every `MQTT_RECONCILE_SEC` (120 s by default) and
 merged into the snapshot. A decrease in applied HTTP `uptime` or a `vehicle`
-transition from 0 to 1 can add at most two confirmation rounds, 30 s apart.
-An applied HTTP reply settles the edge; a fresh MQTT `vehicle` report can
-settle or supersede a plug edge but cannot confirm a boot (no MQTT uptime).
-Rechecks spend budget even when a reply is discarded and cannot arm further
-rechecks themselves. They do not move the regular polling deadline.
+transition from 0 to 1 can each add at most two confirmation rounds, 30 s
+apart. Neither refills the other's budget. One request covers any due
+confirmation rounds; when it is also the regular poll, it can still detect
+new edges. An applied HTTP reply settles old edges; a fresh MQTT `vehicle`
+report can settle or supersede only a plug edge (no MQTT uptime). Rechecks
+spend budget even when a reply is discarded. A recheck-only request cannot
+arm further rechecks or move the regular polling deadline.
 Temperature-only MQTT flushes still count for outage detection, but do not
 invalidate HTTP replies or replay cached fields into the status view.
 A [heartbeat](#write-policy-issue-93) uses fresh, unpublished MQTT data or
@@ -370,8 +372,9 @@ schema failures count immediately; mutating requests never get this retry.
 The status probe refuses redirects; other requests retain their existing
 redirect handling.
 After `WATCHDOG_FAILURES` (default 5) the watchdog writes unhealthy health and
-alerts: allow roughly five minutes at the quiet MQTT reconcile cadence or
-50 seconds in HTTP fallback, plus request/retry latency. `WATCHDOG_ENABLED=false`
+alerts: at the default 120 s quiet MQTT cadence, allow roughly 8–10 minutes
+from fault onset, depending on poll phase, or up to 50 seconds in HTTP
+fallback, plus request/retry latency. `WATCHDOG_ENABLED=false`
 still disables watchdog health and alerts.
 
 1. **Opt in.** `WATCHDOG_AUTO_RESTART` defaults to `false`. If enabled and
@@ -1027,10 +1030,15 @@ it re-arms only when the gap changes direction or grows by ≥ 1 kWh.
 The day and month freshness window is one configured feed interval (120 s
 for healthy MQTT by default, 10 s for HTTP-only), capped at 240 s by
 `reconcile.covered_window_sec`. If a failed or discarded poll leaves the
-sample outside that window, the comparison skips. The bridge can advance
-via MQTT between polls; a bridge-high gap outside tolerance that can be
-explained entirely by energy delivered since sampling at the charger's
-ceiling (48 A at 253 V) is held, not warned about or marked clean.
+sample outside that window, the comparison skips. A regular tick gets one
+recovery pass on a new accepted sample for a stale skip or skew hold; the
+freshness gate still applies, and no extra `/status` request is sent. A
+bridge-high gap outside tolerance can be held if it fits the energy the
+charger could deliver since sampling at its ceiling (48 A at 253 V). On
+the day side, if the bridge was already materially ahead at the sample's
+checkpoint, the normal divergence path still applies. A held month slot
+stays open until a newer eligible day/month pair from the same applied
+reply can be compared without a skew hold.
 
 An in-window sample can still look clean because the bridge grew after it.
 For each accepted `/status` reply, the sink captures one local observation

@@ -171,10 +171,12 @@ Python 3 service under systemd (`Restart=always`, `User=root`), installed by rsy
 
 **MQTT status reconciliation.** Healthy MQTT uses a configurable 120 s
 HTTP reconcile; fallback stays at 10 s. An applied `uptime` decrease or
-`vehicle` 0→1 can schedule two extra rounds, 30 s apart, without delaying
-the regular cadence. Applied HTTP settles either edge; fresh MQTT vehicle
-evidence can settle a plug edge. Rechecks spend budget before fetching and
-cannot re-arm themselves. Only state-bearing MQTT flushes order against HTTP;
+`vehicle` 0→1 can each schedule two confirmation rounds, 30 s apart, without
+delaying the regular cadence. Boot and plug budgets are independent; one
+request can service both if due, and a combined regular/recheck poll still
+detects new edges. Applied HTTP settles either edge; fresh MQTT vehicle
+evidence settles only the plug edge. Rechecks spend budget before fetching;
+recheck-only polls cannot re-arm themselves. Only state-bearing MQTT flushes order against HTTP;
 temperature-only flushes remain outage evidence.
 
 **Same-instant day reconciliation.** The sink captures the local observation
@@ -188,9 +190,13 @@ and compare again at the sample's apply. A material charger-ahead gap in
 that comparison returns `held`: it does not mark the day clean, clear its
 episode, or consume the daily month slot. The next sample that includes the
 growth can be compared normally. Day/month samples remain fresh for one
-configured feed interval, up to 240 s. A bridge-high gap entirely explainable
-by ceiling-power delivery since sampling is held, not treated as clean or
-warned about.
+configured feed interval, up to 240 s. If a regular tick skips a stale sample
+or holds for skew, it can retry once on a new accepted sample before the
+next regular tick, without another gateway request. A bridge-high day gap
+within the ceiling-power envelope is held only if the day checkpoint does
+not show the bridge already materially ahead at sampling. A held month slot
+requires a newer eligible day/month pair from the same `/status` apply
+before it can record a verdict.
 
 **History settlement is independent.** The day-close marker certifies that
 the **recorded meter** is settled: no pending meter delta and no overlapping
@@ -292,7 +298,7 @@ cursor/outbox (#267) will address that case.
 ### Commands and watchdog
 
 - MQTT commands: `override/set` for pause/resume/set-current (confirmed against the retained `override` doc, with a status fallback), `rapi/in`/`rapi/out` for RAPI (serialised; replies carry no correlation id, so a short quarantine retires timed-out replies). HTTP commands use `/override` and `/rapi`.
-- The watchdog alerts by default after five consecutive failed `/status` rounds (~5 minutes with MQTT reconciliation, ~50 seconds with HTTP polling, plus request/retry latency). With `WATCHDOG_AUTO_RESTART=true` and no blocking guard or fresh MQTT evidence, it probes `/status` and can send `POST /restart` only if that probe answers with usable status. With `http_reachable=false` it can only alert; there is no MQTT restart. In practice `restart_evse` is the usable recovery when the gateway responds but its controller fails; `restart_gateway` requires the gateway to have already answered the probe. The transition into unhealthy sends one push and recovery sends another.
+- The watchdog alerts by default after five consecutive failed `/status` rounds (~8–10 minutes from fault onset at the 120 s quiet MQTT cadence, depending on poll phase, or up to ~50 seconds on HTTP fallback, plus request/retry latency). With `WATCHDOG_AUTO_RESTART=true` and no blocking guard or fresh MQTT evidence, it probes `/status` and can send `POST /restart` only if that probe answers with usable status. With `http_reachable=false` it can only alert; there is no MQTT restart. In practice `restart_evse` is the usable recovery when the gateway responds but its controller fails; `restart_gateway` requires the gateway to have already answered the probe. The transition into unhealthy sends one push and recovery sends another.
 - Session tracking merges pause/resume across a plug-in (see §4). History is accumulated from `total_energy` deltas; a failed Firestore write keeps the baseline and retries the next tick.
 
 ### Configuration and secrets

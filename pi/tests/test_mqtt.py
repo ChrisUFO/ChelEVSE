@@ -1803,6 +1803,151 @@ class StatusLoopMqttTests(unittest.TestCase):
                       sink=sink, on_wait=on_wait)
         self.assertEqual(times, [0, 30, 120])
 
+    def test_combined_regular_and_plug_recheck_detects_boot(self):
+        client = self.connect()
+        sink = bridge.StatusSink(self.db, self.tracker, self.notifier)
+        self.mqtt_worker(sink)
+        times = []
+
+        def on_wait():
+            if bridge.time.monotonic() == 1090:
+                client.deliver("chelevse/vehicle", 1)
+                self.source.flush()
+
+        session = _HookedSession(
+            [
+                FakeResponse(200, status_payload(vehicle=vehicle, uptime=uptime))
+                for vehicle, uptime in ((0, 300), (1, 1), (1, 31), (1, 121))
+            ],
+            lambda _: times.append(bridge.time.monotonic() - 1000),
+        )
+        self.run_loop(session, polls=25, tick_seconds=10, reconcile=120,
+                      sink=sink, on_wait=on_wait)
+        self.assertEqual(times, [0, 120, 150, 240])
+
+    def test_new_plug_does_not_refill_or_delay_contested_boot_budget(self):
+        client = self.connect()
+        sink = bridge.StatusSink(self.db, self.tracker, self.notifier)
+        sink.apply_status(bridge.parse_status(status_payload()), "http", uptime=100)
+        self.mqtt_worker(sink)
+        times = []
+
+        def publish(topic, value):
+            client.deliver(f"chelevse/{topic}", value)
+            self.source.flush()
+
+        def contest(_):
+            at = bridge.time.monotonic() - 1000
+            times.append(at)
+            if at not in (0, 120):
+                publish("power", at)
+
+        def on_wait():
+            if bridge.time.monotonic() - 1000 in (45, 50):
+                publish("vehicle", 1)
+
+        session = _HookedSession([FakeResponse(200, status_payload(uptime=1))] * 6, contest)
+        self.run_loop(session, polls=25, tick_seconds=5, reconcile=120,
+                      sink=sink, on_wait=on_wait)
+        self.assertEqual(times, [0, 30, 60, 120])
+
+    def test_coincident_boot_and_plug_deadlines_share_one_request(self):
+        client = self.connect()
+        sink = bridge.StatusSink(self.db, self.tracker, self.notifier)
+        sink.apply_status(bridge.parse_status(status_payload()), "http", uptime=100)
+        self.mqtt_worker(sink)
+        times = []
+
+        def contest(_):
+            at = bridge.time.monotonic() - 1000
+            times.append(at)
+            if at:
+                client.deliver("chelevse/power", at)
+                self.source.flush()
+
+        session = _HookedSession(
+            [FakeResponse(200, status_payload(vehicle=1, uptime=1))] * 6, contest
+        )
+        self.run_loop(session, polls=13, tick_seconds=10, reconcile=120, sink=sink)
+        self.assertEqual(times, [0, 30, 60, 120])
+
+    def test_hourly_comparisons_recover_after_discarded_on_the_hour_polls(self):
+        client = self.connect()
+        sink = bridge.StatusSink(self.db, self.tracker, self.notifier)
+        self.mqtt_worker(sink)
+        start = datetime(2026, 11, 20, 13, 58, tzinfo=UTC)
+        at = 0
+        requests = []
+        discards = (120, 3720)
+        rejected = 3840
+        end_at = 4081
+
+        def contest(_):
+            requests.append(at)
+            if at in discards:
+                client.deliver("chelevse/power", at)
+                self.source.flush()
+
+        session = _HookedSession(
+            [
+                FakeResponse(200, status_payload(total_day=kwh, total_month=kwh))
+                for poll in range(0, end_at, 120)
+                for kwh in (400 if poll == rejected else 5,)
+            ],
+            contest,
+        )
+        day_counter = bridge.ChargerDayCounter()
+        month_counter = bridge.ChargerDayCounter(period="month")
+        day, month, archive = mock.Mock(), mock.Mock(), mock.Mock()
+        # Even an inconclusive recovery can't arm another recovery.
+        day.evaluate.side_effect = (
+            lambda **_: bridge.DayVerdict.HELD_FOR_SKEW if at == 3960 else "clean"
+        )
+        month.evaluate.return_value = "clean"
+
+        def localnow():
+            return start + timedelta(seconds=at)
+
+        def wait(seconds):
+            nonlocal at
+            end = min(end_at, at + int(seconds))
+            while at < end:
+                at += 1
+                status_tick()
+                if at in (150, 3750):
+                    self.assertEqual((localnow() - day_counter.sample()[1]).total_seconds(), 150)
+
+        with (
+            mock.patch.object(bridge.time, "monotonic", side_effect=lambda: at),
+            mock.patch.object(bridge.time, "clock_gettime", side_effect=lambda _: at),
+            mock.patch.object(bridge, "_localnow", side_effect=localnow),
+            mock.patch.object(bridge, "_stop") as stop,
+        ):
+            with mock.patch.object(bridge, "run_loop") as capture:
+                bridge.status_loop(
+                    self.db, bridge.ChargerHost("charger"), None, bridge.ChargerTransport(session),
+                    10, self.tracker, self.notifier, self.watchdog, self.source, 120, sink,
+                    day_counters=day_counter, month_counters=month_counter,
+                )
+            status_tick = capture.call_args.args[1]
+            stop.is_set.side_effect = lambda: at >= end_at
+            stop.wait.side_effect = wait
+            status_tick()
+            bridge.reconcile_loop(
+                self.db, sink, day_counter, day, 3600, initial_delay=150,
+                month_counter=month_counter, month_reconciler=month, archive_reconciler=archive,
+            )
+        self.assertEqual(requests, list(range(0, end_at, 120)))
+        for comparison, expected in ((day, [240, 3960]), (month, [240])):
+            self.assertEqual(
+                [c.kwargs["now_local"] for c in comparison.evaluate.call_args_list],
+                [start + timedelta(seconds=t) for t in expected],
+            )
+        self.assertEqual(
+            [c.args[0] for c in archive.tick.call_args_list],
+            [start + timedelta(seconds=t) for t in (150, 3750)],
+        )
+
     def test_a_fresh_equivalent_mqtt_vehicle_report_settles_a_plug_edge(self):
         client = self.connect()
         sink = bridge.StatusSink(self.db, self.tracker, self.notifier)

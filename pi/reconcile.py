@@ -497,10 +497,16 @@ class DayReconciler:
         unit_mismatch = _unit_mismatch(bridge_kwh, charger_kwh)
         age_sec = (now_local - charger_observed_local).total_seconds()
         if not unit_mismatch and 0 < gap <= CEILING_POWER_KW * age_sec / 3600.0:
-            # The wider freshness window can admit more than the tolerance
-            # floor can absorb. If all the apparent excess could have arrived
-            # via MQTT since sampling, don't warn or call it clean.
-            return DayVerdict.HELD_FOR_SKEW
+            # Age bounds what could have arrived since the sample. The day
+            # checkpoint can disprove skew: a materially bridge-high gap
+            # already present at sampling still follows the warning path.
+            if self.PERIOD == "month":
+                return DayVerdict.HELD_FOR_SKEW  # no month checkpoint
+            sample_gap = _divergence_gap(
+                bridge_kwh - max(0, bridge_growth_kwh), charger_kwh
+            )
+            if sample_gap is None or sample_gap < 0:
+                return DayVerdict.HELD_FOR_SKEW
         # Evaluations only ever name the current period, so episodes from
         # earlier ones cannot still matter: keep exactly the current
         # period's keys bounded.

@@ -152,9 +152,7 @@ class StatusSink:
         # watermark.
         self._reconciled_arrival = -1
         self._uptime = self._vehicle = None
-        self._rechecks = 0
-        self._recheck_at = 0.0
-        self._confirm_boot = False
+        self._edge_rechecks = {}
 
     def mqtt_generation(self):
         """State-bearing MQTT apply count for ordering an in-flight HTTP GET."""
@@ -165,12 +163,16 @@ class StatusSink:
         """Spend one due round before I/O, even if its HTTP reply won't apply."""
         with self._lock:
             if not mqtt_ready:
-                self._rechecks = 0  # The faster HTTP fallback already covers it.
-            if not self._rechecks or now < self._recheck_at:
-                return False
-            self._rechecks -= 1
-            self._recheck_at = now + EDGE_RECHECK_SEC
-            return True
+                self._edge_rechecks.clear()  # The faster HTTP fallback covers it.
+            due = False
+            for edge, (rounds, deadline) in tuple(self._edge_rechecks.items()):
+                if now >= deadline:
+                    due = True
+                    if rounds == 1:
+                        del self._edge_rechecks[edge]
+                    else:
+                        self._edge_rechecks[edge] = (rounds - 1, now + EDGE_RECHECK_SEC)
+            return due
 
     def _observe_edge(self, vehicle, uptime, source, confirm_edges, vehicle_fresh):
         boot = False
@@ -180,14 +182,18 @@ class StatusSink:
             self._uptime = uptime
         if vehicle in (0, 1):
             self._vehicle = vehicle
+        # Applied HTTP settles both old edges; fresh vehicle evidence only
+        # settles (or supersedes) a plug. New edges get their own budgets.
+        if source == "http":
+            self._edge_rechecks.clear()
+        elif vehicle_fresh and vehicle in (0, 1):
+            self._edge_rechecks.pop("plug", None)
         if confirm_edges and (boot or plug):
-            self._confirm_boot = boot or (self._rechecks > 0 and self._confirm_boot)
-            self._rechecks = EDGE_RECHECKS
-            self._recheck_at = time.monotonic() + EDGE_RECHECK_SEC
-        elif source == "http" or (vehicle_fresh and vehicle in (0, 1) and not self._confirm_boot):
-            # A fresh vehicle report either confirms the plug or supersedes it
-            # by unplugging. Only HTTP carries uptime, so it settles a boot.
-            self._rechecks = 0
+            budget = (EDGE_RECHECKS, time.monotonic() + EDGE_RECHECK_SEC)
+            if boot:
+                self._edge_rechecks["boot"] = budget
+            if plug:
+                self._edge_rechecks["plug"] = budget
 
     def apply_status(
         self,
@@ -234,7 +240,7 @@ class StatusSink:
         this one while holding its own.
 
         The edge checker reads raw HTTP ``uptime`` and parsed ``vehicle``
-        after applying; neither a confirmation round nor fallback HTTP sets
+        after applying; neither a recheck-only round nor fallback HTTP sets
         ``confirm_edges``. ``vehicle_fresh`` is MQTT evidence, not a cached
         merge from a previous observation.
 

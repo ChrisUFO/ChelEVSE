@@ -181,7 +181,9 @@ notification exists for it. Journal lines only.
 sets the cadence; `0` disables the loop (confirmed at startup by
 `day reconciliation: disabled (RECONCILE_INTERVAL=0)`). The tolerance —
 `max(0.2 kWh, 1% of the larger side)` — and the sample freshness window —
-one feed interval clamped to the floor's coverage at the charger's ceiling
-power (48 A × 253 V ≈ 59 s) — are fixed in code: slowing the feed cannot
-widen the window past the clamp; evaluations simply wait for a fresh
-sample.
+one configured feed interval, capped at 240 s — apply to both counters.
+A regular tick that skips stale data or holds for skew can retry once on
+a new accepted sample without adding a gateway poll. A bridge-high day
+gap that already exceeded tolerance at the day checkpoint is not held for
+skew. A held month slot is verified on a newer eligible day/month pair
+from the same applied reply.

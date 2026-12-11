@@ -181,9 +181,18 @@ class LoopBase(ReconcileBase):
         """Run the loop for ``ticks`` evaluations, optionally at a
         non-default freshness window (run() derives it from the live feed
         cadence; the module default matches the shipped MQTT one)."""
+        monotonic = 0
+
+        def next_tick():
+            nonlocal monotonic
+            monotonic += self.INTERVAL  # These scenarios drive regular ticks.
+            if on_wait is not None:
+                on_wait()
+
         with (
             mock.patch.object(bridge, "_localnow", side_effect=lambda: self.now),
-            mock.patch.object(bridge, "_stop", _StopAfter(ticks, on_wait)),
+            mock.patch.object(bridge.time, "monotonic", side_effect=lambda: monotonic),
+            mock.patch.object(bridge, "_stop", _StopAfter(ticks, next_tick)),
         ):
             bridge.reconcile_loop(
                 self.db,
@@ -415,6 +424,32 @@ class SampleFreshnessTests(LoopBase):
         self.assertEqual(self.reconciler._last_clean, self.now)
         self.assertEqual(self.warnings(), [])
         self.assert_no_writes()
+
+    def test_persistent_bridge_high_gap_at_sampling_warns_even_at_100_seconds(self):
+        self.authorize()
+        self.seed_history(5.29)
+        sampled = _at(14, 0)
+        self.note(5.0, sampled)
+        self.now = sampled + timedelta(seconds=100)
+        self.seed_pending(0.01)
+        self.run_loop(1)
+        (warning,) = self.warnings()
+        self.assertIn("0.300 kwh", warning)
+        self.assertIn("bridge high", warning)
+        self.assert_no_writes()
+
+    def test_zero_growth_bridge_high_verdict_does_not_depend_on_sample_age(self):
+        self.authorize()
+        for age in (0, 100):
+            with self.subTest(age=age):
+                self.reconciler._episodes.clear()
+                self.assertEqual(
+                    self.evaluate(
+                        archive=5.3, charger=5.0,
+                        observed=self.now - timedelta(seconds=age),
+                    ),
+                    "warned",
+                )
 
 
 class FreshnessWindowInvariantTests(unittest.TestCase):
@@ -1474,19 +1509,45 @@ class MonthKnownGoodTests(MonthLoopBase):
     def test_a_month_skew_hold_does_not_spend_the_daily_slot(self):
         self.now = _at(14, 0)
         self.seed_history(5.0)
-        self.note(5.0)
-        self.note_month(4.7, self.now - timedelta(seconds=100))
+        sampled = self.now - timedelta(seconds=100)
+        self.note(5.0, sampled)
+        self.note_month(4.7, sampled)
+
+        replay = self.now
+        unpaired = _at(14, 2)
+        rejected_day = _at(14, 3)
+        aligned = _at(14, 40)
+        ticks = iter((replay, unpaired, rejected_day, aligned))
 
         def next_sample():
-            if self.now == _at(14, 0):
+            when = next(ticks, None)
+            if when is not None and when != replay:
                 self.assertIsNone(self.month_reconciler._last_clean)
-                self.now = _at(14, 1)
+                self.now = when
+                if when == unpaired:
+                    self.note(5.0, when - timedelta(seconds=1))
+                self.note_month(4.7 if when == aligned else 5.0)
+            if when in (rejected_day, aligned):
                 self.note(5.0)
-                self.note_month(5.0)
 
-        self.run_loop(2, on_wait=next_sample)
-        self.assertEqual(self.month_reconciler._last_clean, _at(14, 1))
-        self.assertEqual(self.month_reconciler._episodes, {})
+        evaluate_day = self.reconciler.evaluate
+        with (
+            mock.patch.object(
+                self.reconciler, "evaluate",
+                side_effect=lambda **kw: "rejected" if self.now == rejected_day else evaluate_day(**kw),
+            ),
+            mock.patch.object(
+                self.month_reconciler, "evaluate", wraps=self.month_reconciler.evaluate
+            ) as evaluate,
+        ):
+            self.run_loop(5, on_wait=next_sample)
+        self.assertEqual(
+            [c.kwargs["now_local"] for c in evaluate.call_args_list],
+            [_at(14, 0), aligned],
+        )
+        self.assertIsNone(self.month_reconciler._last_clean)
+        self.assertIn(("2026-11", "month"), self.month_reconciler._episodes)
+        self.assertTrue(any("warning (month" in line for line in self.month_lines()))
         self.assert_no_writes()
 
     def test_skew_hold_leaves_month_slot_until_a_clean_day(self):
@@ -1573,6 +1634,8 @@ class MonthKnownGoodTests(MonthLoopBase):
                 self.now, feed_day = tick
                 if feed_day:
                     self.note(5.23)
+                if self.now == release_at:
+                    self.note_month(5.30)
 
         day_passes = []
         month_passes = []
@@ -1641,6 +1704,8 @@ class MonthKnownGoodTests(MonthLoopBase):
             self.now = tick
             if tick in (other_hold_at, other_release_at, release_at):
                 self.note(5.23)
+            if tick == release_at:
+                self.note_month(10.08)
             if tick == other_probe_at:
                 self.note(400.0)
                 self.assertFalse(self.counter.latest()[2])
