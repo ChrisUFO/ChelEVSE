@@ -1093,7 +1093,7 @@ class StatusTracker:
                 break
             self._write_session(session_id, record, retry=None, timeout=timeout)
 
-    def record_history(self, total):
+    def record_history(self, total, *, observed_local=None):
         """Accumulate the total_energy delta into the history accumulator.
 
         One flush later moves both counters -- the daily ``kwh`` total and
@@ -1101,7 +1101,8 @@ class StatusTracker:
         as a single masked-merge write per day document (issue #94). The
         baseline advances on observation; the accumulator holds the energy
         until a write lands, so a failed flush retries the same deltas
-        instead of losing them.
+        instead of losing them. A paired HTTP period sample supplies its
+        local observation time so the meter delta uses the same date.
 
         Like ``_track_interval``, an upward step must fit within
         ``_interval_step_allowance(gap)`` over the elapsed monotonic gap
@@ -1156,7 +1157,9 @@ class StatusTracker:
             return
         self.total_energy = total
         self.history_seen_at = now
-        self.history.observe(delta, _localnow())
+        self.history.observe(
+            delta, observed_local if observed_local is not None else _localnow()
+        )
 
     def consider_history_flush(self):
         """Flush pending history when the charging interval elapsed (issue #94).

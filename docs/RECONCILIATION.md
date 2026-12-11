@@ -121,6 +121,33 @@ To check alignment yourself: read the charger's `time_zone` from its
 Pi's zone (`timedatectl`). If they differ, fix the charger's `time_zone`
 and let the next midnight rollover re-grant authority.
 
+## When a day comparison is held
+
+For an accepted HTTP reply, the bridge captures one local observation time
+under the apply lock before writes. The meter delta, day and month samples,
+and the day checkpoint all use that timestamp. A write that crosses midnight
+cannot redate a reply or spend the new month's first comparison slot.
+
+The bridge can accept energy after its last `/status` sample. Before calling
+an in-tolerance day clean, it subtracts that later growth from the current
+archive-plus-pending total, regardless of whether the energy has flushed.
+Accepted energy is tracked per local date for the life of the process, so
+advancing past midnight and correcting back cannot erase growth. For each
+date, `Δ(archive + pending) = Δ(accepted day kWh)` for the bridge's own
+deltas: each accepted delta enters both totals once, and flushing only moves
+energy from pending to archive.
+If the resulting total at the sample's apply still puts the charger ahead
+beyond the usual tolerance, the result is `held`: no clean verdict or new
+warning, the existing day episode stays open, and the monthly comparison
+does not spend its daily slot. A newer sample that includes the growth can
+be compared normally; a still-divergent current comparison uses the existing
+warning rules.
+
+The day-close marker is separate: it certifies that the **recorded meter**
+has settled, with no pending meter delta or overlapping open or pending
+session write. It certifies neither charger agreement nor complete session
+attribution. History must not gate settlement on `held`.
+
 ## Firmware caveats
 
 - Needs gateway firmware **≥ 4.2.2** (this charger runs 8.2.3). Older

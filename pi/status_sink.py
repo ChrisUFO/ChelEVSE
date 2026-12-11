@@ -33,6 +33,12 @@ def _utcnow():
     return bridge_utcnow()
 
 
+def _localnow():
+    from bridge import _localnow as bridge_localnow
+
+    return bridge_localnow()
+
+
 OFFLINE = {"charger_online": False, "updated_at": firestore.SERVER_TIMESTAMP}
 # Telemetry capacity of the apply queue: only the newest field set of an
 # unchanged state matters, so repeated telemetry collapses into one record.
@@ -158,6 +164,7 @@ class StatusSink:
         counter_fresh=True,
         status_fresh=True,
         observed_at=None,
+        after_apply=None,
     ):
         """Merge one parsed status snapshot and run the derived edge logic.
 
@@ -189,7 +196,10 @@ class StatusSink:
 
         ``status_fresh`` is false for an MQTT liveness-only replay: it cannot
         satisfy a heartbeat. ``observed_at`` is the observation's monotonic
-        time, not the time its queued apply eventually runs.
+        time, not the time its queued apply eventually runs. ``after_apply``
+        receives the original fields and their local observation time under
+        the lock, after a successful apply but before another observation
+        can advance the tracker. The meter uses that same pre-I/O timestamp.
         """
         with self._lock:
             if mqtt_mark is not None and mqtt_mark != self._mqtt_applies:
@@ -210,11 +220,16 @@ class StatusSink:
                 return False
             if seed is not None and seed() is False:
                 return False
-            self._apply(fields, source, complete, counter_fresh, status_fresh, observed_at)
+            observed_local = _localnow() if after_apply is not None else None
+            self._apply(
+                fields, source, complete, counter_fresh, status_fresh, observed_at, observed_local
+            )
             if source == "mqtt":
                 self._mqtt_applies += 1
             elif arrival is not None:
                 self._reconciled_arrival = arrival
+            if after_apply is not None:
+                after_apply(fields, observed_local)
             return True
 
     def apply_offline(self, reason):
@@ -467,7 +482,9 @@ class StatusSink:
             self.policy.note_trigger("schedule window")
             return self._consider_publish()
 
-    def _apply(self, fields, source, complete, counter_fresh, status_fresh, observed_at):
+    def _apply(
+        self, fields, source, complete, counter_fresh, status_fresh, observed_at, observed_local
+    ):
         tracker = self.tracker
         # The health-only temps and the reconciliation-only period counters
         # drop out at this boundary: everything below -- the accumulated
@@ -496,14 +513,10 @@ class StatusSink:
         if tracker.charger_online is False:
             tracker.charger_online = True
             log(f"charger online ({source})")
-        if not complete:
-            # A pre-seed burst carries only the fields that changed. Merging
-            # them is right, but there is no state observation to make: the
-            # absent state would read as "not charging" and stop a session that
-            # is still running.
-            tracker.record_history(fields.get("total_energy"))
-        else:
-            tracker.record_history(fields.get("total_energy"))
+        tracker.record_history(fields.get("total_energy"), observed_local=observed_local)
+        # A pre-seed burst has no state observation to make: absent state
+        # would read as "not charging" and stop a session that is still running.
+        if complete:
             tracker.observe(fields, counter_fresh=counter_fresh)
             # The stop stamp rides the accumulated view (issue #122): the
             # tracker's charging_stopped_at is what the document should

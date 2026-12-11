@@ -59,7 +59,7 @@ class ReconcileBase(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def note(self, value, when=None, counter=None):
+    def note(self, value, when=None, counter=None, *, bridge_observed_kwh=0.0):
         """One charger observation at an exact wall-clock instant.
 
         ``counter`` defaults to the day stream; the month tests point it at
@@ -77,7 +77,9 @@ class ReconcileBase(unittest.TestCase):
             ),
             mock.patch.object(bridge.time, "monotonic", return_value=self.boot),
         ):
-            (counter or self.counter).note(value)
+            (counter or self.counter).note(
+                value, bridge_observed_kwh=bridge_observed_kwh
+            )
 
     def authorize(self, previous=9.0, at=None):
         """Observe one midnight rollover (23:59 -> 00:05) and feed it.
@@ -104,6 +106,7 @@ class ReconcileBase(unittest.TestCase):
         when=None,
         observed=None,
         day=None,
+        growth=0.0,
     ):
         """One reconciliation evaluation at an exact wall-clock instant."""
         when = when or self.now
@@ -115,6 +118,7 @@ class ReconcileBase(unittest.TestCase):
                 pending_kwh=pending,
                 charger_kwh=charger,
                 charger_observed_local=observed or when,
+                bridge_growth_kwh=growth,
             )
 
     def warnings(self):
@@ -162,12 +166,23 @@ class LoopBase(ReconcileBase):
         """Leave ``kwh`` pending for the scenario day (no write, in memory)."""
         self.tracker.history.observe(kwh, when or self.now)
 
+    def note(self, value, when=None, counter=None):
+        when = when or self.now
+        super().note(
+            value,
+            when,
+            counter,
+            bridge_observed_kwh=self.tracker.history.observed_for_day(
+                when.date().isoformat()
+            ),
+        )
+
     def run_loop(self, ticks, on_wait=None, sample_max_age=None):
         """Run the loop for ``ticks`` evaluations, optionally at a
         non-default freshness window (run() derives it from the live feed
         cadence; the module default matches the shipped MQTT one)."""
         with (
-            mock.patch.object(bridge, "_localnow", return_value=self.now),
+            mock.patch.object(bridge, "_localnow", side_effect=lambda: self.now),
             mock.patch.object(bridge, "_stop", _StopAfter(ticks, on_wait)),
         ):
             bridge.reconcile_loop(
@@ -240,6 +255,72 @@ class ObservationSkewTests(LoopBase):
     is on the bridge side only -- observation skew, not energy lost -- and
     the tolerance floor covers it: the window is clamped to the floor's
     coverage at the charger's 48 A ceiling (~59 s on the UK band top)."""
+
+    def test_post_sample_growth_cannot_clear_a_real_gap(self):
+        self.authorize()
+        self.seed_history(5.0)
+        self.note(5.3, _at(14))
+        self.now = _at(14)
+        self.run_loop(1)
+        (warning,) = self.warnings()
+        self.assertIn("gap 0.300 kwh (bridge low)", warning)
+
+        # Replay the wider-window case without changing production freshness.
+        self.now = _at(14, 1, 40)
+        self.seed_pending(0.300)
+        evaluate = self.reconciler.evaluate
+        verdicts = []
+
+        def capture(**kwargs):
+            verdicts.append(evaluate(**kwargs))
+            return verdicts[-1]
+
+        with mock.patch.object(self.reconciler, "evaluate", side_effect=capture):
+            self.run_loop(1, sample_max_age=120)
+        self.assertEqual(verdicts, ["held"])
+        self.assertIn((self.DAY, "day"), self.reconciler._episodes)
+        self.assertIsNone(self.reconciler._last_clean)
+        self.assert_no_writes()
+
+    def test_same_instant_sample_with_matching_totals_is_clean(self):
+        self.seed_history(5.0)
+        self.seed_pending(0.300)
+        self.note(5.3)
+        self.run_loop(1)
+        self.assertEqual(self.reconciler._last_clean, self.now)
+        self.assert_no_writes()
+
+    def test_flushing_post_sample_growth_does_not_make_it_clean(self):
+        self.seed_history(5.0)
+        self.note(5.3)
+        self.now += timedelta(seconds=100)
+        self.seed_pending(0.300)
+        self.assertTrue(self.tracker.history.flush("test"))
+        self.assertEqual(self.tracker.history.pending_for_day(self.DAY), 0.0)
+        self.db.writes.clear()  # exclude the setup flush from the audit
+        self._seeded_data = deepcopy(self.db.data)
+        self.run_loop(1, sample_max_age=120)
+        self.assertIsNone(self.reconciler._last_clean)
+        self.assert_no_writes()
+
+    def test_growth_boundaries_apply_existing_tolerance_at_sample_time(self):
+        self.authorize()
+        for archive, charger, growth, expected in (
+            (5.0, 5.18, 0.0, "clean"),
+            (5.0, 5.05, 0.10, "clean"),
+            (5.0, 5.18, 0.04, "held"),  # 0.22 kWh short at the sample
+            (50.0, 50.0, 0.30, "clean"),  # 1% tolerance, not the floor
+            (5.0, 5.40, 0.30, "warned"),  # still bridge-low after growth
+            (5.0, 4.65, 0.30, "warned"),  # bridge-high warning unchanged
+        ):
+            with self.subTest(archive=archive, charger=charger, growth=growth):
+                self.assertEqual(
+                    self.evaluate(
+                        archive=archive, charger=charger, growth=growth
+                    ),
+                    expected,
+                )
+        self.assert_no_writes()
 
     def test_an_aged_same_day_sample_tolerates_the_feed_gap(self):
         # Midnight earned warning authority (the rollover rule, PR-2); the
@@ -933,16 +1014,23 @@ class PendingDayAccessorTests(unittest.TestCase):
 class StatusLoopFeedTests(unittest.TestCase):
     def test_applied_observations_feed_the_day_counter(self):
         host = _host()
-        session = FakeSession([FakeResponse(200, _status_payload(total_day=7.5))] * 2)
+        session = FakeSession(
+            [FakeResponse(200, _status_payload(total_day=7.5, total_energy=100.125))]
+        )
         counter = bridge.ChargerDayCounter()
         db = FakeDB()
         tracker = bridge.StatusTracker(db)
+        tracker.seeded = True
+        tracker.total_energy = 100.0
         notifier = _RecordingNotifier()
         transport = bridge.ChargerTransport(session)
         watchdog = bridge.Watchdog(
             db, host, None, transport, notifier, bridge.WatchdogConfig()
         )
-        with mock.patch.object(bridge, "_stop", _StopAfter(2)):
+        with (
+            mock.patch.object(bridge, "_stop", _StopAfter(1)),
+            mock.patch.object(bridge, "_localnow", return_value=_at(9)),
+        ):
             bridge.status_loop(
                 db,
                 host,
@@ -954,8 +1042,7 @@ class StatusLoopFeedTests(unittest.TestCase):
                 watchdog,
                 day_counters=counter,
             )
-        value, _observed = counter.sample()
-        self.assertEqual(value, 7.5)
+        self.assertEqual(counter.latest(), (7.5, _at(9), True, 0.125))
 
 
 class RunWiringTests(unittest.TestCase):
@@ -1456,6 +1543,205 @@ class MonthKnownGoodTests(MonthLoopBase):
     per local day, against ``total_month`` from the same observation family
     that feeds the day counter. Same tolerance, same episode bounding, same
     zero-writes guarantee."""
+
+    def test_skew_hold_leaves_month_slot_until_a_clean_day(self):
+        self.seed_history(5.0)
+        self.note(5.3)
+        self.note_month(5.3)
+        self.now += timedelta(seconds=100)
+        self.seed_pending(0.300)
+        month_totals = bridge._month_totals
+
+        def advance():
+            if self.now == _at(9, 1, 40):
+                self.assertEqual(month_read.call_count, 0)
+                self.assertFalse(self.month_reconciler.authorized)
+                self.now = _at(9, 3)
+                self.note_month(5.3)  # the day counter is still stale
+            elif self.now == _at(9, 3):
+                self.assertEqual(month_read.call_count, 0)
+                self.now = _at(9, 4)
+                self.note(5.3)  # sample includes the bridge growth now
+                self.note_month(5.3)
+            else:
+                self.assertEqual(month_read.call_count, 1)
+                self.assertTrue(self.month_reconciler.authorized)
+
+        with mock.patch.object(bridge, "_month_totals", wraps=month_totals) as month_read:
+            self.run_loop(4, on_wait=advance, sample_max_age=120)
+        self.assertEqual(self.reconciler._last_clean, _at(9, 4))
+        self.assert_no_writes()
+
+    def test_clock_replay_preserves_skew_hold_and_month_slot(self):
+        self.authorize()
+        self.seed_history(4.90)
+        self.now = _at(23, 59, 45)
+        self.seed_pending(0.10)
+        self.note(5.23)
+        self.note_month(5.23)
+        self.assertEqual(self.counter.latest()[3], 0.10)
+        self.assertEqual(
+            self.evaluate(archive=4.90, pending=0.10, charger=5.23), "warned"
+        )
+
+        self.seed_pending(0.02, _at(0, 0, 2, day=21))
+        self.now = _at(23, 59, 55)
+        self.seed_pending(0.04)
+        self.assertAlmostEqual(self.db.data["history"][self.DAY]["kwh"], 5.04)
+        self.db.writes.clear()
+        self._seeded_data = deepcopy(self.db.data)
+        verdicts = []
+        evaluate = self.reconciler.evaluate
+
+        def capture(**kwargs):
+            verdicts.append(evaluate(**kwargs))
+            return verdicts[-1]
+
+        with (
+            mock.patch.object(self.reconciler, "evaluate", side_effect=capture),
+            mock.patch.object(self.month_reconciler, "evaluate") as month_evaluate,
+        ):
+            self.run_loop(1)
+        self.assertEqual(verdicts, ["held"])
+        self.assertIn((self.DAY, "day"), self.reconciler._episodes)
+        self.assertIsNone(self.reconciler._last_clean)
+        self.assertFalse(self.month_reconciler.authorized)
+        month_evaluate.assert_not_called()
+        self.assert_no_writes()
+
+    def test_clock_replay_keeps_month_hold_across_another_day_verdict(self):
+        self.seed_history(5.0)
+        hold_at = _at(23, 59, 45)
+        other_day_at = _at(0, 0, 35, day=21)
+        replay_at = _at(23, 59, 55)
+        release_at = _at(23, 59, 58)
+        self.now = hold_at
+        self.note_month(5.30, _at(23, 59, 35))
+        self.note(5.23)
+        self.seed_pending(0.04)
+
+        ticks = iter(((other_day_at, True), (replay_at, False), (release_at, True)))
+
+        def advance():
+            tick = next(ticks, None)
+            if tick is not None:
+                self.now, feed_day = tick
+                if feed_day:
+                    self.note(5.23)
+
+        day_passes = []
+        month_passes = []
+
+        def capture(evaluate, passes):
+            def record(**kwargs):
+                verdict = evaluate(**kwargs)
+                passes.append((kwargs["now_local"], verdict))
+                return verdict
+
+            return record
+
+        with (
+            mock.patch.object(
+                self.reconciler,
+                "evaluate",
+                side_effect=capture(self.reconciler.evaluate, day_passes),
+            ),
+            mock.patch.object(
+                self.month_reconciler,
+                "evaluate",
+                side_effect=capture(self.month_reconciler.evaluate, month_passes),
+            ),
+        ):
+            self.run_loop(4, on_wait=advance)
+
+        self.assertEqual(
+            day_passes,
+            [(hold_at, "held"), (other_day_at, "noted"), (release_at, "clean")],
+        )
+        self.assertEqual(month_passes, [(release_at, "warned")])
+        self.assert_no_writes()
+
+    def test_clock_replay_keeps_two_dates_held_independently(self):
+        self.seed_history(5.0)
+        self.seed_history(5.0, day="2026-11-21")
+        hold_at = _at(23, 59, 45)
+        other_hold_at = _at(0, 0, 5, day=21)
+        other_probe_at = _at(0, 0, 10, day=21)
+        other_release_at = _at(0, 1, day=21)
+        replay_at = _at(23, 59, 55)
+        release_at = _at(23, 59, 58)
+        repeat_at = _at(23, 59, 59)
+        sample_max_age = 30
+        self.now = hold_at
+        self.note_month(10.08)
+        self.note(5.23)
+        self.seed_pending(0.04)
+
+        ticks = iter(
+            (
+                other_hold_at,
+                other_probe_at,
+                other_release_at,
+                replay_at,
+                release_at,
+                repeat_at,
+            )
+        )
+
+        def advance():
+            tick = next(ticks, None)
+            if tick is None:
+                return
+            self.now = tick
+            if tick in (other_hold_at, other_release_at, release_at):
+                self.note(5.23)
+            if tick == other_probe_at:
+                self.note(400.0)
+                self.assertFalse(self.counter.latest()[2])
+                _, month_observed, month_usable, _ = self.month_counter.latest()
+                self.assertTrue(month_usable)
+                self.assertLessEqual(
+                    (tick - month_observed).total_seconds(), sample_max_age
+                )
+            if tick == other_hold_at:
+                self.assert_no_writes()
+                self.seed_pending(0.04)
+                # The fixture's rollover flush is not a reconciliation write.
+                self.db.writes.clear()
+                self._seeded_data = deepcopy(self.db.data)
+
+        day_passes = []
+        evaluate = self.reconciler.evaluate
+
+        def capture(**kwargs):
+            verdict = evaluate(**kwargs)
+            day_passes.append((kwargs["now_local"], verdict))
+            return verdict
+
+        with (
+            mock.patch.object(self.reconciler, "evaluate", side_effect=capture),
+            mock.patch.object(
+                self.month_reconciler, "evaluate", wraps=self.month_reconciler.evaluate
+            ) as month_evaluate,
+        ):
+            # The month sample goes stale only on the second date's clean.
+            self.run_loop(7, on_wait=advance, sample_max_age=sample_max_age)
+
+        self.assertEqual(
+            day_passes,
+            [
+                (hold_at, bridge.DayVerdict.HELD_FOR_SKEW),
+                (other_hold_at, bridge.DayVerdict.HELD_FOR_SKEW),
+                (other_release_at, "clean"),
+                (release_at, "clean"),
+                (repeat_at, "clean"),
+            ],
+        )
+        self.assertEqual(
+            [call.kwargs["now_local"] for call in month_evaluate.call_args_list],
+            [release_at],
+        )
+        self.assert_no_writes()
 
     def test_matching_month_totals_are_clean_and_write_free(self):
         self.seed_month_docs(
@@ -2022,7 +2308,68 @@ class DSTFallBackTests(MonthLoopBase):
         self.assert_no_writes()
 
 
-class MonthWiringTests(unittest.TestCase):
+class MonthWiringTests(MonthLoopBase):
+    def test_month_end_apply_uses_the_meter_date_despite_slow_status_write(self):
+        observed = _at(23, 59, 59, day=30)
+        december = _at(0, 0, 1, day=1, month=12)
+        self.now = observed
+        self.tracker.total_energy = 100.0
+        write_status = self.sink.status_doc.set
+
+        def cross_midnight(*args, **kwargs):
+            self.now = december
+            write_status(*args, **kwargs)
+
+        transport = bridge.ChargerTransport(
+            FakeSession(
+                [
+                    FakeResponse(
+                        200,
+                        _status_payload(
+                            total_energy=100.18, total_day=0.18, total_month=80.0
+                        ),
+                    )
+                ]
+            )
+        )
+        with (
+            mock.patch.object(bridge, "_localnow", side_effect=lambda: self.now),
+            mock.patch.object(bridge, "_stop", _StopAfter(1)),
+            mock.patch.object(self.sink.status_doc, "set", side_effect=cross_midnight),
+        ):
+            bridge.status_loop(
+                self.db,
+                _host(),
+                None,
+                transport,
+                10,
+                self.tracker,
+                self.sink.notifier,
+                mock.Mock(),
+                sink=self.sink,
+                day_counters=self.counter,
+                month_counters=self.month_counter,
+            )
+
+        self.assertEqual(self.now, december)
+        self.assertAlmostEqual(self.tracker.history.pending_for_day("2026-11-30"), 0.18)
+        self.assertEqual(self.tracker.history.pending_for_day("2026-12-01"), 0.0)
+        self.db.writes.clear()
+        with mock.patch.object(self.month_reconciler, "evaluate") as month_evaluate:
+            self.run_loop(1)
+        self.assertEqual(
+            (
+                self.counter.sample(),
+                self.month_counter.sample(),
+                self.reconciler._last_clean,
+                month_evaluate.call_count,
+            ),
+            ((0.18, observed), (80.0, observed), None, 0),
+        )
+        self.assertAlmostEqual(self.counter.latest()[3], 0.18)
+        self.assertFalse(self.month_reconciler.authorized)
+        self.assert_no_writes()
+
     def test_status_loop_feeds_the_month_counter(self):
         host = _host()
         session = FakeSession(

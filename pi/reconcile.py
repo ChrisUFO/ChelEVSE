@@ -31,6 +31,7 @@ charger.
 """
 
 import math
+from enum import StrEnum
 
 from parsing import (
     _gap_seconds,
@@ -81,6 +82,11 @@ SECONDS_PER_DAY = 86400.0
 # inside 5% of any magnitude large enough to carry the signature.
 UNIT_MISMATCH_FACTOR = 1000.0
 UNIT_MISMATCH_TOLERANCE = 0.05
+
+
+class DayVerdict(StrEnum):
+    # Unlike a held divergence episode, this hold also defers the month pass.
+    HELD_FOR_SKEW = "held"
 
 
 def covered_window_sec(feed_interval_sec):
@@ -252,9 +258,8 @@ class ChargerDayCounter:
         # against (a day counter resets at every local midnight, a month
         # counter at the month line).
         self.period = period
-        # (value_kwh, boot_clock, observed_local, eval_ready) of the latest
-        # applied sample, replaced whole in one attribute assignment (atomic
-        # under the GIL): separate attributes tore across threads.
+        # (value_kwh, boot_clock, observed_local, eval_ready, bridge checkpoint)
+        # of the latest applied sample, replaced whole under the GIL.
         self._state = None
         self._fed = False  # any observation applied here, usable or not
         self._present = False  # any usable sample ever (False => firmware <4.2.2)
@@ -292,19 +297,18 @@ class ChargerDayCounter:
         return state[0], state[2]
 
     def latest(self):
-        """``(value, observed_local, eval_ready)`` from one state load.
+        """``(value, observed_local, eval_ready, bridge checkpoint)`` from one load.
 
         The reader that needs the value together with its stamp and its
         trust (the reconcile loop's tick) takes all three in this one
-        load, so no interleaved :meth:`note` can pair one note's value
-        with another note's readiness.
+        load, alongside the bridge's observed day kWh at the sample's apply.
         """
         state = self._state
         if state is None:
             return None
-        return state[0], state[2], state[3]
+        return state[0], state[2], state[3], state[4]
 
-    def note(self, value):
+    def note(self, value, *, observed_local=None, bridge_observed_kwh=0.0):
         """One observation's period counter; validated, never raised upon."""
         self._fed = True
         if not _is_number(value) or not math.isfinite(value) or value < 0:
@@ -312,12 +316,12 @@ class ChargerDayCounter:
             # sentinel: no sample, and no state change to wipe a good one.
             return
         value = float(value)
-        now = _localnow()
+        now = _localnow() if observed_local is None else observed_local
         boot = _interval_clock()
         state = self._state
         if state is None:
             # The first reading is only a baseline: nothing to step against.
-            self._state = (value, boot, now, True)
+            self._state = (value, boot, now, True, bridge_observed_kwh)
             self._present = True
             return
         gap = None if state[1] is None else boot - state[1]
@@ -338,7 +342,7 @@ class ChargerDayCounter:
                 f"{now:%Y-%m-%d %H:%M:%S} local "
                 f"({state[0]:.3f} -> {value:.3f} kwh); rebaselining"
             )
-            self._state = (value, boot, now, True)
+            self._state = (value, boot, now, True, bridge_observed_kwh)
             return
         allowed_wh = _interval_step_allowance(gap) if _is_number(gap) else None
         if allowed_wh is not None and step * 1000.0 > allowed_wh:
@@ -354,7 +358,7 @@ class ChargerDayCounter:
                 f"{allowed_wh:.0f} Wh the charger could deliver; rebaselining "
                 f"the {self.period} counter"
             )
-            self._state = (value, boot, now, False)
+            self._state = (value, boot, now, False, bridge_observed_kwh)
             return
         if (
             allowed_wh is not None
@@ -379,7 +383,7 @@ class ChargerDayCounter:
                 f"({value:.3f} kwh vs {state[0]:.3f} kwh before); period "
                 f"alignment unproven until a boundary reset is observed"
             )
-        self._state = (value, boot, now, True)
+        self._state = (value, boot, now, True, bridge_observed_kwh)
 
     def _boundary_crossed(self, previous_local, now):
         """Whether two consecutive observations straddled the reset boundary."""
@@ -480,6 +484,7 @@ class DayReconciler:
         pending_kwh,
         charger_kwh,
         charger_observed_local,
+        bridge_growth_kwh=0.0,
     ):
         """One evaluation. Logs only; returns "clean", "warned", "noted",
         "rejected" or "held".
@@ -488,13 +493,19 @@ class DayReconciler:
         (the month reconciler passes the ``YYYY-MM`` month instead);
         ``now_local`` the evaluation instant; ``charger_observed_local`` the
         wall-clock time of the charger sample being compared (the outage
-        window's upper bound). Pure otherwise: every input is injected, so
-        the whole divergence/authority/episode matrix is testable without
-        Firestore or a charger.
+        window's upper bound). ``bridge_growth_kwh`` is day energy accepted
+        after that sample applied, whether pending or flushed. Pure otherwise:
+        every input is injected, so the divergence/authority/episode matrix
+        is testable without Firestore or a charger.
         """
         bridge_kwh = float(archive_kwh) + float(pending_kwh)
-        gap = _divergence_gap(bridge_kwh, float(charger_kwh))
+        charger_kwh = float(charger_kwh)
+        gap = _divergence_gap(bridge_kwh, charger_kwh)
         if gap is None:
+            if bridge_growth_kwh > 0:
+                sample_gap = _divergence_gap(bridge_kwh - bridge_growth_kwh, charger_kwh)
+                if sample_gap is not None and sample_gap < 0:
+                    return DayVerdict.HELD_FOR_SKEW
             self._episodes.pop((day, self.PERIOD), None)
             self._last_clean = now_local
             return "clean"
@@ -513,7 +524,7 @@ class DayReconciler:
         first_observed = (
             episode["first_observed"] if episode is not None else charger_observed_local
         )
-        if _unit_mismatch(bridge_kwh, float(charger_kwh)):
+        if _unit_mismatch(bridge_kwh, charger_kwh):
             # Not lost energy: a Wh-scaled counter. Rejected with its own
             # bounded line, never warned, never reconciled.
             log(
