@@ -552,9 +552,11 @@ sudo journalctl -u chelevse-bridge -n 30 --no-pager
 Expect `mqtt: enabled host=<pi-host>:1883 topic=chelevse …` and
 `status source: mqtt (mqtt connected)`. `status/health` gains
 `source: "mqtt"`, `mqtt_connected: true`; `status/current` keeps updating
-from MQTT snapshots. `/status` reconciles every 60 s by default. The hourly
-`gateway totals` line reports the
-request counts.
+from MQTT snapshots. `/status` reconciles every 120 s by default
+(`MQTT_RECONCILE_SEC`); HTTP fallback remains 10 s. A boot or plug edge can add
+at most two confirmation rounds, 30 s apart. Check for a pre-existing cadence
+override before comparing the hourly `gateway totals` using the
+[request budget procedure](VALIDATION.md#gateway-request-budget-277).
 
 If no `config_version` is ever published (topic mismatch, charger-side MQTT off,
 no retained version), the journal shows `config: mqtt subscribed but no

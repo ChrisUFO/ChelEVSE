@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import bridge  # noqa: E402
 from fakes import FakeDB, FakeResponse, FakeSession  # noqa: E402
-from test_mqtt import _RecordingNotifier, _StopAfter, status_payload  # noqa: E402
+from test_mqtt import _RecordingNotifier, _RecordingWatchdog, _StopAfter, status_payload  # noqa: E402
 
 
 class _Clock:
@@ -576,31 +576,42 @@ class DiscardGuardTests(WritePolicyBase):
 class HeartbeatFreshnessTests(WritePolicyBase):
     CHARGING = 60.0
 
-    def test_delayed_heartbeat_preserves_pricing_observation_at_tariff_and_day_edges(self):
+    def test_delayed_heartbeat_at_120s_feed_preserves_tariff_and_day_edges(self):
         fixture = Path(__file__).resolve().parents[2] / "test/fixtures/delayed-heartbeats.json"
         for expected in json.loads(fixture.read_text()):
             with self.subTest(observed_at=expected["pricing_observed_at"]):
                 self.setUp()
                 written_at = datetime.fromisoformat(expected["updated_at"])
                 start = written_at - timedelta(seconds=self.CHARGING)
-                with mock.patch.object(
-                    bridge, "_utcnow", lambda: start + timedelta(seconds=self.clock())
+                session = FakeSession([FakeResponse(200, status_payload(state=3))])
+                times = iter((10, 45, 60))
+
+                def on_wait():
+                    self.clock.now = next(times, self.clock.now)
+                    if self.clock.now == 10:  # queued apply, observation at t=1
+                        self.sink.apply_status(
+                            bridge.parse_snapshot(status_payload(state=3, session_energy=90, elapsed=30)),
+                            "mqtt",
+                            observed_at=1,
+                        )
+                    elif self.clock.now == 45:
+                        self.sink.apply_status(
+                            bridge.parse_snapshot({"state": 3, "amp": 10000, "session_energy": 90, "elapsed": 30}),
+                            "mqtt",
+                            counter_fresh=False,
+                        )
+
+                with (
+                    mock.patch.object(bridge, "_utcnow", lambda: start + timedelta(seconds=self.clock())),
+                    mock.patch.object(bridge.time, "monotonic", self.clock),
+                    mock.patch.object(bridge, "_stop", _StopAfter(4, on_wait)),
                 ):
-                    self.apply(state=3, session_energy=0, elapsed=0)
-                    self.clock.advance(10)  # queued MQTT apply, observation at t=1
-                    self.sink.apply_status(
-                        bridge.parse_snapshot(status_payload(state=3, session_energy=90, elapsed=30)),
-                        "mqtt",
-                        observed_at=1,
+                    bridge.status_loop(
+                        self.db, bridge.ChargerHost("charger"), None,
+                        bridge.ChargerTransport(session), 10, self.tracker, self.notifier,
+                        _RecordingWatchdog(), mqtt=_QuietMqtt(), sink=self.sink,
                     )
-                    self.clock.advance(35)
-                    self.sink.apply_status(
-                        bridge.parse_snapshot({"state": 3, "amp": 10000, "session_energy": 90, "elapsed": 30}),
-                        "mqtt",
-                        counter_fresh=False,
-                    )
-                    self.clock.advance(15)
-                    self.tick()
+                self.assertEqual(len(session.calls), 1)
                 self.assertEqual(len(self.writes()), 2)
                 write = self.writes()[-1]
                 self.assertIs(write["updated_at"], bridge.firestore.SERVER_TIMESTAMP)
@@ -705,7 +716,7 @@ class _QuietMqtt:
     def mqtt_ready(self):
         return True
 
-    def arrival_generation(self):
+    def status_arrival_generation(self):
         return 0
 
     def seed_if_current(self, _generation, _payload):

@@ -36,7 +36,7 @@ def cfg(name, default=None):
 DEFAULT_MQTT_TOPIC = "chelevse"
 DEFAULT_MQTT_CLIENT_ID = "chelevse-bridge"
 # Status reconciliation over HTTP while MQTT is healthy (staleness cover).
-MQTT_RECONCILE_SEC = 60
+MQTT_RECONCILE_SEC = 120
 _TRUE_ENV = frozenset({"1", "true", "yes", "on"})
 _FALSE_ENV = frozenset({"0", "false", "no", "off"})
 

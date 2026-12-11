@@ -191,23 +191,8 @@ RECONCILE_INITIAL_DELAY = 30
 # Bounded join on shutdown: a tick mid-read when the stop event lands must not
 # straddle the history drain that follows, which takes the same sink lock.
 RECONCILE_JOIN_SEC = 5.0
-# How old the charger sample may be at an evaluation (#161): ONE feed
-# interval, clamped to what the tolerance floor can cover at the
-# charger's ceiling power (reconcile.covered_window_sec -- the enforced
-# floor<->window invariant). In MQTT mode the day counter advances only
-# at the HTTP reconcile cadence while the bridge side advances from
-# every applied snapshot, so the skew grows with the sample's age, and
-# the floor absorbs exactly one interval of it at the charger's ceiling
-# (48 A at the UK band top, 253 V: ~59 s of full power against the 0.2
-# kWh floor): a wider window would admit ages the floor cannot explain,
-# so a single skipped or discarded reconcile while charging at the
-# ceiling would warn about observation skew, not lost energy. A missed
-# feed suppresses one evaluation instead (scheduling jitter skips a
-# tick, never warns). run() resolves the live window from the
-# configured cadence (MQTT reconcile or status poll) and funnels it
-# through the same clamp, so no cadence can widen the window past the
-# coverage bound -- a slower feed simply suppresses evaluations; this
-# default matches the shipped MQTT one.
+# Default freshness follows the shipped MQTT feed; run() resolves it
+# from the configured MQTT or HTTP cadence.
 RECONCILE_SAMPLE_MAX_AGE_SEC = covered_window_sec(MQTT_RECONCILE_SEC)
 # How often the status/config loops re-check the MQTT connection. The MQTT
 # client itself reconnects in its own network loop; this only bounds how long a
@@ -459,6 +444,8 @@ def mqtt_status_loop(sink, snapshots, claims=None):
                 counter_fresh=record.counter_fresh,
                 status_fresh=record.status_fresh,
                 observed_at=record.observed_at,
+                confirm_edges=True,
+                vehicle_fresh=record.vehicle_fresh,
             )
             if not applied:
                 log("mqtt snapshot dropped (a reconcile applied a newer view)")
@@ -1033,7 +1020,7 @@ def _poll_marks(sink, mqtt):
     """
     if mqtt is None:
         return None, None
-    return sink.mqtt_generation(), mqtt.arrival_generation()
+    return sink.mqtt_generation(), mqtt.status_arrival_generation()
 
 
 def _observe_status(transport, host, auth, *, fresh=False):
@@ -1123,7 +1110,8 @@ def _escalate_reconcile_failure(
 
 
 def _apply_http_status(
-    sink, mqtt, fields, payload, mqtt_mark, mqtt_arrivals, after_apply=None
+    sink, mqtt, fields, payload, mqtt_mark, mqtt_arrivals, after_apply=None,
+    *, confirm_edges=False,
 ):
     """Apply one fresh HTTP observation through the sink's locked merge.
 
@@ -1132,10 +1120,9 @@ def _apply_http_status(
     is parsed. Freshness and seed are one compare-and-merge in the source,
     and the apply is one locked decision with it, so a reply a flush or an
     apply overtook can neither rewind the snapshot nor be applied. Returns
-    whether the observation applied; an MQTT snapshot that applied (or a
-    flush that queued one) while this poll was in flight makes the reply
-    predate it — applying it would rewind the tracker and re-fire a
-    transition (a stale state=3 after an MQTT stop) — so it is discarded.
+    whether the observation applied; a state-bearing MQTT flush or apply
+    in flight invalidates the reply so it cannot rewind the tracker and
+    re-fire a transition (a stale state=3 after an MQTT stop).
     """
     seed_snapshot = (
         (lambda: mqtt.seed_if_current(mqtt_arrivals, payload))
@@ -1149,6 +1136,8 @@ def _apply_http_status(
         seed=seed_snapshot,
         arrival=mqtt_arrivals,
         after_apply=after_apply,
+        uptime=payload.get("uptime"),
+        confirm_edges=confirm_edges,
     ):
         log("status reconcile discarded (mqtt advanced during the poll)")
         return False
@@ -1206,6 +1195,8 @@ def status_loop(
     before; an HTTP failure while MQTT is connected is logged and feeds the
     watchdog, but only marks the charger offline after repeated failures with no
     MQTT snapshot in between (an idle charger is silent by design).
+    Up to two confirmation rounds can run between regular polls after a
+    boot or plug edge. They don't delay the regular cadence.
 
     The loop is also the write-policy scheduler's tick (issue #93): each pass
     resolves a deferred trigger or a forced write. A due heartbeat can publish
@@ -1304,10 +1295,13 @@ def status_loop(
             reconcile_failures = 0
             next_poll = now
         heartbeat, watermark = sink.heartbeat_due()
-        if mqtt is None or now >= next_poll:
-            next_poll = _next_status_deadline(
-                now, mqtt_ready, interval, reconcile_interval
-            )
+        regular_poll = mqtt is None or now >= next_poll
+        edge_recheck = mqtt is not None and sink.take_edge_recheck(now, mqtt_ready)
+        if regular_poll or edge_recheck:
+            if regular_poll:
+                next_poll = _next_status_deadline(
+                    now, mqtt_ready, interval, reconcile_interval
+                )
             sink.maybe_seed()
             marks = _poll_marks(sink, mqtt)
             try:
@@ -1367,7 +1361,8 @@ def status_loop(
                 mqtt_mark, mqtt_arrivals = marks
                 try:
                     applied = _apply_http_status(
-                        sink, mqtt, fields, payload, mqtt_mark, mqtt_arrivals, after_apply
+                        sink, mqtt, fields, payload, mqtt_mark, mqtt_arrivals, after_apply,
+                        confirm_edges=mqtt_ready and not edge_recheck,
                     )
                 finally:
                     # Link success is independent of the Firestore projection.
@@ -2626,14 +2621,8 @@ def reconcile_loop(
     predates local midnight (the month's: local month): an unreachable
     charger across a boundary leaves the counter holding the previous
     period's total, which cannot clear or damn the new one. And so does a
-    sample older than ``sample_max_age`` (one feed interval, clamped to the
-    tolerance floor's coverage at ceiling power and resolved by
-    :func:`run`; the same window governs both counters): the feed skipped
-    or dropped a reconcile -- or its configured cadence is slower than the
-    coverage bound -- while the bridge side kept advancing, so the growing
-    gap is observation skew, not lost energy, and the evaluation waits for
-    a fresh sample instead of warning about it. The window never exceeds
-    that coverage (``reconcile.covered_window_sec``, one place). Even an
+    sample older than ``sample_max_age`` (one feed interval, bounded by
+    ``reconcile.covered_window_sec`` and shared by both counters). Even an
     admitted sample can hide a gap if the bridge grew after it: the day
     reconciler checks the bridge total at the sample's apply before it calls
     a day clean. A skew hold keeps that date's month slot open until a day
@@ -2699,19 +2688,8 @@ def reconcile_loop(
                 # totals would warn about the whole of yesterday; the
                 # evaluation waits for a sample of the day being compared.
                 if (now - charger_observed).total_seconds() <= sample_max_age:
-                    # Same-day but stale: the feed skipped or dropped HTTP
-                    # reconciles (a failed poll advances the next deadline,
-                    # an mqtt_mark discard never notes) or its cadence is
-                    # slower than the coverage bound, while the bridge side
-                    # kept advancing from every applied snapshot. The window
-                    # is one feed interval clamped to the tolerance floor's
-                    # coverage at ceiling power
-                    # (reconcile.covered_window_sec) -- exactly the skew the
-                    # floor can explain -- so a sample older than this is
-                    # already beyond it, and this evaluation waits for a
-                    # fresh sample rather than warning about energy nobody
-                    # lost. The status loop already journals its reconcile
-                    # failures; nothing new to say here.
+                    # Skip a stale sample; the status loop already journals
+                    # the failed or discarded poll that would have fed it.
                     totals = _day_totals(db, sink, day)
                     if totals is not None:
                         day_result = reconciler.evaluate(
@@ -2757,7 +2735,7 @@ def reconcile_loop(
         month_totals = _month_totals(db, sink, now)
         if month_totals is None:
             return
-        month_reconciler.evaluate(
+        month_result = month_reconciler.evaluate(
             day=f"{now:%Y-%m}",
             now_local=now,
             archive_kwh=month_totals[0],
@@ -2765,7 +2743,8 @@ def reconcile_loop(
             charger_kwh=month_kwh,
             charger_observed_local=month_observed,
         )
-        month_done_day = day  # only a comparison that ran spends the slot
+        if month_result is not DayVerdict.HELD_FOR_SKEW:
+            month_done_day = day
 
     def one_tick():
         # Seam A first (#161): the charger-counter ↔ day-doc comparison,
@@ -3011,10 +2990,8 @@ def run(
     # borrows the sink's apply lock) and joined before the shutdown drain.
     # The sample freshness window is one interval of the live feed
     # cadence -- MQTT mode feeds the day counter at the HTTP reconcile
-    # cadence, plain polling at the status cadence -- clamped to the
-    # tolerance floor's coverage at ceiling power
-    # (reconcile.covered_window_sec), so no configured cadence can widen
-    # the window past what the floor can explain.
+    # cadence, plain polling at the status cadence -- up to the hard age
+    # cap (reconcile.covered_window_sec).
     reconcile_conf = reconcile or ReconcileConfig()
     reconcile_feed_sec = mqtt.reconcile_sec if source is not None else status_interval
     reconcile_thread = None

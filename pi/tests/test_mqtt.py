@@ -700,7 +700,7 @@ class MqttConfigTests(unittest.TestCase):
         self.assertFalse(config.enabled)
         self.assertEqual(config.topic, "chelevse")
         self.assertEqual(config.port, 1883)
-        self.assertEqual(config.reconcile_sec, 60)
+        self.assertEqual(config.reconcile_sec, 120)
         self.assertEqual(config.client_id, "chelevse-bridge")
         self.assertEqual(config.announce_topic, "openevse/announce/#")
         self.assertEqual(config, bridge.MqttConfig())
@@ -713,7 +713,7 @@ class MqttConfigTests(unittest.TestCase):
             MQTT_USER="chelevse",
             MQTT_PASS="secret",
             MQTT_TOPIC="/chelevse/",
-            MQTT_RECONCILE_SEC="120",
+            MQTT_RECONCILE_SEC="90",
             MQTT_CLIENT_ID="bridge-1",
             MQTT_ANNOUNCE_TOPIC="home/evse/status/#",
         )
@@ -723,7 +723,7 @@ class MqttConfigTests(unittest.TestCase):
         self.assertEqual(config.user, "chelevse")
         self.assertEqual(config.password, "secret")
         self.assertEqual(config.topic, "chelevse")
-        self.assertEqual(config.reconcile_sec, 120)
+        self.assertEqual(config.reconcile_sec, 90)
         self.assertEqual(config.client_id, "bridge-1")
         self.assertEqual(config.announce_topic, "home/evse/status/#")
 
@@ -1593,6 +1593,14 @@ class EnqueueLatestTests(unittest.TestCase):
         )
         self.assertTrue(snapshots.empty())
 
+    def test_enqueue_latest_keeps_plug_edges_with_unchanged_state(self):
+        snapshots = bridge.queue.Queue(maxsize=bridge.MQTT_PENDING_QUEUE)
+        for arrival, vehicle in enumerate((1, 0, 1), start=1):
+            bridge.enqueue_latest(snapshots, self.record(1, arrival, vehicle=vehicle))
+        self.assertEqual(
+            [snapshots.get_nowait().fields["vehicle"] for _ in range(3)], [1, 0, 1]
+        )
+
     def test_enqueue_latest_keeps_more_edges_than_the_telemetry_capacity(self):
         # The telemetry bound must not cap the transitions: six state changes
         # queued behind a blocked worker all fit, in order, because the queue
@@ -1671,7 +1679,6 @@ class StatusLoopMqttTests(unittest.TestCase):
         tick_seconds=1,
         on_retry=None,
     ):
-        transport = bridge.ChargerTransport(session)
         now = 1000
 
         def wait():
@@ -1685,11 +1692,12 @@ class StatusLoopMqttTests(unittest.TestCase):
             mock.patch.object(bridge.time, "monotonic", lambda: now),
             mock.patch.object(bridge, "_wait_status_retry", side_effect=on_retry, return_value=False),
         ):
+            self.transport = bridge.ChargerTransport(session)
             bridge.status_loop(
                 self.db,
                 bridge.ChargerHost("charger"),
                 None,
-                transport,
+                self.transport,
                 interval,
                 self.tracker,
                 self.notifier,
@@ -1720,15 +1728,135 @@ class StatusLoopMqttTests(unittest.TestCase):
         self.assertEqual(health["source"], "http")
         self.assertFalse(health["mqtt_connected"])
 
-    def test_healthy_mqtt_reconciles_every_60_seconds(self):
+    def test_healthy_mqtt_reconciles_every_120_seconds(self):
         self.connect()
         times = []
         session = _HookedSession(
             [FakeResponse(200, status_payload())] * 3,
             lambda _: times.append(bridge.time.monotonic() - 1000),
         )
-        self.run_loop(session, polls=13, tick_seconds=10, reconcile=bridge.MqttConfig().reconcile_sec)
-        self.assertEqual(times, [0, 60, 120])
+        self.run_loop(session, polls=25, tick_seconds=10, reconcile=bridge.MqttConfig().reconcile_sec)
+        self.assertEqual(times, [0, 120, 240])
+
+    def mqtt_worker(self, sink):
+        pending = bridge.queue.Queue()
+
+        def apply(record):
+            bridge.enqueue_latest(pending, record)
+            if not pending.empty():
+                with mock.patch.object(bridge, "_stop") as stop:
+                    stop.is_set.side_effect = [False, True]
+                    bridge.mqtt_status_loop(sink, pending)
+
+        self.source.on_status = apply
+
+    def test_contested_confirmation_spends_two_rounds_per_plug_edge(self):
+        client = self.connect()
+        sink = bridge.StatusSink(self.db, self.tracker, self.notifier)
+        sink.apply_status(bridge.parse_status(status_payload()), "http")
+        self.mqtt_worker(sink)
+        times = []
+
+        def publish(topic, value):
+            client.deliver(f"chelevse/{topic}", value)
+            self.source.flush()
+
+        def contest(_):
+            at = bridge.time.monotonic() - 1000
+            times.append(at)
+            if at == 0:
+                publish("vehicle", 1)
+            publish("power", at + 1)
+
+        def second_edge():
+            if bridge.time.monotonic() == 1150:
+                publish("vehicle", 0)
+                publish("vehicle", 1)
+
+        session = _HookedSession([FakeResponse(200, status_payload())] * 25, contest)
+        with mock.patch.object(bridge, "log") as journal:
+            self.run_loop(session, polls=25, tick_seconds=10, reconcile=120,
+                          sink=sink, on_wait=second_edge)
+        self.assertEqual(times, [0, 30, 60, 120, 180, 210, 240])
+        self.assertEqual(self.watchdog.successes, len(times))
+        self.assertEqual(sum("reconcile discarded" in args[0] for args, _ in journal.call_args_list),
+                         len(times))
+
+    def test_a_boot_recheck_that_applies_cannot_rearm_itself(self):
+        client = self.connect()
+        sink = bridge.StatusSink(self.db, self.tracker, self.notifier)
+        sink.apply_status(bridge.parse_status(status_payload(vehicle=1)), "http", uptime=100)
+        self.mqtt_worker(sink)
+        times = []
+        session = _HookedSession(
+            [FakeResponse(200, status_payload(vehicle=1, uptime=n)) for n in (1, 0, 120)],
+            lambda _: times.append(bridge.time.monotonic() - 1000),
+        )
+
+        def on_wait():
+            if bridge.time.monotonic() == 1010:
+                # A vehicle report doesn't independently confirm a boot.
+                client.deliver("chelevse/vehicle", 1)
+                self.source.flush()
+
+        self.run_loop(session, polls=13, tick_seconds=10, reconcile=120,
+                      sink=sink, on_wait=on_wait)
+        self.assertEqual(times, [0, 30, 120])
+
+    def test_a_fresh_equivalent_mqtt_vehicle_report_settles_a_plug_edge(self):
+        client = self.connect()
+        sink = bridge.StatusSink(self.db, self.tracker, self.notifier)
+        sink.apply_status(bridge.parse_status(status_payload()), "http")
+        self.mqtt_worker(sink)
+        times = []
+
+        def on_wait():
+            at = bridge.time.monotonic() - 1000
+            if at in (10, 20):
+                # Cached vehicle at +10 doesn't confirm; an explicit repeat does.
+                client.deliver("chelevse/power", 123)
+                self.source.flush()
+            if at == 40:
+                client.deliver("chelevse/vehicle", 1)
+                self.source.flush()
+
+        def contest_recheck(_):
+            times.append(bridge.time.monotonic() - 1000)
+            if times[-1] == 30:
+                client.deliver("chelevse/power", 234)
+                self.source.flush()
+
+        session = _HookedSession(
+            [FakeResponse(200, status_payload(vehicle=1))] * 3, contest_recheck
+        )
+        self.run_loop(session, polls=13, tick_seconds=10, reconcile=120,
+                      sink=sink, on_wait=on_wait)
+        self.assertEqual(times, [0, 30, 120])
+
+    def test_simulated_steady_hours_halve_status_requests_in_idle_and_charge(self):
+        client = self.connect()
+        for state in (1, 3):
+            counts = []
+            for cadence in (60, bridge.MqttConfig().reconcile_sec):
+                with self.subTest(state=state, cadence=cadence):
+                    sink = bridge.StatusSink(self.db, self.tracker, self.notifier)
+                    self.mqtt_worker(sink)
+                    session = FakeSession(
+                        [FakeResponse(200, status_payload(state=state))] * 60
+                    )
+
+                    def telemetry():
+                        if state == 3 and bridge.time.monotonic() % 20 == 0:
+                            client.deliver("chelevse/power", 3000)
+                            self.source.flush()
+
+                    self.run_loop(session, polls=3600, reconcile=cadence,
+                                  sink=sink, on_wait=telemetry)
+                    (count,) = self.transport.counts.snapshot().values()
+                    self.assertEqual(self.transport.counts.snapshot(),
+                                     {"mqtt: HTTP GET /status": count})
+                    counts.append(count)
+            self.assertEqual(counts, [60, 30])
 
     def test_request_metrics_distinguish_endpoint_and_status_mode(self):
         self.connect()
@@ -2084,6 +2212,24 @@ class StatusLoopMqttTests(unittest.TestCase):
         self.assertIsNone(self.tracker.state)  # the reply never applied
         self.assertEqual(self.notifier.bodies, [])
         self.assertEqual(self.applied, [{"state": 1}])  # still queued
+
+    def test_a_temperature_only_flush_cannot_discard_a_usable_reply(self):
+        client = self.connect()
+        sink = bridge.StatusSink(self.db, self.tracker, self.notifier)
+        pending = bridge.queue.Queue()
+        self.source.on_status = lambda record: bridge.enqueue_latest(pending, record)
+        self.source.seed(status_payload(state=1))
+
+        def temperature(_):
+            client.deliver("chelevse/temp1", 290)
+            self.source.flush()
+
+        session = _HookedSession([FakeResponse(200, status_payload(state=3))], temperature)
+        self.run_loop(session, polls=1, sink=sink)
+        self.assertEqual(self.source.arrival_generation(), 1)  # still proof of life
+        self.assertTrue(pending.empty())  # the cached state=1 cannot replay after HTTP
+        self.assertEqual(self.source.snapshot["state"], 3)
+        self.assertEqual(self.tracker.state, 3)
 
     def test_a_flush_after_the_freshness_read_still_rejects_the_reply(self):
         # The interleaving the separate lock acquisitions allowed: read the
@@ -2699,7 +2845,7 @@ class RunWiringTests(unittest.TestCase):
         source.start.assert_called_once_with()
         source.stop.assert_called_once_with()
         self.assertEqual(calls["status_loop"][0][8], source)
-        self.assertEqual(calls["status_loop"][0][9], 60)
+        self.assertEqual(calls["status_loop"][0][9], 120)
         self.assertEqual(calls["config_loop"][0][6], source)
         worker = [args for name, args in threads if name == "mqtt_status_loop"]
         self.assertEqual(len(worker), 1)
