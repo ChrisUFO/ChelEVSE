@@ -127,10 +127,9 @@ that does not reconcile or has no interval at INTERVAL, and
 ``ambiguous-interval`` refuses more than one interval at that figure.
 Everything else is reported, never written, so a rerun is a no-op.
 
-Both classifiers refuse a document carrying the open charging-block checkpoint
-(``open: true``, #268): an open record is not a completed plug-in's figure, so
-no repair may rewrite it. ``_is_open`` keeps that check local until the shared
-predicate lands.
+The legacy, carried, epoch-only, epoch-suffix, epoch-partial, stale-restore
+and outage-unticked classifiers use ``_is_open`` to refuse a snapshot carrying
+``open: true`` before judging its repair shape.
 """
 
 import math
@@ -368,10 +367,15 @@ def classify_session(document, before=None):
     tool off the post-#195 "reset-to-exactly-0" resume corner
     (ARCHITECTURE §4), where the interval list legitimately exceeds ``wh``
     and ``wh`` is the better figure; ``None`` leaves the decision unbounded
-    for direct callers.
+    for direct callers. A document carrying ``open: true`` is OPEN before the
+    era bound is checked: it is not a completed record.
     """
     if not isinstance(document, dict):
         return RepairDecision(NO_INTERVALS, None, None, None)
+    if _is_open(document):
+        return RepairDecision(
+            OPEN, None, _aggregate_wh(document), _interval_sum(document.get("intervals"))
+        )
     if before is not None and not _ended_before(document.get("ended_at"), before):
         return RepairDecision(AFTER_BOUND, None, _aggregate_wh(document), None)
     intervals = document.get("intervals")
@@ -547,6 +551,15 @@ def classify_carried(document, original, baseline):
         return CarriedDecision(CARRIED_MISSING, None, None, baseline, original, None)
     if not isinstance(document, dict):
         return CarriedDecision(CARRIED_CHANGED, None, None, baseline, original, None)
+    if _is_open(document):
+        return CarriedDecision(
+            OPEN,
+            document.get("wh"),
+            _interval_sum(document.get("intervals")),
+            baseline,
+            original,
+            None,
+        )
     stored = document.get("wh")
     interval_sum = _interval_sum(document.get("intervals"))
     if same_at_journal_precision(stored, original):
@@ -903,6 +916,8 @@ def classify_epoch_only(document, original, prior):
         return EpochDecision(EPOCH_CHANGED, None, None, prior, original, None)
     stored = document.get("wh")
     interval_sum = _interval_sum(document.get("intervals"))
+    if _is_open(document):
+        return EpochDecision(OPEN, stored, interval_sum, prior, original, None)
     if interval_sum is not None and same_at_journal_precision(stored, interval_sum):
         return EpochDecision(
             EPOCH_CORRECTED, stored, interval_sum, prior, original, None
@@ -1007,6 +1022,10 @@ def classify_epoch_suffix(document, original, prior):
         )
     stored = document.get("wh")
     interval_sum = _interval_sum(document.get("intervals"))
+    if _is_open(document):
+        return EpochSuffixDecision(
+            OPEN, stored, interval_sum, prior, original, None, 0, None
+        )
     if interval_sum is not None and same_at_journal_precision(stored, interval_sum):
         return EpochSuffixDecision(
             SUFFIX_CORRECTED, stored, interval_sum, prior, original, None, 0, None
@@ -1204,6 +1223,8 @@ def classify_epoch_partial(document, original, prior):
         return PartialDecision(PARTIAL_CHANGED, None, None, prior, original, None)
     stored = document.get("wh")
     interval_sum = _interval_sum(document.get("intervals"))
+    if _is_open(document):
+        return PartialDecision(OPEN, stored, interval_sum, prior, original, None)
     last_wh = _partial_last_wh(document)
     if last_wh is not None and same_at_journal_precision(stored, prior + last_wh):
         return PartialDecision(
@@ -1386,7 +1407,9 @@ def classify_restart_dropped(document, blocks):
     """Verdict for one record and the blocks the journal says it dropped.
 
     Precedence, most specific state first: a missing document is
-    RESTART_MISSING; a document that already carries every named block and
+    RESTART_MISSING; a document carrying ``open: true`` is OPEN before the
+    shape check because a live block can reconcile while its intervals are
+    still growing. A document that already carries every named block and
     whose ``wh`` equals the stored list's sum is RESTART_CORRECTED (the rerun
     state); a document that does not reconcile — unusable or unordered
     intervals, a ``wh`` that is no longer the list's sum — is
@@ -1412,6 +1435,8 @@ def classify_restart_dropped(document, blocks):
         return RestartDecision(RESTART_CHANGED, None, None, None, None, blocks)
     stored = document.get("wh")
     interval_sum = _interval_sum(document.get("intervals"))
+    if _is_open(document):
+        return RestartDecision(OPEN, stored, interval_sum, None, None, blocks)
     if not _is_restart_shape(document):
         return RestartDecision(
             RESTART_CHANGED, stored, interval_sum, None, None, blocks

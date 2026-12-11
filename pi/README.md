@@ -1719,6 +1719,9 @@ writes `intervals` because the energy it restores is anchored to journalled
 instants, and `--outage-unticked`, which also writes the one interval the
 journalled outage step belongs to.
 
+In all eight modes, `open: true` takes precedence over every eligibility check.
+The tool reports the document as `open` and never writes it, even with `--apply`.
+
 **The legacy undercount (#195).** Sessions whose `wh` carries only the last
 counter epoch's cumulative while their interval list is energy-complete (live
 examples: 15956 Wh against a list summing 48038). The web's guard refuses to
@@ -1730,7 +1733,7 @@ never needs _that_ repair — the bridge's aggregate reconciles with its
 interval list by construction — and the tool enforces the charter itself: it
 repairs only sessions whose `ended_at` is **strictly before** `--before`,
 which defaults to `2026-11-20T18:41:52Z`, the instant the Pi restarted onto
-the #195 bridge. Sessions with no parseable `ended_at` (live ones included)
+the #195 bridge. After the `open` check, sessions with no parseable `ended_at`
 and sessions closed at or after the bound are skipped as `after-bound` and
 never written.
 
@@ -1744,14 +1747,16 @@ pi/.venv/bin/python pi/repair_session_wh.py --apply
 pi/.venv/bin/python pi/repair_session_wh.py --before 2026-11-18T00:00:00Z
 ```
 
-A document is repaired exactly when: `wh` is a finite number ≥ 0,
+The legacy mode first reports any document with `open: true` as `open` and
+never writes it. For every other document, repair requires: `wh` is a finite
+number ≥ 0,
 `intervals` is a non-empty list, every entry is usable (finite positive
 `wh`, both endpoints parseable, start < end),
 `sum(intervals) > wh + max(250 Wh, 2%·wh)` — the same tolerance the web's
 guard uses, so a repaired document reconciles by construction — and its
 `ended_at` is strictly before the era bound. Everything else is classified
 for the report and left alone: `reconcile` (already within the band),
-`after-bound` (not strictly before the bound — live sessions, malformed
+`after-bound` (not strictly before the bound — missing or malformed
 `ended_at`, and every post-#195 close), `intervals-short` (a restart left
 energy in the aggregate and in no interval — `wh` is the better figure),
 `no-intervals`, `unusable-intervals` and `bad-wh`. The decision is pure
@@ -1768,7 +1773,7 @@ legitimately exceeds `wh` — a bounded undercount, never an overcount, and
 sum the web guard would then happily price. The bound is the **second
 fence, not the only one**: sessions closed by the post-fix bridge reconcile
 by construction and are never repairable anyway. Same-day pre-fix closes
-before the restart instant remain eligible.
+before the restart instant pass the era check; `open: true` still takes precedence.
 
 **The carried over-count (#229) — `--carried`.** A record written by a bridge
 before #229 can carry the previous session's energy: the charger did not
@@ -1820,11 +1825,11 @@ error (exit 2, before anything is read).
   six-significant-digit renderings, the precision the dry run matches at.
 - The written `wh` is `ORIGINAL - BASELINE`.
 
-**Evidence-tied and idempotent.** A row is written only while the document's
-stored `wh` still equals ORIGINAL at that precision; only then is its verdict
-`write`. A document already carrying the corrected figure is
-`already-corrected`, one carrying anything else is `changed`, and a named id
-with no document is `missing` — none of those is ever written. That match,
+**Evidence-tied and idempotent.** A named id with no document is `missing`.
+A document with `open: true` is `open` before comparing `wh`. Otherwise, a
+document whose `wh` still equals ORIGINAL at journal precision is `write`, one
+already carrying the corrected figure is `already-corrected`, and one
+carrying anything else is `changed`. Only `write` rows are written. That match,
 not a `wh <= baseline` test, is what makes every rerun a no-op: 1795281665 is
 corrected to 12261.16 Wh against a 2629.64 Wh baseline, so a rerun under such
 a test would subtract again.
@@ -1859,8 +1864,8 @@ counter restore, and that mode writes **5335.279** instead.
 **Procedure** (on the Pi, as the owner):
 
 1. Dry run the seven-record invocation above and compare every row's proposed
-   `wh` with the table. Every row must read `write`; anything else means the
-   stored document is not the evidenced one — investigate before writing.
+   `wh` with the table. If any row does not read `write`, stop and check its
+   verdict before proceeding.
 2. Run the same invocation with `--apply`. Only the `wh` field of the `write`
    rows changes; the interval lists and every other field stay exactly as
    they were. That run ends with the outcome — how many writes landed, how
@@ -1942,7 +1947,8 @@ repairs one kind of defect.
 - The written `wh` is the **exact interval sum** — 16173.6263 here.
 
 **Evidence-tied and idempotent.** The verdicts, in precedence order: `missing`
-(no such document); `already-corrected` (the stored `wh` already equals the
+(no such document); `open` (`open: true`, before any eligibility check);
+`already-corrected` (the stored `wh` already equals the
 interval sum at journal precision — the rerun state); `not-epoch-only` (the
 interval list or the evidenced figures do not match the shape, so no write
 could repair it); `changed` (the stored `wh` no longer equals ORIGINAL);
@@ -1972,8 +1978,7 @@ bound (the legacy mode files it `after-bound`).
 **Procedure** (on the Pi, as the owner):
 
 1. Dry run the command above and compare every figure with the table. The row
-   must read `write`; anything else means the stored document is not the
-   evidenced one — investigate before writing.
+   must read `write`; otherwise stop and check its verdict before proceeding.
 2. Run the same command with `--apply`. Only the `wh` field changes; the
    interval list, `elapsed`, the span and `counter_close_wh` stay exactly as
    they were. The update is conditioned on the document version the run
@@ -2065,7 +2070,8 @@ anything is read). The mode is **mutually exclusive with `--carried` and
 - The written `wh` is the **exact interval sum** — 13163.027 here.
 
 **Evidence-tied and idempotent.** The verdicts, in precedence order: `missing`
-(no such document); `already-corrected` (the stored `wh` already equals the
+(no such document); `open` (`open: true`, before any eligibility check);
+`already-corrected` (the stored `wh` already equals the
 interval sum at journal precision — the rerun state); `ambiguous-boundary`
 (more than one split matches); `not-epoch-suffix` (the interval list or the
 evidenced figures do not match the shape); `changed` (the stored `wh` no longer
@@ -2102,8 +2108,8 @@ mode.
 **Procedure** (on the Pi, as the owner):
 
 1. Dry run the command above and compare every figure with the table. The row
-   must read `write`, `2 from 2026-11-30T14:22:27Z`; anything else means the
-   stored document is not the evidenced one — investigate before writing.
+   must read `write`, `2 from 2026-11-30T14:22:27Z`. If the verdict or tail
+   differs, stop and investigate before proceeding.
 2. Run the same command with `--apply`. Only the `wh` field changes; the
    interval list, `elapsed`, the span and `counter_close_wh` stay exactly as
    they were. The update is conditioned on the document version the run
@@ -2201,7 +2207,8 @@ defect.
   here.
 
 **Evidence-tied and idempotent.** The verdicts, in precedence order: `missing`
-(no such document); `already-corrected` (the stored `wh` already equals PRIOR
+(no such document); `open` (`open: true`, before any eligibility check);
+`already-corrected` (the stored `wh` already equals PRIOR
 plus the last interval at journal precision — the rerun state);
 `not-epoch-partial` (the interval list or the evidenced figures do not match
 the shape: earlier sum at or above PRIOR, last interval not ORIGINAL, fewer
@@ -2245,8 +2252,7 @@ construction.
 **Procedure** (on the Pi, as the owner):
 
 1. Dry run the command above and compare every figure with the table. The row
-   must read `write`; anything else means the stored document is not the
-   evidenced one — investigate before writing.
+   must read `write`; otherwise stop and check its verdict before proceeding.
 2. Run the same command with `--apply`. Only the `wh` field changes; the
    interval list, `elapsed`, the span and `counter_close_wh` stay exactly as
    they were. The update is conditioned on the document version the run
@@ -2350,7 +2356,8 @@ of defect.
   no write happens).
 
 **Evidence-tied and idempotent.** The verdicts, in precedence order: `missing`
-(no such document); `already-corrected` (the stored list already carries every
+(no such document); `open` (`open: true`, before any shape or eligibility check);
+`already-corrected` (the stored list already carries every
 named block and `wh` equals its sum — the rerun state); `changed` (the record
 no longer reconciles, or its list is unusable or unordered); `blocks-unordered`
 (the named blocks are not in start order or overlap each other);
@@ -2382,7 +2389,7 @@ session              start                 end                           wh
 1792959192           2026-10-26T01:55:19Z  2026-10-26T02:37:39Z     1288.00
 1792959192           2026-10-26T02:37:40Z  2026-10-26T03:28:58Z     1560.00
 
-summary: 4 to write, 0 skipped (0 already-corrected, 0 changed, 0 missing, 0 block-outside-span, 0 block-overlaps, 0 blocks-unordered)
+summary: 4 to write, 0 skipped (0 open, 0 already-corrected, 0 changed, 0 missing, 0 block-outside-span, 0 block-overlaps, 0 blocks-unordered)
 ```
 
 `--before` does not apply to these records: they closed long after that bound.
@@ -2390,8 +2397,8 @@ summary: 4 to write, 0 skipped (0 already-corrected, 0 changed, 0 missing, 0 blo
 **Procedure** (on the Pi, as the owner):
 
 1. Dry run the four-record invocation above and compare every row with the
-   table. Every row must read `write`; anything else means the stored document
-   is not the evidenced one — investigate before writing.
+   table. If any row does not read `write`, stop and check its verdict before
+   proceeding.
 2. Run the same invocation with `--apply`. Each named record's `intervals`
    gains its block(s) at their start-order positions and `wh` becomes the
    merged sum; every other field stays exactly as it was. The update is
@@ -2472,7 +2479,7 @@ other named mode**: one invocation repairs one kind of defect.
   before the repair, which for this record is the 12261.16 `--carried` wrote
   (the journal's own last `session recorded` line holds the pre-carried
   14890.8). It is the anchor that makes the mode evidence-tied and idempotent:
-  the write is proposed only while the stored figure still equals it, at the
+  for records not marked `open: true`, the write still requires a match at the
   journal's own `%g` precision.
 - The document must be the inverse of the legacy shape: a non-empty, usable,
   non-overlapping list in start order whose sum sits **strictly below** the
@@ -2508,15 +2515,14 @@ history` (and the day/month rebaseline lines), or a stale
 above is that evidence for `1795281665`.
 
 **Evidence-tied and idempotent.** The verdicts, in precedence order: `missing`
-(no such document); `open` (the record carries the open charging-block
-checkpoint, `open: true` — a live plug-in's figure is never rewritten);
+(no such document); `open` (`open: true`, before any eligibility check);
 `already-corrected` (the stored `wh` already equals the interval sum at
 journal precision — the rerun state); `not-stale-restore` (the shape does not
 hold); `changed` (the stored `wh` no longer equals ORIGINAL); and only then
-`write`. The idempotency check comes first because the corrected figure _is_
-the interval sum, which the shape test would otherwise refuse as not below
-itself. Nothing outside `write` is ever written, so a second run proposes
-nothing.
+`write`. The idempotency check precedes the shape test because the corrected
+figure _is_ the interval sum, which the shape test would otherwise refuse as
+not below itself. Nothing outside `write` is ever written, so a second run
+proposes nothing.
 
 The dry run prints, per named record, the stored `wh` (raw), the interval sum,
 the evidenced original, the proposed `wh` and the verdict — at four decimal
@@ -2550,8 +2556,7 @@ rebaselining history` sequence (or a stale `interval opened: baseline`)
    better figure; a write there would discard 4.4–7.7 kWh of valid energy and
    the rerun's `already-corrected` would hide it.
 2. Dry run the command above and compare every figure with the table. The row
-   must read `write`; anything else means the stored document is not the
-   evidenced one — investigate before writing.
+   must read `write`; otherwise stop and check its verdict before proceeding.
 3. Run the same command with `--apply`. Only the `wh` field changes; the
    interval list, the span, `elapsed` and `counter_close_wh` stay exactly as
    they were. The update is conditioned on the document version the run
@@ -2640,17 +2645,17 @@ proves the reconciles-and-carries-INTERVAL shape; it cannot prove the step's
 size.
 
 **Evidence-tied and idempotent.** The verdicts, in precedence order: `missing`
-(no such document); `open` (the open charging-block checkpoint is never
-rewritten); `already-corrected` (the write's own artefacts — the list
+(no such document); `open` (`open: true`, before any eligibility check);
+`already-corrected` (the write's own artefacts — the list
 reconciles with the stored `wh` and exactly one interval carries
 INTERVAL + ADD — the rerun state, recognised for every named ADD rather than
 by the aggregate's `%g` against ORIGINAL + ADD); `not-outage-unticked` (the
 list does not reconcile, is unusable or unordered, or no interval carries
 INTERVAL); `ambiguous-interval` (more than one does); `changed` (the stored
 `wh` no longer equals ORIGINAL); and only then `write`. The idempotency check
-comes first so the corrected figure — which no longer carries the evidenced
-interval energy — is never mistaken for a shape refusal. Nothing outside
-`write` is ever written, so a second run proposes nothing.
+precedes the shape test so the corrected figure — which no longer carries the
+evidenced interval energy — is never mistaken for a shape refusal. Nothing
+outside `write` is ever written, so a second run proposes nothing.
 
 The dry run prints, per named record, the stored `wh` (raw), the interval
 sum, ADD, the proposed `wh` and the verdict — then the matched interval's
@@ -2684,8 +2689,8 @@ legacy mode files it `reconcile`).
    shape and names the matched interval, never the step's size.
 2. Dry run the command above and compare every figure with the table. The row
    must read `write`, the matched interval `2026-12-08T02:27:22Z…04:08:08Z`
-   with 2811.6789 Wh; anything else means the stored document is not the
-   evidenced one — investigate before writing.
+   with 2811.6789 Wh. If the verdict or interval differs, stop and investigate
+   before proceeding.
 3. Run the same command with `--apply`. `wh` and the matched interval's energy
    change; the span, `elapsed`, `counter_close_wh` and the other interval
    stay exactly as they were. The update is conditioned on the document
