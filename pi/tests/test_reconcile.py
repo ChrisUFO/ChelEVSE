@@ -1661,6 +1661,70 @@ class MonthKnownGoodTests(MonthLoopBase):
         self.assertEqual(month_passes, [(release_at, "warned")])
         self.assert_no_writes()
 
+    def test_clock_replay_keeps_two_dates_held_independently(self):
+        self.seed_history(5.0)
+        self.seed_history(5.0, day="2026-11-21")
+        hold_at = _at(23, 59, 45)
+        other_hold_at = _at(0, 0, 5, day=21)
+        other_release_at = _at(0, 1, day=21)
+        replay_at = _at(23, 59, 55)
+        release_at = _at(23, 59, 58)
+        repeat_at = _at(23, 59, 59)
+        self.now = hold_at
+        self.note_month(10.08)
+        self.note(5.23)
+        self.seed_pending(0.04)
+
+        ticks = iter((other_hold_at, other_release_at, replay_at, release_at, repeat_at))
+
+        def advance():
+            tick = next(ticks, None)
+            if tick is None:
+                return
+            self.now = tick
+            if tick in (other_hold_at, other_release_at, release_at):
+                self.note(5.23)
+            if tick == other_hold_at:
+                self.assert_no_writes()
+                self.seed_pending(0.04)
+                # The fixture's rollover flush is not a reconciliation write.
+                self.db.writes.clear()
+                self._seeded_data = deepcopy(self.db.data)
+
+        day_passes = []
+        evaluate = self.reconciler.evaluate
+
+        def capture(**kwargs):
+            verdict = evaluate(**kwargs)
+            day_passes.append((kwargs["now_local"], verdict))
+            return verdict
+
+        with (
+            mock.patch.object(self.reconciler, "evaluate", side_effect=capture),
+            mock.patch.object(
+                self.month_reconciler, "evaluate", wraps=self.month_reconciler.evaluate
+            ) as month_evaluate,
+        ):
+            # The month sample is fresh on both hold ticks, stale on the
+            # second date's clean, then fresh again when the clock replays.
+            self.run_loop(6, on_wait=advance, sample_max_age=30)
+
+        self.assertEqual(
+            day_passes,
+            [
+                (hold_at, bridge.DayVerdict.HELD_FOR_SKEW),
+                (other_hold_at, bridge.DayVerdict.HELD_FOR_SKEW),
+                (other_release_at, "clean"),
+                (release_at, "clean"),
+                (repeat_at, "clean"),
+            ],
+        )
+        self.assertEqual(
+            [call.kwargs["now_local"] for call in month_evaluate.call_args_list],
+            [release_at],
+        )
+        self.assert_no_writes()
+
     def test_matching_month_totals_are_clean_and_write_free(self):
         self.seed_month_docs(
             {"2026-11-01": 8.2, "2026-11-05": 12.9, "2026-11-19": 30.0}

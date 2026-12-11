@@ -155,6 +155,15 @@ Also run these in-memory boundary replays:
   energy before a status write crosses midnight. The pre-I/O local timestamp
   keeps the meter delta, both samples and the checkpoint on November 30.
   Expect no December 1 clean verdict or month comparison.
+- `test_clock_replay_keeps_month_hold_across_another_day_verdict`: November 20
+  is held, November 21 returns `noted`, and the clock replays November 20 with
+  no eligible day sample. Expect the November 20 month slot to stay unspent
+  until that date returns `clean`, then run once.
+- `test_clock_replay_keeps_two_dates_held_independently`: both November dates
+  are held, then November 21 returns `clean` while the month sample is stale.
+  On replay to November 20 the month sample is fresh again, but its slot stays
+  unspent until November 20 clears its own hold. Expect one month comparison
+  on that release tick.
 
 Independently, the day-close marker certifies that the **recorded meter**
 is settled (no pending meter delta or overlapping open or pending session
