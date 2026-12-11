@@ -1719,6 +1719,10 @@ writes `intervals` because the energy it restores is anchored to journalled
 instants, and `--outage-unticked`, which also writes the one interval the
 journalled outage step belongs to.
 
+Its sibling `pi/repair_day_split.py` uses different evidence: the charger's
+lifetime-counter history meters and a closed window of session totals and
+endpoints, not a journal entry or an energy-complete interval list.
+
 In all eight modes, `open: true` takes precedence over every eligibility check.
 The tool reports the document as `open` and never writes it, even with `--apply`.
 
@@ -2706,6 +2710,56 @@ legacy mode files it `reconcile`).
 | Day   | Recorded kWh | Residual today | Residual after |
 | ----- | ------------ | -------------- | -------------- |
 | 7 Dec | 10.052       | +0.725         | ≈ +0.002       |
+
+**Completing the October archive from day meters.**
+
+Dry-run the closed local window in the same timezone as the history meters:
+
+```bash
+pi/.venv/bin/python pi/repair_day_split.py 2026-10-19..2026-10-22
+```
+
+The timezone defaults to `$TZ` or `/etc/localtime`; use `--tz America/Denver`
+if running off the Pi. Each day must have a usable `kwh` and be past the
+verdict deferral window. A contributing `open: true`, missing endpoint, or
+session crossing the window's bounds refuses the window. A whole-window
+shortage at or below the 250 Wh observation floor is `not-short`, even with
+a sizable pro-rata daily residual: 19–22 Nov is only 38.107 Wh short overall.
+
+The split pins the stored totals of single-day sessions and wall-clock shares
+of continuous sessions first. It assigns a daily remainder to a sole unpinned
+session, oldest day first, and repeats. If a day is still contested, it pins
+the earliest session's stored balance only if that session has just one share
+left, then retries daily remainders. In October this pins S2's tail on 21 Oct
+without extending S2, leaving S3 the only taker. A proposed total below
+stored `wh` is refused; equal totals change only the intervals. The day
+table shows the unassigned Wh after the proposed splits; the session table
+shows each share's density and the exact midnight endpoints of writes.
+
+**Why S3 can extend.** The extension gate is per-interval density, not
+`wh/elapsed`. For `1792613313`, 12,183.651 Wh over the stored 21,121 s is
+2.08 kW, above the 1.92 kW pilot. But the 21 Oct meter (12.689 kWh) cannot be
+met by S2's tail plus S3 at the pilot for its recorded elapsed (at most
+11.26 kWh from S3). The pre-#195 `elapsed` must be truncated too. Keep it
+unchanged; gate each inferred share against the capacity of its own
+wall-clock span (`--ceiling-w`, default 1920 W). If that inference is not
+accepted, `--no-extend` preserves the latest shares and withholds the
+extension from the earliest share. Then 21 Oct prices 11,338.929 Wh; no
+other day changes.
+
+Expect three splits and only one energy increase: `1792455533` keeps
+11461.06461 Wh, `1792543109` keeps 6841.417 Wh, and `1792613313` goes from
+10833.34 to about 12183.651 Wh. The 20–22 Oct residuals fall to zero; the
+unreachable 19 Oct residual remains about 1.267 kWh. Calculations use the raw
+meter and timestamp precision, not the rounded figures printed in the day
+table.
+
+Only after checking the dry run, repeat with `--apply`. Each update is
+conditioned on the session version classified. It writes `intervals` and
+`intervals_source: "day-split"`; only extensions also write `wh` and
+`wh_source: "day-meter"`. It never changes history or its write-once `gap_wh`
+verdicts. A failed update stops the run; re-read with a new dry run before
+retrying. A successful rerun reports `settled` and `0 to write`.
 
 **Is it the only one?** The read-only scan PR #246 wrote for this unit answers
 issue #242's open question, and it stays owner-run: the local attempt found no

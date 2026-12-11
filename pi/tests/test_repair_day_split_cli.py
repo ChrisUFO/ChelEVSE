@@ -1,0 +1,165 @@
+"""The day-split CLI's write contract, with Firestore-shaped fakes."""
+
+import io
+import math
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import date
+from unittest.mock import patch
+
+from test_day_split_repair import NOV, OCT, S1, S2, S3, fixture
+
+import repair_day_split as cli
+
+
+class Snapshot:
+    def __init__(self, ref):
+        self.reference = ref
+        self.id = ref.id
+        self.update_time = ref.version
+        self.data = None if ref.data is None else dict(ref.data)
+
+    def to_dict(self):
+        return self.data
+
+
+class Reference:
+    def __init__(self, name, data):
+        self.id = name
+        self.data = data
+        self.version = object()
+        self.updates = []
+
+    def get(self):
+        return Snapshot(self)
+
+    def update(self, payload, *, option):
+        self.updates.append((payload, option))
+        if option is not self.version:
+            raise RuntimeError("last_update_time mismatch")
+        self.data.update(payload)
+        self.version = object()
+
+
+class Collection(dict):
+    def document(self, name):
+        return self.get(name, Reference(name, None))
+
+    def stream(self):
+        return (ref.get() for ref in self.values())
+
+
+class Database:
+    project = "fake"
+
+    def __init__(self, window):
+        _, meters, sessions = fixture(window)
+        self.history = Collection((str(day), Reference(str(day), doc)) for day, doc in meters.items())
+        self.sessions = Collection((key, Reference(key, doc)) for key, doc in sessions.items())
+
+    def collection(self, name):
+        return {"history": self.history, "sessions": self.sessions}[name]
+
+    def write_option(self, *, last_update_time):
+        return last_update_time
+
+
+def run(db, window=OCT, *flags, today=date(2026, 12, 11)):
+    args = cli.parse_args([window, "--tz", "America/Denver", *flags])
+    with redirect_stdout(io.StringIO()) as out:
+        code = cli.run(db, args, today=today)
+    return code, out.getvalue()
+
+
+class RepairDaySplitCliTests(unittest.TestCase):
+    def test_dry_run_prints_targets_and_never_updates(self):
+        db = Database(OCT)
+        code, output = run(db)
+        self.assertEqual(code, 0)
+        for text in (
+            "DRY RUN - no writes", "1267.232 unreachable", "12183.651457",
+            "6288.073457 Wh", "47.755000 Wh", "density W", "3 to write",
+        ):
+            self.assertIn(text, output)
+        self.assertTrue(all(not ref.updates for ref in db.sessions.values()))
+
+    def test_apply_payload_and_rerun_convergence(self):
+        for flags in ((), ("--no-extend",)):
+            with self.subTest(flags=flags):
+                db = Database(OCT)
+                versions = {key: ref.version for key, ref in db.sessions.items()}
+                # Existing unrelated fields are neither overwritten nor deleted.
+                db.sessions[S3].data["gap_wh"] = 17
+                self.assertIn("3 applied, 0 failed", run(db, OCT, "--apply", *flags)[1])
+                for key, ref in db.sessions.items():
+                    if key not in (S1, S2, S3):
+                        self.assertFalse(ref.updates)
+                        continue
+                    [(payload, option)] = ref.updates
+                    self.assertIs(option, versions[key])
+                    expected = {"intervals", "intervals_source"}
+                    if key == S3 and not flags:
+                        expected |= {"wh", "wh_source"}
+                        self.assertEqual(payload["wh_source"], "day-meter")
+                    self.assertEqual(set(payload), expected)
+                    self.assertEqual(payload["intervals_source"], "day-split")
+                    self.assertEqual(math.fsum(iv["wh"] for iv in payload["intervals"]), ref.data["wh"])
+                self.assertEqual(db.sessions[S3].data["gap_wh"], 17)
+                self.assertTrue(all(not ref.updates for ref in db.history.values()))
+                code, output = run(db, OCT, "--apply", *flags)
+                self.assertEqual(code, 0)
+                self.assertIn("0 to write", output)
+                self.assertTrue(all(len(db.sessions[key].updates) == 1 for key in (S1, S2, S3)))
+
+    def test_cas_failure_does_not_overwrite_or_continue(self):
+        db = Database(OCT)
+        ref = db.sessions[S1]
+        get = ref.get
+
+        def concurrent_write():
+            snapshot = get()
+            ref.data["wh"] = 999
+            ref.version = object()
+            return snapshot
+
+        ref.get = concurrent_write
+        code, output = run(db, OCT, "--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("last_update_time mismatch; re-run", output)
+        self.assertEqual(ref.data["wh"], 999)
+        self.assertFalse(db.sessions[S2].updates)
+        self.assertFalse(db.sessions[S3].updates)
+
+    def test_refused_windows_never_write(self):
+        for verdict in ("open", "no-meter", "too-fresh", "boundary-session"):
+            with self.subTest(verdict=verdict):
+                db = Database(OCT)
+                today = date(2026, 12, 11)
+                if verdict == "open":
+                    db.sessions[S3].data["open"] = True
+                elif verdict == "no-meter":
+                    del db.history["2026-10-20"]
+                elif verdict == "too-fresh":
+                    today = date(2026, 10, 24)
+                else:
+                    db.sessions[S1].data["started_at"] = db.sessions[S1].data["started_at"].replace(day=18)
+                code, output = run(db, OCT, "--apply", today=today)
+                self.assertEqual(code, 1)
+                self.assertIn(verdict, output)
+                self.assertTrue(all(not ref.updates for ref in db.sessions.values()))
+
+    def test_november_artifact_is_not_short(self):
+        db = Database(NOV)
+        code, output = run(db, NOV, "--apply")
+        self.assertEqual(code, 0)
+        self.assertIn("window: not-short (meter minus stored: 38.107000 Wh)", output)
+        self.assertIn("0 to write", output)
+        self.assertTrue(all(not ref.updates for ref in db.sessions.values()))
+
+    def test_bad_zone_and_bad_ceiling_refuse_before_credentials(self):
+        for args in (["--tz", "invalid/zone"], ["--ceiling-w", "inf"]):
+            with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exit:
+                cli.parse_args([OCT, *args])
+            self.assertEqual(exit.exception.code, 2)
+        with patch.dict("os.environ", {"TZ": "GMT"}):
+            self.assertEqual(str(cli.resolve_zone(None)), "GMT")
