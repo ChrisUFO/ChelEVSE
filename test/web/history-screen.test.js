@@ -11,7 +11,12 @@ import {
   periodSpan,
   sessionsRange,
 } from '../../web/js/history.js';
-import { sessionCostLabel, statusCostLabel, windowCostSummary } from '../../web/js/cost.js';
+import {
+  rangeWindow,
+  sessionCostLabel,
+  statusCostLabel,
+  windowCostSummary,
+} from '../../web/js/cost.js';
 import { fmtMoney } from '../../web/js/format.js';
 
 // Pin the zone before any Date is built (#123): the period-pricing pass below
@@ -541,7 +546,7 @@ test('the plan banner names the flat fallback, or 0.00 only when none is stored'
 
 // The cost.test.js nightly shape: a visible base at 0.30 with an off-peak
 // 00:00–06:00 window at 0.10.
-function nightly() {
+function nightly(overrides = {}) {
   return {
     rate: 0.3,
     currency: 'GBP',
@@ -561,6 +566,7 @@ function nightly() {
         start: '00:00',
         end: '06:00',
         months: null,
+        ...overrides,
       },
     ],
   };
@@ -806,13 +812,47 @@ test('a gap under the retired tolerance band renders the caption (#211)', () => 
     [{ wh: 1990, started_at: new Date(2026, 9, 18, 1), ended_at: new Date(2026, 9, 18, 3) }],
     new Date(2026, 9, 19, 12),
   );
-  showHistorySettings(nightly());
-  // A 10 Wh discrepancy can show even when its cost rounds to zero cents.
+  showHistorySettings(nightly({ rate: 1 }));
   assert.equal(element('history-cost-cell').hidden, false);
   assert.equal(element('history-cost-coverage').hidden, false);
   assert.equal(
     element('history-cost-coverage').textContent,
-    'metered, not attributable to a recorded session — 0.01 kWh × GBP 0.10 = GBP 0.00',
+    'metered, not attributable to a recorded session — 0.01 kWh × GBP 1.00 = GBP 0.01',
+  );
+});
+
+test('December Month shows a 28 Wh adjustment only when its price rounds to a cent', () => {
+  resetHistory();
+  enterHistory();
+  const today = new Date(2026, 11, 11, 12);
+  const docs = [
+    { id: '2026-12-09', kwh: 100 },
+    { id: '2026-12-10', kwh: 109.225 },
+  ];
+  const sessions = [
+    { wh: 100000, started_at: new Date(2026, 11, 9, 1), ended_at: new Date(2026, 11, 9, 3) },
+    { wh: 109197, started_at: new Date(2026, 11, 10, 1), ended_at: new Date(2026, 11, 10, 3) },
+  ];
+  applyHistory(periodById('month'), { docs, fromCache: false }, null, today, sessions, today);
+
+  const settings = { ...nightly({ rate: 0.1127 }), currency: 'USD' };
+  showHistorySettings(settings);
+  assert.equal(element('history-total').textContent, '209');
+  assert.equal(element('history-cost').textContent, 'USD 23.58');
+  assert.equal(element('history-cost-coverage').hidden, true);
+  assert.equal(element('history-cost-coverage').textContent, '');
+  const window = rangeWindow('2026-12-01', '2026-12-11');
+  assert.equal(
+    windowCostSummary(sessions, window, 209.225, settings, { days: docs, now: today }).cost,
+    windowCostSummary(sessions, window, 209.225, settings).cost,
+  );
+
+  showHistorySettings({ ...nightly({ rate: 0.4 }), currency: 'USD' });
+  assert.equal(element('history-cost').textContent, 'USD 83.69');
+  assert.equal(element('history-cost-coverage').hidden, false);
+  assert.equal(
+    element('history-cost-coverage').textContent,
+    'metered, not attributable to a recorded session — 0.03 kWh × USD 0.40 = USD 0.01',
   );
 });
 

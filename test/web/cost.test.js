@@ -55,12 +55,14 @@ test('sub-resolution meter differences of either sign and an exact match add not
   const day = '2026-10-19';
   const window = rangeWindow(day, day);
   const spans = [session(date(2026, 10, 19, 4), date(2026, 10, 19, 5), 1000)];
+  // At 2/kWh, 4 Wh clears the money guard but not the energy guard.
+  const settings = nightly({ rate: 2 });
   for (const kwh of [0.996, 0.9996, 1, 1.0004, 1.004]) {
-    const summary = windowCostSummary(spans, window, kwh, nightly(), {
+    const summary = windowCostSummary(spans, window, kwh, settings, {
       days: [{ id: day, kwh }],
       now: date(2026, 10, 20, 12),
     });
-    assert.equal(summary.cost, 0.1, `${kwh} kWh`);
+    assert.equal(summary.cost, 2, `${kwh} kWh`);
     assert.equal(meterAdjustmentLabel(summary, 'GBP'), null);
   }
 });

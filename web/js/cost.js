@@ -799,15 +799,17 @@ function meteredWindowCost(spans, window, recordedKwh, settings, meters) {
   const settled = settledMeterDifference(spans, window, meters);
   if (!settled) return summary;
   const residualWh = settled.recorded - settled.covered;
-  // Ignore differences below whole-Wh resolution or too small for a 0.01 kWh label.
+  const cost = totals.cost * (residualWh / coveredWh);
+  // Ignore whole-Wh matches. The line is only worth showing when both
+  // energy and money survive their own display resolution.
   if (
     Math.round(settled.recorded) === Math.round(settled.covered) ||
-    (Math.abs(residualWh) / 1000).toFixed(2) === '0.00'
+    (Math.abs(residualWh) / 1000).toFixed(2) === '0.00' ||
+    Math.abs(cost) < 0.005
   )
     return summary;
 
   const rate = totals.cost / (coveredWh / 1000);
-  const cost = totals.cost * (residualWh / coveredWh);
   summary.adjustment = { wh: residualWh, rate, cost };
   summary.cost += cost;
   return summary;
