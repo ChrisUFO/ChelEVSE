@@ -1031,13 +1031,23 @@ HTTP poll, an MQTT-snapshot discard) and the latest sample ages past the
 window.
 
 An in-window sample can still look clean because the bridge grew after it.
-The bridge checkpoints accepted day energy when the `/status` sample applies.
+For each accepted `/status` reply, the sink captures one local observation
+time under the apply lock before I/O. The meter delta, day and month samples,
+and day checkpoint use that time even if a write crosses midnight.
+The accumulator retains accepted energy by date for the life of the process.
+For bridge-applied deltas, `Δ(archive + pending) = Δ(accepted day kWh)` for
+each date, even if the local clock leaves that date and then returns.
 Before recording a clean day it subtracts growth after that checkpoint from
 archive plus pending, including growth already flushed. If the charger was
 ahead beyond tolerance at that instant, the verdict is `held`: it neither
 clears the episode nor consumes the once-per-day month slot, and waits for
 a sample that includes the growth. A current gap outside tolerance still
 follows the existing warning rules.
+
+The day-close marker certifies settlement of the **recorded meter** only:
+no pending meter delta and no overlapping open or pending session write.
+It proves neither charger agreement nor complete session attribution.
+History must not gate settlement on `held`.
 
 Warnings need **warning authority** — evidence that both sides measure the
 same period in the same time zone. The day comparison unlocks it only

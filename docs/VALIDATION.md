@@ -142,6 +142,25 @@ still exceeds tolerance, so the result is `held`: no clean verdict, no
 episode cleared, and no month slot consumed. A matching sample at or after
 the growth can record a clean day and let the monthly comparison run once.
 
+Also run these in-memory boundary replays:
+
+- `test_clock_replay_preserves_skew_hold_and_month_slot`: at 23:59:45 the
+  bridge has 5.00 kWh (checkpoint 0.10 kWh) against 5.23 kWh and an open
+  episode. Accept a next-date delta, correct back, then accept 0.04 kWh on
+  the original date. Per-date growth matches the change in archive plus
+  pending, so 5.04 kWh reconstructs to 5.00 kWh. Expect `held`, the episode
+  preserved, and the month slot unspent.
+- `test_month_end_apply_uses_the_meter_date_despite_slow_status_write`: a
+  November 30 reply with 0.18 kWh day and 80 kWh month counters applies its
+  energy before a status write crosses midnight. The pre-I/O local timestamp
+  keeps the meter delta, both samples and the checkpoint on November 30.
+  Expect no December 1 clean verdict or month comparison.
+
+Independently, the day-close marker certifies that the **recorded meter**
+is settled (no pending meter delta or overlapping open or pending session
+write), not charger agreement or complete session attribution. History
+must not gate settlement on `held`.
+
 Costs are recomputed on read only: change the schedule and both screens re-price without a reload or
 any history rewrite. History bar kWh stays tied to the recorded meters (H.21).
 
