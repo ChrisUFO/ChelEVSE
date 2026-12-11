@@ -158,6 +158,7 @@ class StatusSink:
         counter_fresh=True,
         status_fresh=True,
         observed_at=None,
+        after_apply=None,
     ):
         """Merge one parsed status snapshot and run the derived edge logic.
 
@@ -189,7 +190,9 @@ class StatusSink:
 
         ``status_fresh`` is false for an MQTT liveness-only replay: it cannot
         satisfy a heartbeat. ``observed_at`` is the observation's monotonic
-        time, not the time its queued apply eventually runs.
+        time, not the time its queued apply eventually runs. ``after_apply``
+        receives the original fields under the lock, after a successful apply
+        but before another observation can advance the tracker.
         """
         with self._lock:
             if mqtt_mark is not None and mqtt_mark != self._mqtt_applies:
@@ -215,6 +218,8 @@ class StatusSink:
                 self._mqtt_applies += 1
             elif arrival is not None:
                 self._reconciled_arrival = arrival
+            if after_apply is not None:
+                after_apply(fields)
             return True
 
     def apply_offline(self, reason):

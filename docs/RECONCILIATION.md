@@ -121,6 +121,18 @@ To check alignment yourself: read the charger's `time_zone` from its
 Pi's zone (`timedatectl`). If they differ, fix the charger's `time_zone`
 and let the next midnight rollover re-grant authority.
 
+## When a day comparison is held
+
+The bridge can accept energy after its last `/status` sample. Before calling
+an in-tolerance day clean, it subtracts that later growth from the current
+archive-plus-pending total, regardless of whether the energy has flushed.
+If the resulting total at the sample's apply still puts the charger ahead
+beyond the usual tolerance, the result is `held`: no clean verdict or new
+warning, the existing day episode stays open, and the monthly comparison
+does not spend its daily slot. A newer sample that includes the growth can
+be compared normally; a still-divergent current comparison uses the existing
+warning rules.
+
 ## Firmware caveats
 
 - Needs gateway firmware **≥ 4.2.2** (this charger runs 8.2.3). Older

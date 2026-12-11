@@ -143,6 +143,7 @@ from status_tracker import (  # noqa: E402
 from reconcile import (  # noqa: E402
     ChargerDayCounter,
     DayReconciler,
+    DayVerdict,
     MonthReconciler,
     covered_window_sec,
 )
@@ -1121,7 +1122,9 @@ def _escalate_reconcile_failure(
     return False
 
 
-def _apply_http_status(sink, mqtt, fields, payload, mqtt_mark, mqtt_arrivals):
+def _apply_http_status(
+    sink, mqtt, fields, payload, mqtt_mark, mqtt_arrivals, after_apply=None
+):
     """Apply one fresh HTTP observation through the sink's locked merge.
 
     Seed before applying: the snapshot then carries the fields MQTT never
@@ -1145,6 +1148,7 @@ def _apply_http_status(sink, mqtt, fields, payload, mqtt_mark, mqtt_arrivals):
         mqtt_mark=mqtt_mark,
         seed=seed_snapshot,
         arrival=mqtt_arrivals,
+        after_apply=after_apply,
     ):
         log("status reconcile discarded (mqtt advanced during the poll)")
         return False
@@ -1242,6 +1246,25 @@ def status_loop(
     # Consecutive failed reconciles with no MQTT snapshot in between: one
     # failure next to a silent idle charger is not outage evidence.
     reconcile_failures = 0
+
+    def note_period_counters(fields):
+        observed = _localnow()
+        if day_counters is not None:
+            day_counters.note(
+                fields.get("total_day"),
+                observed_local=observed,
+                bridge_observed_kwh=sink.tracker.history.observed_for_day(
+                    observed.date().isoformat()
+                ),
+            )
+        if month_counters is not None:
+            month_counters.note(fields.get("total_month"), observed_local=observed)
+
+    after_apply = (
+        note_period_counters
+        if day_counters is not None or month_counters is not None
+        else None
+    )
 
     def one_tick():
         nonlocal source, transport_state, next_poll
@@ -1345,7 +1368,7 @@ def status_loop(
                 mqtt_mark, mqtt_arrivals = marks
                 try:
                     applied = _apply_http_status(
-                        sink, mqtt, fields, payload, mqtt_mark, mqtt_arrivals
+                        sink, mqtt, fields, payload, mqtt_mark, mqtt_arrivals, after_apply
                     )
                 finally:
                     # Link success is independent of the Firestore projection.
@@ -1358,16 +1381,6 @@ def status_loop(
                         observations.note_status(fields, parse_fault_counters(payload))
                     if claims is not None and claims.note_status(fields, payload):
                         claims.wake()
-                    if day_counters is not None:
-                        # The day reconciler's charger side (#161): the same
-                        # applied observation's total_day, read from the full
-                        # parse before the sink dropped it at the document
-                        # boundary.
-                        day_counters.note(fields.get("total_day"))
-                    if month_counters is not None:
-                        # The month reconciler's charger side (#161 PR-2):
-                        # the same reply's total_month, same family.
-                        month_counters.note(fields.get("total_month"))
         _publish_due_heartbeat(sink, heartbeat, watermark)
         _status_scheduler_tick(sink)
 
@@ -2468,7 +2481,7 @@ def claims_loop(
 
 
 def _day_totals(db, sink, day):
-    """``(archive_kwh, pending_kwh)`` for one day, under the sink's apply lock.
+    """Archive, pending and observed day kWh, under the sink's apply lock.
 
     Every accumulator mutation -- ``observe``, ``flush``, the shutdown drain
     -- runs under that lock (the sink owns it; this read-only gather borrows
@@ -2480,15 +2493,18 @@ def _day_totals(db, sink, day):
     """
     try:
         with sink._lock:
+            if _localnow().date().isoformat() != day:
+                return None  # the current-day checkpoint may have rolled over
             snapshot = db.collection("history").document(day).get()
             data = snapshot.to_dict() if snapshot.exists else None
             archive = data.get("kwh") if isinstance(data, dict) else None
             archive_kwh = float(archive) if _is_number(archive) else 0.0
             pending_kwh = sink.tracker.history.pending_for_day(day)
+            observed_kwh = sink.tracker.history.observed_for_day(day)
     except Exception as exc:
         log(f"day reconciliation read failed ({exc.__class__.__name__}: {exc})")
         return None
-    return archive_kwh, pending_kwh
+    return archive_kwh, pending_kwh, observed_kwh
 
 
 def _month_totals(db, sink, now_local):
@@ -2618,21 +2634,22 @@ def reconcile_loop(
     coverage bound -- while the bridge side kept advancing, so the growing
     gap is observation skew, not lost energy, and the evaluation waits for
     a fresh sample instead of warning about it. The window never exceeds
-    that coverage (``reconcile.covered_window_sec``, one place), so the two
-    cannot disagree by construction: no admitted sample's ceiling-power
-    skew can outrun the floor. A month evaluation the guards hold is not
-    spent: the once-per-day slot stays open until a comparison actually
-    runs.
+    that coverage (``reconcile.covered_window_sec``, one place). Even an
+    admitted sample can hide a gap if the bridge grew after it: the day
+    reconciler checks the bridge total at the sample's apply before it calls
+    a day clean. A skew hold leaves the month slot open until a comparison
+    actually runs.
     """
     inactive_logged = False
     month_done_day = None  # the local day the month was last compared for
+    skew_held_day = None
     if initial_delay:
         # Offset from the pollers; only the first iteration is delayed, and
         # the first evaluation needs an applied observation behind it.
         _stop.wait(initial_delay)
 
     def seam_a_tick():
-        nonlocal inactive_logged, month_done_day
+        nonlocal inactive_logged, month_done_day, skew_held_day
 
         if not counter.fed:
             # No status observation has applied yet (a startup race): stay
@@ -2673,7 +2690,7 @@ def reconcile_loop(
         if sample is not None and sample[2]:
             # A usable sample: None or a just-rejected one means comparing
             # it would reconcile corruption.
-            charger_kwh, charger_observed = sample[0], sample[1]
+            charger_kwh, charger_observed, _, bridge_checkpoint = sample
             if charger_observed.date() == now.date():
                 # A sample predating local midnight: the charger was
                 # unreachable across the rollover (overnight outage or
@@ -2705,10 +2722,17 @@ def reconcile_loop(
                             pending_kwh=totals[1],
                             charger_kwh=charger_kwh,
                             charger_observed_local=charger_observed,
+                            bridge_growth_kwh=totals[2] - bridge_checkpoint,
                         )
 
         # -- the month comparison (once per local day) --------------------
-        if month_counter is None or month_reconciler is None:
+        if day_result is not None:
+            skew_held_day = day if day_result is DayVerdict.HELD_FOR_SKEW else None
+        if (
+            month_counter is None
+            or month_reconciler is None
+            or skew_held_day == day
+        ):
             return
         if day_result == "clean":
             # The month's authority gate (#161): one clean day comparison

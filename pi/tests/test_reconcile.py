@@ -59,7 +59,7 @@ class ReconcileBase(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def note(self, value, when=None, counter=None):
+    def note(self, value, when=None, counter=None, *, bridge_observed_kwh=0.0):
         """One charger observation at an exact wall-clock instant.
 
         ``counter`` defaults to the day stream; the month tests point it at
@@ -77,7 +77,9 @@ class ReconcileBase(unittest.TestCase):
             ),
             mock.patch.object(bridge.time, "monotonic", return_value=self.boot),
         ):
-            (counter or self.counter).note(value)
+            (counter or self.counter).note(
+                value, bridge_observed_kwh=bridge_observed_kwh
+            )
 
     def authorize(self, previous=9.0, at=None):
         """Observe one midnight rollover (23:59 -> 00:05) and feed it.
@@ -104,6 +106,7 @@ class ReconcileBase(unittest.TestCase):
         when=None,
         observed=None,
         day=None,
+        growth=0.0,
     ):
         """One reconciliation evaluation at an exact wall-clock instant."""
         when = when or self.now
@@ -115,6 +118,7 @@ class ReconcileBase(unittest.TestCase):
                 pending_kwh=pending,
                 charger_kwh=charger,
                 charger_observed_local=observed or when,
+                bridge_growth_kwh=growth,
             )
 
     def warnings(self):
@@ -162,12 +166,23 @@ class LoopBase(ReconcileBase):
         """Leave ``kwh`` pending for the scenario day (no write, in memory)."""
         self.tracker.history.observe(kwh, when or self.now)
 
+    def note(self, value, when=None, counter=None):
+        when = when or self.now
+        super().note(
+            value,
+            when,
+            counter,
+            bridge_observed_kwh=self.tracker.history.observed_for_day(
+                when.date().isoformat()
+            ),
+        )
+
     def run_loop(self, ticks, on_wait=None, sample_max_age=None):
         """Run the loop for ``ticks`` evaluations, optionally at a
         non-default freshness window (run() derives it from the live feed
         cadence; the module default matches the shipped MQTT one)."""
         with (
-            mock.patch.object(bridge, "_localnow", return_value=self.now),
+            mock.patch.object(bridge, "_localnow", side_effect=lambda: self.now),
             mock.patch.object(bridge, "_stop", _StopAfter(ticks, on_wait)),
         ):
             bridge.reconcile_loop(
@@ -265,6 +280,46 @@ class ObservationSkewTests(LoopBase):
         self.assertEqual(verdicts, ["held"])
         self.assertIn((self.DAY, "day"), self.reconciler._episodes)
         self.assertIsNone(self.reconciler._last_clean)
+        self.assert_no_writes()
+
+    def test_same_instant_sample_with_matching_totals_is_clean(self):
+        self.seed_history(5.0)
+        self.seed_pending(0.300)
+        self.note(5.3)
+        self.run_loop(1)
+        self.assertEqual(self.reconciler._last_clean, self.now)
+        self.assert_no_writes()
+
+    def test_flushing_post_sample_growth_does_not_make_it_clean(self):
+        self.seed_history(5.0)
+        self.note(5.3)
+        self.now += timedelta(seconds=100)
+        self.seed_pending(0.300)
+        self.assertTrue(self.tracker.history.flush("test"))
+        self.assertEqual(self.tracker.history.pending_for_day(self.DAY), 0.0)
+        self.db.writes.clear()  # exclude the setup flush from the audit
+        self._seeded_data = deepcopy(self.db.data)
+        self.run_loop(1, sample_max_age=120)
+        self.assertIsNone(self.reconciler._last_clean)
+        self.assert_no_writes()
+
+    def test_growth_boundaries_apply_existing_tolerance_at_sample_time(self):
+        self.authorize()
+        for archive, charger, growth, expected in (
+            (5.0, 5.18, 0.0, "clean"),
+            (5.0, 5.05, 0.10, "clean"),
+            (5.0, 5.18, 0.04, "held"),  # 0.22 kWh short at the sample
+            (50.0, 50.0, 0.30, "clean"),  # 1% tolerance, not the floor
+            (5.0, 5.40, 0.30, "warned"),  # still bridge-low after growth
+            (5.0, 4.65, 0.30, "warned"),  # bridge-high warning unchanged
+        ):
+            with self.subTest(archive=archive, charger=charger, growth=growth):
+                self.assertEqual(
+                    self.evaluate(
+                        archive=archive, charger=charger, growth=growth
+                    ),
+                    expected,
+                )
         self.assert_no_writes()
 
     def test_an_aged_same_day_sample_tolerates_the_feed_gap(self):
@@ -959,16 +1014,23 @@ class PendingDayAccessorTests(unittest.TestCase):
 class StatusLoopFeedTests(unittest.TestCase):
     def test_applied_observations_feed_the_day_counter(self):
         host = _host()
-        session = FakeSession([FakeResponse(200, _status_payload(total_day=7.5))] * 2)
+        session = FakeSession(
+            [FakeResponse(200, _status_payload(total_day=7.5, total_energy=100.125))]
+        )
         counter = bridge.ChargerDayCounter()
         db = FakeDB()
         tracker = bridge.StatusTracker(db)
+        tracker.seeded = True
+        tracker.total_energy = 100.0
         notifier = _RecordingNotifier()
         transport = bridge.ChargerTransport(session)
         watchdog = bridge.Watchdog(
             db, host, None, transport, notifier, bridge.WatchdogConfig()
         )
-        with mock.patch.object(bridge, "_stop", _StopAfter(2)):
+        with (
+            mock.patch.object(bridge, "_stop", _StopAfter(1)),
+            mock.patch.object(bridge, "_localnow", return_value=_at(9)),
+        ):
             bridge.status_loop(
                 db,
                 host,
@@ -980,8 +1042,7 @@ class StatusLoopFeedTests(unittest.TestCase):
                 watchdog,
                 day_counters=counter,
             )
-        value, _observed = counter.sample()
-        self.assertEqual(value, 7.5)
+        self.assertEqual(counter.latest(), (7.5, _at(9), True, 0.125))
 
 
 class RunWiringTests(unittest.TestCase):
@@ -1482,6 +1543,34 @@ class MonthKnownGoodTests(MonthLoopBase):
     per local day, against ``total_month`` from the same observation family
     that feeds the day counter. Same tolerance, same episode bounding, same
     zero-writes guarantee."""
+
+    def test_skew_hold_leaves_month_slot_until_a_clean_day(self):
+        self.seed_history(5.0)
+        self.note(5.3)
+        self.note_month(5.3)
+        self.now += timedelta(seconds=100)
+        self.seed_pending(0.300)
+        month_totals = bridge._month_totals
+
+        def advance():
+            if self.now == _at(9, 1, 40):
+                self.assertEqual(month_read.call_count, 0)
+                self.assertFalse(self.month_reconciler.authorized)
+                self.now = _at(9, 3)
+                self.note_month(5.3)  # the day counter is still stale
+            elif self.now == _at(9, 3):
+                self.assertEqual(month_read.call_count, 0)
+                self.now = _at(9, 4)
+                self.note(5.3)  # sample includes the bridge growth now
+                self.note_month(5.3)
+            else:
+                self.assertEqual(month_read.call_count, 1)
+                self.assertTrue(self.month_reconciler.authorized)
+
+        with mock.patch.object(bridge, "_month_totals", wraps=month_totals) as month_read:
+            self.run_loop(4, on_wait=advance, sample_max_age=120)
+        self.assertEqual(self.reconciler._last_clean, _at(9, 4))
+        self.assert_no_writes()
 
     def test_matching_month_totals_are_clean_and_write_free(self):
         self.seed_month_docs(

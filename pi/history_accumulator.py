@@ -62,6 +62,8 @@ class HistoryAccumulator:
         # a different bucket means the hour rolled over: the pending energy
         # belongs to a closed hour, so it is due now.
         self.hour_key = None
+        # Day growth is independent of whether its deltas have flushed.
+        self._observed_day_kwh = 0.0
         # The clock time the charging interval is measured from: the first
         # pending delta (the batch's birth) or the last flush attempt. A
         # failed flush advances it too -- the retry rides the next flush
@@ -81,7 +83,10 @@ class HistoryAccumulator:
         """
         key = (moment.date().isoformat(), moment.strftime("%H"))
         rolled = self.hour_key is not None and key != self.hour_key
+        if rolled and key[0] != self.hour_key[0]:
+            self._observed_day_kwh = 0.0
         self.hour_key = key
+        self._observed_day_kwh += delta
         if not self.pending_hours:
             self.timed_from = self.clock()
         self.pending_hours[key] = self.pending_hours.get(key, 0.0) + delta
@@ -115,6 +120,14 @@ class HistoryAccumulator:
             delta
             for (pending_day, _hour), delta in self.pending_hours.items()
             if pending_day == day
+        )
+
+    def observed_for_day(self, day):
+        """Energy accepted for this day in this process, pending or landed."""
+        return (
+            self._observed_day_kwh
+            if self.hour_key is not None and self.hour_key[0] == day
+            else 0.0
         )
 
     def consider(self, charging):
