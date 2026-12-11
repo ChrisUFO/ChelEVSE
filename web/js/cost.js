@@ -782,6 +782,9 @@ export function windowCostSummary(spans, window, recordedKwh, settings, meters) 
   return meteredWindowCost(spans, window, recordedKwh, normalized, meters);
 }
 
+// The summary carries the priced and recorded Wh and the cost. A settled
+// difference is either priced in adjustment or tracked as unitemisedWh when
+// deliberately left out, so callers can tell it apart from an unsettled gap.
 function meteredWindowCost(spans, window, recordedKwh, settings, meters) {
   const recorded = recordedWh(recordedKwh);
   const totals = window && spansTotals(spans, window, settings);
@@ -806,8 +809,10 @@ function meteredWindowCost(spans, window, recordedKwh, settings, meters) {
     Math.round(settled.recorded) === Math.round(settled.covered) ||
     (Math.abs(residualWh) / 1000).toFixed(2) === '0.00' ||
     Math.abs(cost) < 0.005
-  )
+  ) {
+    summary.unitemisedWh = residualWh;
     return summary;
+  }
 
   const rate = totals.cost / (coveredWh / 1000);
   summary.adjustment = { wh: residualWh, rate, cost };

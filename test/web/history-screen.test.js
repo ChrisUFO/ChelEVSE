@@ -1896,6 +1896,52 @@ test('an unsettled meter gap marks the bucket cost provisional only until the da
   assert.equal(element('history-cost-coverage').hidden, false);
 });
 
+for (const [day, gapWh] of [
+  [6, 9.1],
+  [8, 13.5],
+  [9, -15.6],
+  [10, -8.8],
+  [11, 500],
+]) {
+  test(`December ${day}: a ${gapWh} Wh gap stops marking the bar provisional at settlement`, () => {
+    resetHistory();
+    enterHistory();
+    const before = new Date(2026, 11, day + 1, 0, 4);
+    const settled = new Date(2026, 11, day + 1, 0, 5);
+    const id = `2026-12-${String(day).padStart(2, '0')}`;
+    const docs = [{ id, kwh: (10000 + gapWh) / 1000 }];
+    const session = {
+      wh: 10000,
+      started_at: new Date(2026, 11, day, 1),
+      ended_at: new Date(2026, 11, day, 3),
+    };
+    const visible = gapWh === 500;
+    const settings = { ...nightly({ rate: visible ? 0.4 : 0.1127 }), currency: 'USD' };
+    const spanCost = visible ? 'USD 4.00' : 'USD 1.13';
+    const load = (now) => {
+      applyHistory(periodById('month'), { docs, fromCache: false }, null, before, [session], now);
+      showHistorySettings(settings);
+    };
+
+    load(before);
+    keydown('history-chart', 'ArrowLeft');
+    assert.equal(element('chart-cost').textContent, `${spanCost} (provisional)`);
+    assert.match(drawnBars().at(-2).getAttribute('aria-label'), /\(provisional\)$/);
+    assert.equal(element('history-cost-coverage').hidden, true);
+
+    load(settled);
+    assert.equal(element('history-cost-coverage').hidden, !visible);
+    assert.equal(
+      element('history-cost-coverage').textContent,
+      visible
+        ? 'metered, not attributable to a recorded session — 0.50 kWh × USD 0.40 = USD 0.20'
+        : '',
+    );
+    assert.equal(element('chart-cost').textContent, visible ? 'USD 4.20' : spanCost);
+    assert.doesNotMatch(drawnBars().at(-2).getAttribute('aria-label'), /\(provisional\)/);
+  });
+}
+
 test('a mid-charge day does not add the live tail to its meter total', async () => {
   resetHistory();
   enterHistory();
