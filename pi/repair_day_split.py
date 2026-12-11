@@ -2,7 +2,6 @@
 """Owner-run day-meter completion for closed local-day windows."""
 
 import argparse
-import math
 import os
 import sys
 from datetime import datetime, timedelta
@@ -10,7 +9,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from archive_reconcile import TRAILING_WINDOW_DAYS
-from day_split_repair import DEFAULT_CEILING_W, build_split, parse_window
+from day_split_repair import build_split, parse_window
 from repair_session_wh import (
     _named_snapshots,
     _raw_figure,
@@ -41,15 +40,8 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("window", metavar="FROM..TO", help="inclusive local YYYY-MM-DD dates")
     parser.add_argument("--apply", action="store_true", help="write the proposed splits (default: dry run)")
-    parser.add_argument(
-        "--ceiling-w", type=float, default=DEFAULT_CEILING_W,
-        help=f"extension ceiling per interval, in watts (default: {DEFAULT_CEILING_W})",
-    )
     parser.add_argument("--tz", metavar="AREA/CITY", help="timezone (default: $TZ or /etc/localtime)")
-    parser.add_argument("--no-extend", action="store_true", help="split intervals without raising stored wh")
     args = parser.parse_args(argv)
-    if not math.isfinite(args.ceiling_w) or args.ceiling_w <= 0:
-        parser.error("--ceiling-w must be finite and positive")
     try:
         args.window = parse_window(args.window)
         args.zone = resolve_zone(args.tz)
@@ -64,7 +56,9 @@ def _energy(wh, digits=6):
 
 def print_report(plan):
     print(f"window: {plan.classification} (meter minus stored: {_energy(plan.shortage_wh)} Wh)")
-    if plan.blocked:
+    if plan.classification == "fixed-intervals-conflict":
+        print("refused: the window cannot be reconciled without disregarding fixed interval evidence")
+    elif plan.blocked:
         print("refused: window evidence is incomplete, too fresh, or not closed")
     elif plan.classification == "not-short":
         print("window-wide shortage does not clear the observation floor; figures below are projections only")
@@ -80,7 +74,7 @@ def print_report(plan):
         f"{'delta Wh':>13} {'days':<23} {'density W':<18} verdict"
     )
     writes = plan.writes
-    for key, row in plan.sessions.items():
+    for key, row in sorted(plan.sessions.items()):
         delta = row.proposed_wh - row.stored_wh if row.proposed_wh is not None else None
         days = ",".join(day.isoformat() for day in row.days) or "-"
         density = ",".join(f"{watts:.1f}" for watts in row.density_w) or "-"
@@ -104,8 +98,6 @@ def apply_repairs(db, snapshots, writes):
     for key, row in writes.items():
         snapshot = snapshots[key]
         payload = {"intervals": list(row.intervals), "intervals_source": "day-split"}
-        if row.write_wh:
-            payload.update(wh=row.proposed_wh, wh_source="day-meter")
         try:
             if snapshot.update_time is None:
                 raise RuntimeError("no snapshot version to condition the write on")
@@ -125,14 +117,13 @@ def apply_repairs(db, snapshots, writes):
 def run(db, args, *, today=None):
     today = datetime.now(args.zone).date() if today is None else today
     print("APPLY - conditioned session updates" if args.apply else "DRY RUN - no writes")
-    print(f"project {db.project} / {args.zone} / {args.window[0]}..{args.window[-1]} / {args.ceiling_w:g} W")
+    print(f"project {db.project} / {args.zone} / {args.window[0]}..{args.window[-1]}")
     history = db.collection("history")
     meters = {day: history.document(day.isoformat()).get().to_dict() for day in args.window}
     snapshots = _named_snapshots(db)
     plan = build_split(
         args.window, meters, {key: snap.to_dict() for key, snap in snapshots.items()},
         args.zone, today - timedelta(days=TRAILING_WINDOW_DAYS),
-        ceiling_w=args.ceiling_w, no_extend=args.no_extend,
     )
     print_report(plan)
     if plan.blocked:

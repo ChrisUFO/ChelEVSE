@@ -29,6 +29,7 @@ class Reference:
         self.data = data
         self.version = object()
         self.updates = []
+        self.fail_once = False
 
     def get(self):
         return Snapshot(self)
@@ -37,6 +38,9 @@ class Reference:
         self.updates.append((payload, option))
         if option is not self.version:
             raise RuntimeError("last_update_time mismatch")
+        if self.fail_once:
+            self.fail_once = False
+            raise RuntimeError("injected write failure")
         self.data.update(payload)
         self.version = object()
 
@@ -77,39 +81,63 @@ class RepairDaySplitCliTests(unittest.TestCase):
         code, output = run(db)
         self.assertEqual(code, 0)
         for text in (
-            "DRY RUN - no writes", "1267.232 unreachable", "12183.651457",
+            "DRY RUN - no writes", "1267.232 unreachable", "1350.311 unreachable",
             "6288.073457 Wh", "47.755000 Wh", "density W", "3 to write",
         ):
             self.assertIn(text, output)
         self.assertTrue(all(not ref.updates for ref in db.sessions.values()))
+        self.assertTrue(all(not ref.updates for ref in db.history.values()))
+        self.assertEqual(db.sessions[S3].data["wh"], 10833.34)
 
     def test_apply_payload_and_rerun_convergence(self):
-        for flags in ((), ("--no-extend",)):
-            with self.subTest(flags=flags):
+        db = Database(OCT)
+        versions = {key: ref.version for key, ref in db.sessions.items()}
+        stored = {key: ref.data["wh"] for key, ref in db.sessions.items()}
+        db.sessions[S3].data["gap_wh"] = 17
+        self.assertIn("3 applied, 0 failed", run(db, OCT, "--apply")[1])
+        for key, ref in db.sessions.items():
+            self.assertEqual(ref.data["wh"], stored[key])
+            if key not in (S1, S2, S3):
+                self.assertFalse(ref.updates)
+                continue
+            [(payload, option)] = ref.updates
+            self.assertIs(option, versions[key])
+            self.assertEqual(set(payload), {"intervals", "intervals_source"})
+            self.assertEqual(payload["intervals_source"], "day-split")
+            self.assertEqual(math.fsum(iv["wh"] for iv in payload["intervals"]), stored[key])
+        self.assertEqual(db.sessions[S3].data["gap_wh"], 17)
+        self.assertTrue(all(not ref.updates for ref in db.history.values()))
+        code, output = run(db, OCT, "--apply")
+        self.assertEqual(code, 0)
+        self.assertIn("0 to write", output)
+        self.assertTrue(all(len(db.sessions[key].updates) == 1 for key in (S1, S2, S3)))
+
+    def test_retry_after_partial_apply(self):
+        keys = (S1, S2, S3)
+        expected = Database(OCT)
+        self.assertEqual(run(expected, OCT, "--apply")[0], 0)
+        for prefix in (1, 2):
+            with self.subTest(successful_writes=prefix):
                 db = Database(OCT)
-                versions = {key: ref.version for key, ref in db.sessions.items()}
-                # Existing unrelated fields are neither overwritten nor deleted.
-                db.sessions[S3].data["gap_wh"] = 17
-                self.assertIn("3 applied, 0 failed", run(db, OCT, "--apply", *flags)[1])
-                for key, ref in db.sessions.items():
-                    if key not in (S1, S2, S3):
-                        self.assertFalse(ref.updates)
-                        continue
-                    [(payload, option)] = ref.updates
-                    self.assertIs(option, versions[key])
-                    expected = {"intervals", "intervals_source"}
-                    if key == S3 and not flags:
-                        expected |= {"wh", "wh_source"}
-                        self.assertEqual(payload["wh_source"], "day-meter")
-                    self.assertEqual(set(payload), expected)
-                    self.assertEqual(payload["intervals_source"], "day-split")
-                    self.assertEqual(math.fsum(iv["wh"] for iv in payload["intervals"]), ref.data["wh"])
-                self.assertEqual(db.sessions[S3].data["gap_wh"], 17)
-                self.assertTrue(all(not ref.updates for ref in db.history.values()))
-                code, output = run(db, OCT, "--apply", *flags)
+                db.sessions[keys[prefix]].fail_once = True
+                code, output = run(db, OCT, "--apply")
+                self.assertEqual(code, 1)
+                self.assertIn(f"{prefix} applied, 1 failed, {2 - prefix} not attempted", output)
+                for key in keys[:prefix]:
+                    self.assertIn("intervals_source", db.sessions[key].data)
+                for key in keys[prefix:]:
+                    self.assertNotIn("intervals_source", db.sessions[key].data)
+                code, output = run(db)
                 self.assertEqual(code, 0)
-                self.assertIn("0 to write", output)
-                self.assertTrue(all(len(db.sessions[key].updates) == 1 for key in (S1, S2, S3)))
+                self.assertIn("window: repair", output)
+                self.assertIn(f"{3 - prefix} to write", output)
+                code, output = run(db, OCT, "--apply")
+                self.assertEqual(code, 0)
+                self.assertIn(f"{3 - prefix} applied, 0 failed", output)
+                for key in keys:
+                    self.assertEqual(db.sessions[key].data, expected.sessions[key].data)
+                self.assertTrue(all(len(db.sessions[key].updates) == 1 for key in keys[:prefix]))
+                self.assertIn("0 to write", run(db)[1])
 
     def test_cas_failure_does_not_overwrite_or_continue(self):
         db = Database(OCT)
@@ -156,10 +184,9 @@ class RepairDaySplitCliTests(unittest.TestCase):
         self.assertIn("0 to write", output)
         self.assertTrue(all(not ref.updates for ref in db.sessions.values()))
 
-    def test_bad_zone_and_bad_ceiling_refuse_before_credentials(self):
-        for args in (["--tz", "invalid/zone"], ["--ceiling-w", "inf"]):
-            with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exit:
-                cli.parse_args([OCT, *args])
-            self.assertEqual(exit.exception.code, 2)
+    def test_bad_zone_refuses_before_credentials(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exit:
+            cli.parse_args([OCT, "--tz", "invalid/zone"])
+        self.assertEqual(exit.exception.code, 2)
         with patch.dict("os.environ", {"TZ": "GMT"}):
             self.assertEqual(str(cli.resolve_zone(None)), "GMT")

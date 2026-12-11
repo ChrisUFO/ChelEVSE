@@ -1,17 +1,12 @@
 """Pure decisions for completing a closed sessions window from daily meters.
 
-Pin single-day totals, then continuous wall-clock shares, then unique daily
-remainders oldest-first. If a day remains contested, use the stored balance
-of the earliest session with exactly one share left, then retry the daily
-remainders. The window-wide shortage must exceed the observation floor; an
-isolated pro-rata day shortage is not evidence of missing energy.
-
-The extension gate is per-interval density, not wh/elapsed. For the October
-record 1792613313, 12,183.651 Wh over the stored 21,121 s is 2.08 kW, above
-the 1.92 kW pilot. But the 21 Oct meter (12.689 kWh) cannot be met by S2's
-tail plus S3 at the pilot for its recorded elapsed (at most 11.26 kWh from
-S3). The pre-accumulation elapsed must be truncated too. Keep it unchanged;
-gate each inferred share against the capacity of its own wall-clock span.
+Pin reconciling intervals, single-day totals and continuous wall-clock shares,
+then unique daily remainders oldest-first. If a day remains contested, use
+the stored balance of the earliest session with exactly one share left, then
+retry the daily remainders. The window-wide shortage must exceed the
+observation floor; an isolated pro-rata day shortage is not evidence of
+missing energy. Meter remainders inform attribution but never change the
+stored session total.
 """
 
 import math
@@ -24,9 +19,9 @@ from session_wh_repair import (
     _interval_sum,
     _is_number,
     _is_open,
+    energy_tolerance,
 )
 
-DEFAULT_CEILING_W = 1920
 # Absorb only floating-point cancellation in kWh conversion and subtraction,
 # not any meter, polling, or web pricing tolerance.
 ROUND_OFF_WH = 1e-8
@@ -51,7 +46,6 @@ class SessionDecision:
     days: tuple = ()
     density_w: tuple = ()
     intervals: tuple = ()
-    write_wh: bool = False
 
 
 @dataclass(frozen=True)
@@ -127,7 +121,7 @@ def _boundary(day, zone):
     return datetime.combine(day, time.min, zone).astimezone(timezone.utc)
 
 
-def classify_session(document, spans, shares, *, ceiling_w, no_extend):
+def classify_session(document, spans, shares):
     """Classify a structurally eligible session against its pinned shares."""
     if document is None:
         return SessionDecision("missing")
@@ -152,20 +146,17 @@ def classify_session(document, spans, shares, *, ceiling_w, no_extend):
     if delta < 0:
         return replace(row, classification="demand-below-stored", proposed_wh=total)
 
-    if delta and no_extend:
-        # Keep the latest meter-pinned tails; take the withheld extension
-        # out of the earliest share(s).
+    if delta:
+        # Preserve the latest meter-pinned tails and leave excess demand
+        # unattributed on the earliest day(s).
         for day in spans:
             removed = min(delta, shares[day])
             shares[day] -= removed
             delta -= removed
             if not delta:
                 break
-    extend = delta > 0
-    if not extend:
-        # Close binary rounding back to stored wh without writing the aggregate.
-        largest = max(shares, key=shares.get)
-        shares[largest] = stored - math.fsum(wh for day, wh in shares.items() if day != largest)
+    largest = max(shares, key=shares.get)
+    shares[largest] = stored - math.fsum(wh for day, wh in shares.items() if day != largest)
 
     intervals = tuple(
         {"started_at": start, "ended_at": end, "wh": shares[day]}
@@ -173,36 +164,37 @@ def classify_session(document, spans, shares, *, ceiling_w, no_extend):
     )
     density = tuple(shares[day] * 3600 / _seconds(span) for day, span in spans.items())
     total = math.fsum(entry["wh"] for entry in intervals)
-    row = replace(row, density_w=density, proposed_wh=total)
-    if extend and any(watts > ceiling_w for watts in density):
-        return row
-
-    current = document.get("intervals")
-    if (
-        not extend
-        and document.get("intervals_source") == "day-split"
-        and isinstance(current, list)
-        and len(current) == len(intervals)
-        and all(
-            isinstance(old, dict)
-            and _span(old) == _span(new)
-            and _is_number(old.get("wh"))
-            and not _zero_noise(old["wh"] - new["wh"])
-            for old, new in zip(current, intervals)
-        )
-        and math.fsum(old["wh"] for old in current) == stored
-    ):
-        return replace(row, classification="settled", intervals=intervals)
-    return replace(row, classification="split", intervals=intervals, write_wh=extend)
+    return replace(row, classification="split", density_w=density,
+                   proposed_wh=total, intervals=intervals)
 
 
-def build_split(days, meters, documents, zone, fresh_from, *, ceiling_w=DEFAULT_CEILING_W,
-                no_extend=False):
+def _fixed_shares(document, row, spans):
+    if (row.interval_sum is None
+            or abs(row.interval_sum - row.stored_wh) > energy_tolerance(row.stored_wh)):
+        return None
+    # Attribute each observed interval by its own overlap, not the session's
+    # wall clock. Refuse inconsistent endpoints rather than losing evidence.
+    start, end = _span(document)
+    amounts = {day: [] for day in spans}
+    for entry in document["intervals"]:
+        lo, hi = _span(entry)
+        if lo is None or hi is None or not start <= lo < hi <= end:
+            return {}
+        duration = _seconds((lo, hi))
+        for day, (left, right) in spans.items():
+            overlap = (min(hi, right) - max(lo, left)).total_seconds()
+            if overlap > 0:
+                amounts[day].append(entry["wh"] * (overlap / duration))
+    return {day: math.fsum(parts) for day, parts in amounts.items()}
+
+
+def build_split(days, meters, documents, zone, fresh_from):
     """Plan the inclusive window; malformed or crossing contributors block it."""
     bounds = {day: (_boundary(day, zone), _boundary(day + ONE_DAY, zone)) for day in days}
     lower, upper = bounds[days[0]][0], bounds[days[-1]][1]
     day_rows = {day: classify_day(day, meters.get(day), fresh_from) for day in days}
-    rows, spans, shares = {}, {}, {}
+    rows, spans, shares, fixed = {}, {}, {}, set()
+    fixed_conflict = False
     blocked = any(row.classification in {"no-meter", "too-fresh"} for row in day_rows.values())
     for key, document in sorted(documents.items()):
         start, end = _span(document or {})
@@ -210,7 +202,7 @@ def build_split(days, meters, documents, zone, fresh_from, *, ceiling_w=DEFAULT_
             continue
         if end is not None and end <= lower and not _is_open(document):
             continue
-        row = classify_session(document, {}, {}, ceiling_w=ceiling_w, no_extend=no_extend)
+        row = classify_session(document, {}, {})
         if row.classification != "unsplittable":
             rows[key] = row
             blocked = True
@@ -225,8 +217,16 @@ def build_split(days, meters, documents, zone, fresh_from, *, ceiling_w=DEFAULT_
                 day: (max(lo, start), min(hi, end)) for day, (lo, hi) in bounds.items()
                 if max(lo, start) < min(hi, end)
             }
-            shares[key] = {}
-            if len(spans[key]) == 1:
+            observed = _fixed_shares(document, row, spans[key])
+            shares[key] = observed if observed is not None else {}
+            if observed is not None:
+                fixed.add(key)
+                fixed_conflict |= not observed
+                rows[key] = replace(
+                    row, classification="settled" if observed else "fixed-intervals-conflict",
+                    days=tuple(spans[key]), proposed_wh=row.stored_wh,
+                )
+            elif len(spans[key]) == 1:
                 shares[key][next(iter(spans[key]))] = row.stored_wh
             else:
                 elapsed = document.get("elapsed")
@@ -243,6 +243,8 @@ def build_split(days, meters, documents, zone, fresh_from, *, ceiling_w=DEFAULT_
         math.fsum(row.meter for row in day_rows.values())
         - math.fsum(documents[key]["wh"] for key in spans)
     )
+    if fixed_conflict:
+        return SplitPlan("fixed-intervals-conflict", day_rows, rows, shortage, blocked=True)
     contributors = {day: [key for key in spans if day in spans[key]] for day in days}
     takers = {}
     session_order = sorted(spans, key=lambda key: (_span(documents[key])[0], key))
@@ -276,17 +278,24 @@ def build_split(days, meters, documents, zone, fresh_from, *, ceiling_w=DEFAULT_
             break
 
     for key in spans:
-        rows[key] = classify_session(
-            documents[key], spans[key], shares[key], ceiling_w=ceiling_w, no_extend=no_extend
-        )
+        if key not in fixed:
+            rows[key] = classify_session(documents[key], spans[key], shares[key])
+    has_fixed_split = any(len(spans[key]) > 1 for key in fixed)
     for day in days:
+        fixed_wh = math.fsum(shares[key][day] for key in contributors[day] if key in fixed)
+        fixed_conflict |= _zero_noise(fixed_wh - day_rows[day].meter) > 0
+        # A shortage on a day no session touches cannot justify a rewrite of
+        # already reconciled splits elsewhere in the window.
+        fixed_conflict |= has_fixed_split and not contributors[day] and day_rows[day].meter > 0
         pinned = math.fsum(
             shares[key].get(day, 0.0) for key in contributors[day] if key != takers.get(day)
         )
         amounts = []
         for key in contributors[day]:
             row = rows[key]
-            if len(spans[key]) == 1:
+            if key in fixed:
+                amounts.append(shares[key][day])
+            elif len(spans[key]) == 1:
                 amounts.append(row.stored_wh)
             elif row.classification in {"settled", "split"}:
                 amounts.extend(
@@ -294,18 +303,20 @@ def build_split(days, meters, documents, zone, fresh_from, *, ceiling_w=DEFAULT_
                     if entry["started_at"] == spans[key][day][0]
                 )
             else:
+                fixed_conflict |= fixed_wh > 0
                 break
         else:
             covered = math.fsum(amounts)
-            day_rows[day] = classify_day(
-                day, meters[day], fresh_from, pinned, covered, takers.get(day)
-            )
+            day_row = classify_day(day, meters[day], fresh_from, pinned, covered, takers.get(day))
+            fixed_conflict |= fixed_wh > 0 and day_row.classification == "over-covered"
+            day_rows[day] = day_row
             continue
         # A failed session gate cannot count towards completed attribution.
         day_rows[day] = classify_day(
             day, meters[day], fresh_from, pinned, taker=takers.get(day)
         )
-    # A window-wide residual inside one observation's energy is not evidence
-    # of a truncated aggregate, even if pro-rating leaves large daily gaps.
-    verdict = "repair" if shortage > INTERVAL_ENERGY_FLOOR_WH else "not-short"
-    return SplitPlan(verdict, day_rows, rows, shortage)
+    if shortage <= INTERVAL_ENERGY_FLOOR_WH:
+        return SplitPlan("not-short", day_rows, rows, shortage)
+    if fixed_conflict:
+        return SplitPlan("fixed-intervals-conflict", day_rows, rows, shortage, blocked=True)
+    return SplitPlan("repair", day_rows, rows, shortage)

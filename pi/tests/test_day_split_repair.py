@@ -69,9 +69,9 @@ class DaySplitTests(unittest.TestCase):
         self.assertEqual(plan.classification, "repair")
         self.assertEqual(list(plan.writes), [S1, S2, S3])
         targets = {
-            S1: (10501.426626, 959.637984),
-            S2: (6288.073016, 553.343984),
-            S3: (12135.896016, 47.755),
+            S1: (10501.426627, 959.637983),
+            S2: (6288.073457, 553.343543),
+            S3: (10785.585, 47.755),
         }
         for key, expected in targets.items():
             row = plan.writes[key]
@@ -80,33 +80,45 @@ class DaySplitTests(unittest.TestCase):
             self.assertEqual(first["ended_at"], tail["started_at"])
             self.assertEqual(tail["started_at"], instant(f"{row.days[1]}T06:00:00"))
             self.assertEqual(tail["ended_at"], docs[key]["ended_at"])
-            # The live Oct 20 meter is 7247.711440 Wh, not 7247.711 Wh.
-            # Also retain the stored microseconds in S1's wall-clock share.
             for entry, wh in zip(row.intervals, expected):
-                self.assertAlmostEqual(entry["wh"], wh, delta=0.000441)
-            self.assertEqual(math.fsum(entry["wh"] for entry in row.intervals), row.proposed_wh)
-            self.assertEqual(row.write_wh, key == S3)
-            self.assertLess(max(row.density_w), 1920)
-        self.assertEqual(plan.writes[S1].proposed_wh, 11461.06461)
-        self.assertEqual(plan.writes[S2].proposed_wh, 6841.417)
-        self.assertAlmostEqual(plan.writes[S3].proposed_wh, 12183.651456509, places=8)
-        self.assertGreater(plan.writes[S3].proposed_wh * 3600 / docs[S3]["elapsed"], 1920)
+                self.assertAlmostEqual(entry["wh"], wh, places=6)
+            self.assertEqual(math.fsum(entry["wh"] for entry in row.intervals), docs[key]["wh"])
+            self.assertEqual(row.proposed_wh, docs[key]["wh"])
         self.assertEqual(plan.days[days[0]].classification, "unreachable")
         self.assertAlmostEqual(plan.days[days[0]].remainder, 1267.231783491, places=8)
-        self.assertEqual([plan.days[day].remainder for day in days[1:]], [0.0] * 3)
+        self.assertEqual(plan.days[days[1]].remainder, 0)
+        self.assertAlmostEqual(plan.days[days[2]].remainder, 1350.311456509, places=8)
+        self.assertAlmostEqual(plan.days[days[2]].meter - plan.days[days[2]].remainder, 11338.929, places=3)
+        self.assertEqual(plan.days[days[3]].remainder, 0)
 
-    def test_ceiling_and_intervals_only_fallback(self):
-        days, meters, docs = fixture()
-        refused = build_split(days, meters, docs, ZONE, FRESH_FROM, ceiling_w=1200)
-        self.assertNotIn(S3, refused.writes)
-        self.assertGreater(refused.sessions[S3].density_w[0], 1200)
-        self.assertEqual(refused.days[days[2]].classification, "unreachable")
-        fallback = build_split(days, meters, docs, ZONE, FRESH_FROM, no_extend=True)
-        self.assertTrue(all(not row.write_wh for row in fallback.writes.values()))
-        self.assertEqual(fallback.writes[S3].proposed_wh, 10833.34)
-        self.assertAlmostEqual(fallback.writes[S3].intervals[1]["wh"], 47.755, places=8)
-        self.assertAlmostEqual(fallback.days[days[2]].meter - fallback.days[days[2]].remainder, 11338.929, places=3)
-        self.assertEqual(fallback.days[days[3]].remainder, 0)
+    def test_disjoint_shortage_cannot_replace_reconciling_observed_intervals(self):
+        days = parse_window("2026-10-19..2026-10-21")
+        meters = {day: {"kwh": kwh} for day, kwh in zip(days, (0.8, 0.2, 0.5))}
+        doc = document("2026-10-20T05:00", "2026-10-20T07:00", 1000, 7200)
+        midnight = instant("2026-10-20T06:00")
+        doc["intervals"] = [
+            dict(started_at=doc["started_at"], ended_at=midnight, wh=800),
+            dict(started_at=midnight, ended_at=doc["ended_at"], wh=200),
+        ]
+        for stored in (1000, 1100):  # Both totals reconcile within the observation band.
+            with self.subTest(stored=stored):
+                doc["wh"] = stored
+                plan = build_split(days, meters, {"observed": doc}, ZONE, FRESH_FROM)
+                self.assertEqual(plan.classification, "fixed-intervals-conflict")
+                self.assertTrue(plan.blocked)
+                self.assertFalse(plan.writes)
+                self.assertEqual([plan.days[day].remainder for day in days], [0, 0, 500])
+
+    def test_shortage_floor_is_inclusive(self):
+        days = parse_window("2026-10-19..2026-10-20")
+        doc = document("2026-10-20T05:00", "2026-10-20T07:00", 1000, 7200)
+        for extra, verdict in ((250, "not-short"), (250.001, "repair")):
+            with self.subTest(extra=extra):
+                meters = {days[0]: {"kwh": (500 + extra) / 1000}, days[1]: {"kwh": 0.5}}
+                plan = build_split(days, meters, {"legacy": doc}, ZONE, FRESH_FROM)
+                self.assertAlmostEqual(plan.shortage_wh, extra)
+                self.assertEqual(plan.classification, verdict)
+                self.assertEqual(bool(plan.writes), verdict == "repair")
 
     def test_no_meter_and_too_fresh(self):
         days, meters, docs = fixture()
@@ -132,7 +144,7 @@ class DaySplitTests(unittest.TestCase):
                 self.assertFalse(blocked.writes)
                 self.assertEqual(blocked.sessions[S1].classification, verdict)
         self.assertEqual(
-            classify_session(None, {}, {}, ceiling_w=1920, no_extend=False).classification,
+            classify_session(None, {}, {}).classification,
             "missing",
         )
 
@@ -154,4 +166,4 @@ class DaySplitTests(unittest.TestCase):
         meters[days[0]]["kwh"] = 3
         meters[days[1]]["kwh"] = 0
         plan = build_split(days, meters, {"dst": doc}, zone, FRESH_FROM)
-        self.assertEqual([it["wh"] for it in plan.writes["dst"].intervals], [3000])
+        self.assertEqual([it["wh"] for it in plan.writes["dst"].intervals], [2600])

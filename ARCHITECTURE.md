@@ -97,11 +97,10 @@ Data flow, in one line: charger → bridge → Firestore → PWA, and PWA → Fi
 **`sessions/{id}` day-meter exception.** The owner-run `pi/repair_day_split.py`
 can write `intervals_source: "day-split"` on a closed legacy session when
 day meters derived from `total_energy` support a midnight-bounded attribution.
-Only an extension records `wh_source: "day-meter"`: that `wh` is the exact
-sum of the inferred intervals, not a closing session counter or a sum of
-observed session deltas. The extension gate is per-interval wall-clock
-density, not `wh/elapsed`; legacy `elapsed` is left unchanged. The tool never
-rewrites history or seam B's write-once `gap_wh`.
+It writes only `intervals` and `intervals_source`, preserving `wh` and
+`elapsed`. Usable intervals that reconcile with stored energy are fixed
+evidence, not rewrite candidates. The tool never rewrites history or seam B's
+write-once `gap_wh`.
 
 ### Rate schedule (`settings/current.rates`)
 
@@ -410,6 +409,7 @@ Rules cannot iterate a list, and per-element checks on the 20/24-entry arrays ex
 - **Bridge runs as root.** The unit is `User=root`; a dedicated service user with access to `private/` and the charger would reduce blast radius.
 - **History retention:** `history/*` and `sessions/*` grow without pruning; the UI reads the selected period (at most 366 days for a Year view, plus every session overlapping that window for its $) and the sessions archive 20 at a time — "Show more" pages deeper on demand, and the month picker reads any one month's range.
 - **Unreachable pre-archive energy (19 Oct 2026):** the day-meter completion leaves about 1.267 kWh unpriced. The meter reads 11,768.658 Wh; the only contributing session's whole stored counter was 11,461.065 Wh (307.6 Wh short even if put entirely on that day). Its in-day wall-clock span at 1920 W could supply only 10,915.6 Wh, 853.1 Wh short of the meter. The repair never assigns that residual to a session.
+- **Unassigned day-meter energy (21 Oct 2026):** the split attributes 11,338.929 Wh and leaves 1,350.311 Wh for residual pricing (#279). S3's 10,833.34 Wh over 21,121 s implies 1846.5 W, within the observed 1841–1847 W band. The 1920 W pilot ceiling allows only 11,264.5 Wh in that time; assigning the residual to S3 would imply 2076.7 W or about 44–45 additional charging minutes at observed power. The day meters establish a conflict, not its cause, so the repair does not increase S3's total.
 - **Docs drift:** `docs/DEPLOY.md` still mentions OTA; README/DEPLOY deploy-key filenames differ from `AGENTS.md`; `firestore.rules` still carries a stale comment about schedule validation landing later.
 
 ## 12. Glossary

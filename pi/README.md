@@ -2726,40 +2726,42 @@ session crossing the window's bounds refuses the window. A whole-window
 shortage at or below the 250 Wh observation floor is `not-short`, even with
 a sizable pro-rata daily residual: 19–22 Nov is only 38.107 Wh short overall.
 
-The split pins the stored totals of single-day sessions and wall-clock shares
-of continuous sessions first. It assigns a daily remainder to a sole unpinned
-session, oldest day first, and repeats. If a day is still contested, it pins
-the earliest session's stored balance only if that session has just one share
-left, then retries daily remainders. In October this pins S2's tail on 21 Oct
-without extending S2, leaving S3 the only taker. A proposed total below
-stored `wh` is refused; equal totals change only the intervals. The day
-table shows the unassigned Wh after the proposed splits; the session table
-shows each share's density and the exact midnight endpoints of writes.
+The split pins usable intervals that reconcile with stored `wh` within
+`max(250 Wh, 2% of wh)` as fixed evidence, including splits saved by an earlier
+run. It never rewrites those intervals. A window that would require
+disregarding that evidence is refused as `fixed-intervals-conflict`; a
+shortage on a day with no sessions cannot justify replacing observed
+intervals on other days.
 
-**Why S3 can extend.** The extension gate is per-interval density, not
-`wh/elapsed`. For `1792613313`, 12,183.651 Wh over the stored 21,121 s is
-2.08 kW, above the 1.92 kW pilot. But the 21 Oct meter (12.689 kWh) cannot be
-met by S2's tail plus S3 at the pilot for its recorded elapsed (at most
-11.26 kWh from S3). The pre-#195 `elapsed` must be truncated too. Keep it
-unchanged; gate each inferred share against the capacity of its own
-wall-clock span (`--ceiling-w`, default 1920 W). If that inference is not
-accepted, `--no-extend` preserves the latest shares and withholds the
-extension from the earliest share. Then 21 Oct prices 11,338.929 Wh; no
-other day changes.
+For remaining sessions the tool pins single-day totals and continuous
+wall-clock shares, then assigns daily remainders to sole unpinned sessions
+oldest day first. If a day is still contested, it pins the earliest session's
+stored balance only if that session has just one share left, then retries
+daily remainders. A proposed total below stored `wh` is refused. If demand
+exceeds stored `wh`, the tool preserves the latest shares and leaves the
+excess unassigned on the earliest day(s). The day table shows the unassigned
+Wh; the session table shows each proposed share's density and exact endpoints.
 
-Expect three splits and only one energy increase: `1792455533` keeps
-11461.06461 Wh, `1792543109` keeps 6841.417 Wh, and `1792613313` goes from
-10833.34 to about 12183.651 Wh. The 20–22 Oct residuals fall to zero; the
-unreachable 19 Oct residual remains about 1.267 kWh. Calculations use the raw
-meter and timestamp precision, not the rounded figures printed in the day
-table.
+**Why S3 is not extended.** `1792613313` stores 10,833.34 Wh over 21,121 s,
+or 1846.5 W, in the observed 1841–1847 W band. Even at the 1920 W pilot
+ceiling it could deliver only 11,264.5 Wh in that time. Assigning the
+21 Oct shortfall to S3 would imply 2076.7 W or about 44–45 additional
+charging minutes at observed power. The meters show a conflict but do not
+establish additional charging in S3, so the repair does not extend it.
+
+Expect three midnight-bounded splits, with all session Wh unchanged:
+`1792455533` gets 10501.426627 / 959.637983 Wh, `1792543109` gets
+6288.073457 / 553.343543 Wh, and `1792613313` gets 10785.585000 / 47.755000 Wh.
+20 and 22 Oct match the meters; 21 Oct attributes 11,338.929 Wh and leaves
+1,350.311 Wh for residual pricing (#279). The unreachable 19 Oct residual
+remains about 1.267 kWh. Calculations use raw meter and timestamp precision.
 
 Only after checking the dry run, repeat with `--apply`. Each update is
-conditioned on the session version classified. It writes `intervals` and
-`intervals_source: "day-split"`; only extensions also write `wh` and
-`wh_source: "day-meter"`. It never changes history or its write-once `gap_wh`
-verdicts. A failed update stops the run; re-read with a new dry run before
-retrying. A successful rerun reports `settled` and `0 to write`.
+conditioned on the session version classified. It writes only `intervals`
+and `intervals_source: "day-split"`; it never changes session energy or
+elapsed time, history, or its write-once `gap_wh` verdicts. A failed update
+stops the run; re-read with a new dry run before retrying the remaining
+splits. Once all splits are applied, a rerun reports `settled` and `0 to write`.
 
 **Is it the only one?** The read-only scan PR #246 wrote for this unit answers
 issue #242's open question, and it stays owner-run: the local attempt found no
