@@ -25,57 +25,10 @@
 // malformed interval list falls back, and a *valid* list with one unpriceable
 // interval hides the figure rather than pro-rating over a tariff it cannot read.
 //
-// A day's history document has carried hourly buckets alongside its kWh total
-// since #60/#77, and #110 priced periods from them bucket by bucket. #123 made
-// period pricing session-primary, and #210 finishes it: ONE span pass serves
-// every period. A period's summary — Day included — and its Week/Month/Year
-// bars cost the span list of the *stored sessions* overlapping the range
-// (windowCostSummary / sessionBucketCost): every session prices exactly (the
-// sessions list's own rule below), the spans are sliced at local day and month
-// boundaries and priced through costForInterval, so a period's per-bucket
-// costs sum to exactly the per-session figures the sessions list shows — and
-// the summary's headline kWh is derived in the same pass as its priced energy,
-// so the figure and the energy beside it cannot diverge by construction. The
-// day documents' `kwh`/`hours` are chart series only — the bars' figures under
-// a flat rate, and always the Day period's hour bars (which keep pricing from
-// the hours map as pure display, hourCost below, never as the summary's
-// basis); under a schedule a day or month bar prints the energy attributed to
-// it (`wh` from sessionBucketCost below, decided in the History screen), never
-// its document's total beside a session-priced figure. `aggregateCostLabel`
-// itself
-// still returns null whenever a schedule exists, because one aggregate kWh
-// figure cannot be split across windows; it stays the flat path these
-// schedule helpers never touch.
-//
-// #194 added the summary's coverage disclosure and #211 made it any-gap: the
-// pass's attributed Wh is measured against the day documents' recorded kWh
-// (`recordedWh` on the summary), so an archive that lost a record — or a
-// counter-reset session whose aggregate prices a fraction of the days'
-// energy — is disclosed on a small muted caption under the figure ("priced
-// 13.7 of 48.1 kWh", coverageDisclosure below) whenever the gap is legible at
-// the caption's own resolution: the compare runs at whole-Wh (the counter's
-// own 0.001 kWh quantum) with no tolerance floor and nothing that scales with
-// the period's size, and the line stays silent only where it could not state
-// the gap it measured — a difference that rounds to nothing there, or one
-// whose two-decimal figures render alike (`priced 3.00 of 3.00 kWh`, #271).
-// Because headline and priced share one pass, the tolerance-swallowing class
-// #211 retired cannot recur: there is no second aggregation for a tolerance
-// to disagree with. The max(250 Wh, 2%) band now belongs only to the interval
-// reconciliation and the buckets' own per-bucket $-hiding; the caption no
-// longer shares it. Fully covered periods, hidden figures and every kWh total
-// are untouched.
-//
-// #212 lets the bridge's per-day seam-B verdicts (`gap_wh`) choose the
-// caption's wording when every day of the window is settled — one logic for
-// every period, with no Day carve-out (#210): the Day period prices from the
-// same session basis the ranges do, so its coverage is comparable. #271
-// splits the two roles for good: the verdict selects the sentence, the
-// NUMBER is always the pricing pass's own `coveredWh` (pricedCoverageText
-// below) — `gap_wh` is measured on the interval basis, which diverges from
-// the pass whenever a session falls back to its aggregate `wh`, so a
-// verdict-derived X could state a figure the `$` never priced. A stale
-// verdict the archive has since outgrown can now only change which sentence
-// appears, never the number, and a contradiction renders nothing at all.
+// History prices session spans (including the live contribution) for each
+// calendar window, then reconciles the cost to the day meters at that window's
+// effective rate. The signed adjustment prices quantity, not time; hourly
+// bars still price their own measured hour buckets, for display only.
 //
 // #193 adds the rate-scope flags: `statusCostFallback`/`heldCostFallback` are
 // the informational inverse of the "understates cost" warning's no-fallback
@@ -122,7 +75,7 @@
 // bridge's `charging_stopped_at` stamp (see adoptedAnchor, issue #122): a
 // captured anchor always wins, and without the stamp today's hide stands.
 
-import { fmtCost, fmtK, fmtMoney, liveCharging, toNumber } from './format.js';
+import { fmtCost, fmtMoney, fmtRate, liveCharging, toNumber } from './format.js';
 import {
   costForInterval,
   costForIntervals,
@@ -427,7 +380,7 @@ function valueMillis(value) {
 // back to the stored span as one whole, the same pro-rated approximation and
 // the same null rules sessionCostLabel applies (costForSession's: an unusable
 // `wh` or endpoints price nothing, and a zero-energy span is a real 0.00). The
-// period figures therefore reconcile with the sessions list by construction.
+// These spans are the timed part of the period cost, before the meter adjustment.
 export function sessionCostSpans(session) {
   if (!session || typeof session !== 'object') return null;
   if (sessionIntervalsValid(session.intervals, session.wh)) {
@@ -532,44 +485,13 @@ function spansTotals(spans, window, settings) {
   return { cost, wh };
 }
 
-// Whether the attributed Wh cover the bucket's recorded kWh: covered within the
-// same max(250 Wh, 2%) tolerance the interval reconciliation uses, and covered
-// by definition when the reading is unusable or zero (there is nothing to cover).
-function bucketCovered(kwh, wh) {
-  const totalWh = toNumber(kwh) * 1000;
-  if (!Number.isFinite(totalWh) || totalWh <= 0) return true;
-  return wh >= totalWh - intervalEnergyTolerance(totalWh);
-}
-
-// One local day ('YYYY-MM-DD') or month ('YYYY-MM'→month) bucket priced from
-// the span list — the Week/Month/Year bars' pricing source, slicing the same
-// pass the period summary prices (windowCostSummary below) at one bucket's
-// edges. Each span is sliced at the bucket's local-midnight boundaries and
-// priced over its own wall-clock span by costForInterval, with the slice's
-// energy pro-rated by its share of the span's real duration — the same
-// constant-power split costForInterval applies inside a span, and every
-// bucket edge is a local midnight costForInterval already splits at, so a
-// session's bucket costs sum to exactly its per-session figure (the
-// reconciliation the summary leans on). `wh` is also the energy a day or month
-// bar prints under a schedule (the History screen's displayedKwh) whenever it
-// is above zero — so whenever the pass attributes energy to a bucket, its
-// bar's kWh is exactly what its cost prices. `kwh` — the day document's
-// recorded figure — only measures coverage, with the same max(250 Wh, 2%)
-// tolerance the interval reconciliation uses: attributed Wh that accounts for
-// the bucket means covered, energy with no covering span beyond that band
-// hides its figure and leaves the recorded kWh on the bar, never priced free
-// (a day recorded at 0.25 kWh or less is covered with nothing attributed, and
-// keeps its recorded kWh beside a `0.00` cost).
-// Returns {cost, wh, covered}, or null without a usable schedule or bucket id
-// (the flat path is and stays aggregateCostLabel's).
+// A day or month bar uses the same metered pricing as the period summary,
+// with its own window and blended rate. Hour bars use hourCost instead.
 export function sessionBucketCost(spans, id, kwh, settings) {
   const normalized = costSettings(settings);
-  if (!hasRateSchedule(normalized)) return null;
   const window = bucketWindow(id);
-  if (!window) return null;
-  const totals = spansTotals(spans, window, normalized);
-  if (!totals) return null;
-  return { cost: totals.cost, wh: totals.wh, covered: bucketCovered(kwh, totals.wh) };
+  if (!window || !hasRateSchedule(normalized)) return null;
+  return meteredWindowCost(spans, window, kwh, normalized);
 }
 
 // The ms window a day-id range names — a period's whole bounds: the first
@@ -673,8 +595,7 @@ function recordedInWindow(sessions, liveStart, liveEnd, pricingWindow) {
 // (periodCostSpans below), so its cost lands in exactly the buckets its
 // window overlaps — today's bar, and yesterday's when the charge crossed
 // local midnight — with the same constant-power split every other span
-// prices by, and its Wh counts toward the bucket's coverage, so a
-// live-covered today shows its bar $.
+// prices by, and its Wh counts toward the window’s metered pricing.
 //
 // With no overlap or possible prefix this is the whole live span. An
 // overlapping record already prices part of that estimate, so return only
@@ -702,8 +623,7 @@ function recordedInWindow(sessions, liveStart, liveEnd, pricingWindow) {
 // contract is uniform — whenever records overlap and the gates pass, the
 // contribution IS the tail, with no special-cased wh ≈ 0 branch: a
 // zero-residual span adds 0 to the bucket's wh and cost alike (identical
-// to the span being absent, so coverage cannot flip either way), while a
-// non-zero tail's Wh is what feeds the bucket's coverage check.
+// to the span being absent, so the meter adjustment cannot flip either way).
 //
 // Approximation (accepted, the Status tab's own class): the residual energy
 // is priced at constant power over the tail, leading idle included — the
@@ -824,234 +744,51 @@ function recordedWh(kwh) {
   return Number.isFinite(total) && total > 0 ? total * 1000 : 0;
 }
 
-// The one period summary (#210): a window priced once, from the same span list
-// its bars price, with the headline energy derived in the same pass as the
-// priced energy — `coveredWh` is both, so the kWh the summary shows and the $
-// beside it cannot diverge by construction (the tolerance-swallowing class
-// #211 retired cannot recur: there is no second aggregation to disagree with
-// the first). `recordedKwh` is the day documents' own total for the window —
-// the range series' sum, the day document's `kwh` on the Day period: the pass
-// never prices from it. It is the caption's Y (the basis the bridge's
-// day-verdicts measured) and the hide rule's guard — the one honest measure of
-// energy the archive might be missing. Hide-not-misprice: a window whose day
-// documents recorded energy the span list prices none of hides its figure (a
-// 0.00 there would read as free); an empty window is a real $0.00. Returns
-// `{cost, coveredWh, recordedWh}`, or `{cost: null}` under a flat config —
-// the flat path is and stays aggregateCostLabel's.
+// Price the already merged session spans first. The day meter difference is
+// not another span: without charge times it takes this window's effective rate.
 export function windowCostSummary(spans, window, recordedKwh, settings) {
   const normalized = costSettings(settings);
   if (!hasRateSchedule(normalized)) return { cost: null };
+  return meteredWindowCost(spans, window, recordedKwh, normalized);
+}
+
+function meteredWindowCost(spans, window, recordedKwh, settings) {
   const recorded = recordedWh(recordedKwh);
-  if (!window) return { cost: null, coveredWh: 0, recordedWh: recorded };
-  const totals = spansTotals(spans, window, normalized);
-  if (!totals) return { cost: null, coveredWh: 0, recordedWh: recorded };
-  const pricedEnergy = totals.wh > 0;
-  const unpricedEnergy = recorded > 0 && !pricedEnergy;
-  return {
-    cost: unpricedEnergy ? null : totals.cost,
-    coveredWh: totals.wh,
-    recordedWh: recorded,
-  };
-}
-
-// The period summary's coverage disclosure (#194, #211): the kWh the figure
-// prices, painted beneath it as a small muted caption while the kWh total the
-// summary already shows stays the day documents' own, whenever the stored
-// sessions cover only part of the recorded energy by a gap the line can show
-// (#211): no tolerance floor and nothing that scales with the period's size,
-// so a month can no longer absorb a gap a week would disclose. Both energies
-// are compared at whole-Wh resolution — the charger counter's own 0.001 kWh
-// quantum — so quantization and attribution float noise cannot flicker the
-// line; a gap of exactly zero at that resolution is silent, as is one too
-// small to show at the caption's own two decimals (pricedCoverageText's
-// #271 guard).
-// (The interval reconciliation and the buckets' own per-bucket $-hiding keep
-// their max(250 Wh, 2%) band; this caption no longer shares it.) Null
-// whenever the $ itself hides (a period with nothing covered keeps today's
-// hidden presentation); no figure is invented, and the kWh totals are never
-// touched. Both energies format the way every kWh in the app does (fmtK) —
-// except when that app formatting renders the two figures alike (fmtK shows
-// no decimals at ≥100 kWh), where the caption falls back to two-decimal
-// figures so a fired line always shows the magnitude it is disclosing.
-export function coverageDisclosure(summary) {
-  if (!summary || summary.cost == null) return null;
-  return pricedCoverageText(summary);
-}
-
-// The `priced X of Y kWh` number, from the pricing pass's own two energies
-// (#271): X is `coveredWh` — the exact Wh `windowCostSummary` priced into the
-// `$` beside it — and Y is `recordedWh`, the day documents' total the summary
-// shows. This is the ONE source of the caption's figure; the day verdicts
-// (verdictCaption below) only decide which sentence surrounds it. Guards:
-//   - non-finite energies, or nothing recorded, disclose nothing;
-//   - `coveredWh` is capped into `[0, recordedWh]` — a pass that attributes
-//     more than the documents recorded has no missing energy to state;
-//   - a gap that vanishes at whole-Wh resolution (the counter's own quantum)
-//     is silent, as in #211;
-//   - and a gap whose two-decimal renderings are identical is silent too: a
-//     line reading `priced 10.05 of 10.05 kWh` discloses nothing, whatever
-//     the sub-quantum difference behind it. That is the shape the 2026-12-07
-//     verdict (724.5 Wh) met a 1.54 Wh gap with — a stale interval-basis
-//     figure beside the pass's own.
-function pricedCoverageText(summary) {
-  const recorded = toNumber(summary && summary.recordedWh);
-  const covered = toNumber(summary && summary.coveredWh);
-  if (!Number.isFinite(recorded) || recorded <= 0 || !Number.isFinite(covered)) return null;
-  const capped = Math.min(Math.max(covered, 0), recorded);
-  if (Math.round(recorded) - Math.round(capped) < 1) return null;
-  if ((capped / 1000).toFixed(2) === (recorded / 1000).toFixed(2)) return null;
-  return pricedOfText(capped, recorded);
-}
-
-// The `priced X of Y kWh` caption text both disclosures share (#194): the
-// app's own kWh formatting, with the two-decimal fallback that keeps a fired
-// line legible whenever fmtK renders both figures alike.
-function pricedOfText(coveredWh, recordedWh) {
-  const coveredText = fmtK(coveredWh / 1000);
-  const recordedText = fmtK(recordedWh / 1000);
-  if (coveredText === recordedText) {
-    return `priced ${(coveredWh / 1000).toFixed(2)} of ${(recordedWh / 1000).toFixed(2)} kWh`;
+  const totals = window && spansTotals(spans, window, settings);
+  const coveredWh = totals?.wh ?? 0;
+  const summary = { cost: null, coveredWh, recordedWh: recorded };
+  if (!totals) return summary;
+  // With no span energy there is no blended rate. An empty window is still $0.
+  if (coveredWh === 0) {
+    if (recorded === 0) summary.cost = 0;
+    return summary;
   }
-  return `priced ${coveredText} of ${recordedText} kWh`;
+
+  summary.cost = totals.cost;
+  const residualWh = recorded - coveredWh;
+  // Ignore differences below whole-Wh resolution or too small for a 0.01 kWh label.
+  if (
+    Math.round(recorded) === Math.round(coveredWh) ||
+    (Math.abs(residualWh) / 1000).toFixed(2) === '0.00'
+  )
+    return summary;
+
+  const rate = totals.cost / (coveredWh / 1000);
+  const cost = totals.cost * (residualWh / coveredWh);
+  summary.adjustment = { wh: residualWh, rate, cost };
+  summary.cost += cost;
+  return summary;
 }
 
-// ---------- the day-verdict caption (#212) ----------
-//
-// The bridge's seam-B reconciler writes a per-day verdict on the day
-// documents themselves: `gap_wh`, the raw signed same-basis delta (the day's
-// recorded Wh minus the sessions archive's Wh for that local day), written
-// once and never corrected — detection only discloses. The read contract is
-// three-state: a number is a settled verdict; null marks a day the
-// reconciler cannot verdict honestly (a stored interval straddles its
-// midnight, so the split would be the constant-power approximation); absent
-// means evaluated clean — but only for days at or after the `recon_from`
-// marker, and only once the day has settled: the reconciler defers a day's
-// verdict while an open session may still overlap it (its ~3-day trailing
-// window), so an absent verdict there is "not yet settled", never clean.
-// Verdicts therefore vouch for a period only when every day of the window
-// carries one; anything less and the #211 attribution compare above keeps
-// the caption exactly as it is.
-
-// How many days before today an absent verdict still counts as deferred: the
-// reconciler's own trailing window (pi/archive_reconcile.py
-// TRAILING_WINDOW_DAYS), so the two sides of this contract agree on when a
-// day's silence becomes the clean verdict.
-const VERDICT_DEFERRAL_DAYS = 3;
-
-// Whether a day sits inside that trailing window. Calendar-day distance, not
-// milliseconds: a DST transition makes today−3 up to an hour more or less
-// than 72 h of wall clock, and the reconciler's window is calendar days.
-// An unparsable id can never be vouched for, so it reads as deferred.
-function deferredDay(id, todayId) {
-  const day = dayStartFromId(id);
-  const today = dayStartFromId(todayId);
-  if (!day || !today) return true;
-  const back = Math.round((today.getTime() - day.getTime()) / 86400000);
-  return back >= 0 && back <= VERDICT_DEFERRAL_DAYS;
-}
-
-// One day's verdict in Wh — a number when the verdict vouches for the day,
-// null when it cannot: before `recon_from` (legacy), the explicit null mark
-// (unverdictable), a malformed value, or an absent verdict still inside the
-// deferral window. `gapWh` is the day document's own `gap_wh` field,
-// undefined when the day carries none.
-function dayVerdictWh(id, gapWh, reconFrom, todayId) {
-  if (!reconFrom || id < reconFrom) return null;
-  if (typeof gapWh === 'number' && Number.isFinite(gapWh)) return gapWh;
-  if (gapWh === undefined && !deferredDay(id, todayId)) return 0;
-  return null;
-}
-
-// The period's day-verdict state for one viewed window: null when the marker
-// is off (a bridge without seam B — the whole feature is off, today's caption
-// everywhere), else `{settled, sumWh, maxAbsWh, posSumWh, maxPosWh}` —
-// `settled` only when every day of the window carries a vouching verdict,
-// `sumWh` their signed sum, `maxAbsWh` the largest single day's |gap|
-// (informational), and `posSumWh`/`maxPosWh` the sum and largest of the
-// POSITIVE verdicts alone — `maxPosWh` is the drift-vs-gap discriminator
-// below. `posSumWh` is diagnostic only: its field is pinned by the exported
-// shape (and every existing reader), but since #271 the caption's number
-// comes from the summary pass's `coveredWh`, never from this sum. `dayIds`
-// are the window's own days oldest first
-// (dayIdsInRange, or the Day period's single id); `docs` are the read's day
-// documents, the only place a verdict lives; `todayId` is the clock the
-// window was captured at, which is what the deferral boundary means.
-export function dayVerdicts(dayIds, docs, reconFrom, todayId) {
-  if (!reconFrom || !Array.isArray(dayIds) || dayIds.length === 0) return null;
-  const gaps = new Map();
-  for (const doc of Array.isArray(docs) ? docs : []) {
-    if (doc && typeof doc.id === 'string') gaps.set(doc.id, doc.gap_wh);
-  }
-  let settled = true;
-  let sumWh = 0;
-  let maxAbsWh = 0;
-  let posSumWh = 0;
-  let maxPosWh = 0;
-  for (const id of dayIds) {
-    const wh = dayVerdictWh(id, gaps.get(id), reconFrom, todayId);
-    if (wh == null) settled = false;
-    else {
-      sumWh += wh;
-      maxAbsWh = Math.max(maxAbsWh, Math.abs(wh));
-      if (wh > 0) {
-        posSumWh += wh;
-        maxPosWh = Math.max(maxPosWh, wh);
-      }
-    }
-  }
-  return { settled, sumWh, maxAbsWh, posSumWh, maxPosWh };
-}
-
-// The single-day magnitude that separates drift from a real gap (owner
-// decision, 2026-11-22): production clean-day verdicts run ±0.6–3.1 Wh of
-// two-meter disagreement, so 10 Wh is a full quantum beyond anything the
-// meters argue about — one day that far out is archive loss, not drift.
-const VERDICT_GAP_WH = 10;
-
-// The verdict-driven caption for a period whose every day is settled (#212,
-// choosing the wording beside the #211 attribution compare). #271 splits the
-// two roles: the verdict decides WHICH sentence a settled window shows, and
-// the number inside it is always the summary pass's `coveredWh` — the exact
-// energy the `$` prices (pricedCoverageText above). One logic for every
-// period (#210): Day prices from the same session basis the ranges do, so its
-// coverage is comparable and no period carries a carve-out:
-//   - any single day with a POSITIVE gap ≥ 10 Wh chooses the full
-//     `priced X of Y kWh` sentence — a real archive gap, per the owner
-//     decision (2026-11-22) that production drift runs ±0.6–3.1 Wh. This is
-//     a hard return: the number is the pass's coverage, and when that
-//     coverage leaves nothing to disclose (the `$` prices everything the
-//     documents recorded) the window is silent — it must never fall through
-//     to the tolerance note, and it must never state the verdict arithmetic.
-//     `gap_wh` lives on the interval basis, which diverges from the pricing
-//     pass whenever a session falls back to its aggregate `wh`; the measured
-//     defect (#271) was exactly that divergence, and the verdict's magnitude
-//     is now only a trigger, never a figure. `posSumWh` is diagnostic only
-//     (dayVerdicts above);
-//   - any other nonzero NET sum renders the quiet tolerance note stating
-//     the |net| drift honestly — including all-negative windows (the
-//     archive holds more than the day documents recorded, which the
-//     `priced X of Y` shape cannot say) and lone large negative days
-//     (over-coverage is not missing data);
-//   - a net sum of exactly zero (at whole-Wh resolution, the caption's own)
-//     renders nothing: vouched clean is clean.
-// A stale verdict can therefore change only the sentence, never the number:
-// the #264/#266 repair class (a `gap_wh` written before an archive repair)
-// can no longer reintroduce a false coverage figure. `summary` is the same
-// windowCostSummary pass whose caption this replaces; the $ figure itself is
-// untouched.
-export function verdictCaption(verdicts, summary) {
-  if (!verdicts || !verdicts.settled) return null;
-  if (verdicts.maxPosWh >= VERDICT_GAP_WH) return pricedCoverageText(summary);
-  const sum = Math.round(verdicts.sumWh);
-  if (sum !== 0) {
-    const kwh = Math.abs(sum) / 1000;
-    // The drift formats like every kWh (two decimals), falling back to the
-    // counter's own 0.001 kWh quantum whenever that would print 0.00 — a
-    // fired note always shows the magnitude it states.
-    const drift = kwh.toFixed(2) === '0.00' ? kwh.toFixed(3) : kwh.toFixed(2);
-    return `charger day meters differ by ${drift} kWh over this period — within meter tolerance`;
-  }
-  return null;
+export function meterAdjustmentLabel(summary, currency) {
+  const adjustment = summary?.adjustment;
+  if (!adjustment) return null;
+  const { wh, rate, cost } = adjustment;
+  const reason =
+    wh < 0
+      ? 'meter credit for excess session energy'
+      : 'metered, not attributable to a recorded session';
+  return `${reason} — ${(Math.abs(wh) / 1000).toFixed(2)} kWh × ${fmtRate(rate, currency)} = ${fmtMoney(Math.abs(cost), currency)}`;
 }
 
 // ---------- the per-window rate-scope flag (#193) ----------

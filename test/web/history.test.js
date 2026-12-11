@@ -36,13 +36,11 @@ import {
   sumSeries,
 } from '../../web/js/history.js';
 import {
-  coverageDisclosure,
-  dayVerdicts,
   rangeWindow,
   sessionBucketCost,
+  meterAdjustmentLabel,
   seriesWindowUncovered,
   showPlanBanner,
-  verdictCaption,
   windowCostSummary,
 } from '../../web/js/screens/history.js';
 import { sessionCostLabel, sessionCostSpans, sessionIntervalsValid } from '../../web/js/cost.js';
@@ -1659,8 +1657,8 @@ test('a week covered by its sessions prices their sum, not its buckets', () => {
   // Each day's bar carries its session-attributed figure.
   const monday = sessionBucketCost(spansOf(...sessions), '2026-10-12', 3, NIGHTLY);
   assert.ok(Math.abs(monday.cost - 0.3) < 1e-9);
-  assert.equal(monday.wh > 0, true);
-  assert.equal(monday.covered, true);
+  assert.equal(monday.coveredWh > 0, true);
+  assert.equal(monday.adjustment, undefined);
 });
 
 test('a day whose energy has no covering session is disclosed, never priced free', () => {
@@ -1684,16 +1682,16 @@ test('a day whose energy has no covering session is disclosed, never priced free
     sumSeries(points),
     NIGHTLY,
   );
-  // The priced-only total; buckets cannot stand in.
-  assert.ok(Math.abs(summary.cost - 0.3) < 1e-9);
+  // The week can price the otherwise untimed 4.2 kWh at its blended rate.
+  assert.ok(Math.abs(summary.cost - 0.72) < 1e-9);
   // The covered day shows its figure; the uncovered day hides its own.
   const covered = sessionBucketCost(spansOf(...sessions), '2026-10-12', 3, NIGHTLY);
   assert.ok(Math.abs(covered.cost - 0.3) < 1e-9);
-  assert.equal(covered.covered, true);
+  assert.equal(covered.adjustment, undefined);
   const lost = sessionBucketCost(spansOf(...sessions), '2026-10-15', 4.2, NIGHTLY);
-  assert.equal(lost.cost, 0);
-  assert.equal(lost.wh > 0, false);
-  assert.equal(lost.covered, false);
+  assert.equal(lost.cost, null);
+  assert.equal(lost.coveredWh > 0, false);
+  assert.equal(lost.adjustment, undefined);
 });
 
 // The live archive (issue #123's evidence, 2026-10-22): four sessions against
@@ -1805,8 +1803,8 @@ test('the live archive week prices every day, including its pre-hourly days', ()
   // 19th; under a rolling window the same bar sat at index 3.
   const oct19 = sessionBucketCost(spansOf(...sessions), '2026-10-19', points[0].kwh, OCTOBER);
   assert.ok(Math.abs(oct19.cost - ((11461 * 20520) / 22380 / 1000) * 0.15303) < 1e-9);
-  assert.equal(oct19.wh > 0, true);
-  assert.equal(oct19.covered, true);
+  assert.equal(oct19.coveredWh > 0, true);
+  assert.equal(oct19.adjustment, undefined);
   // And the day whose session spans midnight keeps its other half on the
   // next day, exactly once.
   const oct20 = sessionBucketCost(spansOf(...sessions), '2026-10-20', points[1].kwh, OCTOBER);
@@ -1896,7 +1894,7 @@ test("the Day period's summary prices the session basis; its bars stay display",
   // Headline and priced share the pass: the kWh is the session basis's own.
   assert.ok(Math.abs(summary.coveredWh - 2000) < 1e-9);
   assert.ok(Math.abs(summary.recordedWh - 2000) < 1e-9);
-  assert.equal(coverageDisclosure(summary), null);
+  assert.equal(meterAdjustmentLabel(summary, NIGHTLY.currency), null);
   // A session that prices only part of the recorded day is disclosed on the
   // Day period like any range — coverage is comparable now (#210 dissolved
   // the Day carve-out PR #218 carried).
@@ -1910,7 +1908,10 @@ test("the Day period's summary prices the session basis; its bars stay display",
     2,
     NIGHTLY,
   );
-  assert.equal(coverageDisclosure(partial), 'priced 1.00 of 2.00 kWh');
+  assert.equal(
+    meterAdjustmentLabel(partial, NIGHTLY.currency),
+    'metered, not attributable to a recorded session — 1.00 kWh × GBP 0.10 = GBP 0.10',
+  );
 });
 
 test('year month points price from the sessions attributed into them', () => {
@@ -1934,8 +1935,8 @@ test('year month points price from the sessions attributed into them', () => {
     sumSeries(points),
     NIGHTLY,
   );
-  // The priced-only total: October's session, not its buckets.
-  assert.ok(Math.abs(summary.cost - 0.1) < 1e-9);
+  // Year can price May’s untimed 2 kWh at October’s observed rate.
+  assert.ok(Math.abs(summary.cost - 0.3) < 1e-9);
   const october = sessionBucketCost(
     spansOf(...sessions),
     '2026-10',
@@ -1943,13 +1944,13 @@ test('year month points price from the sessions attributed into them', () => {
     NIGHTLY,
   );
   assert.ok(Math.abs(october.cost - 0.1) < 1e-9);
-  assert.equal(october.wh > 0, true);
-  assert.equal(october.covered, true);
+  assert.equal(october.coveredWh > 0, true);
+  assert.equal(october.adjustment, undefined);
   // A month whose energy is entirely without a session hides its figure.
   const may = sessionBucketCost(spansOf(...sessions), '2026-05', 2, NIGHTLY);
-  assert.equal(may.cost, 0);
-  assert.equal(may.wh > 0, false);
-  assert.equal(may.covered, false);
+  assert.equal(may.cost, null);
+  assert.equal(may.coveredWh > 0, false);
+  assert.equal(may.adjustment, undefined);
 });
 
 test('flat settings keep the schedule summary hidden', () => {
@@ -1987,7 +1988,7 @@ test('an all-unpriceable bar hides its figure instead of pricing it free', () =>
   const end = source.indexOf('\n}\n', start);
   assert.ok(end > start, 'screens/history.js closes seriesCost');
   const body = source.slice(start, end + 2);
-  assert.match(body, /\(!\(totals\.wh > 0\) && !totals\.covered\)\) return null/);
+  assert.match(body, /totals\?\.cost == null\) return null/);
   // #210: the summary is the one window pass, pinned at the wiring level so a
   // reintroduced per-bucket-kind summary branch fails here.
   const summaryStart = source.indexOf('function renderSummary()');
@@ -1997,13 +1998,7 @@ test('an all-unpriceable bar hides its figure instead of pricing it free', () =>
   assert.doesNotMatch(summaryBody, /seriesCostSummary|pointCostSummary/);
 });
 
-test("a bar's kWh and its $ read one attribution, decided once per render", () => {
-  // Neither the displayed figure nor the cost label is exported, so the wiring
-  // that keeps them one number is pinned from source (the pattern of the pin
-  // above): the screen asks sessionBucketCost in exactly one place — the
-  // per-render cache — and both the $ and the kWh read that cache, so the
-  // label beside a $ can never come from another pass than the $ was priced
-  // by, and a drawn bar and its readout cannot disagree.
+test('the chart caches bucket costs and reads energy from the meters', () => {
   const source = readFileSync(new URL('../../web/js/screens/history.js', import.meta.url), 'utf8');
   assert.equal(source.split('sessionBucketCost(').length - 1, 1, 'one pricing site per bucket');
   const body = (name) => {
@@ -2024,14 +2019,10 @@ test("a bar's kWh and its $ read one attribution, decided once per render", () =
   for (const input of ['series', 'periodSessions', 'settings', 'liveStatus']) {
     assert.match(body('bucketTotals'), new RegExp(`!== ${input}\\b`), input);
   }
-  // Both readers go through it: the $ and the kWh a bar prints.
   assert.match(body('seriesCost'), /bucketTotals\(point\)/);
-  assert.match(body('displayedKwh'), /bucketTotals\(point\)/);
-  // …and every printed surface reads the displayed figure — never the point's
-  // own — for the label, the height and the accessible name.
-  assert.match(body('renderChart'), /maxSeries\(series, displayedKwh\)/);
-  assert.match(body('renderChart'), /kwh: displayedKwh\(point\)/);
-  assert.match(body('paintSelection'), /fmtK\(displayedKwh\(point\)\)/);
+  assert.match(body('renderChart'), /maxSeries\(series\)/);
+  assert.match(body('renderChart'), /kwh: point\.kwh/);
+  assert.match(body('paintSelection'), /fmtK\(point\.kwh\)/);
   // The recorded figure keeps its own reader: the summary's recorded total is
   // still the day documents', whatever the bars print.
   assert.match(body('renderSummary'), /sumSeries\(series\)/);
@@ -2090,228 +2081,6 @@ function counterResetSession() {
   };
 }
 
-test('the live counter-reset week discloses the energy its $ prices', () => {
-  const today = new Date(2026, 10, 19, 12); // Thursday 19 November 2026
-  const session = counterResetSession();
-  // The reconciliation failure that routes pricing to the stored span.
-  assert.equal(sessionIntervalsValid(session.intervals, session.wh), false);
-  // The week's day documents: Mon 16 – Thu 19 Nov, 48.1 kWh recorded.
-  const points = periodSeries(
-    'week',
-    [
-      { id: '2026-11-16', kwh: 12.4 },
-      { id: '2026-11-17', kwh: 11.8 },
-      { id: '2026-11-18', kwh: 11.9 },
-      { id: '2026-11-19', kwh: 12.0 },
-    ],
-    today,
-  );
-  const bounds = periodBounds('week', today);
-  const summary = windowCostSummary(
-    spansOf(session),
-    rangeWindow(bounds.startId, bounds.endId),
-    sumSeries(points),
-    NOVEMBER,
-  );
-  // The aggregate's in-window share at the plan's one rate.
-  const share = (15956 * 80) / 93.2;
-  assert.ok(Math.abs(summary.coveredWh - share) < 1e-6);
-  assert.ok(Math.abs(summary.recordedWh - 48100) < 1e-6);
-  assert.ok(Math.abs(summary.cost - (share / 1000) * 0.1127) < 1e-9);
-  assert.equal(coverageDisclosure(summary), 'priced 13.7 of 48.1 kWh');
-  // The headline the summary shows is the pass's own energy (#210): the kWh
-  // beside the $ is what the figure prices, never the day documents' total —
-  // which stays the caption's Y above.
-  assert.ok(Math.abs(summary.coveredWh / 1000 - 13.7) < 0.05);
-  assert.ok(Math.abs(sumSeries(points) - 48.1) < 1e-9);
-  // Every day bar keeps #123's own verdict: recorded energy no span covers
-  // never prices itself free.
-  for (const point of points) {
-    const bucket = sessionBucketCost(spansOf(session), point.id, point.kwh, NOVEMBER);
-    assert.equal(bucket.covered, false);
-  }
-});
-
-test('a covered period discloses nothing; a shortfall the caption can show does (#211, #271)', () => {
-  // The week's sessions account for its days: no suffix, exactly as before —
-  // an exactly covered period stays silent at any size.
-  const today = new Date(2026, 9, 18, 12);
-  const points = periodSeries('week', [{ id: '2026-10-14', kwh: 2 }], today);
-  const sessions = [
-    { wh: 2000, started_at: new Date(2026, 9, 14, 1), ended_at: new Date(2026, 9, 14, 3) },
-  ];
-  const bounds = periodBounds('week', today);
-  const window = rangeWindow(bounds.startId, bounds.endId);
-  const covered = windowCostSummary(spansOf(...sessions), window, sumSeries(points), NIGHTLY);
-  assert.ok(Math.abs(covered.cost - 0.2) < 1e-9);
-  assert.equal(coverageDisclosure(covered), null);
-  // #211: the tolerance band is gone — no floor scales with the period. The
-  // one silence #271 adds is the line's own legibility: a gap so small both
-  // two-decimal figures render alike (`priced 3.00 of 3.00 kWh`) states
-  // nothing, so it fires nothing. A gap that shows at that precision does.
-  const day = periodSeries('week', [{ id: '2026-10-14', kwh: 3 }], today);
-  const short = windowCostSummary(
-    spansOf({ wh: 2900, started_at: new Date(2026, 9, 14, 1), ended_at: new Date(2026, 9, 14, 2) }),
-    window,
-    sumSeries(day),
-    NIGHTLY,
-  );
-  assert.equal(coverageDisclosure(short), 'priced 2.90 of 3.00 kWh');
-  // A single missing Wh still has no tolerance band, but 2999 of 3000 rounds
-  // to `priced 3.00 of 3.00 kWh`: the line is suppressed rather than stating
-  // a difference it cannot show (#271).
-  const oneWh = windowCostSummary(
-    spansOf({ wh: 2999, started_at: new Date(2026, 9, 14, 1), ended_at: new Date(2026, 9, 14, 2) }),
-    window,
-    sumSeries(day),
-    NIGHTLY,
-  );
-  assert.equal(coverageDisclosure(oneWh), null);
-  // The compare happens at whole-Wh resolution — the charger counter's own
-  // 0.001 kWh quantum — so quantization and attribution float noise cannot
-  // flicker the caption. A gap that rounds to nothing there is silent, as is
-  // one whose two-decimal figures render alike; 0.4 Wh of noise under the
-  // quantum rounds away…
-  const noise = windowCostSummary(
-    spansOf({
-      wh: 2999.6,
-      started_at: new Date(2026, 9, 14, 1),
-      ended_at: new Date(2026, 9, 14, 2),
-    }),
-    window,
-    sumSeries(day),
-    NIGHTLY,
-  );
-  assert.equal(coverageDisclosure(noise), null);
-  // …and a whole covered reading stays quiet outright.
-  const exact = windowCostSummary(
-    spansOf({ wh: 3000, started_at: new Date(2026, 9, 14, 1), ended_at: new Date(2026, 9, 14, 2) }),
-    window,
-    sumSeries(day),
-    NIGHTLY,
-  );
-  assert.equal(coverageDisclosure(exact), null);
-});
-
-test('the same gap discloses on a week and a month alike (#211)', () => {
-  // The shape the issue was filed on: a 4 kWh shortfall showed on a ~90 kWh
-  // week while the same 4 kWh vanished inside a ~330 kWh month — the retired
-  // max(250 Wh, 2%) band scaled with the window (6.6 kWh at month scale) and
-  // absorbed it. The verdict no longer scales with the period: both fire.
-  const weekToday = new Date(2026, 9, 18, 12); // Sun 18 October: week of 12–18
-  const weekDays = [
-    '2026-10-12',
-    '2026-10-13',
-    '2026-10-14',
-    '2026-10-15',
-    '2026-10-16',
-    '2026-10-17',
-    '2026-10-18',
-  ];
-  const weekPoints = periodSeries(
-    'week',
-    weekDays.map((id) => ({
-      id,
-      // Six covered days at 12.9 kWh plus Sunday's 13.1: 90.5 kWh recorded.
-      kwh: id === '2026-10-18' ? 13.1 : 12.9,
-    })),
-    weekToday,
-  );
-  const weekBounds = periodBounds('week', weekToday);
-  const week = windowCostSummary(
-    // One plug-in through the first six days: 86.5 kWh attributed, so 4 kWh
-    // of the week has no covering session.
-    spansOf({ wh: 86500, started_at: new Date(2026, 9, 12), ended_at: new Date(2026, 9, 18) }),
-    rangeWindow(weekBounds.startId, weekBounds.endId),
-    sumSeries(weekPoints),
-    NIGHTLY,
-  );
-  assert.equal(coverageDisclosure(week), 'priced 86.5 of 90.5 kWh');
-  const monthToday = new Date(2026, 9, 31, 12); // October: 31 days
-  const monthPoints = periodSeries(
-    'month',
-    Array.from({ length: 30 }, (_, i) => ({
-      id: `2026-10-${String(i + 1).padStart(2, '0')}`,
-      kwh: 11.02, // 330.6 kWh recorded across the covered days
-    })),
-    monthToday,
-  );
-  const monthBounds = periodBounds('month', monthToday);
-  const month = windowCostSummary(
-    // The same 4 kWh short, spread thin enough the old 2% band hid it:
-    // 326.6 kWh attributed of the month's 330.6.
-    spansOf({ wh: 326600, started_at: new Date(2026, 9, 1), ended_at: new Date(2026, 9, 31) }),
-    rangeWindow(monthBounds.startId, monthBounds.endId),
-    sumSeries(monthPoints),
-    NIGHTLY,
-  );
-  assert.equal(coverageDisclosure(month), 'priced 327 of 331 kWh');
-});
-
-test('a fired caption whose app-rounded figures collide shows two decimals (#211)', () => {
-  // fmtK renders ≥100 kWh with no decimals, rounding each figure on its own,
-  // so a 0.3 kWh gap inside the same whole-kWh bracket would print
-  // "330 of 330 kWh" — the line fires, but its magnitude is invisible at
-  // exactly the period scale the issue was filed on. The caption falls back
-  // to two-decimal figures whenever the app formatting renders both sides
-  // alike, so a fired line always shows what is missing.
-  const today = new Date(2026, 9, 31, 12); // October: 31 days
-  const points = periodSeries(
-    'month',
-    Array.from({ length: 30 }, (_, i) => ({
-      id: `2026-10-${String(i + 1).padStart(2, '0')}`,
-      kwh: 11.01, // 330.3 kWh recorded across the covered days
-    })),
-    today,
-  );
-  const bounds = periodBounds('month', today);
-  const month = windowCostSummary(
-    // 330.0 kWh attributed: fmtK rounds both sides to "330".
-    spansOf({ wh: 330000, started_at: new Date(2026, 9, 1), ended_at: new Date(2026, 9, 31) }),
-    rangeWindow(bounds.startId, bounds.endId),
-    sumSeries(points),
-    NIGHTLY,
-  );
-  assert.equal(coverageDisclosure(month), 'priced 330.00 of 330.30 kWh');
-});
-
-test('a period with nothing covered keeps the $ hidden and discloses nothing', () => {
-  const today = new Date(2026, 9, 18, 12);
-  const points = periodSeries('week', [{ id: '2026-10-15', kwh: 4.2 }], today);
-  const bounds = periodBounds('week', today);
-  const summary = windowCostSummary(
-    spansOf(),
-    rangeWindow(bounds.startId, bounds.endId),
-    sumSeries(points),
-    NIGHTLY,
-  );
-  assert.equal(summary.cost, null);
-  assert.equal(coverageDisclosure(summary), null);
-});
-
-test("the Day period's summary carries the coverage disclosure like any period", () => {
-  // #210 dissolved the Day period's definitional-coverage exemption: its $
-  // prices the session basis, so an archive that holds less than the day
-  // recorded is disclosed exactly as a range's is. The complementary covered
-  // case lives in the session-basis test above.
-  const window = rangeWindow('2026-10-18', '2026-10-18');
-  const summary = windowCostSummary(
-    spansOf({
-      wh: 2000,
-      started_at: new Date(2026, 9, 18, 1),
-      ended_at: new Date(2026, 9, 18, 3),
-    }),
-    window,
-    3, // the day document's own kwh: one kWh more than the archive holds
-    NIGHTLY,
-  );
-  assert.equal(coverageDisclosure(summary), 'priced 2.00 of 3.00 kWh');
-  // Nothing priced at all keeps the $ hidden with no caption.
-  const nothing = windowCostSummary(spansOf(), window, 3, NIGHTLY);
-  assert.equal(nothing.cost, null);
-  assert.equal(coverageDisclosure(nothing), null);
-});
-
 test('a fully reconciled window shows covered == recorded on every period (#210)', () => {
   // The one-source pin: a fixture whose day documents and sessions archive
   // agree (the bridge accumulates both from the same counter) must show
@@ -2353,338 +2122,12 @@ test('a fully reconciled window shows covered == recorded on every period (#210)
     );
     assert.ok(summary.cost != null, period);
     assert.ok(Math.abs(summary.coveredWh - summary.recordedWh) < 1e-6, period);
-    assert.equal(coverageDisclosure(summary), null, period);
+    assert.equal(meterAdjustmentLabel(summary, NIGHTLY.currency), null, period);
     // Off-peak 2 kWh per day: the pass prices exactly the energy it shows.
     const expectedDays = period === 'day' ? 1 : days.length;
     assert.ok(Math.abs(summary.coveredWh - 2000 * expectedDays) < 1e-6, period);
     assert.ok(Math.abs(summary.cost - 0.2 * expectedDays) < 1e-9, period);
   }
-});
-
-// ---------- the day-verdict caption (#212) ----------
-//
-// The bridge's seam-B reconciler writes a per-day verdict on each day
-// document — `gap_wh`, the raw signed same-basis delta between the day's
-// recorded Wh and the sessions archive's — under a three-state contract:
-// number = settled verdict, null = not verdictable, absent = evaluated
-// clean, with the last reading holding only for days at or after the
-// `recon_from` marker and outside the reconciler's ~3-day trailing
-// deferral window (an open session may still move a recent day). These
-// pins hold the classification and the caption decision; the executed
-// paint lives in test/web/history-screen.test.js.
-
-// The week of Mon 12 – Sun 18 Oct 2026, all of it at or after the marker
-// and four or more days before the clock: settled territory, where an
-// absent verdict is the reconciler's clean one.
-const VERDICT_WEEK = dayIdsInRange('2026-10-12', '2026-10-18');
-// Thursday 22 October: the week's last day is today−4, one day past the
-// reconciler's three-day trailing window.
-const VERDICT_TODAY = '2026-10-22';
-const VERDICT_FROM = '2026-10-01';
-
-test('a settled window classifies every day: numbers, clean absences, drift sums', () => {
-  const verdicts = dayVerdicts(
-    VERDICT_WEEK,
-    [
-      { id: '2026-10-13', kwh: 1, gap_wh: 2 },
-      { id: '2026-10-15', kwh: 1, gap_wh: -3 },
-      { id: '2026-10-17', kwh: 1 }, // clean: the reconciler writes nothing
-    ],
-    VERDICT_FROM,
-    VERDICT_TODAY,
-  );
-  // The absent days read as 0 Wh verdicts, so the summary carries the
-  // signed sum, the largest single day's magnitude, and the positive-only
-  // figures the caption's missing-energy branch turns on.
-  assert.deepEqual(verdicts, {
-    settled: true,
-    sumWh: -1,
-    maxAbsWh: 3,
-    posSumWh: 2,
-    maxPosWh: 2,
-  });
-});
-
-test('a single ≥10 Wh day verdict chooses the priced sentence, never its own arithmetic', () => {
-  // The owner decision of 2026-11-22: production clean-day verdicts run
-  // ±0.6–3.1 Wh of two-meter drift, so one day 10 Wh out is archive loss,
-  // not drift — the full `priced X of Y` sentence fires. #271 splits the
-  // roles: the verdict selects the sentence, and X is the summary pass's own
-  // `coveredWh` — the exact energy the $ prices — never recorded minus the
-  // verdict sum, which is interval-basis arithmetic the pass may contradict.
-  const docs = VERDICT_WEEK.map((id) => ({ id, kwh: 3 }));
-  docs[4].gap_wh = 4800; // Thu 16 Oct: the archive gap
-  const verdicts = dayVerdicts(VERDICT_WEEK, docs, VERDICT_FROM, VERDICT_TODAY);
-  assert.equal(verdicts.settled, true);
-  const points = periodSeries('week', docs, new Date(2026, 9, 18, 12));
-  const bounds = periodBounds('week', new Date(2026, 9, 18, 12));
-  const window = rangeWindow(bounds.startId, bounds.endId);
-  const recorded = sumSeries(points);
-  const short = windowCostSummary(
-    spansOf({
-      wh: 16200,
-      started_at: new Date(2026, 9, 13, 1),
-      ended_at: new Date(2026, 9, 13, 9),
-    }),
-    window,
-    recorded,
-    NIGHTLY,
-  );
-  assert.ok(Math.abs(short.recordedWh - 21000) < 1e-9);
-  assert.ok(Math.abs(short.coveredWh - 16200) < 1e-9);
-  assert.equal(verdictCaption(verdicts, short), 'priced 16.2 of 21.0 kWh');
-  // The regression pin for the whole stale-verdict class: the same 4.8 kWh
-  // verdict over a week the pass covers in full states no gap at all. Trusting
-  // the verdict here would print `priced 16.2 of 21.0` beside a $ that priced
-  // all 21.0 kWh — the false caption #271 retires.
-  const full = windowCostSummary(
-    spansOf({
-      wh: 21000,
-      started_at: new Date(2026, 9, 13, 1),
-      ended_at: new Date(2026, 9, 13, 9),
-    }),
-    window,
-    recorded,
-    NIGHTLY,
-  );
-  assert.equal(verdictCaption(verdicts, full), null);
-});
-
-test('a verdict the pricing pass contradicts renders no figure at all (#271)', () => {
-  // The two live shapes the issue measured. In both, the day verdict is far
-  // past the 10 Wh trigger while the pass and the day documents disagree in
-  // the other direction: the honest render is silence.
-  const day = (gap) =>
-    dayVerdicts(['2026-10-14'], [{ id: '2026-10-14', gap_wh: gap }], VERDICT_FROM, VERDICT_TODAY);
-  // 10-22: the pass attributes MORE than the day recorded (3998 of 3048 Wh) —
-  // the interval basis moved 0 Wh into the day while the pro-rata fallback
-  // moved ~998, so the verdict's 47.755 Wh has no missing energy to state.
-  assert.equal(verdictCaption(day(47.755), { recordedWh: 3048, coveredWh: 3998 }), null);
-  // 12-07: the verdict (724.545 Wh) was written before the #266 outage repair
-  // added 723 Wh to the session; the pass now misses 1.5 Wh, and its caption
-  // would read `priced 10.05 of 10.05 kWh` — a line that discloses nothing at
-  // the precision it prints at, so it stays silent.
-  assert.equal(verdictCaption(day(724.545), { recordedWh: 10052.2, coveredWh: 10050.7 }), null);
-});
-
-test('sub-10 Wh drift renders one quiet tolerance note, never silence', () => {
-  // The production drift shape: every day inside the two-meter
-  // disagreement, the sum nonzero. The full caption would cry wolf over
-  // meter tolerance; suppressing it would hide real drift. The note is
-  // the honest middle — one muted line stating the drift.
-  const drift = dayVerdicts(
-    VERDICT_WEEK,
-    [
-      { id: '2026-10-13', kwh: 1, gap_wh: 3.1 },
-      { id: '2026-10-15', kwh: 1, gap_wh: 0.8 },
-    ],
-    VERDICT_FROM,
-    VERDICT_TODAY,
-  );
-  assert.equal(drift.settled, true);
-  assert.equal(
-    verdictCaption(drift, { recordedWh: 21000 }),
-    'charger day meters differ by 0.004 kWh over this period — within meter tolerance',
-  );
-  // A larger sub-10 accumulation formats like every kWh (two decimals) —
-  // the owner's example shape.
-  const larger = dayVerdicts(
-    VERDICT_WEEK,
-    [
-      { id: '2026-10-13', kwh: 1, gap_wh: 8 },
-      { id: '2026-10-14', kwh: 1, gap_wh: 7 },
-      { id: '2026-10-15', kwh: 1, gap_wh: 5 },
-    ],
-    VERDICT_FROM,
-    VERDICT_TODAY,
-  );
-  assert.equal(
-    verdictCaption(larger, { recordedWh: 21000 }),
-    'charger day meters differ by 0.02 kWh over this period — within meter tolerance',
-  );
-});
-
-test('an exactly-zero verdict sum renders nothing — vouched clean is clean', () => {
-  // No verdicts written anywhere: every day evaluated clean. The caption
-  // is null, and the screen's rule (pinned executed) keeps the attribution
-  // compare silent beside it: the exact same-basis verdict is the
-  // authority, not the pro-rated spans.
-  const verdicts = dayVerdicts(VERDICT_WEEK, [], VERDICT_FROM, VERDICT_TODAY);
-  assert.deepEqual(verdicts, {
-    settled: true,
-    sumWh: 0,
-    maxAbsWh: 0,
-    posSumWh: 0,
-    maxPosWh: 0,
-  });
-  assert.equal(verdictCaption(verdicts, { recordedWh: 21000 }), null);
-});
-
-test('a day the verdicts cannot vouch for unsettles the whole window', () => {
-  const numbers = VERDICT_WEEK.map((id) => ({ id, kwh: 1, gap_wh: 1 }));
-  // Legacy: the marker starts inside the window, and the days before it
-  // predate the verdicts — their silence is not cleanliness.
-  assert.equal(dayVerdicts(VERDICT_WEEK, numbers, '2026-10-14', VERDICT_TODAY).settled, false);
-  // Null-marked: the reconciler said "not verdictable" out loud.
-  const nulled = numbers.map((doc) => ({ ...doc }));
-  nulled[2].gap_wh = null;
-  assert.equal(dayVerdicts(VERDICT_WEEK, nulled, VERDICT_FROM, VERDICT_TODAY).settled, false);
-  // Malformed: a corrupt verdict is no verdict.
-  const malformed = numbers.map((doc) => ({ ...doc }));
-  malformed[2].gap_wh = '12';
-  assert.equal(dayVerdicts(VERDICT_WEEK, malformed, VERDICT_FROM, VERDICT_TODAY).settled, false);
-  // No marker at all: the feature is off, not half-on.
-  assert.equal(dayVerdicts(VERDICT_WEEK, numbers, null, VERDICT_TODAY), null);
-});
-
-test('the trailing deferral window bounds the absent-means-clean reading', () => {
-  // Today is 2026-10-22 and the reconciler's window is three days: a day
-  // with no verdict yet inside it is unsettled — never clean — because an
-  // open session may still be moving it.
-  const recent = dayVerdicts(
-    dayIdsInRange('2026-10-16', '2026-10-19'),
-    [],
-    VERDICT_FROM,
-    VERDICT_TODAY,
-  );
-  assert.equal(recent.settled, false);
-  // One day older (today−4): the window has aged the day out, so the same
-  // absence is the reconciler's clean verdict.
-  const aged = dayVerdicts(
-    dayIdsInRange('2026-10-16', '2026-10-18'),
-    [],
-    VERDICT_FROM,
-    VERDICT_TODAY,
-  );
-  assert.deepEqual(aged, {
-    settled: true,
-    sumWh: 0,
-    maxAbsWh: 0,
-    posSumWh: 0,
-    maxPosWh: 0,
-  });
-  // A number verdict inside the window still vouches: the reconciler
-  // writes one only once no open session overlaps the day.
-  const verdicted = dayVerdicts(
-    ['2026-10-20'],
-    [{ id: '2026-10-20', gap_wh: 2 }],
-    VERDICT_FROM,
-    VERDICT_TODAY,
-  );
-  assert.deepEqual(verdicted, {
-    settled: true,
-    sumWh: 2,
-    maxAbsWh: 2,
-    posSumWh: 2,
-    maxPosWh: 2,
-  });
-});
-
-test('a negative verdict sum renders the tolerance note, not a clamped caption', () => {
-  // The pinned edge (owner decision, 2026-11-22): a −12 Wh day alone means
-  // the sessions archive holds more than the day documents recorded. The
-  // `priced X of Y` shape cannot say that — X would exceed Y — and
-  // clamping up to Y would silently claim "all priced", so the honest
-  // render is the tolerance note stating the drift.
-  const verdicts = dayVerdicts(
-    ['2026-10-14'],
-    [{ id: '2026-10-14', gap_wh: -12 }],
-    VERDICT_FROM,
-    VERDICT_TODAY,
-  );
-  assert.equal(verdicts.maxAbsWh, 12);
-  // 12 Wh formats at the app's two decimals (0.012 kWh → 0.01); the
-  // counter-quantum third decimal is only for drift a two-decimal figure
-  // would print as 0.00.
-  assert.equal(
-    verdictCaption(verdicts, { recordedWh: 12000 }),
-    'charger day meters differ by 0.01 kWh over this period — within meter tolerance',
-  );
-});
-
-test('a large positive day verdict survives a larger negative one', () => {
-  // The missing-energy rule: a +4.8 kWh day is archive loss the caption must
-  // warn about, and a −5 kWh day elsewhere in the window is over-attribution
-  // — it must not cancel the loss out of the warning and relabel it "within
-  // meter tolerance". The sentence keys on the single positive day (#212);
-  // since #271 its number is the pass's own coverage, here 16.2 of 21.0 kWh.
-  const verdicts = dayVerdicts(
-    VERDICT_WEEK,
-    [
-      { id: '2026-10-13', kwh: 1, gap_wh: 4800 },
-      { id: '2026-10-15', kwh: 1, gap_wh: -5000 },
-    ],
-    VERDICT_FROM,
-    VERDICT_TODAY,
-  );
-  assert.equal(verdicts.settled, true);
-  assert.equal(verdicts.maxPosWh, 4800);
-  assert.ok(Math.abs(verdicts.sumWh - -200) < 1e-9);
-  assert.equal(
-    verdictCaption(verdicts, { recordedWh: 21000, coveredWh: 16200 }),
-    'priced 16.2 of 21.0 kWh',
-  );
-  // The owner rule's other arm holds: a month of sub-10 Wh positive drift
-  // days accumulates well past 10 Wh of posSum without any single-day
-  // signal — still the tolerance note, never a caption.
-  const driftDays = Array.from({ length: 28 }, (_, i) => ({
-    id: `2026-10-${String(i + 1).padStart(2, '0')}`,
-    kwh: 1,
-    gap_wh: 2.3,
-  }));
-  const month = dayVerdicts(
-    driftDays.map((d) => d.id),
-    driftDays,
-    VERDICT_FROM,
-    '2026-11-04',
-  );
-  assert.ok(month.posSumWh > 60);
-  assert.equal(
-    verdictCaption(month, { recordedWh: 300000 }),
-    'charger day meters differ by 0.06 kWh over this period — within meter tolerance',
-  );
-});
-
-test('a window the pass prices nothing of states 0.00, never more than everything', () => {
-  // Archive loss larger than the pass covers: the caption states the pass's
-  // own zero against the recorded total — the same clamp the helper applies
-  // to any under-coverage (X never exceeds Y, never negative) — rather than
-  // a negative figure from verdict arithmetic.
-  const verdicts = dayVerdicts(
-    ['2026-10-14'],
-    [{ id: '2026-10-14', gap_wh: 50000 }],
-    VERDICT_FROM,
-    VERDICT_TODAY,
-  );
-  assert.equal(
-    verdictCaption(verdicts, { recordedWh: 36000, coveredWh: 0 }),
-    'priced 0.00 of 36.0 kWh',
-  );
-});
-
-test('the Day period renders the range caption — the carve-out is gone (#210)', () => {
-  // PR #218 keyed a Day-only arm on definitional coverage because the Day $
-  // then priced the day document's own hour buckets in full. Under #210 the
-  // Day period prices from the same session basis as every period, coverage
-  // is comparable, and the range caption logic applies uniformly: the flag
-  // and its shortfall sentence are deleted, not wrapped. Since #271 the
-  // verdict owns only the sentence: the same 2 kWh verdict yields the pass's
-  // own number, so a pass covering half the day reads 1.00 and one covering
-  // none reads 0.00, both of the day's 3.00 kWh.
-  const verdicts = dayVerdicts(
-    ['2026-10-14'],
-    [{ id: '2026-10-14', kwh: 3, gap_wh: 2000 }],
-    VERDICT_FROM,
-    VERDICT_TODAY,
-  );
-  assert.equal(
-    verdictCaption(verdicts, { recordedWh: 3000, coveredWh: 1000 }),
-    'priced 1.00 of 3.00 kWh',
-  );
-  assert.equal(
-    verdictCaption(verdicts, { recordedWh: 3000, coveredWh: 0 }),
-    'priced 0.00 of 3.00 kWh',
-  );
 });
 
 // ---------- the per-window rate-scope flag (#193) ----------
@@ -2980,11 +2423,9 @@ test('both history read paths end with the midnight re-check', () => {
   // The read it chooses between is indirected (the harness substitutes it to drive
   // a read it controls), so the object must hold both of the store's reads: an
   // indirected read that stopped being the store's would fail no other test.
-  // #212 adds the seam-B marker read beside them — the verdict feature's one
-  // extra document per history data load, through the same seam.
   assert.match(
     source,
-    /export const periodReads = \{[\s\S]*?day: \(day\) => fetchHistoryDay\(day\),[\s\S]*?range: \(startId, endId\) => fetchHistory\(startId, endId\),[\s\S]*?marker: \(\) => fetchReconMarker\(\),[\s\S]*?\};/,
+    /export const periodReads = \{[\s\S]*?day: \(day\) => fetchHistoryDay\(day\),[\s\S]*?range: \(startId, endId\) => fetchHistory\(startId, endId\),[\s\S]*?\};/,
   );
   // The sessions read is the $ counterpart: #210 makes it period-blind — the
   // Day period reads the archive through the same widened started_at window
@@ -2997,16 +2438,11 @@ test('both history read paths end with the midnight re-check', () => {
   // `now` is the clock the window was captured at, passed as applyHistory's 6th
   // argument: dropping it makes the series mark a past bucket current again.
   // The pure tests prove periodSeries honours `now`; only this pin proves the
-  // read paths pass it. #212 adds the 7th argument beside it — the same
-  // read's reconciliation marker — so a window's verdict classification is
-  // applied with the window it belongs to, and dropping either the marker
-  // read or its hand-off fails here (a payload applied without its marker
-  // reads as feature-off).
+  // read paths pass it.
   for (const name of ['readHistory', 'loadAll']) {
-    assert.match(body(name), /periodReads\.marker\(\)/, name);
     assert.match(
       body(name),
-      /applyHistory\(\s*descriptor,[\s\S]*?readWindow\.anchor,[\s\S]*?\bnow,\s*marker\.status === 'fulfilled' \? marker\.value : null,\s*\)/,
+      /applyHistory\(\s*descriptor,[\s\S]*?readWindow\.anchor,[\s\S]*?\bnow,?\s*\)/,
       name,
     );
   }

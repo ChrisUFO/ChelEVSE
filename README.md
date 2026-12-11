@@ -191,31 +191,16 @@ live session and the whole history immediately.
   pause and a resume carries no energy and no cost. A record without usable intervals still pro-rates
   over the plug-in span, so a paused-then-resumed legacy one can read under or over its true cost by
   the rate difference across the gap.
-- **Period costs price the stored sessions, and the summary says when it prices only part of the
-  energy.** Under a rate plan the Week, Month and Year summary and bar costs come from the sessions
-  overlapping the window — each priced over its own charging intervals or plug-in span and
-  attributed to its local days and months, so the figures reconcile with the sessions list — while
-  the Day period's hourly bars price the day document's own hour buckets. Each day and month bar
-  prints the energy its own cost prices, so a day reads the same in every period — even while its
-  document and the sessions archive briefly disagree — except while a charge that crossed local
-  midnight is still running: its live estimate shows only in periods that include today, until the
-  session is recorded. Under One rate the kWh totals stay the day documents' own. A bucket no
-  session covers hides its figure rather than pricing itself free,
-  and when the summary's $ prices only part of the period's kWh — any gap the caption can show,
-  measured at whole Wh with no tolerance floor and nothing that scales with the period's size
-  (#211) — a small muted caption under the figure discloses it, `priced 13.7 of 48.1 kWh` (#194);
-  a gap that rounds to nothing at whole Wh, or one whose two-decimal figures would read alike
-  (`priced 3.00 of 3.00 kWh`), states nothing (#271). Where the bridge's archive reconciliation
-  vouches for every day of the window, its day verdicts choose that caption instead, and a clean
-  verdict can leave the line out altogether. When part
-  of the _viewed_ window itself falls outside every row — a season that expired
-  mid-month — a subdued line under the summary says so, `Part of this month prices at your flat
-rate USD 0.12.` (or `Part of this month has no price and is shown at 0.00.` when no finite flat
-  rate is stored); it is per window, so the same plan adds nothing on a fully row-priced month,
-  and it never touches the cost figure or its coverage caption (#193). The plan banner additionally
-  flags the moments outside every window and what they cost
-  (your flat rate, or 0.00 when none is stored). With no plan, every total and bar cost is exactly
-  what it was before rate plans existed.
+- **Period costs price the recorded day meters.** Under a rate plan, History first prices the
+  overlapping sessions (including any live contribution) at their scheduled rates. It prices any
+  remaining meter difference at the period's blended rate: an addition for energy the sessions
+  cannot explain, or a credit when sessions account for more energy than the meter recorded. The
+  line under **Cost** shows the quantity and its price, not when that energy was drawn. If no
+  session energy can supply a rate, History shows the meter total without a cost. Day's hourly
+  bars still price their own recorded buckets; **One rate** is unchanged.
+- The plan banner flags dates or hours outside every rate row and what they cost (the flat rate,
+  or 0.00 if none is stored). A separate note appears only when the _viewed_ period itself contains
+  time outside every row, for example `Part of this month prices at your flat rate USD 0.12.`
 
 ## How it works
 

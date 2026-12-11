@@ -10,19 +10,12 @@
 // read fetched.
 
 import { $, el, setText } from '../ui.js';
-import {
-  fetchHistory,
-  fetchHistoryDay,
-  fetchReconMarker,
-  fetchSessions,
-  fetchSessionsInRange,
-} from '../store.js';
+import { fetchHistory, fetchHistoryDay, fetchSessions, fetchSessionsInRange } from '../store.js';
 import {
   DEFAULT_PERIOD,
   PERIODS,
   chartIndexAt,
   dayId,
-  dayIdsInRange,
   dayLabel,
   emptySessionsView,
   historyReadState,
@@ -44,17 +37,15 @@ import {
 import {
   aggregateCostLabel,
   costSettings,
-  coverageDisclosure,
-  dayVerdicts,
   hasRateSchedule,
   hourCost,
   liveSessionSpan,
+  meterAdjustmentLabel,
   periodCostSpans,
   rangeWindow,
   sessionBucketCost,
   sessionCostLabel,
   seriesWindowUncovered,
-  verdictCaption,
   windowCostSummary,
 } from '../cost.js';
 import { planHasUnpriced } from '../settings.js';
@@ -112,20 +103,8 @@ let sessionsBusy = false;
 // never speaks for the other, and so freshness is never inferred from how much
 // data is on screen.
 let historyState = 'idle';
-// The sessions that price the current period's $ (#123): every session
-// overlapping the range, read beside the day documents and kept beside the
-// series it prices. Also the source of the kWh each day/month bar prints, so
-// the figure and the $ beside it are always the same slice. Cleared with the
-// series; a failed read prices nothing — the figure hides rather than pricing
-// uncovered energy.
+// Session spans and meters are read and applied together for the viewed window.
 let periodSessions = [];
-// The bridge's per-day verdicts on the applied window (#212): null while the
-// `recon_from` marker is off or no read has settled, else the classification
-// dayVerdicts returned for the window's own days — `settled` only when every
-// day carries a vouching verdict. Kept beside the series it classifies and
-// cleared with it: a period switch, a superseded read and a reset all drop
-// the previous window's verdicts together with its points.
-let periodVerdicts = null;
 // The latest status/current snapshot pushed by the app's listener (#126) — the
 // input the live contribution prices today's bucket from, kept beside the
 // period payload so either input may land first: the contribution is decided
@@ -155,33 +134,17 @@ let scrubPointer = null;
 
 // ---------- summary + chart costing ----------
 
-// The bucket/window cost summaries and the coverage disclosure live in
-// js/cost.js beside the pricing helpers they call; re-exported here so the
-// screen's tests keep this path — the day-verdict pair with them (#212).
+// Expose the pricing functions used by the History test harness.
 export {
-  coverageDisclosure,
-  dayVerdicts,
+  meterAdjustmentLabel,
   periodCostSpans,
   rangeWindow,
   sessionBucketCost,
   seriesWindowUncovered,
-  verdictCaption,
   windowCostSummary,
 } from '../cost.js';
 
-// The spans a render prices (#210): the period's recorded sessions plus, while
-// a charge is live and the series includes a current bucket (today, or this
-// month — the window the live window can overlap), the live session's
-// contribution — one list of span objects built by periodCostSpans (js/cost.js),
-// the only pricing input. There is no pseudo-session merge and no bucket-kind
-// branch: the summary and the day/month bars all price this list over their
-// own windows. The settle guard runs inside it, against the recorded payload
-// as merged, so whichever of the two inputs — the session document or the
-// status snapshot — lands first, a charge a recorded session already covers
-// prices exactly once. The kWh a day/month bar prints is this same list's
-// slice attributed to its bucket (displayedKwh below), so a bar's figure and
-// the $ beside it always share one span list — the live estimate included
-// exactly once.
+// Merge the live contribution before pricing either the window or its buckets.
 function pricingSpans() {
   return periodCostSpans(
     liveStatus,
@@ -192,12 +155,7 @@ function pricingSpans() {
   );
 }
 
-// One bucket's cost label, or null to hide: flat keeps aggregateCostLabel's
-// byte-identical path. Under a schedule an hour bar prices the day document's
-// own bucket over its wall-clock hour — pure display, never the summary's
-// basis — and a day or month bar prices the span list attributed to its
-// bucket, hiding when the bucket's recorded energy is entirely without
-// covering spans (the per-bucket data-validity band, bucketCovered's).
+// Hour bars price their timed buckets; day and month bars price their meters.
 function seriesCost(point) {
   if (!hasRateSchedule(settings)) return aggregateCostLabel(point.kwh, settings);
   if (currentPeriod().bucket === 'hour') {
@@ -205,41 +163,11 @@ function seriesCost(point) {
     return cost == null ? null : fmtMoney(cost, settings.currency);
   }
   const totals = bucketTotals(point);
-  if (!totals || (!(totals.wh > 0) && !totals.covered)) return null;
+  if (totals?.cost == null) return null;
   return fmtMoney(totals.cost, settings.currency);
 }
 
-// The one figure a day or month bar prints. Under a schedule that is the
-// energy the span pass attributes to its bucket — the same slice its $ is
-// priced from. The label used to print the day document's own `kwh` beside a $
-// priced from the sessions archive, and because the two documents are written
-// by different bridge paths a day that has not settled showed two figures for
-// one day (the document's 2.25 kWh beside the USD 1.45 that 12.9 kWh of
-// sessions cost) with nothing on screen to say which to believe. The summary
-// already prints the pass's energy; the bar now prints the same energy for the
-// same slice, so the label, the height, the accessible name and the series
-// maximum are one figure in every period, and whenever the pass prices the day
-// its bar reads exactly as its Day summary does.
-//
-// `point.kwh` stays the recorded figure and keeps every job that reads the day
-// document: the coverage guard's input (bucketCovered, inside
-// sessionBucketCost), the summary's recorded total (the caption's Y and the
-// hide rule's guard), the flat-rate labels and headline, and the has-data
-// checks. A bucket the pass prices none of prints it too: its $ hides, and its
-// kWh must not collapse to 0.00 beside energy the document says was drawn.
-// Flat rate and the Day period's hour bars print the document's own figure,
-// byte-identically to before.
-
-// The per-render attribution cache: each day/month point's sessionBucketCost
-// result, computed once per point and reused for the bar's $ (seriesCost) and
-// its kWh (displayedKwh) — for the drawn bar and for the selection readout
-// alike, which each asked for their own before. Rebuilt as soon as any input
-// the figures read is replaced: the series (its points' ids, recorded kWh and
-// current slot), the period's sessions, the settings or the live snapshot.
-// Every one of those is only ever replaced, never mutated, so a memo over
-// their identity cannot answer from a stale render, whatever order the
-// renders and the scrubs arrive in. Dropped on reset with the payload it was
-// built from.
+// Cache each bucket’s cost for both the chart and the selection readout.
 let attribution = null;
 
 function bucketTotals(point) {
@@ -266,17 +194,6 @@ function bucketTotals(point) {
     );
   }
   return attribution.buckets.get(point.id);
-}
-
-// The kWh a bar prints: under a schedule a day or month bucket prints the
-// energy attributed to it whenever the pass prices any (`wh > 0`) — exactly
-// what its $ prices — and the recorded figure otherwise (no usable result or
-// nothing priced). Flat rate and the Day period's hour bars print the
-// document's own figure.
-function displayedKwh(point) {
-  if (!hasRateSchedule(settings) || currentPeriod().bucket === 'hour') return point.kwh;
-  const totals = bucketTotals(point);
-  return totals && totals.wh > 0 ? totals.wh / 1000 : point.kwh;
 }
 
 // ---------- summary + chart ----------
@@ -316,7 +233,7 @@ function renderPlanBanner() {
 // series' own bucket windows — exactly the spans the period's figures price —
 // so the sentence's "this week/month/year/day" names the same window the
 // summary does, and it composes with the cost cell untouched: the #194
-// coverage caption keeps its own small muted line under the figure, this one
+// meter adjustment keeps its own line under the figure; this note
 // adds a second sentence beneath the card.
 function renderWindowNote() {
   const note = $('history-window-note');
@@ -421,40 +338,18 @@ function paintPeriodSwitch() {
 function renderSummary() {
   renderPlanBanner();
   renderWindowNote();
-  // The window's recorded total (kWh) — the day documents' own, never the
-  // pricing pass's: a range series' points are the day docs' totals, and the
-  // Day period's is its document's own `kwh` (the hours map is the chart
-  // series, which a partially-hourly day can under-report).
-  const recorded =
-    currentPeriod().source === 'day' && dayTotal != null
-      ? dayTotal
-      : series.length
-        ? sumSeries(series)
-        : 0;
-  // One pass (#210): under a schedule the headline kWh and the $ both come
-  // from the span list over the window the series was built for — the same
-  // energy, so the kWh shown cannot claim more than the figure prices — and
-  // each day/month bar prints its own bucket's slice of that same list
-  // (displayedKwh), so under a schedule the bars no longer stand on the day
-  // documents' totals either. `recorded` rides along as the caption's Y and
-  // the hide rule's guard. The flat path keeps the pre-schedule
-  // day-document headline and bars, byte-identical.
+  const isDay = currentPeriod().source === 'day';
   const summary =
     hasRateSchedule(settings) && series.length && seriesWindowMs
-      ? windowCostSummary(pricingSpans(), seriesWindowMs, recorded, settings)
+      ? windowCostSummary(
+          pricingSpans(),
+          seriesWindowMs,
+          isDay ? dayTotal : sumSeries(series),
+          settings,
+        )
       : null;
-  // Hide-not-misprice, applied to the headline (#210): a window whose day
-  // documents recorded energy the span pass priced none of has no honest kWh
-  // figure — coveredWh / 1000 would paint 0.00 beside the energy the bars
-  // draw, reading as free exactly the way the hidden $ would — so the total
-  // takes the null branch and renders the app's unknown (—). A window the
-  // pass did price keeps its own energy, an empty one included: its 0.00 is
-  // real, and so is its $0.00.
-  const unpriced = !!(summary && recorded > 0 && !(summary.coveredWh > 0));
-  const total = hasRateSchedule(settings)
-    ? summary && !unpriced
-      ? summary.coveredWh / 1000
-      : null
+  const total = summary
+    ? summary.recordedWh / 1000
     : historyState === 'no-intraday' && dayTotal != null
       ? dayTotal
       : series.length
@@ -474,42 +369,21 @@ function renderSummary() {
     return;
   }
   setText($('history-total'), fmtK(total));
-  let cost = null;
-  let disclosure = null;
-  if (summary) {
-    cost = summary.cost == null ? null : fmtMoney(summary.cost, settings.currency);
-    // Partial coverage (#194): the archive the $ prices holds less energy
-    // than the day documents recorded — a lost record, or a counter-reset
-    // session whose aggregate prices a fraction of it — so the figure says
-    // what it prices on a small muted caption of its own beneath it, never
-    // inside the figure's display type. A covered period paints no caption;
-    // the kWh total is untouched either way.
-    //
-    // #212: a window whose every day carries a vouching bridge verdict
-    // uses those verdicts to choose this caption's wording — a clean
-    // verdict silences the attribution compare's noise beside it, and any
-    // verdict the marker cannot vouch for (legacy, null-marked,
-    // deferred-but-unsettled) keeps the #211 any-gap compare exactly as it
-    // is. Since #271 the verdict owns only the sentence: the number inside
-    // it is always the summary pass's own `coveredWh` — the energy the $
-    // prices — so a verdict the pass contradicts renders no figure at all.
-    // One logic for every period (#210): Day prices from the same session
-    // basis, so no carve-out remains.
-    disclosure =
-      periodVerdicts && periodVerdicts.settled
-        ? verdictCaption(periodVerdicts, summary)
-        : coverageDisclosure(summary);
-  } else {
-    // The flat path, byte-identical to the pre-schedule screen.
-    cost = aggregateCostLabel(total, settings);
-  }
+  const cost = summary
+    ? summary.cost == null
+      ? null
+      : fmtMoney(summary.cost, settings.currency)
+    : aggregateCostLabel(total, settings);
+  const disclosure = meterAdjustmentLabel(summary, settings?.currency);
+  if (summary && !cost) $('history-window-note').hidden = true;
   $('history-cost-cell').hidden = !cost;
   $('history-summary').classList.toggle('solo', !cost);
   setText($('history-cost'), cost || '');
-  // The caption stands only under a shown figure: coverageDisclosure already
-  // returns null whenever the $ hides, and the caption hides with it.
   $('history-cost-coverage').hidden = !(cost && disclosure);
   setText($('history-cost-coverage'), disclosure || '');
+  $('history-cost-coverage').title = disclosure
+    ? 'Uses the period’s blended rate for the meter difference; it does not estimate when the energy was drawn.'
+    : '';
 }
 
 // The chart's hint names only what the state on screen can do — two dimensions,
@@ -578,12 +452,12 @@ function renderChart() {
   // resolved cost label, the kWh the bar prints and the series maximum over
   // those printed figures; the chart module owns the geometry.
   const bucket = currentPeriod().bucket;
-  const max = maxSeries(series, displayedKwh);
+  const max = maxSeries(series);
   barEls = series.map((point, index) => {
     const group = buildBar(point, index, slot, barW, {
       bucket,
       cost: seriesCost(point),
-      kwh: displayedKwh(point),
+      kwh: point.kwh,
       max,
     });
     bars.append(group);
@@ -616,7 +490,7 @@ function paintSelection(index) {
   const label = descriptor.bucket === 'hour' ? hourRange(point.id) : point.label;
   const prefix = descriptor.bucket === 'day' && point.isCurrent ? 'Today · ' : '';
   setText($('chart-day'), `${prefix}${label}`);
-  setText($('chart-kwh'), fmtK(displayedKwh(point)));
+  setText($('chart-kwh'), fmtK(point.kwh));
   $('chart-cost').hidden = !cost;
   setText($('chart-cost'), cost || '');
   barEls.forEach((bar, i) => {
@@ -719,10 +593,7 @@ function renderHistory() {
     return;
   }
   if (historyState === 'no-intraday') {
-    // The chart has nothing it may draw, and the panel names why the hours are
-    // missing. The summary keeps the day's total under One rate; under a
-    // schedule it prices the session basis instead — or hides both figures
-    // when that pass prices none of the day's recorded energy (renderSummary).
+    // Missing hourly detail does not hide the day meter or its available cost.
     renderSummary();
     showChartEmpty(copy.noIntradayTitle, copy.noIntradayLine);
     setHistoryNote('');
@@ -989,9 +860,6 @@ function buildWindow(descriptor, now) {
 export const periodReads = {
   day: (day) => fetchHistoryDay(day),
   range: (startId, endId) => fetchHistory(startId, endId),
-  // The seam-B marker, read beside the period's own documents (#212): null
-  // (feature off) on a missing marker or a failed read.
-  marker: () => fetchReconMarker(),
 };
 
 // The selected period's read, chosen by the descriptor: the Day period reads its
@@ -1028,22 +896,8 @@ export function fetchPeriodSessions(descriptor, bounds, readRange = fetchSession
 // this one's bars. `anchor` is the window the read was built for and `now` the
 // clock it was captured at (defaulting to the anchor, the pre-paging shape): the
 // series marks a current bucket only when its window contains now, so a paged
-// window marks none. `recon` is the same read's `history/_reconciliation`
-// marker (#212; null when off) and is applied the same way, as the verdict
-// classification of the window's own days — a paged window's verdicts come from
-// its days, never the clock's. Exported so the executed harness can drive the
-// fetch→apply step readHistory and loadAll perform (with the store seam
-// stubbed): the payload's shape crossing this boundary is what the harness must
-// observe.
-export function applyHistory(
-  descriptor,
-  result,
-  failure,
-  anchor,
-  sessions = [],
-  now = anchor,
-  recon = null,
-) {
+// window marks none. Exported for the fetch→apply test harness.
+export function applyHistory(descriptor, result, failure, anchor, sessions = [], now = anchor) {
   const day = descriptor.source === 'day';
   if (result) historyState = day ? hourReadState(result) : historyReadState(result);
   else historyState = day ? hourReadFailure(failure) : 'error';
@@ -1056,16 +910,8 @@ export function applyHistory(
   // window it is labelled by (see seriesSpan), and the one the span pass prices
   // (see seriesWindowMs).
   seriesSpan = periodSpan(descriptor, anchor, now);
-  // The same window's verdict classification (#212): per day, whatever the
-  // period's buckets are — the Day period's single day, every day of a range.
   const bounds = periodBounds(descriptor, anchor, now);
   seriesWindowMs = rangeWindow(bounds.startId, bounds.endId);
-  periodVerdicts = dayVerdicts(
-    day ? [bounds.endId] : dayIdsInRange(bounds.startId, bounds.endId),
-    day ? [result] : result.docs,
-    recon && recon.reconFrom,
-    dayId(now),
-  );
   const kwh = Number(result.kwh);
   dayTotal = day && Number.isFinite(kwh) && kwh > 0 ? kwh : null;
   historyServer = historyState === 'fresh' || historyState === 'empty';
@@ -1100,7 +946,6 @@ async function readHistory() {
   selectedId = null;
   dayTotal = null;
   periodSessions = [];
-  periodVerdicts = null;
   historyServer = false;
   // The previous window's series leaves with its span and its pricing window:
   // the new read's own window names the loading copy, and a failed read falls
@@ -1109,15 +954,10 @@ async function readHistory() {
   seriesWindowMs = null;
   historyState = 'loading';
   renderHistory();
-  // The session read is a sibling, not a gate: a rejected session payload
-  // prices nothing (the $ hides) while the history read still paints. The
-  // marker read is the same kind of sibling (#212): a rejection or a missing
-  // marker turns the verdict feature off for this window without touching
-  // the rest.
-  const [hist, sess, marker] = await Promise.allSettled([
+  // The session read is a sibling: a failure hides cost, not meter readings.
+  const [hist, sess] = await Promise.allSettled([
     fetchPeriod(descriptor, bounds),
     fetchPeriodSessions(descriptor, bounds),
-    periodReads.marker(),
   ]);
   if (gen !== generation || seq !== historySeq) return;
   applyHistory(
@@ -1127,7 +967,6 @@ async function readHistory() {
     readWindow.anchor,
     sess.status === 'fulfilled' ? sess.value : [],
     now,
-    marker.status === 'fulfilled' ? marker.value : null,
   );
   renderHistory();
   releaseChartFocus();
@@ -1237,11 +1076,10 @@ async function loadAll() {
   // names, or the recent list when none is picked — beside the period's own
   // day documents and overlapping sessions.
   const month = pickedMonth();
-  const [hist, sess, periodSess, marker] = await Promise.allSettled([
+  const [hist, sess, periodSess] = await Promise.allSettled([
     fetchPeriod(descriptor, bounds),
     fetchSessions({ range: monthRange(month) }),
     fetchPeriodSessions(descriptor, bounds),
-    periodReads.marker(),
   ]);
   // Signed out (or reset) while the reads were in flight.
   if (gen !== generation) return;
@@ -1264,7 +1102,6 @@ async function loadAll() {
       readWindow.anchor,
       periodSess.status === 'fulfilled' ? periodSess.value : [],
       now,
-      marker.status === 'fulfilled' ? marker.value : null,
     );
     renderHistory();
     releaseChartFocus();
@@ -1541,7 +1378,6 @@ export function resetHistory() {
   seriesWindowMs = null;
   periodSessions = [];
   attribution = null;
-  periodVerdicts = null;
   liveStatus = null;
   settlePending = false;
   settleVerify = false;
