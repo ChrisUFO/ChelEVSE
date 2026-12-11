@@ -151,6 +151,7 @@ const {
   monthRange,
   nextSessionsView,
   sessionsControls,
+  renderSession,
   applyHistory,
   fetchPeriodSessions,
   periodReads,
@@ -405,6 +406,41 @@ test('the chart month and the sessions browser name the same calendar month', ()
 });
 
 // ---------- the screen wiring (DOM stub) ----------
+
+test('a Sessions row names the priced basis only outside the coverage band', () => {
+  const start = new Date(2026, 0, 5, 12);
+  const end = new Date(2026, 0, 5, 13);
+  const session = { started_at: start, ended_at: end, wh: 4000, elapsed: 3600 };
+  for (const { intervalWh, pricing, cost, disclosure } of [
+    {
+      intervalWh: 3595,
+      pricing: nightly(),
+      cost: 'GBP 1.08',
+      disclosure: 'priced 3.60 of 4.00 kWh',
+    },
+    { intervalWh: 3750, pricing: nightly(), cost: 'GBP 1.13', disclosure: null },
+    { intervalWh: 3549, pricing: nightly(), cost: 'GBP 1.20', disclosure: null },
+    {
+      intervalWh: 3595,
+      pricing: { currency: 'GBP', rate: 0.3 },
+      cost: 'GBP 1.20',
+      disclosure: null,
+    },
+  ]) {
+    const row = renderSession(
+      { ...session, intervals: [{ started_at: start, ended_at: end, wh: intervalWh }] },
+      pricing,
+    );
+    const [, what] = row.children;
+    const [energy, meta, caption] = what.children;
+    assert.equal(energy.textContent, '4.00 kWh');
+    assert.equal(
+      meta.children.find((node) => node.className === 'session-cost')?.textContent,
+      cost,
+    );
+    assert.equal(caption?.textContent ?? null, disclosure);
+  }
+});
 
 test('a first read that fails reports through the section state and offers no control', async () => {
   resetHistory();

@@ -227,24 +227,19 @@ class KnownGoodDayTests(LoopBase):
 
 
 class ObservationSkewTests(LoopBase):
-    """MQTT mode: the charger side advances at the HTTP reconcile cadence
-    (60 s) while the bridge side advances from every applied snapshot, so an
-    evaluation between HTTP reconciles compares a sample up to one interval
-    old against a seconds-fresh total. The energy delivered in that window
-    is on the bridge side only -- observation skew, not energy lost -- and
-    the tolerance floor covers it: the window is clamped to the floor's
-    coverage at the charger's 48 A ceiling (~59 s on the UK band top)."""
+    """MQTT reconciliation refreshes the charger counter every 120 s by
+    default, but the bridge total advances with applied snapshots. Within
+    the resulting 145 s freshness window, a plausible bridge-side excess
+    beyond the tolerance is skew: neither a warning nor a clean result."""
 
-    def test_an_aged_same_day_sample_tolerates_the_feed_gap(self):
+    def test_the_tolerance_floor_absorbs_a_small_bridge_excess(self):
         # Midnight earned warning authority (the rollover rule, PR-2); the
         # 13:59 evaluation is clean. 14:00: the
         # hourly HTTP reconcile applied a 5.0 sample; the MQTT snapshots
         # kept the bridge side moving. At 14:00:59 the sample is 59 s old
         # and the bridge total holds ~0.181 kwh (11 kW x 59 s at the 48 A
-        # ceiling) the charger has not reported yet: the one-interval
-        # window still admits the age and the 0.2 floor absorbs the skew
-        # -- with a 0.05 floor this exact interleaving warned "bridge
-        # high" about energy nobody lost.
+        # ceiling) the charger has not reported yet. The freshness gate
+        # admits the sample and the 0.2 kWh floor absorbs the difference.
         self.authorize()
         self.seed_history(5.0)
         self.note(5.0, _at(13, 59))
@@ -255,6 +250,7 @@ class ObservationSkewTests(LoopBase):
         self.seed_pending(0.181, _at(14, 0, 59))
         self.now = _at(14, 0, 59)
         self.run_loop(1)
+        self.assertEqual(self.reconciler._last_clean, self.now)
         self.assertEqual(self.warnings(), [])
         self.assert_no_writes()
 
@@ -558,7 +554,7 @@ class MidnightOutageTests(LoopBase):
         # Day 20 ends healthy: authority was earned at the midnight
         # rollover into day 20, the 23:10 sample reconciles clean against
         # the archive (the tick lands 59 s after the note, inside the
-        # clamped window), then the charger goes unreachable.
+        # freshness window), then the charger goes unreachable.
         self.authorize()
         self.seed_history(11.0)
         self.note(11.0, _at(23, 10, day=20))

@@ -52,7 +52,7 @@ import {
   periodCostSpans,
   rangeWindow,
   sessionBucketCost,
-  sessionCostLabel,
+  sessionCostDetails,
   seriesWindowUncovered,
   verdictCaption,
   windowCostSummary,
@@ -188,6 +188,7 @@ function pricingSpans() {
     periodSessions,
     settings,
     series.some((point) => point.isCurrent),
+    seriesWindowMs,
   );
 }
 
@@ -782,7 +783,7 @@ function toDate(value) {
   return null;
 }
 
-function renderSession(item) {
+export function renderSession(item, pricingSettings) {
   const li = el('li', 'session');
   const started = toDate(item.started_at);
   const when = el('div', 'session-when');
@@ -805,13 +806,14 @@ function renderSession(item) {
   const meta = el('span', 'session-meta');
   const duration = formatDuration(item.elapsed);
   meta.textContent = duration === '—' ? '—' : `${duration} h`;
-  const cost = sessionCostLabel(item, settings);
+  const { label: cost, disclosure } = sessionCostDetails(item, pricingSettings);
   if (cost) {
     const dot = el('span', 'session-dot', '·');
     dot.setAttribute('aria-hidden', 'true');
     meta.append(dot, el('span', 'session-cost', cost));
   }
   what.append(meta);
+  if (disclosure) what.append(el('span', 'session-meta', disclosure));
   li.append(when, what);
   return li;
 }
@@ -897,7 +899,7 @@ function renderSessions() {
   state.className = 'section-state';
   setText(state, note);
   list.hidden = false;
-  for (const item of sessionsView.sessions) list.append(renderSession(item));
+  for (const item of sessionsView.sessions) list.append(renderSession(item, settings));
 }
 
 // ---------- loading ----------

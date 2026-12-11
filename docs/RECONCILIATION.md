@@ -138,7 +138,7 @@ counter (firmware below 4.2.2?); nothing to reconcile`) and stays
   accumulator flush (the 5-minute flush interval — the
   unclean-power-loss window). At typical charging power (6–11 kW) that
   is 0.5–0.9 kWh per side, well beyond the 0.2 kWh floor — the floor
-  covers only ~59 s at ceiling power — so a mid-charge power cut is a
+  covers less than a minute at ceiling power — so a mid-charge power cut is a
   plausible real divergence cause, in either direction: the side that
   lost more of its unsaved tail reads low.
 
@@ -152,9 +152,10 @@ notification exists for it. Journal lines only.
 
 `RECONCILE_INTERVAL` in `private/bridge.env` (default `3600` s, hourly)
 sets the cadence; `0` disables the loop (confirmed at startup by
-`day reconciliation: disabled (RECONCILE_INTERVAL=0)`). The tolerance —
-`max(0.2 kWh, 1% of the larger side)` — and the sample freshness window —
-one feed interval clamped to the floor's coverage at the charger's ceiling
-power (48 A × 253 V ≈ 59 s) — are fixed in code: slowing the feed cannot
-widen the window past the clamp; evaluations simply wait for a fresh
-sample.
+`day reconciliation: disabled (RECONCILE_INTERVAL=0)`). The tolerance is
+`max(0.2 kWh, 1% of the larger side)`. The sample freshness window is the
+effective feed interval plus `min(25 s, feed interval / 2)`: 145 s for
+default MQTT reconciliation and 45 s for default HTTP fallback. A tick
+with an older sample skips the comparison. A bridge-side excess beyond
+the tolerance that the charger could have delivered since the sample
+neither warns nor counts as a clean comparison.
