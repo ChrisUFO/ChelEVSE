@@ -1955,12 +1955,12 @@ class IntervalTests(unittest.TestCase):
         self.assertEqual(self.sessions(), {})
         self.assertTrue(self.tracker.pending_sessions)
         self.db.fail_writes = False
-        self.tracker.drain_session()  # the shutdown drain, off the loops
+        self.tracker.drain_session(write_timeout=lambda: 5)
         (record,) = self.sessions().values()
         self.assertEqual(record["wh"], 4000.0)
         self.assertFalse(self.tracker.pending_sessions)
         # With nothing pending the drain is a no-op.
-        self.tracker.drain_session()
+        self.tracker.drain_session(write_timeout=lambda: 5)
         self.assertEqual(len(self.sessions()), 1)
 
     def test_a_seeded_session_without_measured_growth_has_no_intervals(self):

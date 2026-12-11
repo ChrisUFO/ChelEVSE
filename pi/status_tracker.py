@@ -1055,7 +1055,7 @@ class StatusTracker:
         self._last_finalized_session_id = session_id
         self._write_session(session_id, merged)
 
-    def _write_session(self, session_id, record):
+    def _write_session(self, session_id, record, **rpc_options):
         """Upsert one session; on failure keep it for the next tick.
 
         The payload is written exactly as finalized: a retry persists the
@@ -1064,7 +1064,7 @@ class StatusTracker:
         """
         payload = {key: value for key, value in record.items() if key != "_id"}
         try:
-            self.db.collection("sessions").document(session_id).set(payload)
+            self.db.collection("sessions").document(session_id).set(payload, **rpc_options)
         except Exception as exc:
             self.counter.note_failure(exc)
             self.pending_sessions[session_id] = {**payload, "_id": session_id}
@@ -1080,13 +1080,18 @@ class StatusTracker:
             session_id = next(iter(self.pending_sessions))
             self._write_session(session_id, self.pending_sessions.pop(session_id))
 
-    def drain_session(self):
-        """Attempt each pending session once under the apply lock at shutdown."""
+    def drain_session(self, *, write_timeout):
+        """Attempt pending sessions once each while the shutdown budget allows."""
         pending = sorted(
             self.pending_sessions.items(), key=lambda item: (item[1]["started_at"], item[0])
         )
-        for session_id, record in pending:
-            self._write_session(session_id, record)
+        for index, (session_id, record) in enumerate(pending):
+            timeout = write_timeout()
+            if timeout <= 0:
+                skipped = ", ".join(session_id for session_id, _ in pending[index:])
+                log(f"shutdown write budget exhausted; unattempted session IDs: {skipped}")
+                break
+            self._write_session(session_id, record, retry=None, timeout=timeout)
 
     def record_history(self, total):
         """Accumulate the total_energy delta into the history accumulator.

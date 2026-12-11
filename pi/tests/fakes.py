@@ -166,7 +166,7 @@ class FakeDocument:
             return FakeSnapshot(self._db, self.collection, self.id, None, exists=False)
         return FakeSnapshot(self._db, self.collection, self.id, store[self.id])
 
-    def set(self, data, merge=False):
+    def set(self, data, merge=False, *, retry=None, timeout=None):
         """Model ``DocumentReference.set``, including the three merge forms.
 
         ``merge=False`` replaces the document, ``merge=True`` deep-merges maps

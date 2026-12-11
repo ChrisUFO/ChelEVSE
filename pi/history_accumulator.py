@@ -122,7 +122,7 @@ class HistoryAccumulator:
         if self.due(self.clock(), charging):
             self.flush("charging interval")
 
-    def flush(self, reason):
+    def flush(self, reason, *, write_timeout=None):
         """Write one masked-merge document per pending day; keep failures.
 
         Returns True when nothing is left pending (nothing was, or every
@@ -141,7 +141,8 @@ class HistoryAccumulator:
         landed_kwh = 0.0
         landed_buckets = 0
         landed_days = 0
-        for day in sorted(by_day):
+        days = sorted(by_day)
+        for index, day in enumerate(days):
             hours = by_day[day]
             payload = {
                 "kwh": firestore.Increment(sum(hours.values())),
@@ -158,8 +159,19 @@ class HistoryAccumulator:
             merge = (
                 ["kwh"] + [f"hours.`{hour}`" for hour in sorted(hours)] + ["updated_at"]
             )
+            rpc_options = {}
+            if write_timeout is not None:
+                timeout = write_timeout()
+                if timeout <= 0:
+                    skipped = ", ".join(days[index:])
+                    log(f"shutdown write budget exhausted; unattempted meter days: {skipped}")
+                    drained = False
+                    break
+                rpc_options = {"retry": None, "timeout": timeout}
             try:
-                self.db.collection("history").document(day).set(payload, merge=merge)
+                self.db.collection("history").document(day).set(
+                    payload, merge=merge, **rpc_options
+                )
             except Exception as exc:
                 self.counter.note_failure(exc)
                 log(

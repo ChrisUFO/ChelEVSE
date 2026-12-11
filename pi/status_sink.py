@@ -10,9 +10,11 @@ facts, and the pending-queue capacity constants.
 import queue
 import threading
 from datetime import date, timedelta
+from time import monotonic
 
 from firebase_admin import firestore
 
+from day_close import CATCH_UP_DAYS, MARKER_RPC_TIMEOUT
 from parsing import _is_number
 from write_counter import WriteCounter
 from write_policy import WritePolicy
@@ -62,6 +64,11 @@ TEMP_FIELDS = ("temp1", "temp2", "temp3")
 # parsed observation), and dropped at this same boundary so no write of any
 # flavour carries them either.
 PERIOD_COUNTER_FIELDS = ("total_day", "total_month")
+
+SHUTDOWN_STOP_SECONDS = 90
+SHUTDOWN_WRITE_TIMEOUT = 5
+# Each marker date can need both a read and an update. Leave 2 s for overhead.
+SHUTDOWN_MARKER_RESERVE = CATCH_UP_DAYS * 2 * MARKER_RPC_TIMEOUT + 2
 
 
 class StatusSink:
@@ -343,8 +350,8 @@ class StatusSink:
             self.tracker.consider_history_flush()
             self._check_day_close()
 
-    def drain_history(self):
-        """Drain history, retry all pending sessions once, then check day markers.
+    def drain_history(self, *, started_at=None):
+        """Try meter and session writes within the stop budget, then check markers.
 
         The status and MQTT loops are daemon threads ``run()`` never joins,
         so an apply can still be mid-flight when the drain fires; every
@@ -353,9 +360,16 @@ class StatusSink:
         can crash the iteration or drop a just-accumulated delta, and a
         concurrent interval flush would double-write pending energy).
         """
+        if started_at is None:
+            started_at = monotonic()
+        write_deadline = started_at + SHUTDOWN_STOP_SECONDS - SHUTDOWN_MARKER_RESERVE
+
+        def write_timeout():
+            return min(SHUTDOWN_WRITE_TIMEOUT, write_deadline - monotonic())
+
         with self._lock:
-            self.tracker.history.flush("shutdown")
-            self.tracker.drain_session()
+            self.tracker.history.flush("shutdown", write_timeout=write_timeout)
+            self.tracker.drain_session(write_timeout=write_timeout)
             self._check_day_close(observed=True)
 
     def _check_day_close(self, *, observed=False):

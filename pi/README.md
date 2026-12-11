@@ -539,10 +539,9 @@ and midnight is one write per day document. Flush points:
   charging, 0 while idle. Energy that creeps in while idle (standby draw) is
   kept but waits for a rollover, session close or shutdown.
 - **Shutdown** — after the SIGTERM/SIGINT stop event ends the loops, the
-  bridge drains the accumulator before exiting, so stops and restarts lose
-  nothing when the drain's write lands; a drain that fails (Firestore
-  unreachable) is logged and that energy is lost with the process, like an
-  unclean power loss.
+  bridge attempts a best-effort accumulator drain before exiting. Stops and
+  restarts preserve deltas whose writes land; failed or skipped writes are
+  logged and the pending energy is lost with the process.
 
 A failed write keeps the accumulator and retries on the next flush point, so
 energy is never dropped while the bridge is running, and every delta lands in
@@ -558,10 +557,13 @@ complete observation after a successful seed holds dates from the observation
 time minus `elapsed`, without backdating the measured interval. After the
 stop, any overlapping failed write still holds the day. Pending sessions are
 kept by ID and retried one per complete observation, rotating failures;
-both aggregate and interval spans can hold a date. Shutdown drains meter
-deltas first, attempts each outstanding session payload once in oldest-first
-order, and checks markers last, under the same lock. Each payload is removed
-only if its own write succeeds.
+both aggregate and interval spans can hold a date. Under the same lock,
+shutdown attempts meter deltas first, then outstanding session payloads
+once each in oldest-first order. These writes get no SDK retry and at most
+five seconds per RPC, clipped to a shared monotonic budget that reserves
+the last eight seconds of the 90-second service stop window for checking
+markers. Skipped session IDs are logged and remain pending for the overlap
+check. Each payload is removed only if its own write succeeds.
 
 The first ready observation (including charged-but-idle) starts catch-up
 90 local dates back by default. Checks enroll up to three elapsed dates at a

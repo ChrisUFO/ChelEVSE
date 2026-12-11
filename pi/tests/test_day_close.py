@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import bridge  # noqa: E402
+import status_sink  # noqa: E402
 import status_tracker  # noqa: E402
 from day_close import DayClosePublisher, closable  # noqa: E402
 from fakes import FakeDB, FakeDocument  # noqa: E402
@@ -504,6 +505,88 @@ class PublisherTests(unittest.TestCase):
                 self.assertEqual(
                     [day for day, _, _ in self.marker_writes()], [] if fail_older else [DAY]
                 )
+
+    def test_shutdown_reserves_time_for_markers_when_session_commits_are_slow(self):
+        class StopCutoff(BaseException):
+            pass
+
+        for commit_latency in (50, 0.5):
+            with self.subTest(commit_latency=commit_latency):
+                self.clock = 0
+                self.db.data["history"] = {}
+                self.db.data["sessions"] = {}
+                self.db.writes.clear()
+                self.logs.reset_mock()
+                self.sink = self.new_sink()
+                tracker = self.sink.tracker
+                self.observe()
+                self.db.data["history"][DAY] = dict(DAY_DOC)
+                tracker.history.observe(0.1, self.now - timedelta(hours=2))
+                for session_id, minutes in (("newer", 10), ("older", 30)):
+                    tracker.pending_sessions[session_id] = {
+                        "_id": session_id,
+                        "started_at": self.now - timedelta(minutes=minutes),
+                        "ended_at": self.now,
+                        "wh": 100,
+                    }
+
+                pending = dict(tracker.pending_sessions)
+                attempts = []
+                write = FakeDocument.set
+                read_marker = FakeDocument.get
+                write_marker = FakeDocument.update
+
+                def advance(seconds):
+                    self.clock += seconds
+                    if self.clock >= 90:
+                        raise StopCutoff()
+
+                def commit(ref, data, *, retry, timeout, **kwargs):
+                    attempts.append((ref.id, timeout))
+                    self.assertIsNone(retry)
+                    latency = commit_latency if ref.collection == "sessions" else 1
+                    advance(min(latency, timeout))
+                    if latency > timeout:
+                        raise TimeoutError("simulated Firestore deadline")
+                    return write(ref, data, **kwargs)
+
+                def marker_read(ref, **kwargs):
+                    advance(1)
+                    return read_marker(ref, **kwargs)
+
+                def marker_write(ref, fields, **kwargs):
+                    advance(1)
+                    return write_marker(ref, fields, **kwargs)
+
+                # The command loop/teardown can already have used part of the
+                # stop window before handing control to the sink.
+                if commit_latency == 50:
+                    self.clock = 78
+                with (
+                    mock.patch.object(status_sink, "monotonic", lambda: self.clock),
+                    mock.patch.object(FakeDocument, "set", commit),
+                    mock.patch.object(FakeDocument, "get", marker_read),
+                    mock.patch.object(FakeDocument, "update", marker_write),
+                ):
+                    try:
+                        self.sink.drain_history(started_at=0)
+                    except StopCutoff:
+                        self.fail(f"90 s stop cutoff skipped marker publication; writes: {attempts}")
+
+                self.assertEqual([day for day, _, _ in self.marker_writes()], [DAY])
+                self.assertLess(self.clock, 90)
+                if commit_latency == 50:
+                    self.assertEqual(attempts, [(DAY, 4), ("older", 3)])
+                    self.assertEqual(self.clock, 84)
+                    self.assertEqual(tracker.pending_sessions, pending)
+                    self.assertFalse(self.db.data["sessions"])
+                    self.logs.assert_any_call(
+                        "shutdown write budget exhausted; unattempted session IDs: newer"
+                    )
+                else:
+                    self.assertEqual(attempts, [(DAY, 5), ("older", 5), ("newer", 5)])
+                    self.assertEqual(list(self.db.data["sessions"]), ["older", "newer"])
+                    self.assertFalse(tracker.pending_sessions)
 
     def test_backward_clock_growth_recloses_with_new_meter(self):
         for flush_during_rollback in (True, False):

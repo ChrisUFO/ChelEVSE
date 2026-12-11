@@ -271,6 +271,7 @@ SECRET_CONFIG_KEYS = frozenset(
 REDACTED = "***"
 
 _stop = threading.Event()
+_stop_requested_at = None
 
 
 def log(message):
@@ -3019,11 +3020,11 @@ def run(
         # lock: join it (bounded) before the history drain takes the same
         # lock, so a last evaluation cannot straddle the drain.
         reconcile_thread.join(timeout=RECONCILE_JOIN_SEC)
-    # The SIGTERM/SIGINT handlers only set the stop event; with the command
-    # loop down, retry pending session and meter writes before checking close.
+    # With the command loop down, try pending meter and session writes
+    # within the remaining stop budget before checking close.
     # The sink lock serializes all three with still-running daemon threads.
     # A failed drain is logged; whatever remains pending is lost on exit.
-    sink.drain_history()
+    sink.drain_history(started_at=_stop_requested_at)
 
 
 def main():
@@ -3062,6 +3063,9 @@ def main():
     mqtt = mqtt_config_or_exit()
 
     def stop(signum, _frame):
+        global _stop_requested_at
+        if _stop_requested_at is None:
+            _stop_requested_at = time.monotonic()
         log(f"received signal {signum}, stopping")
         _stop.set()
 

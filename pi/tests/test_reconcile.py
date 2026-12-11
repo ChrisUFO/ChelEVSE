@@ -985,7 +985,7 @@ class RunWiringTests(unittest.TestCase):
                 events.append(f"join:{self.target.__name__}")
 
         class RecordingSink(bridge.StatusSink):
-            def drain_history(self):
+            def drain_history(self, *, started_at):
                 events.append("drain_history")
 
         # run() builds the real MqttSource only for an enabled config; the
