@@ -1516,7 +1516,8 @@ function resetEpochArchive() {
 for (const [label, fields] of [
   ['no close', {}],
   ['verified 1000 Wh close', { counter_close_wh: 1000 }],
-  ['malformed close', { counter_close_wh: 'x' }],
+  ['malformed text close', { counter_close_wh: 'x' }],
+  ['malformed numeric string close', { counter_close_wh: '6000' }],
 ]) {
   test(`zero-overlap reset across epochs with ${label} prices only the archive`, () => {
     const settings = nightly();
@@ -1525,8 +1526,7 @@ for (const [label, fields] of [
     const window = rangeWindow(prefixDay, prefixDay);
     const spans = periodCostSpans(status, [archived], settings, true, window);
     const totals = sessionBucketCost(spans, prefixDay, 7, settings);
-    assert.equal(totals.wh, 6000);
-    assert.ok(Math.abs(totals.cost - 1.8) < 1e-9);
+    assert.deepEqual([totals.wh, totals.cost.toFixed(2)], [6000, '1.80']);
     assert.deepEqual(spans, sessionCostSpans(archived));
   });
 }

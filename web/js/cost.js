@@ -668,10 +668,7 @@ function recordedInWindow(sessions, liveStart, liveEnd, pricingWindow) {
       archiveEnd > latestPrefixEnd
     ) {
       latestPrefixEnd = archiveEnd;
-      const rawClose = session.counter_close_wh;
-      const closeWh =
-        typeof rawClose === 'number' || typeof rawClose === 'string' ? toNumber(rawClose) : NaN;
-      prefix = { closeWh, pricesEnergy };
+      prefix = { closeWh: session.counter_close_wh, pricesEnergy };
     }
   }
   return { recordedWh, tailStart, prefix };
