@@ -113,9 +113,9 @@ test('an empty or unusable rates list is the flat path', () => {
 
 // ---------- live session ----------
 
-// The Status tab's live label, driven the way its callers do: a charging
-// snapshot whose updated_at/elapsed/energy are the span's inputs (#210 —
-// liveCostLabel's primitive form is gone; the span is the only path).
+// The live label takes a pricing input with observation time, elapsed and
+// energy. This fixture puts the time in the pricer's `updated_at` slot,
+// just as the Status screen's adapter does (#210).
 function liveAt(at, elapsed, wh, overrides = {}) {
   const ms = at instanceof Date ? at.getTime() : at;
   return liveStatus(3, ms, elapsed, wh, overrides);
@@ -1316,7 +1316,7 @@ test('a week of mixed sessions sums to exactly their per-session figures', () =>
 // ---------- the live session's period contribution (#126) ----------
 
 test("liveSessionSpan is the status write's own window, or nothing", () => {
-  // The same interval the Status tab prices: [updated_at − elapsed, updated_at]
+  // The same interval the Status tab prices: elapsed seconds ending at the observation time,
   // as raw ms endpoints — the span shape sessionCostSpans' fallback accepts.
   const at = date(2026, 1, 5, 3, 0).getTime();
   assert.deepEqual(liveSessionSpan(liveStatus(3, at, 3600, 2000)), {
@@ -1325,7 +1325,7 @@ test("liveSessionSpan is the status write's own window, or nothing", () => {
     wh: 2000,
   });
   // The liveness gates the live label shares: not charging, the offline
-  // marker, no energy on the meter, no usable elapsed or write time.
+  // marker, no energy on the meter, no usable elapsed or pricing time.
   for (const status of [
     null,
     liveStatus(1, at, 3600),
@@ -1393,7 +1393,7 @@ test('the settle guard drops a contribution a recorded session already prices', 
   // Charging 01:00→03:00 on 5 January; the recorded session covers exactly
   // that charge (the session document that lands at the stop, beside a status
   // snapshot that still says charging — one order of the read race). The
-  // record prices through the write's own instant, so the whole window is
+  // record prices through the live observation time, so the whole window is
   // already priced exactly once and the contribution is null.
   const at = date(2026, 1, 5, 3, 0).getTime();
   const status = liveStatus(3, at, 7200, 2000);
@@ -1712,7 +1712,7 @@ test('periodCostSpans is the only pricing input: spans, sessions, live alike', (
 // A pause-resumed plug-in's recorded prefix ends inside the live window, so
 // from #128 on the contribution is the residual tail — the meter's reading
 // minus the recorded energy clipped to the window, priced over [recorded end,
-// updated_at]. Primary reconciliation fixtures are zero-idle tails (resume at
+// observation time]. Primary reconciliation fixtures are zero-idle tails (resume at
 // the record's own end) asserting history == Status EXACTLY at 1e-9, so a
 // 2× double-count or a dropped block fails loudly; long-idle fixtures carry
 // structural asserts only (Wh sums, day attribution) with a documented

@@ -9,6 +9,7 @@ facts, and the pending-queue capacity constants.
 
 import queue
 import threading
+from datetime import timedelta
 
 from firebase_admin import firestore
 
@@ -21,6 +22,12 @@ def log(message):
     import bridge  # lazy, call-time only
 
     return bridge.log(message)
+
+
+def _utcnow():
+    from bridge import _utcnow as bridge_utcnow
+
+    return bridge_utcnow()
 
 
 OFFLINE = {"charger_online": False, "updated_at": firestore.SERVER_TIMESTAMP}
@@ -92,12 +99,13 @@ class StatusSink:
         # production sink uses monotonic time and the env tunables.
         self.policy = policy or WritePolicy()
         # The accumulated curated view of every applied observation, and how
-        # many observations have landed. A heartbeat publishes the view only
-        # when an apply landed *after* its decision (the count is the
-        # watermark): a fresh ``updated_at`` on stale values would corrupt
-        # the app's live-cost interval.
+        # many observations have landed. A heartbeat needs a recent observation
+        # that no status write has used yet.
         self._latest = {}
         self._applies = 0
+        self._published_applies = 0
+        self._latest_fresh_apply = 0
+        self._last_observed_at = None
         # The HTTP poll and the MQTT worker can apply at the same time; the
         # tracker's state machine is not thread-safe on its own.
         self._lock = threading.Lock()
@@ -128,6 +136,8 @@ class StatusSink:
         seed=None,
         arrival=None,
         counter_fresh=True,
+        status_fresh=True,
+        observed_at=None,
     ):
         """Merge one parsed status snapshot and run the derived edge logic.
 
@@ -156,6 +166,10 @@ class StatusSink:
         so a reply overtaken by newer MQTT data can neither seed nor rewind the
         snapshot. It may take the MQTT source's lock; the source never takes
         this one while holding its own.
+
+        ``status_fresh`` is false for an MQTT liveness-only replay: it cannot
+        satisfy a heartbeat. ``observed_at`` is the observation's monotonic
+        time, not the time its queued apply eventually runs.
         """
         with self._lock:
             if mqtt_mark is not None and mqtt_mark != self._mqtt_applies:
@@ -176,7 +190,7 @@ class StatusSink:
                 return False
             if seed is not None and seed() is False:
                 return False
-            self._apply(fields, source, complete, counter_fresh)
+            self._apply(fields, source, complete, counter_fresh, status_fresh, observed_at)
             if source == "mqtt":
                 self._mqtt_applies += 1
             elif arrival is not None:
@@ -237,6 +251,7 @@ class StatusSink:
         # not read as the discrete trigger it is.
         self._accumulate(OFFLINE)
         self.policy.note_external(OFFLINE)
+        self._published_applies = self._applies
         if edge:
             # Journal and notify once per outage, on the edge.
             log(f"charger offline ({reason})")
@@ -291,6 +306,7 @@ class StatusSink:
             return False
         payload = dict(self._latest)
         self.counter.counted("status", self.status_doc.set, payload, merge=True)
+        self._published_applies = self._applies
         self.policy.record_write(payload, now)
         return True
 
@@ -330,44 +346,26 @@ class StatusSink:
         """(due, watermark) for a heartbeat write, under the lock.
 
         ``due`` says a heartbeat write is owed (first snapshot included);
-        ``watermark`` is the apply count the eventual publish must beat,
-        passed to :meth:`publish_heartbeat`. A count, not a clock reading:
-        the heartbeat's own forced observation may land without the clock
-        moving, and it still counts.
+        ``watermark`` is the most recently published apply count.
         """
         with self._lock:
             if not self.policy.heartbeat_due(self.policy.clock(), self.tracker.state):
                 return False, 0
-            return True, self._applies
-
-    def heartbeat_poll_due(self):
-        """True when a heartbeat may force an HTTP reconcile on this tick."""
-        with self._lock:
-            return self.policy.heartbeat_poll_due(
-                self.policy.clock(), self.tracker.state
-            )
-
-    def note_heartbeat_poll(self):
-        """Mark one heartbeat-driven poll as attempted (paces the next)."""
-        with self._lock:
-            self.policy.note_heartbeat_poll(self.policy.clock(), self.tracker.state)
+            return True, self._published_applies
 
     def publish_heartbeat(self, watermark):
         """Write the full curated payload a heartbeat owes -- fresh values only.
 
-        ``watermark`` is the apply count the heartbeat decision was made
-        against; the publish needs an apply that landed after it (the forced
-        reconcile's reply, or an MQTT apply that landed during the poll).
-        None arrived -- the charger did not answer and MQTT stayed silent --
-        so there is no write: a fresh ``updated_at`` on stale values is
-        exactly what a heartbeat must never stamp.
+        Never reuse a published observation or stamp an observation older
+        than the active heartbeat period.
         """
         with self._lock:
             now = self.policy.clock()
             if not self.policy.heartbeat_due(now, self.tracker.state):
-                # The forced reconcile's own apply already published.
                 return False
-            if self._applies <= watermark:
+            if self._latest_fresh_apply <= max(watermark, self._published_applies):
+                return False
+            if now - self._last_observed_at > self.policy.heartbeat_period(self.tracker.state):
                 return False
             return self._consider_publish(heartbeat=True)
 
@@ -421,7 +419,7 @@ class StatusSink:
             self.policy.note_trigger("schedule window")
             return self._consider_publish()
 
-    def _apply(self, fields, source, complete, counter_fresh=True):
+    def _apply(self, fields, source, complete, counter_fresh, status_fresh, observed_at):
         tracker = self.tracker
         # The health-only temps and the reconciliation-only period counters
         # drop out at this boundary: everything below -- the accumulated
@@ -429,6 +427,18 @@ class StatusSink:
         # of it may carry them (#159, #161).
         drop = TEMP_FIELDS + PERIOD_COUNTER_FIELDS
         fields = {k: v for k, v in fields.items() if k not in drop}
+        if status_fresh:
+            now = self.policy.clock()
+            self._last_observed_at = now if observed_at is None else observed_at
+            # An unrelated MQTT field can replay the cached energy and timer.
+            # Keep their anchor unless this observation updates either reading.
+            if (
+                counter_fresh and fields.get("session_energy") is not None
+                or "elapsed" in fields and fields["elapsed"] != self._latest.get("elapsed")
+            ):
+                fields["pricing_observed_at"] = _utcnow() - timedelta(
+                    seconds=max(0, now - self._last_observed_at)
+                )
         # The observation merges into the accumulated view first -- a discrete
         # field it moves arms the write policy's trigger -- and the write
         # itself is decided after the state machine, so the document and the
@@ -469,6 +479,8 @@ class StatusSink:
                 tracker.stamp_write_pending = False
                 self.policy.forced = True
         self._applies += 1
+        if status_fresh:
+            self._latest_fresh_apply = self._applies
         self._consider_publish()
         # The history accumulator's charging interval resolves on every apply
         # (issue #94); rollover and session-close flushes fired inside the

@@ -16,9 +16,9 @@ from typing import NamedTuple
 # writes. No write may land sooner than this after the previous one (the
 # worst-case bound: a flapping charger cannot exceed one write per gap).
 WRITE_MIN_GAP_SEC = 30
-# While charging (state 3) the continuous values -- energy, elapsed, power,
-# voltage -- are refreshed at least this often; they never trigger a write
-# themselves. Idle (any other state) liveness cadence.
+# Charging and idle heartbeat write cadences. Continuous values do not
+# trigger writes themselves; new readings arrive from MQTT or the active
+# HTTP polling cadence, independently of the heartbeat.
 CHARGING_HEARTBEAT_SEC = 60
 HEARTBEAT_INTERVAL = 300
 
@@ -55,7 +55,7 @@ class WritePolicy:
 
     A heartbeat is always a full curated payload backed by a fresh
     observation, never a timestamp-only merge: a fresh ``updated_at`` on stale
-    values would corrupt the app's live-cost interval. The sink enforces the
+    values would misstate liveness. The sink enforces the
     freshness; this class owns only the arithmetic. ``last_written`` mirrors
     the document (out-of-policy merges included) for no-op suppression, which
     applies to trigger writes only -- a due heartbeat and a forced write
@@ -72,7 +72,6 @@ class WritePolicy:
         self.last_written = None
         self.triggered = False
         self.forced = False
-        self._next_heartbeat_poll = 0.0
 
     def heartbeat_period(self, state):
         """Seconds between heartbeat writes for the current charging state."""
@@ -86,20 +85,6 @@ class WritePolicy:
             self.last_write_at is None
             or now - self.last_write_at >= self.heartbeat_period(state)
         )
-
-    def heartbeat_poll_due(self, now, state):
-        """True when a heartbeat may force an HTTP reconcile now.
-
-        Paced once per period: a failing forced reconcile (charger
-        unreachable) must keep the reconcile cadence instead of re-polling on
-        every 1 s tick -- two failures a second apart would flag an outage an
-        idle-but-silent charger does not deserve.
-        """
-        return now >= self._next_heartbeat_poll and self.heartbeat_due(now, state)
-
-    def note_heartbeat_poll(self, now, state):
-        """Mark one heartbeat-driven poll as attempted (paces the next)."""
-        self._next_heartbeat_poll = now + self.heartbeat_period(state)
 
     def note_trigger(self, reason):
         """Arm a discrete trigger; ``reason`` names it for the journal/tests.

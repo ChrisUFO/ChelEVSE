@@ -20,7 +20,7 @@ def log(message):
 
 
 
-HTTP_TIMEOUT = 5  # seconds, per charger request
+HTTP_TIMEOUT = (2, 8)  # connect, read (seconds)
 # --- Charger address (issue #54) -------------------------------------------
 # The charger's address is app-managed once the bridge runs:
 # ``settings/current.charger_host`` wins over ``CHARGER_HOST``, and

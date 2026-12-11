@@ -166,6 +166,11 @@ def _detail(reason, evidence, schedule):
     return detail
 
 
+def _vehicle_connected(value):
+    vehicle = as_int(value)
+    return None if vehicle is None else vehicle == 1
+
+
 def derive_reason(target, observations):
     """The authoritative reason for the charger not charging, as a dict.
 
@@ -221,15 +226,14 @@ def derive_reason(target, observations):
     else:
         # ``vehicle`` is the raw status fact; coerce once, and an unknown
         # value (non-numeric, a bool) stays unknown -- never a guess.
-        vehicle = as_int(observations.get("vehicle"))
+        connected = _vehicle_connected(observations.get("vehicle"))
         # 5. No winner at all and the vehicle is known disconnected: the
         #    charger has no restriction to name. An unknown vehicle never
         #    guesses "not connected".
         if (
             state_winner is None
             and current_winner is None
-            and vehicle is not None
-            and vehicle != 1
+            and connected is False
         ):
             derived["reason"] = "not_connected"
         # 6. Otherwise None: charging/ready with no restriction.
@@ -395,6 +399,7 @@ class ClaimsObservations:
     def __init__(self):
         self._lock = threading.Lock()
         self.trigger = threading.Event()
+        self._offline = False
         self._facts = {
             "vehicle": None,
             "state": None,
@@ -408,6 +413,11 @@ class ClaimsObservations:
         """Ask the claims loop to fetch now (set its trigger event)."""
         self.trigger.set()
 
+    def note_outage(self):
+        """Remember a landed offline edge until a status observation returns."""
+        with self._lock:
+            self._offline = True
+
     def note_status(self, fields, payload=None):
         """Record one applied observation; True when the claims loop wakes.
 
@@ -416,18 +426,23 @@ class ClaimsObservations:
         ``payload`` is the raw ``/status`` reply when there is one, and is the
         only source of ``claims_version`` (older firmware omits it, which
         simply leaves the fact unknown). Returns True when this observation
-        moved a claims-relevant fact: the ``claims_version`` counter or a
-        ``state``/``state_label`` transition -- the two immediacy triggers.
+        moved a claims-relevant fact or ended a recorded outage.
         """
         fields = fields if isinstance(fields, dict) else {}
         payload = payload if isinstance(payload, dict) else {}
         with self._lock:
             facts = self._facts
             updates = {}
-            wake = False
+            wake, self._offline = self._offline, False
             for key in ("vehicle", "state", "state_label"):
                 if key in fields:
-                    if fields[key] != facts[key] and key != "vehicle":
+                    value = fields[key]
+                    changed = (
+                        _vehicle_connected(value) != _vehicle_connected(facts[key])
+                        if key == "vehicle"
+                        else value != facts[key]
+                    )
+                    if changed:
                         wake = True
                     updates[key] = fields[key]
             if "claims_version" in payload:

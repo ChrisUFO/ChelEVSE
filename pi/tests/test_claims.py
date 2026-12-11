@@ -566,10 +566,11 @@ class ClaimsObservationsTests(unittest.TestCase):
         # The label alone is a transition (a Stop at a constant state 254).
         self.assertTrue(self.note({"state": 254, "state_label": "stopped"}))
 
-    def test_telemetry_and_vehicle_changes_never_wake(self):
-        self.note({"state": 3, "state_label": "charging"})
-        self.assertFalse(self.note({"amp": 15.4, "vehicle": 1}))
-        self.assertFalse(self.note({"vehicle": 0}))
+    def test_telemetry_and_equivalent_vehicle_values_never_wake(self):
+        self.note({"state": 3, "state_label": "charging", "vehicle": 1})
+        self.assertFalse(self.note({"amp": 15.4, "vehicle": "1"}))
+        self.assertTrue(self.note({"vehicle": 0}))
+        self.assertFalse(self.note({"vehicle": 2}))
 
     def test_a_partial_snapshot_keeps_the_fields_it_omitted(self):
         self.note({"state": 3, "state_label": "charging", "vehicle": 1})
@@ -1310,7 +1311,10 @@ class StatusLoopTriggerTests(unittest.TestCase):
         tracker = bridge.StatusTracker(db)
         notifier = _RecordingNotifier()
         stop = _StopAfter(polls or len(payloads), on_wait)
-        with mock.patch.object(bridge, "_stop", stop):
+        with (
+            mock.patch.object(bridge, "_stop", stop),
+            mock.patch.object(bridge, "_wait_status_retry", return_value=False),
+        ):
             bridge.status_loop(
                 db,
                 _host(),
@@ -1331,10 +1335,12 @@ class StatusLoopTriggerTests(unittest.TestCase):
             )
         return db, session, tracker
 
-    def test_every_applied_observation_feeds_the_holder_and_wakes_the_loop(self):
+    def test_only_a_changed_fact_from_an_applied_observation_wakes_the_loop(self):
         holder = claims.ClaimsObservations()
         payload = _status_payload(state=3, vehicle=1, claims_version=7)
-        self.run_status([payload, dict(payload, claims_version=8)], holder)
+        with mock.patch.object(holder, "wake", wraps=holder.wake) as wake:
+            self.run_status([payload, payload, dict(payload, claims_version=8)], holder)
+        self.assertEqual(wake.call_count, 2)
 
         snapshot = holder.snapshot()
         self.assertEqual(snapshot["state"], 3)
@@ -1349,6 +1355,26 @@ class StatusLoopTriggerTests(unittest.TestCase):
         self.assertIsNone(holder.snapshot()["claims_version"])
         self.assertTrue(holder.trigger.is_set())
 
+    def test_vehicle_only_changes_wake_with_no_winning_claim(self):
+        holder = claims.ClaimsObservations()
+        payload = _status_payload(state=254, vehicle=0, claims_version=7)
+        reasons = []
+        no_winner = claims.normalize_target({"properties": {"state": "none"}, "claims": {}})
+        self.assertIsNotNone(no_winner)
+
+        def fetch():
+            facts = holder.snapshot()
+            self.assertEqual(facts["claims_version"], 7)
+            reasons.append(claims.derive_reason(no_winner, facts)["reason"])
+
+        with mock.patch.object(holder, "wake", side_effect=fetch):
+            self.run_status(
+                [payload, dict(payload, vehicle=1), dict(payload, vehicle=None),
+                 dict(payload, vehicle="unknown")],
+                holder,
+            )
+        self.assertEqual(reasons, ["not_connected", None, None])
+
     def test_a_landed_offline_transition_wakes_the_loop(self):
         # The failure direction of the applied-observation wake: an outage
         # that lands charger_online: false is exactly when a user asks "why
@@ -1357,7 +1383,7 @@ class StatusLoopTriggerTests(unittest.TestCase):
         # cadence (#159). Nothing else wakes it: no observation applied.
         holder = claims.ClaimsObservations()
         db, _, tracker = self.run_status(
-            [requests.ConnectionError("gone")], holder
+            [requests.ConnectionError("gone")] * 2, holder, polls=1
         )
         self.assertFalse(tracker.charger_online)  # the transition landed
         self.assertFalse(db.data["status"]["current"]["charger_online"])
@@ -1370,11 +1396,20 @@ class StatusLoopTriggerTests(unittest.TestCase):
         # claims loop consuming each tick's trigger).
         holder = claims.ClaimsObservations()
         self.run_status(
-            [requests.ConnectionError("gone")] * 3,
+            [requests.ConnectionError("gone")] * 6,
             holder,
+            polls=3,
             on_wait=holder.trigger.clear,
         )
         self.assertFalse(holder.trigger.is_set())
+
+    def test_same_facts_after_an_outage_wake_once_on_recovery(self):
+        holder = claims.ClaimsObservations()
+        payload = _status_payload(state=1)
+        outage = requests.ReadTimeout()
+        with mock.patch.object(holder, "wake", wraps=holder.wake) as wake:
+            self.run_status([payload, outage, outage, payload, payload], holder, polls=4)
+        self.assertEqual(wake.call_count, 3)
 
 
 class MqttWorkerTriggerTests(unittest.TestCase):

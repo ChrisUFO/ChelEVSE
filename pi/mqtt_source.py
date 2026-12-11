@@ -267,12 +267,17 @@ class Snapshot(NamedTuple):
     without the field defaults to True: the HTTP path and a hand-built record
     are new observations, and treating an unknown sample as fresh keeps the
     legacy two-reading veto rather than fusing across a boundary.
+    ``status_fresh`` distinguishes a mapped status update from a replay
+    delivered only to signal liveness. ``observed_at`` timestamps the flush
+    so queueing doesn't make an old sample look newly observed.
     """
 
     fields: dict
     arrival: int
     complete: bool
     counter_fresh: bool = True
+    status_fresh: bool = True
+    observed_at: float | None = None
 
 
 class MqttSource:
@@ -298,6 +303,7 @@ class MqttSource:
         debounce=DEBOUNCE_SEC,
         client_factory=None,
         log=None,
+        on_publish=None,
     ):
         self.host = host
         self.port = int(port)
@@ -309,6 +315,7 @@ class MqttSource:
         self.on_status = on_status
         self.on_config_version = on_config_version
         self.on_evidence = on_evidence
+        self.on_publish = on_publish
         self.debounce = max(0.0, float(debounce))
         self.subscription = f"{self.base}/#" if self.base else "#"
         self.log = log or _default_log
@@ -445,6 +452,9 @@ class MqttSource:
             raise MqttPublishError(f"publish {full_topic} rejected (rc {rc})")
         with self._lock:
             self.publishes += 1
+        if self.on_publish is not None:
+            # RAPI names the command in the topic; count the endpoint, not the command.
+            self.on_publish("rapi/in" if topic.startswith("rapi/in/") else topic)
         return info
 
     def command_view(self):
@@ -556,7 +566,7 @@ class MqttSource:
 
         Fields the firmware does not publish over MQTT (``comm_sent``,
         ``comm_success``, ``rapi_connected``, …) stay in the snapshot, so a
-        later MQTT flush cannot null them. The 60 s HTTP reconciliation refreshes
+        later MQTT flush cannot null them. Scheduled HTTP reconciliation refreshes
         the seed. The seed is raw: the receiver parses every snapshot, so the
         snapshot needs the same raw units a ``/status`` reply carries.
 
@@ -618,6 +628,8 @@ class MqttSource:
                 self.snapshots,
                 self.seeded,
                 "session_energy" in pending,
+                bool(pending),
+                time.monotonic(),
             )
         if self.on_status is not None:
             self.on_status(record)
