@@ -171,6 +171,20 @@ test('in UTC+13, browser midnight and clock skew cannot decide settlement', (t) 
   assert.equal(price(closed).adjustment.wh, 1000);
 });
 
+test('settlement uses the strict Pi date gate, falling back to overlap only without it', () => {
+  const day = '2026-10-19';
+  const window = rangeWindow(day, day);
+  const liveSpan = session(date(2026, 10, 19, 4), date(2026, 10, 19, 5), 1000);
+  const price = (guards) =>
+    windowCostSummary([liveSpan], window, 2, nightly(), { days: [closedDay(day, 2)], ...guards });
+  for (const guards of [{ localDate: day }, { localDate: '2026-10-18' }, { liveSpan }]) {
+    assert.equal(price(guards).provisional, true);
+    assert.equal(price(guards).adjustment, undefined);
+  }
+  assert.equal(price({ localDate: '2026-10-20', liveSpan }).adjustment.wh, 1000);
+  assert.equal(price({}).adjustment.wh, 1000);
+});
+
 // Month is 1-based here so the fixtures read like the stored documents.
 function date(year, month, day, hours = 0, minutes = 0) {
   return new Date(year, month - 1, day, hours, minutes);

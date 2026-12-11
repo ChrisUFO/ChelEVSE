@@ -282,7 +282,9 @@ class StatusSink:
                 return False
             if seed is not None and seed() is False:
                 return False
-            observed_local = _localnow() if after_apply is not None else None
+            observed_local = (
+                _localnow() if after_apply is not None or fields.get("state") is not None else None
+            )
             self._apply(
                 fields, source, complete, counter_fresh, status_fresh, observed_at, observed_local
             )
@@ -577,6 +579,9 @@ class StatusSink:
         # of it may carry them (#159, #161).
         drop = TEMP_FIELDS + PERIOD_COUNTER_FIELDS
         fields = {k: v for k, v in fields.items() if k not in drop}
+        if fields.get("state") is not None:
+            # Share the tracker's pre-I/O date without arming a write on rollover.
+            fields["local_date"] = observed_local.date().isoformat()
         if status_fresh:
             now = self.policy.clock()
             self._last_observed_at = now if observed_at is None else observed_at

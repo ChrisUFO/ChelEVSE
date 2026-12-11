@@ -16,6 +16,7 @@ import {
   PERIODS,
   chartIndexAt,
   dayId,
+  dayIdsInRange,
   dayLabel,
   emptySessionsView,
   historyReadState,
@@ -37,6 +38,7 @@ import {
 import {
   aggregateCostLabel,
   costSettings,
+  hasMatchingMeterClose,
   hasRateSchedule,
   hourCost,
   liveSessionSpan,
@@ -49,7 +51,15 @@ import {
   windowCostSummary,
 } from '../cost.js';
 import { planHasUnpriced } from '../settings.js';
-import { fmtK, fmtRate, formatDuration, fmtMoney, statusForPricing, toNumber } from '../format.js';
+import {
+  fmtK,
+  fmtRate,
+  formatDuration,
+  fmtMoney,
+  liveCharging,
+  statusForPricing,
+  toNumber,
+} from '../format.js';
 import { BASE, BAR_RATIO, VIEW_W, buildBar, svgEl } from './history-chart.js';
 
 let active = false;
@@ -111,9 +121,11 @@ let periodMeters = null;
 // period payload so either input may land first: the contribution is decided
 // against the merged state at render time, never at arrival time.
 let liveStatus = null;
-// The charging→stopped edge was seen after a live-priced write: the bridge
-// records the session on that same edge, so one re-read must take the recorded
-// pricing over before the estimate could linger or vanish unpinned.
+// An outage hides live pricing but proves neither a stop nor a meter close.
+// Keep affected dates until a qualifying server read, across period switches.
+const invalidatedDates = new Set();
+let awaitingStop = false;
+// A confirmed stop owes a re-read so the recorded session can take over.
 let settlePending = false;
 // One verification re-read follows a settle re-read: the bridge keeps a failed
 // session write pending and retries it on its next tick, so the settle read can
@@ -157,9 +169,14 @@ function pricingSpans() {
 }
 
 function pricingMeters() {
-  // Use the observed live span, not its priced tail (which can be deduplicated
-  // against the archive) or the browser clock's notion of the current bucket.
-  return periodMeters ? { ...periodMeters, liveSpan: liveSessionSpan(liveStatus) } : undefined;
+  if (!periodMeters) return undefined;
+  const localDate = liveStatus?.local_date;
+  return {
+    ...periodMeters,
+    localDate,
+    liveSpan: localDate ? null : liveSessionSpan(liveStatus),
+    invalidatedDates,
+  };
 }
 
 function summaryCostLabel(summary, markProvisional = true) {
@@ -837,7 +854,12 @@ function recheckWindow() {
 // captures a fresh window, so this check can only fire again at the next local
 // midnight, never in a loop.
 function reloadIfWindowStale() {
-  if (!active || !windowStale()) return;
+  if (!active) return;
+  if (!windowStale()) {
+    // A stop that arrived during a full refresh still owes a post-stop read.
+    if (!$('panel-history').hidden) readAfterStop();
+    return;
+  }
   loaded = false;
   settlePending = false;
   settleVerify = false;
@@ -928,6 +950,18 @@ export function applyHistory(descriptor, result, failure, anchor, sessions = [],
   periodMeters = result.fromCache
     ? null
     : { days: day ? (result.exists ? [result] : []) : result.docs };
+  if (invalidatedDates.size && liveStatus?.charger_online !== false && !settlePending) {
+    const localDate = liveStatus?.local_date;
+    for (const doc of periodMeters?.days ?? []) {
+      if (
+        invalidatedDates.has(doc.id) &&
+        (localDate ? doc.id < localDate : !awaitingStop) &&
+        hasMatchingMeterClose(doc)
+      ) {
+        invalidatedDates.delete(doc.id);
+      }
+    }
+  }
   if (!series.some((point) => point.id === selectedId)) {
     // Prefer the slot the series marks as current (today, this month, the hour
     // in progress), else the newest slot — which is what a paged window, whose
@@ -1278,19 +1312,22 @@ export function enterHistory() {
   active = true;
 }
 
+function readAfterStop() {
+  if (!settlePending || loading || liveStatus?.charger_online === false) return false;
+  settlePending = false;
+  settleVerify = true;
+  readHistory();
+  return true;
+}
+
 export function activateHistory() {
   if (!active) return;
   // A tab left open across local midnight would keep yesterday's window and
   // label it "Today"; reload once when the local date has changed.
   recheckWindow();
   if (!loaded && !loading) loadAll();
-  else if (settlePending && !loading) {
-    // The charge ended while another tab was showing: take the recorded
-    // pricing over exactly once, now that this screen is visible again.
-    settlePending = false;
-    settleVerify = true;
-    readHistory();
-  } else if (settleVerify && !loading) {
+  else if (readAfterStop()) return;
+  else if (settleVerify && !loading && liveStatus?.charger_online !== false) {
     // The settle read's verification, same contract as the push route in
     // showHistoryStatus: after a stop the bridge goes quiet, so the return
     // visit — not the next push — spends the one re-read.
@@ -1327,35 +1364,41 @@ export function showHistoryStatus(data) {
   // keep the last write rather than dropping the screen's input — the figure
   // is anchored to that write and cannot slide while it is held.
   if (data) liveStatus = statusForPricing(data);
-  if (!active) return;
-  // The settle edge: a write that ended charging after one that priced live.
-  // The bridge's offline markers keep the charging label and are not an edge —
-  // the charge has not ended, the contribution simply hides until a live
-  // write returns.
-  if (liveSessionSpan(previous) && data && data.state_label !== 'charging') {
+  const live = liveSessionSpan(liveStatus);
+  const localDate = data?.local_date;
+  // The bridge can reopen the date on a clock replay even while idle.
+  if (localDate) invalidatedDates.add(localDate);
+  if (liveCharging(data)) {
+    if (!localDate && live) {
+      // Legacy observation: remember the whole span, before archive deduplication.
+      const start = new Date(live.started_at);
+      const last = new Date(live.ended_at - 1); // The span's end is exclusive.
+      if (Number.isFinite(start.getTime()) && Number.isFinite(last.getTime())) {
+        for (const id of dayIdsInRange(dayId(start), dayId(last))) invalidatedDates.add(id);
+      }
+    }
+    if (localDate || live) awaitingStop = true;
+  } else if (awaitingStop && data?.charger_online !== false && data?.state_label) {
+    awaitingStop = false;
     settlePending = true;
   }
+  if (!active) return;
   if ($('panel-history').hidden) return;
-  if (settlePending && !loading) {
-    settlePending = false;
-    settleVerify = true;
-    readHistory();
-    return;
-  }
+  if (readAfterStop()) return;
   // The settle read's verification: exactly one more re-read on the next
   // status push, for the session write the bridge retried after the settle
   // read fetched. Hidden pushes hold it for a visible one — or the return
   // visit spends it, in activateHistory — and once spent the idle stream
   // re-reads nothing further.
-  if (settleVerify && !loading) {
+  if (settleVerify && !loading && liveStatus?.charger_online !== false) {
     settleVerify = false;
     readHistory();
     return;
   }
-  // A repaint only when the push could move a live figure — a live span on
-  // either side of it — so idle polls of a hidden charge never rebuild the
-  // chart.
-  if (series.length && (liveSessionSpan(liveStatus) || liveSessionSpan(previous))) {
+  if (
+    series.length &&
+    (live || liveSessionSpan(previous) || liveStatus?.local_date !== previous?.local_date)
+  ) {
     renderKeepingFocus();
   }
 }
@@ -1393,6 +1436,8 @@ export function resetHistory() {
   attribution = null;
   periodMeters = null;
   liveStatus = null;
+  invalidatedDates.clear();
+  awaitingStop = false;
   settlePending = false;
   settleVerify = false;
   chartFocusReserved = false;

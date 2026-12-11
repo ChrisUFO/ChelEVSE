@@ -198,8 +198,11 @@ live session and the whole history immediately.
   days with usable meter readings, it prices the remaining difference at the period's blended
   rate: an addition for energy the sessions cannot explain, or a credit when sessions account for
   more energy than the meter recorded. A server read settles a day when the bridge has published
-  `closed_at`, the meter still matches `closed_kwh`, and the day is not `reopened`. A live span
-  overlapping the day keeps it provisional until a qualifying server read after charging stops.
+  `closed_at`, the meter still matches `closed_kwh`, the day is not `reopened`, and the Pi's
+  last observed `local_date` is strictly later. With older bridges, a live span overlapping
+  the day blocks settlement instead. Going offline removes the live estimate but cannot restore
+  a credit: affected days remain provisional until a qualifying server read. The first online
+  stopped status triggers the bounded re-read.
   There is no browser-clock grace. The marker certifies the recorded meter, not charger agreement
   or complete session attribution. The difference is still priced into the period total if
   either its kWh or money label rounds to zero (such as `USD 0.00`); only the line is hidden.

@@ -744,12 +744,23 @@ function recordedWh(kwh) {
   return Number.isFinite(total) && total > 0 ? total * 1000 : 0;
 }
 
-// The bridge can publish charging status before it writes `reopened`. Keep an
-// overlapped day provisional while the observed span is live: even a matching
-// marker in the retained payload may be about to be invalidated. History's
-// charging→stopped re-read refreshes the payload; the day settles again only
-// if the server-backed marker still matches and the day isn't reopened.
-function settledMeterDifference(spans, window, { days = [], liveSpan } = {}) {
+export function hasMatchingMeterClose(doc) {
+  return (
+    Number.isFinite(doc.closed_at) &&
+    Number.isFinite(doc.closed_kwh) &&
+    Math.abs(doc.kwh - doc.closed_kwh) < 1e-6 &&
+    !doc.reopened
+  );
+}
+
+// Status can arrive before the bridge writes `reopened`. Its local date, not
+// the browser's pricing window, says which dates the bridge is past. Only
+// older snapshots fall back to browser-local overlap.
+function settledMeterDifference(
+  spans,
+  window,
+  { days = [], localDate, liveSpan, invalidatedDates } = {},
+) {
   const pricedSpans = Array.isArray(spans) ? spans : [];
   let recorded = 0;
   let covered = 0;
@@ -761,10 +772,9 @@ function settledMeterDifference(spans, window, { days = [], liveSpan } = {}) {
     const day = rangeWindow(doc.id, doc.id);
     if (!day || day.start < window.start || day.end > window.end) continue;
     if (
-      !Number.isFinite(doc.closed_at) ||
-      !(Number.isFinite(doc.closed_kwh) && Math.abs(doc.kwh - doc.closed_kwh) < 1e-6) ||
-      doc.reopened ||
-      (liveSpan && spanShare(liveSpan, day))
+      !hasMatchingMeterClose(doc) ||
+      invalidatedDates?.has(doc.id) ||
+      (localDate ? doc.id >= localDate : liveSpan && spanShare(liveSpan, day))
     ) {
       complete = false;
       continue;

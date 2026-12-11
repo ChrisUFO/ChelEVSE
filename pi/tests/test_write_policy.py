@@ -9,7 +9,7 @@ import json
 import os
 import sys
 import unittest
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -121,6 +121,35 @@ class FirstWriteTests(WritePolicyBase):
         (write,) = self.writes()
         self.assertEqual(write["total_energy"], 100)
         self.assertEqual(write["state"], 1)
+
+    def test_status_local_date_shares_the_history_clock_across_midnight(self):
+        mst = timezone(timedelta(hours=-7))
+        start = datetime(2026, 11, 24, 23, 59, 15, tzinfo=mst)
+        before = start + timedelta(seconds=40)
+        after = start + timedelta(seconds=50)
+        heartbeat = start + timedelta(seconds=self.IDLE)
+        with (
+            mock.patch.object(bridge, "_localnow", side_effect=[start, before, after, heartbeat]),
+            mock.patch.object(
+                self.tracker.history, "observe", wraps=self.tracker.history.observe
+            ) as history_observe,
+        ):
+            self.apply(total_energy=100)
+            self.clock.advance(40)
+            self.apply(total_energy=100.01)
+            self.clock.advance(10)
+            self.apply(total_energy=100.02)
+            self.tick()
+            self.assertEqual([w["local_date"] for w in self.writes()], ["2026-11-24"])
+            self.clock.advance(self.IDLE - 50)
+            self.tick(observe=lambda: self.apply(total_energy=100.03))
+
+        self.assertEqual(
+            [call.args[1] for call in history_observe.call_args_list], [before, after, heartbeat]
+        )
+        self.assertEqual(
+            [w["local_date"] for w in self.writes()], ["2026-11-24", "2026-11-25"]
+        )
 
 
 class RateLimitTests(WritePolicyBase):
@@ -268,6 +297,7 @@ class HeartbeatTests(WritePolicyBase):
                 "charger_online",
                 "updated_at",
                 "pricing_observed_at",
+                "local_date",
             },
         )
         self.assertEqual(write["amp"], 15.4)

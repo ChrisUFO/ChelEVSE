@@ -2177,6 +2177,126 @@ for (const source of ['legacy', 'pricing observation']) {
   });
 }
 
+test('the Pi date suppresses a retained close before reopen even in an Apia browser', async (t) => {
+  const previousZone = process.env.TZ;
+  process.env.TZ = 'Pacific/Apia';
+  t.after(() => {
+    process.env.TZ = previousZone;
+  });
+  resetHistory();
+  enterHistory();
+  await switchTo('day');
+  const id = '2026-11-24';
+  const anchor = new Date(2026, 10, 24, 12);
+  const observed = new Date('2026-11-24T10:00:00-07:00');
+  assert.equal(observed.getDate(), 25);
+  assert.equal(observed.getHours(), 6);
+  const doc = { ...closedDay(id, 1.5), exists: true, fromCache: false };
+  const sessions = [
+    { wh: 2000, started_at: new Date(2026, 10, 24, 22), ended_at: new Date(2026, 10, 24, 23) },
+  ];
+  const settings = { ...nightly(), currency: 'USD' };
+  const loadDay = (day) => {
+    applyHistory(periodById('day'), day, null, anchor, sessions, observed);
+    showHistorySettings(settings);
+  };
+  const expect = (settled) => {
+    assert.equal(
+      element('history-cost').textContent,
+      settled ? 'USD 0.45' : 'USD 0.60 (provisional)',
+    );
+    assert.equal(element('history-cost-coverage').hidden, !settled);
+  };
+  showHistoryStatus(statusAt(1, +observed, 240, 2000, { local_date: '2026-11-25' }));
+  loadDay(doc);
+  expect(true);
+  showHistoryStatus(
+    statusAt(3, +observed + 1000, 240, 2000, {
+      pricing_observed_at: { toMillis: () => +observed },
+      local_date: id,
+    }),
+  );
+  expect(false);
+  loadDay(doc); // Even a server read can beat the bridge's reopen write.
+  expect(false);
+  loadDay({ ...doc, reopened: true });
+  expect(false);
+  showHistoryStatus(statusAt(1, +observed + 2000, 240, 2000, { local_date: id }));
+  assert.match(element('chart-empty-title').textContent, /Loading/);
+  await readFailed();
+  loadDay(doc); // A matching close cannot settle a day the Pi is still on.
+  expect(false);
+  showHistoryStatus(statusAt(1, +observed + 86400000, 240, 2000, { local_date: '2026-11-25' }));
+  await readFailed();
+  loadDay({ ...doc, fromCache: true });
+  expect(false);
+  loadDay(doc);
+  expect(true);
+});
+
+test('an offline charging status keeps a legacy close invalidated and the stop re-read pending', async (t) => {
+  resetHistory();
+  enterHistory();
+  await switchTo('day');
+  const observed = new Date(2026, 10, 24, 23, 58);
+  const doc = {
+    ...closedDay('2026-11-24', 1.5),
+    exists: true,
+    fromCache: false,
+    hours: { 23: 1.5 },
+  };
+  const sessions = [
+    {
+      wh: 2000,
+      counter_close_wh: 2000,
+      started_at: new Date(2026, 10, 24, 22),
+      ended_at: new Date(2026, 10, 24, 23),
+    },
+  ];
+  const settings = { ...nightly(), currency: 'USD' };
+  const loadDay = (day) => {
+    applyHistory(periodById('day'), day, null, observed, sessions, observed);
+    showHistorySettings(settings);
+  };
+  const cost = () => element('history-cost').textContent;
+  const provisional = () => {
+    assert.equal(cost(), 'USD 0.60 (provisional)');
+    assert.equal(element('history-cost-coverage').hidden, true);
+  };
+  const read = t.mock.method(periodReads, 'day', async () => {
+    throw new Error('simulated failed period read');
+  });
+  loadDay(doc);
+  assert.equal(cost(), 'USD 0.45');
+  const charging = statusAt(3, +observed, 240, 1000);
+  showHistoryStatus(charging);
+  assert.equal(cost(), 'USD 0.90 (provisional)');
+  showHistoryStatus({ ...charging, charger_online: false });
+  provisional();
+  assert.equal(read.mock.callCount(), 0);
+  loadDay(doc);
+  provisional();
+  loadDay({ ...doc, reopened: true });
+  provisional();
+
+  const stopped = statusAt(1, +observed + 1000, 240, 1000);
+  showHistoryStatus(stopped);
+  assert.equal(read.mock.callCount(), 1);
+  await readFailed();
+  showHistoryStatus(stopped);
+  assert.equal(read.mock.callCount(), 2);
+  await readFailed();
+  showHistoryStatus(stopped);
+  assert.equal(read.mock.callCount(), 2);
+  loadDay({ ...doc, fromCache: true });
+  provisional();
+  loadDay({ ...doc, reopened: true });
+  provisional();
+  loadDay(doc);
+  assert.equal(cost(), 'USD 0.45');
+  assert.equal(element('history-cost-coverage').hidden, false);
+});
+
 test('a prior day without a close stays provisional with a live charge crossing midnight', async () => {
   resetHistory();
   enterHistory();

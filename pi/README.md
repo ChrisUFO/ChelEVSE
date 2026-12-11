@@ -485,7 +485,10 @@ timestamped line and the loop carries on at its next interval.
 
 `status/current` carries the curated set (`state`, `state_label`, `amp`,
 `voltage`, `power`, `session_energy`, `total_energy`, `elapsed`, `vehicle`,
-`pilot`, `charger_online`, `updated_at`), not the whole raw `/status` object.
+`pilot`, `charger_online`, `updated_at`, `pricing_observed_at`, `local_date`),
+not the whole raw `/status` object. `local_date` is the state-bearing observation's
+Pi-local `YYYY-MM-DD`, sampled with the clock used for history attribution.
+It rides normal status publications without triggering a write by itself.
 No temperature field is written (#159): the per-sensor readings are parsed for
 the health gate alone and dropped at the sink, and values stored by an older
 bridge are simply never read again (the schema is additive).
@@ -533,6 +536,7 @@ guards are unchanged). The cadence, by field kind:
 Kept outside the policy: the offline edge (`charger_online: false`) still
 writes immediately on every failed poll — it is the one write that must not
 wait — while its journal line and push fire once per outage, on the edge.
+The offline merge preserves the last observation's `local_date` and state.
 `status/health` and `status/config` keep their own loops' cadences.
 
 ### History flush (issue #94)
