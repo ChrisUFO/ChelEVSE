@@ -452,6 +452,59 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(len(self.marker_writes()), 1)
         self.assertEqual([write[1] for write in self.db.writes[-2:]], ["sessions", "history"])
 
+    def test_shutdown_attempts_all_pending_sessions_once_before_close(self):
+        for fail_older in (False, True):
+            with self.subTest(fail_older=fail_older):
+                self.db.data["history"] = {DAY: dict(DAY_DOC)}
+                self.db.data["sessions"] = {}
+                self.db.writes.clear()
+                self.sink = self.new_sink()
+                tracker = self.sink.tracker
+                pending = tracker.pending_sessions
+                older = {
+                    "_id": "older", "started_at": self.now - timedelta(hours=2),
+                    "ended_at": self.now, "wh": 500,
+                }
+                # The live retry rotation can leave the oldest payload at the tail.
+                pending.update({
+                    "newer": {
+                        "_id": "newer", "started_at": self.now - timedelta(minutes=1),
+                        "ended_at": self.now, "wh": 100,
+                    },
+                    "older": older,
+                })
+                with mock.patch.object(tracker, "_flush_pending_session"):
+                    self.observe()
+                tracker.history.observe(0.1, self.now - timedelta(hours=2))
+                attempts = []
+                write = FakeDocument.set
+                check = self.sink._check_day_close
+
+                def track_write(ref, *args, **kwargs):
+                    self.assertTrue(self.sink._lock.locked())
+                    attempts.append(ref.id if ref.collection == "sessions" else ref.collection)
+                    if ref.collection == "sessions" and ref.id == "older" and fail_older:
+                        raise RuntimeError("session-only write failure")
+                    return write(ref, *args, **kwargs)
+
+                def track_check(**kwargs):
+                    attempts.append("close check")
+                    return check(**kwargs)
+
+                with (
+                    mock.patch.object(FakeDocument, "set", track_write),
+                    mock.patch.object(self.sink, "_check_day_close", side_effect=track_check),
+                ):
+                    self.sink.drain_history()
+                self.assertEqual(attempts, ["history", "older", "newer", "close check"])
+                self.assertEqual(pending, {"older": older} if fail_older else {})
+                self.assertEqual(
+                    list(self.db.data["sessions"]), ["newer"] if fail_older else ["older", "newer"]
+                )
+                self.assertEqual(
+                    [day for day, _, _ in self.marker_writes()], [] if fail_older else [DAY]
+                )
+
     def test_backward_clock_growth_recloses_with_new_meter(self):
         for flush_during_rollback in (True, False):
             with self.subTest(flush_during_rollback=flush_during_rollback):

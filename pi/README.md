@@ -559,8 +559,9 @@ time minus `elapsed`, without backdating the measured interval. After the
 stop, any overlapping failed write still holds the day. Pending sessions are
 kept by ID and retried one per complete observation, rotating failures;
 both aggregate and interval spans can hold a date. Shutdown drains meter
-deltas first, retries one pending session second, and checks markers last,
-under the same lock.
+deltas first, attempts each outstanding session payload once in oldest-first
+order, and checks markers last, under the same lock. Each payload is removed
+only if its own write succeeds.
 
 The first ready observation (including charged-but-idle) starts catch-up
 90 local dates back by default. Checks enroll up to three elapsed dates at a

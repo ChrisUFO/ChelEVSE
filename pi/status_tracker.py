@@ -1081,8 +1081,12 @@ class StatusTracker:
             self._write_session(session_id, self.pending_sessions.pop(session_id))
 
     def drain_session(self):
-        """Retry one session under the apply lock, after the shutdown meter drain."""
-        self._flush_pending_session()
+        """Attempt each pending session once under the apply lock at shutdown."""
+        pending = sorted(
+            self.pending_sessions.items(), key=lambda item: (item[1]["started_at"], item[0])
+        )
+        for session_id, record in pending:
+            self._write_session(session_id, record)
 
     def record_history(self, total):
         """Accumulate the total_energy delta into the history accumulator.

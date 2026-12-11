@@ -160,7 +160,9 @@ even if nothing flushes. For a still-active straddler, including a bridge
 restart during the charge, the marker must wait for the stop, all overlapping
 session writes to land, and the day's pending kWh to drain. A later unrelated
 session write must not clear an earlier failed session ID. Shutdown must
-attempt the meter drain, then the session retry, then marker checks.
+attempt the meter drain, then each outstanding session payload once, oldest
+first, then check markers. Verify that only successful writes remove their
+payloads and that a failed overlap still holds the marker.
 
 Verify that marker updates do not create a document or change `kwh`, `hours`,
 or `gap_wh`, and that an unchanged, closed meter keeps its timestamp across a

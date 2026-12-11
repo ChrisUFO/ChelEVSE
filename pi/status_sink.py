@@ -344,7 +344,7 @@ class StatusSink:
             self._check_day_close()
 
     def drain_history(self):
-        """Drain history, retry a pending session, then check day markers.
+        """Drain history, retry all pending sessions once, then check day markers.
 
         The status and MQTT loops are daemon threads ``run()`` never joins,
         so an apply can still be mid-flight when the drain fires; every

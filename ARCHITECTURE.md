@@ -219,8 +219,10 @@ through failed IDs. The close check considers every outstanding payload's
 measured intervals and aggregate span.
 
 One sink lock covers applies and flushes. Shutdown drains the meter first,
-retries one session second, and checks markers last. The first complete
-observation with state after a successful seed enables checks, even if idle.
+attempts each outstanding session payload once, oldest first, and checks
+markers last. Each payload is removed only if its own write succeeds. The
+first complete observation with state after a successful seed enables checks,
+even if idle.
 The first-unprocessed-date pointer starts 90 Pi-local dates back by default
 and enrolls up to three elapsed dates per check, oldest first, including
 after live gaps. Landed flushes re-enroll days; a missing or meterless
