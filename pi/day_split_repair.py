@@ -173,14 +173,20 @@ def classify_session(document, spans, shares):
                    proposed_wh=total, intervals=intervals)
 
 
-def _fixed_shares(document, row, spans):
+def _fixed_shares(document, row, spans, bounds):
     if (document.get("intervals_source") == DAY_SPLIT_SOURCE
             or row.interval_sum is None
             or abs(row.interval_sum - row.stored_wh) > energy_tolerance(row.stored_wh)):
         return None
-    # Attribute each observed interval by its own overlap, not the session's
-    # wall clock. Refuse inconsistent endpoints rather than losing evidence.
+    # Same-day observations can extend past session endpoints without changing
+    # their day. Use the full day so that none of their energy is clipped.
     start, end = _span(document)
+    if len(spans) == 1:
+        day = next(iter(spans))
+        start, end = bounds[day]
+        spans = {day: (start, end)}
+    # For cross-day sessions keep the endpoint guard and attribute by interval
+    # overlap, not by pro-rating the entire session.
     amounts = {day: [] for day in spans}
     for entry in document["intervals"]:
         lo, hi = _span(entry)
@@ -223,7 +229,7 @@ def build_split(days, meters, documents, zone, fresh_from):
                 day: (max(lo, start), min(hi, end)) for day, (lo, hi) in bounds.items()
                 if max(lo, start) < min(hi, end)
             }
-            observed = _fixed_shares(document, row, spans[key])
+            observed = _fixed_shares(document, row, spans[key], bounds)
             shares[key] = observed if observed is not None else {}
             if observed is not None:
                 fixed.add(key)

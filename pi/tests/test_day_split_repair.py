@@ -91,6 +91,44 @@ class DaySplitTests(unittest.TestCase):
         self.assertAlmostEqual(plan.days[days[2]].meter - plan.days[days[2]].remainder, 11338.929, places=3)
         self.assertEqual(plan.days[days[3]].remainder, 0)
 
+    def test_single_day_observations_can_start_before_session(self):
+        (day,) = days = parse_window("2026-10-22..2026-10-22")
+        meters = {day: {"kwh": 3.0475600000000043}}
+        docs = {}
+        for key, start, end, wh, elapsed, observed_start, observed_end in (
+            ("1792698073", "2026-10-22T19:41:13.544698", "2026-10-22T20:39:39.544698",
+             1795.504, 3506, "2026-10-22T19:41:09.769916", "2026-10-22T20:39:39.544684"),
+            ("1792719618", "2026-10-23T01:40:18.333686", "2026-10-23T02:19:27.333686",
+             1204.301, 2349, "2026-10-23T01:40:15.333299", "2026-10-23T02:19:27.333675"),
+        ):
+            docs[key] = document(start, end, wh, elapsed)
+            docs[key]["intervals"] = [
+                dict(started_at=instant(observed_start), ended_at=instant(observed_end), wh=wh)
+            ]
+
+        plan = build_split(days, meters, docs, ZONE, FRESH_FROM)
+        for key, doc in docs.items():
+            with self.subTest(key=key):
+                row = plan.sessions[key]
+                self.assertEqual(row.classification, "settled")
+                self.assertEqual(row.days, (day,))
+                self.assertEqual(row.interval_sum, doc["wh"])
+        self.assertEqual(plan.classification, "not-short")
+        self.assertFalse(plan.blocked)
+        self.assertFalse(plan.writes)
+        self.assertAlmostEqual(plan.days[day].pinned, 2999.805, places=8)
+        self.assertAlmostEqual(plan.days[day].remainder, 47.755, places=8)
+
+    def test_single_day_observation_outside_local_day_is_a_conflict(self):
+        (day,) = days = parse_window("2026-10-22..2026-10-22")
+        doc = document("2026-10-22T06:00:03", "2026-10-22T07:00", 1000, 3597, 1000)
+        doc["intervals"][0]["started_at"] = instant("2026-10-22T05:59:59")
+        plan = build_split(days, {day: {"kwh": 1.5}}, {"observed": doc}, ZONE, FRESH_FROM)
+        self.assertEqual(plan.sessions["observed"].classification, "fixed-intervals-conflict")
+        self.assertEqual(plan.classification, "fixed-intervals-conflict")
+        self.assertTrue(plan.blocked)
+        self.assertFalse(plan.writes)
+
     def test_disjoint_shortage_cannot_replace_reconciling_observed_intervals(self):
         days = parse_window("2026-10-19..2026-10-21")
         meters = {day: {"kwh": kwh} for day, kwh in zip(days, (0.8, 0.2, 0.5))}
