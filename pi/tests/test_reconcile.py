@@ -241,6 +241,32 @@ class ObservationSkewTests(LoopBase):
     the tolerance floor covers it: the window is clamped to the floor's
     coverage at the charger's 48 A ceiling (~59 s on the UK band top)."""
 
+    def test_post_sample_growth_cannot_clear_a_real_gap(self):
+        self.authorize()
+        self.seed_history(5.0)
+        self.note(5.3, _at(14))
+        self.now = _at(14)
+        self.run_loop(1)
+        (warning,) = self.warnings()
+        self.assertIn("gap 0.300 kwh (bridge low)", warning)
+
+        # Replay the wider-window case without changing production freshness.
+        self.now = _at(14, 1, 40)
+        self.seed_pending(0.300)
+        evaluate = self.reconciler.evaluate
+        verdicts = []
+
+        def capture(**kwargs):
+            verdicts.append(evaluate(**kwargs))
+            return verdicts[-1]
+
+        with mock.patch.object(self.reconciler, "evaluate", side_effect=capture):
+            self.run_loop(1, sample_max_age=120)
+        self.assertEqual(verdicts, ["held"])
+        self.assertIn((self.DAY, "day"), self.reconciler._episodes)
+        self.assertIsNone(self.reconciler._last_clean)
+        self.assert_no_writes()
+
     def test_an_aged_same_day_sample_tolerates_the_feed_gap(self):
         # Midnight earned warning authority (the rollover rule, PR-2); the
         # 13:59 evaluation is clean. 14:00: the
