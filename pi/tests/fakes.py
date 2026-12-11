@@ -158,7 +158,7 @@ class FakeDocument:
     def reference(self):
         return self
 
-    def get(self):
+    def get(self, *, retry=None, timeout=None):
         if self._db.fail_reads:
             raise RuntimeError("read failed")
         store = self._db.data.get(self.collection, {})
@@ -195,7 +195,7 @@ class FakeDocument:
             store[self.id] = _merge_recursive({}, data)
         self._db.bump_version(self.collection, self.id)
 
-    def update(self, data, option=None):
+    def update(self, data, option=None, *, retry=None, timeout=None):
         if self._db.write_error is not None:
             raise self._db.write_error
         if self._db.fail_writes:
@@ -328,35 +328,6 @@ class FakeCollection:
         return FakeQuery(self._db, self.name).limit(count)
 
 
-class FakeTransaction(firestore.Transaction):
-    """Run the SDK's transaction wrapper with one queued in-memory write."""
-
-    def __init__(self, db):
-        super().__init__(db)
-        self._write = None
-
-    def _begin(self, retry_id=None):
-        self._id = b"fake-transaction"
-        self._write = None
-
-    def get(self, ref):
-        yield ref.get()
-
-    def set(self, ref, data, merge=False):
-        assert self._write is None, "this fake supports one write per transaction"
-        self._write = (ref, data, merge)
-
-    def _commit(self):
-        if self._write is not None:
-            ref, data, merge = self._write
-            ref.set(data, merge=merge)
-        self._rollback()
-
-    def _rollback(self):
-        self._write = None
-        self._clean_up()
-
-
 class FakeDB:
     """Minimal Firestore client: {collection: {doc_id: dict}} plus fault flags."""
 
@@ -395,10 +366,6 @@ class FakeDB:
 
     def collection(self, name):
         return FakeCollection(self, name)
-
-    def transaction(self):
-        return FakeTransaction(self)
-
 
 class FakeResponse:
     def __init__(self, status_code=200, payload=None, text=""):

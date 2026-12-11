@@ -147,20 +147,37 @@ no-intraday panel instead.
 Read an existing `history/<date>` and the bridge journal around Pi-local
 midnight. The first complete applied observation with state after a
 successful tracker seed enables close checks; charged-but-idle qualifies.
-At startup, the window is the three preceding Pi-local dates as of that
-observation, not process start time. Live gaps are caught up in batches of
-up to three new elapsed dates per check.
+The startup window covers 90 preceding Pi-local dates by default as of
+that observation, not process start time. Startup and live gaps are enrolled
+oldest first, up to three elapsed dates per check. Marker attempts (including
+reopens) also have a three-date budget. A failed read, update, or version
+check retries from a fresh snapshot after 30 seconds; a missing or
+archive-only day retires until a meter flush lands.
 
 A day cannot close while it is the current local day. After midnight, an
-eligible prior day gains `closed_at` and `closed_kwh` even if the charger
-stays idle and nothing flushes. If a charge is still open from that day,
-the marker must wait for the interval to close, any overlapping session
-write to land, and the day's pending kWh to drain. The marker must not
-create a document or change `kwh`, `hours`, or `gap_wh`. Verify that an
-unchanged meter preserves the timestamp across a restart. If a later
-accumulator flush changes a prior day's meter by at least `1e-6` kWh, the
-pair is refreshed once the day can close again. Check the `history closed`
-or `history re-closed` journal line for the meter and trigger.
+eligible prior day gains `closed_at` and `closed_kwh` with `reopened: false`
+even if nothing flushes. For a still-active straddler, including a bridge
+restart during the charge, the marker must wait for the stop, all overlapping
+session writes to land, and the day's pending kWh to drain. A later unrelated
+session write must not clear an earlier failed session ID. Shutdown must
+attempt the meter drain, then the session retry, then marker checks.
+
+Verify that marker updates do not create a document or change `kwh`, `hours`,
+or `gap_wh`, and that an unchanged, closed meter keeps its timestamp across a
+restart. In a local test with clock rollback, the marked date gets
+`reopened: true` while matching meters can still coexist with buffered energy.
+When the date elapses again and is eligible, the new pair clears that flag
+in the same update. A late landed meter change of at least `1e-6` kWh also
+refreshes the pair. Check the `history closed` or `history re-closed` journal
+line for the meter and trigger.
+
+**PR-4 rollout gate:** Once catch-up has had enough successful checks, verify
+marker coverage for the history PR-4 will price, including the October
+residual cases in #282. A settled document has `closed_at`, matching usable
+`kwh` and `closed_kwh` (difference below `1e-6` kWh), and no active `reopened`
+flag. If required metered dates are older than the startup window or are still
+unmarked, resolve coverage before switching readers; do not silently drop
+their residuals.
 
 The marker settles the meter, not the session archive. Late session repair
 can change covered Wh and the History adjustment without moving the

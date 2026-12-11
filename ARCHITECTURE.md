@@ -210,21 +210,31 @@ Firestore bills per document written. Per-state table and rationale:
 
 The accumulator attributes each meter delta to the Pi-local day and hour of
 observation. A day can close only if it is past, its pending kWh is zero, no
-open interval started on or before it, no pending session write overlaps it,
-and its history document exists. Unknown inputs defer the check. One sink
-lock covers status applies, flushes, the shutdown session retry and close
-checks. The first complete applied observation with state after a successful
-tracker seed opens the readiness gate; charged-but-idle qualifies. The first
-check starts with the three local dates immediately before that observation.
-Later checks enroll up to three more elapsed dates at a time, even while idle,
-and retry dates that were held or failed.
+open interval started on or before it, no outstanding session payload overlaps
+it, and its history document has a usable meter. A charge already active at
+the first ready observation also holds dates from `observation − elapsed`
+until a confirmed stop, without backdating metering. Failed session payloads
+are kept by session ID; one retry per applied complete observation rotates
+through failed IDs. The close check considers every outstanding payload's
+measured intervals and aggregate span.
 
-A Firestore transaction writes `closed_at` (server timestamp) and `closed_kwh`
-(the persisted `kwh`) together with `merge=["closed_at", "closed_kwh"]`. A
-flush re-enrolls affected past dates. If `abs(kwh - closed_kwh) < 1e-6`, the
-bridge leaves the marker unchanged, including on restart. Otherwise it
-re-closes once eligible; a timestamp without a usable `closed_kwh` does not
-establish settlement. The marker does not write `kwh`, `hours` or `gap_wh`.
+One sink lock covers applies and flushes. Shutdown drains the meter first,
+retries one session second, and checks markers last. The first complete
+observation with state after a successful seed enables checks, even if idle.
+The first-unprocessed-date pointer starts 90 Pi-local dates back by default
+and enrolls up to three elapsed dates per check, oldest first, including
+after live gaps. Landed flushes re-enroll days; a missing or meterless
+document is retired until a flush lands. Each check attempts at most three
+marker dates, including reopens, with a one-second deadline per read/update,
+no SDK retry, and 30-second backoff on failure.
+
+A marker-only update conditioned on the snapshot version writes `closed_at`
+(server timestamp), `closed_kwh` (persisted `kwh`), and `reopened: false`
+together. A rollback to a marked day writes `reopened: true` independently
+of any flush. Settlement requires `closed_at`, a usable `closed_kwh` matching
+`kwh` within `1e-6` kWh, and no active `reopened` flag. Only a reopened or
+changed meter needs a new pair once eligible; unchanged markers survive a
+restart. Marker writes do not touch `kwh`, `hours`, or `gap_wh`.
 It settles the **meter**, not the session archive: late session repair can
 still change covered Wh and the History adjustment without changing the marker.
 

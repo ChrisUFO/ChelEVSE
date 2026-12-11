@@ -509,7 +509,7 @@ class SiteQuotaFailureTests(unittest.TestCase):
         tracker._write_session(
             "s1", {"started_at": moment, "ended_at": moment, "wh": 100.0, "elapsed": 1}
         )
-        self.assertIsNotNone(tracker.pending_session)
+        self.assertTrue(tracker.pending_sessions)
         self.assertEqual(
             self.quota_lines(),
             [
@@ -543,7 +543,7 @@ class SiteQuotaFailureTests(unittest.TestCase):
         tracker._write_session(
             "s1", {"started_at": moment, "ended_at": moment, "wh": 100.0, "elapsed": 1}
         )
-        self.assertIsNotNone(tracker.pending_session)
+        self.assertTrue(tracker.pending_sessions)
         self.assertEqual(self.quota_lines(), [])
         self.assertEqual(self.counter.snapshot()[0], 0)
 

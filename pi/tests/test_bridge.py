@@ -880,7 +880,7 @@ class SessionTests(unittest.TestCase):
     def test_no_negative_or_zero_wh_record(self):
         self.finalize(self.start + timedelta(hours=1), 0, 0, vehicle=0)
         self.assertEqual(self.sessions(), {})
-        self.assertIsNone(self.tracker.pending_session)
+        self.assertFalse(self.tracker.pending_sessions)
 
     def test_an_accumulated_total_survives_a_zeroed_end_tick(self):
         # Firmware zeroes session_energy on the end tick; after an in-block
@@ -898,11 +898,11 @@ class SessionTests(unittest.TestCase):
         self.db.fail_writes = True
         self.finalize(self.start + timedelta(hours=1), 6000, 3600, vehicle=0)
         self.assertEqual(self.sessions(), {})
-        self.assertIsNotNone(self.tracker.pending_session)
+        self.assertTrue(self.tracker.pending_sessions)
         self.db.fail_writes = False
         self.tracker._flush_pending_session()
         self.assertEqual(len(self.sessions()), 1)
-        self.assertIsNone(self.tracker.pending_session)
+        self.assertFalse(self.tracker.pending_sessions)
 
     def test_malformed_prior_session_falls_back_to_a_fresh_record(self):
         self.db.data["sessions"] = {
@@ -1894,7 +1894,7 @@ class IntervalTests(unittest.TestCase):
         self.tick(1, 0, 0)
         self.assertEqual(self.sessions(), {})
         self.assertIsNone(self.tracker.open_interval)
-        self.assertIsNone(self.tracker.pending_session)
+        self.assertFalse(self.tracker.pending_sessions)
 
     def test_a_failed_finalize_write_retries_on_later_ticks_and_persists(self):
         # A Firestore failure at the session close must not lose the record:
@@ -1906,14 +1906,14 @@ class IntervalTests(unittest.TestCase):
         self.db.fail_writes = True
         self.tick(1, 4000, 2400)  # the close write fails; the record is held
         self.assertEqual(self.sessions(), {})
-        self.assertIsNotNone(self.tracker.pending_session)
+        self.assertTrue(self.tracker.pending_sessions)
         self.db.fail_writes = False
         self.tick(1, 4000, 2400)  # the next tick retries the pending write
         (record,) = self.sessions().values()
         self.assertEqual(record["wh"], 4000.0)
         (interval,) = record["intervals"]
         self.assertAlmostEqual(interval["wh"], 4000.0)
-        self.assertIsNone(self.tracker.pending_session)
+        self.assertFalse(self.tracker.pending_sessions)
 
     def test_a_pending_close_retry_keeps_the_watched_clear_evidence(self):
         # The close write fails and the retry happens on each idle tick, but
@@ -1925,7 +1925,7 @@ class IntervalTests(unittest.TestCase):
         self.tick(3, 2000, 3000)
         self.db.fail_writes = True
         self.tick(1, 2000, 3000)  # the close write fails; the record is held
-        self.assertIsNotNone(self.tracker.pending_session)
+        self.assertTrue(self.tracker.pending_sessions)
         self.tick(1, 0, 3000)  # the retry fails; low sample 1
         self.tick(1, 0, 3000)  # the retry fails; low sample 2
         self.assertEqual(self.tracker.live_consecutive_wh, 0.0)
@@ -1953,12 +1953,12 @@ class IntervalTests(unittest.TestCase):
         self.db.fail_writes = True
         self.tick(1, 4000, 2400)  # the close write fails; the record is held
         self.assertEqual(self.sessions(), {})
-        self.assertIsNotNone(self.tracker.pending_session)
+        self.assertTrue(self.tracker.pending_sessions)
         self.db.fail_writes = False
         self.tracker.drain_session()  # the shutdown drain, off the loops
         (record,) = self.sessions().values()
         self.assertEqual(record["wh"], 4000.0)
-        self.assertIsNone(self.tracker.pending_session)
+        self.assertFalse(self.tracker.pending_sessions)
         # With nothing pending the drain is a no-op.
         self.tracker.drain_session()
         self.assertEqual(len(self.sessions()), 1)
@@ -2099,13 +2099,13 @@ class IntervalTests(unittest.TestCase):
         self.db.fail_writes = True
         self.tick(1, 6000, 3600)
         self.assertEqual(self.sessions(), {})
-        self.assertIsNotNone(self.tracker.pending_session)
+        self.assertTrue(self.tracker.pending_sessions)
         self.db.fail_writes = False
         self.tick(1, 6000, 3600, step=timedelta(seconds=60))
         (record,) = self.sessions().values()
         self.assertEqual(record["wh"], 6000.0)
         self.assertEqual(record["counter_close_wh"], 6000.0)
-        self.assertIsNone(self.tracker.pending_session)
+        self.assertFalse(self.tracker.pending_sessions)
 
     def test_a_legacy_candidate_merges_to_the_same_wh_and_gains_the_field(self):
         # A candidate written before the field existed takes today's merge

@@ -9,10 +9,11 @@ facts, and the pending-queue capacity constants.
 
 import queue
 import threading
-from datetime import timedelta
+from datetime import date, timedelta
 
 from firebase_admin import firestore
 
+from parsing import _is_number
 from write_counter import WriteCounter
 from write_policy import WritePolicy
 
@@ -98,6 +99,7 @@ class StatusSink:
         self.notifier = notifier
         self._day_close = day_close
         self._day_close_ready = False
+        self._startup_charge_day = None
         # Successful status/current writes are counted here (issue #96);
         # ``run()`` threads one counter through every write site.
         self.counter = counter or WriteCounter()
@@ -342,7 +344,7 @@ class StatusSink:
             self._check_day_close()
 
     def drain_history(self):
-        """Drain pending session and history writes before the final close check.
+        """Drain history, retry a pending session, then check day markers.
 
         The status and MQTT loops are daemon threads ``run()`` never joins,
         so an apply can still be mid-flight when the drain fires; every
@@ -352,9 +354,9 @@ class StatusSink:
         concurrent interval flush would double-write pending energy).
         """
         with self._lock:
-            self.tracker.drain_session()
             self.tracker.history.flush("shutdown")
-            self._check_day_close()
+            self.tracker.drain_session()
+            self._check_day_close(observed=True)
 
     def _check_day_close(self, *, observed=False):
         history = self.tracker.history
@@ -368,7 +370,8 @@ class StatusSink:
         landed_days = history.last_landed_days
         if observed or drained_on is not None or landed_days:
             if self._day_close.check(
-                self.tracker, drained_on=drained_on, landed_days=landed_days
+                self.tracker, drained_on=drained_on, landed_days=landed_days,
+                startup_charge_day=self._startup_charge_day,
             ):
                 history.last_drained_on = None
                 landed_days.clear()
@@ -525,6 +528,24 @@ class StatusSink:
             and complete
             and fields.get("state") is not None
         ):
+            if tracker.state != 3:
+                self._startup_charge_day = None
+            elif not self._day_close_ready:
+                # History prices the cumulative span, not just this process's
+                # measured interval. Keep that older start out of metering.
+                anchor = fields.get("pricing_observed_at")
+                if anchor is None:
+                    delay = 0 if observed_at is None else max(0, self.policy.clock() - observed_at)
+                    anchor = _utcnow() - timedelta(seconds=delay)
+                elapsed = tracker.last_charging_elapsed
+                self._startup_charge_day = date.min
+                if _is_number(elapsed) and elapsed >= 0:
+                    try:
+                        self._startup_charge_day = (
+                            anchor - timedelta(seconds=elapsed)
+                        ).astimezone().date()
+                    except (OverflowError, ValueError):
+                        pass  # Unknown start: keep the hold until a confirmed stop.
             self._day_close_ready = True
         self._check_day_close(observed=True)
 

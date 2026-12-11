@@ -111,7 +111,8 @@ class StatusTracker:
         self.last_charging_elapsed = None
         self.seeded = False
         self.seed_retry_at = 0.0
-        self.pending_session = None
+        self.pending_sessions = {}
+        self._last_finalized_session_id = None
         self._history_paused_logged = False
         # Charging intervals: the open one while state 3 and the session_energy
         # baseline the next tick's grown-by delta is measured from.
@@ -855,9 +856,10 @@ class StatusTracker:
         return [{"started_at": started_at, "ended_at": ended_at, "wh": float(wh)}]
 
     def _latest_session(self):
-        """Most recent session record (a pending write wins), or None."""
-        if self.pending_session is not None:
-            return self.pending_session
+        """Use the latest finalized payload if its write is still pending."""
+        pending = self.pending_sessions.get(self._last_finalized_session_id)
+        if pending is not None:
+            return pending
         try:
             docs = list(
                 self.db.collection("sessions")
@@ -1050,6 +1052,7 @@ class StatusTracker:
         # close's retries would erase the idle readings that witnessed a clear.
         self.live_consecutive_wh = None
         self.live_reading_wh = None
+        self._last_finalized_session_id = session_id
         self._write_session(session_id, merged)
 
     def _write_session(self, session_id, record):
@@ -1064,27 +1067,21 @@ class StatusTracker:
             self.db.collection("sessions").document(session_id).set(payload)
         except Exception as exc:
             self.counter.note_failure(exc)
-            self.pending_session = {**payload, "_id": session_id}
+            self.pending_sessions[session_id] = {**payload, "_id": session_id}
             log(f"session write failed ({exc.__class__.__name__}: {exc}); will retry")
         else:
             self.counter.record("session")
-            self.pending_session = None
+            self.pending_sessions.pop(session_id, None)
             log(f"session recorded: {session_id} ({payload['wh']:g} Wh)")
 
     def _flush_pending_session(self):
-        """Retry a session write that failed on an earlier tick."""
-        if self.pending_session is None:
-            return
-        record = self.pending_session
-        self._write_session(record.get("_id"), record)
+        """Retry at most one write per tick, rotating failures to the back."""
+        if self.pending_sessions:
+            session_id = next(iter(self.pending_sessions))
+            self._write_session(session_id, self.pending_sessions.pop(session_id))
 
     def drain_session(self):
-        """Give a still-pending session record one final, bounded attempt.
-
-        The sink calls this under its apply lock before the shutdown history
-        drain and day-close check. One attempt, not a loop: a failure is
-        logged by the write itself and the record is lost with the process.
-        """
+        """Retry one session under the apply lock, after the shutdown meter drain."""
         self._flush_pending_session()
 
     def record_history(self, total):
