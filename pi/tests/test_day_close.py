@@ -4,6 +4,7 @@ import os
 import sys
 import time
 import unittest
+from configparser import ConfigParser
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -41,6 +42,16 @@ class PredicateTests(unittest.TestCase):
         ):
             with self.subTest(case=case):
                 self.assertIs(closable(day, TODAY, pending, started, exists), expected)
+
+
+class ShutdownBudgetTests(unittest.TestCase):
+    def test_stop_budget_matches_shipped_systemd_unit(self):
+        unit = ConfigParser(interpolation=None)
+        with (Path(__file__).resolve().parents[1] / "chelevse-bridge.service").open() as source:
+            unit.read_file(source)
+        self.assertEqual(
+            unit.getint("Service", "TimeoutStopSec"), status_sink.SHUTDOWN_STOP_SECONDS
+        )
 
 
 class PublisherTests(unittest.TestCase):
@@ -587,6 +598,40 @@ class PublisherTests(unittest.TestCase):
                     self.assertEqual(attempts, [(DAY, 5), ("older", 5), ("newer", 5)])
                     self.assertEqual(list(self.db.data["sessions"]), ["older", "newer"])
                     self.assertFalse(tracker.pending_sessions)
+
+    def test_budget_skipped_straddler_holds_marker_until_written(self):
+        tracker = self.sink.tracker
+        tracker.pending_sessions.update({
+            "straddler": {
+                "_id": "straddler", "started_at": self.now - timedelta(hours=2),
+                "ended_at": self.now, "wh": 500,
+            },
+            "newer": {
+                "_id": "newer", "started_at": self.now - timedelta(minutes=1),
+                "ended_at": self.now, "wh": 100,
+            },
+        })
+        with mock.patch.object(tracker, "_flush_pending_session"):
+            self.observe()
+        self.assertFalse(self.marker_writes())
+        pending = dict(tracker.pending_sessions)
+        first_write = len(self.db.writes)
+
+        self.clock = status_sink.SHUTDOWN_STOP_SECONDS - status_sink.SHUTDOWN_MARKER_RESERVE
+        with mock.patch.object(status_sink, "monotonic", return_value=self.clock):
+            self.sink.drain_history(started_at=0)
+            self.assertFalse(self.marker_writes())
+            self.assertEqual(tracker.pending_sessions, pending)
+            self.assertEqual(self.db.writes[first_write:], [])
+
+            self.sink.drain_history(started_at=self.clock)
+
+        self.assertFalse(tracker.pending_sessions)
+        self.assertEqual([day for day, _, _ in self.marker_writes()], [DAY])
+        self.assertEqual(
+            [(write[1], write[2]) for write in self.db.writes[first_write:]],
+            [("sessions", "straddler"), ("sessions", "newer"), ("history", DAY)],
+        )
 
     def test_backward_clock_growth_recloses_with_new_meter(self):
         for flush_during_rollback in (True, False):

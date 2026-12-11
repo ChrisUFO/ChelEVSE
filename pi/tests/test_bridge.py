@@ -6856,6 +6856,49 @@ class HostSwapTests(unittest.TestCase):
         self.assertFalse(any("status loop error" in line for line in logs), logs)
 
 
+class ShutdownSignalTests(unittest.TestCase):
+    def test_drain_uses_first_signal_time_after_teardown(self):
+        sigterm, sigint = bridge.signal.SIGTERM, bridge.signal.SIGINT
+        for first, second in ((sigterm, sigint), (sigint, sigterm)):
+            with self.subTest(first=first):
+                handlers = {}
+
+                def command_loop(*args):
+                    clock.return_value = 100
+                    handlers[first](first, None)
+                    self.assertTrue(bridge._stop.is_set())
+                    self.assertEqual(bridge._stop_requested_at, 100)
+                    clock.return_value = 102
+                    handlers[second](second, None)
+                    self.assertEqual(bridge._stop_requested_at, 100)
+
+                def join(*, timeout):
+                    clock.return_value += timeout
+
+                def drain(*, started_at):
+                    self.assertGreater(clock.return_value, 102)
+                    self.assertEqual(started_at, 100)
+
+                with (
+                    mock.patch.dict(bridge._FILE_ENV, {}, clear=True),
+                    mock.patch.dict(os.environ, {}, clear=True),
+                    mock.patch.object(bridge, "init_firestore", return_value=FakeDB()),
+                    mock.patch.object(bridge, "make_charger_session"),
+                    mock.patch.object(bridge, "log"),
+                    mock.patch.object(bridge, "_stop", threading.Event()),
+                    mock.patch.object(bridge, "_stop_requested_at", None),
+                    mock.patch.object(bridge.time, "monotonic", return_value=0) as clock,
+                    mock.patch.object(bridge.signal, "signal", side_effect=handlers.__setitem__),
+                    mock.patch.object(bridge.threading, "Thread") as thread,
+                    mock.patch.object(bridge, "command_loop", side_effect=command_loop),
+                    mock.patch.object(bridge, "StatusSink") as sink,
+                ):
+                    thread.return_value.join.side_effect = join
+                    sink.return_value.drain_history.side_effect = drain
+                    bridge.main()
+                    sink.return_value.drain_history.assert_called_once_with(started_at=100)
+
+
 class MainSeedingTests(unittest.TestCase):
     """main() wires the app value over the env bootstrap, and names it."""
 
