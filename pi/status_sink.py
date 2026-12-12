@@ -59,6 +59,9 @@ MQTT_PENDING_QUEUE = MQTT_PENDING_SNAPSHOTS + MQTT_PENDING_EDGES
 # at a constant state 254 changes the label alone, and that change publishes at
 # the next heartbeat rather than arming a write.
 TRIGGER_FIELDS = ("state", "vehicle", "pilot", "charger_online")
+# Settlement changes cannot wait out the normal trigger gap: a clock replay
+# could otherwise return to its previous date before that write is serviced.
+SETTLEMENT_FIELDS = ("local_date", "settlement_epoch")
 # Parsed fields that never reach status/current (S2 #159): the per-sensor temps
 # are parsed solely for the health observations path (``LiveObservations
 # .note_status`` -> the ``thermal.high_temp`` corroboration gate), and the sink
@@ -77,8 +80,9 @@ EDGE_RECHECKS = 2
 
 SHUTDOWN_STOP_SECONDS = 90
 SHUTDOWN_WRITE_TIMEOUT = 5
-# Each marker date can need both a read and an update. Leave 2 s for overhead.
-SHUTDOWN_MARKER_RESERVE = CATCH_UP_DAYS * 2 * MARKER_RPC_TIMEOUT + 2
+# Each marker date can need two reads and a commit. Allow a counter reload
+# and leave 2 s for overhead.
+SHUTDOWN_MARKER_RESERVE = (CATCH_UP_DAYS * 3 + 1) * MARKER_RPC_TIMEOUT + 2
 
 
 class StatusSink:
@@ -282,7 +286,7 @@ class StatusSink:
                 return False
             if seed is not None and seed() is False:
                 return False
-            observed_local = _localnow() if after_apply is not None else None
+            observed_local = _localnow()
             self._apply(
                 fields, source, complete, counter_fresh, status_fresh, observed_at, observed_local
             )
@@ -397,6 +401,11 @@ class StatusSink:
             for name in TRIGGER_FIELDS
             if name in fields and fields[name] != self._latest.get(name)
         ]
+        if any(
+            name in fields and fields[name] != self._latest.get(name)
+            for name in SETTLEMENT_FIELDS
+        ):
+            self.policy.forced = True
         self._latest.update(fields)
         if changed:
             self.policy.triggered = True
@@ -470,25 +479,28 @@ class StatusSink:
         with self._lock:
             self.tracker.history.flush("shutdown", write_timeout=write_timeout)
             self.tracker.drain_session(write_timeout=write_timeout)
-            self._check_day_close(observed=True)
+            self._check_day_close(draining=True)
 
-    def _check_day_close(self, *, observed=False):
+    def _check_day_close(self, *, observation_day=None, draining=False):
         history = self.tracker.history
         if self._day_close is None:
             history.last_drained_on = None
             history.last_landed_days.clear()
             return
-        if not self._day_close_ready:
-            return
         drained_on = history.last_drained_on
         landed_days = history.last_landed_days
-        if observed or drained_on is not None or landed_days:
-            if self._day_close.check(
-                self.tracker, drained_on=drained_on, landed_days=landed_days,
-                startup_charge_day=self._startup_charge_day,
-            ):
-                history.last_drained_on = None
-                landed_days.clear()
+        self._day_close.load_epoch()
+        if (
+            self._day_close_ready
+            and (observation_day is not None or draining or drained_on is not None or landed_days)
+            and self._day_close.check(
+                self.tracker, observation_day=observation_day, drained_on=drained_on,
+                landed_days=landed_days, startup_charge_day=self._startup_charge_day,
+            )
+        ):
+            history.last_drained_on = None
+            landed_days.clear()
+        self._accumulate({"settlement_epoch": self._day_close.settlement_epoch})
 
     def heartbeat_due(self):
         """(due, watermark) for a heartbeat write, under the lock.
@@ -577,9 +589,12 @@ class StatusSink:
         # of it may carry them (#159, #161).
         drop = TEMP_FIELDS + PERIOD_COUNTER_FIELDS
         fields = {k: v for k, v in fields.items() if k not in drop}
+        observation_day = observed_local.date()
         if status_fresh:
             now = self.policy.clock()
             self._last_observed_at = now if observed_at is None else observed_at
+            if complete and fields.get("state") is not None:
+                fields["local_date"] = observation_day.isoformat()
             # An unrelated MQTT field can replay the cached energy and timer.
             # Keep their anchor unless this observation updates either reading.
             if (
@@ -627,7 +642,6 @@ class StatusSink:
         self._applies += 1
         if status_fresh:
             self._latest_fresh_apply = self._applies
-        self._consider_publish()
         # The history accumulator's charging interval resolves on every apply
         # (issue #94); rollover and session-close flushes fired inside the
         # record/observe calls above.
@@ -659,7 +673,9 @@ class StatusSink:
                     except (OverflowError, ValueError):
                         pass  # Unknown start: keep the hold until a confirmed stop.
             self._day_close_ready = True
-        self._check_day_close(observed=True)
+        self._check_day_close(observation_day=observation_day)
+        # History must see the marker before this status can trigger a read.
+        self._consider_publish()
 
 
 def mqtt_health_fields(mqtt):

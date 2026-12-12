@@ -260,7 +260,7 @@ One sink lock covers applies and flushes. Shutdown makes a best-effort meter
 drain first, then attempts outstanding session payloads once each, oldest
 first, and checks markers last. Meter and session writes disable SDK retries
 and use up to five seconds per RPC, clipped to a shared monotonic deadline
-that reserves the last eight seconds of the 90-second stop window for the
+that reserves the last twelve seconds of the 90-second stop window for the
 marker check. The window starts on the stop signal; shutdown work before the
 drain counts against it. Skipped IDs are logged and remain pending for overlap
 checks. Each payload is removed only if its own write succeeds. The first
@@ -270,18 +270,38 @@ The first-unprocessed-date pointer starts 90 Pi-local dates back by default
 and enrolls up to three elapsed dates per check, oldest first, including
 after live gaps. Landed flushes re-enroll days; a missing or meterless
 document is retired until a flush lands. Each check attempts at most three
-marker dates, including reopens, with a one-second deadline per read/update,
+marker dates, including reopens, with a one-second deadline per read/commit,
 no SDK retry, and 30-second backoff on failure.
 
-A marker-only update conditioned on the snapshot version writes `closed_at`
-(server timestamp), `closed_kwh` (persisted `kwh`), and `reopened: false`
-together. At startup and whenever the Pi-local date changes in either
-direction, the bridge checks the current date first and writes `reopened: true`
-if it was marked, independently of any flush. Settlement requires `closed_at`,
-a usable `closed_kwh` matching `kwh` within `1e-6` kWh, and no active `reopened`
-flag. Only a reopened or changed meter needs a new pair once eligible;
-unchanged prior-day markers survive a restart. Marker writes do not touch
-`kwh`, `hours`, or `gap_wh`.
+At startup and whenever the Pi-local date moves in either direction, the
+bridge checks the current date first and writes `reopened: true` if it was
+marked, independently of any flush. Each close writes `closed_at` (server time),
+`closed_kwh` (persisted `kwh`), `reopened: false`, and `day_start`/`day_end` (UTC
+instants for midnight and the next midnight in the Pi's zone). The interval
+can be 23 or 25 hours; the browser's zone cannot substitute for it.
+
+Every close, reopen, and re-close advances `status/settlement.epoch` and
+sets the day's `settled_epoch` in the same atomic Firestore commit. Version
+preconditions on the day and counter (or create-if-absent for a new counter)
+prevent either write from landing alone or from using stale data. Unchanged
+prior-day markers survive restart and are not rewritten just to add metadata;
+marker writes do not touch `kwh`, `hours`, or `gap_wh`.
+
+`status/current.local_date` is the state observation's Pi-local `YYYY-MM-DD`,
+captured from the same timestamp as History attribution. Apply-time reopen
+uses that captured date, even if the wall clock changes during the apply.
+Non-observation checks still use wall time. The check runs before status is
+published under the same lock. The bridge reads the persisted epoch at startup
+and mirrors it as `status/current.settlement_epoch` after the marker commit.
+An unknown counter or unresolved reopen publishes a null epoch. Date and
+epoch changes bypass the usual status gap so a short replay cannot be hidden
+by coalescing. Offline/liveness merges preserve both fields; neither is a
+`status/health` comparison input.
+
+The web follow-up can compare a retained payload's `settled_epoch` to
+`settlement_epoch`: a mismatch means the payload cannot authorize settlement.
+Equality is necessary, not sufficient: the marker must also certify a past
+day, have `closed_at`, match the meter within `1e-6` kWh, and not be reopened.
 It settles the **meter**, not the session archive: late session repair can
 still change covered Wh and the History adjustment without changing the marker.
 

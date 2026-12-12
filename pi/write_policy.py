@@ -50,8 +50,8 @@ class WritePolicy:
       heartbeats -- ``charging_heartbeat`` while state 3, ``idle_heartbeat``
       otherwise. ``elapsed`` in particular never triggers anything; the app
       interpolates it locally from the write anchor.
-    - A forced write (a completed command, or the stop stamp of issue #122)
-      bypasses both cadences and the gap.
+    - A forced write (a completed command, the stop stamp of issue #122, or
+      a settlement field change of issue #282) bypasses both cadences and the gap.
 
     A heartbeat is always a full curated payload backed by a fresh
     observation, never a timestamp-only merge: a fresh ``updated_at`` on stale

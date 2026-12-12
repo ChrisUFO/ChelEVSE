@@ -268,6 +268,7 @@ class HeartbeatTests(WritePolicyBase):
                 "charger_online",
                 "updated_at",
                 "pricing_observed_at",
+                "local_date",
             },
         )
         self.assertEqual(write["amp"], 15.4)
