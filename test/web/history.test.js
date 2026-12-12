@@ -1676,7 +1676,7 @@ test('a day whose energy has no covering session is disclosed, never priced free
     rangeWindow(bounds.startId, bounds.endId),
     sumSeries(points),
     NIGHTLY,
-    { days },
+    { days, fromCache: false, localDate: '2026-10-16' },
   );
   // The week can price the otherwise untimed 4.2 kWh at its blended rate.
   assert.ok(Math.abs(summary.cost - 0.72) < 1e-9);
@@ -1903,7 +1903,7 @@ test("the Day period's summary prices the session basis; its bars stay display",
     window,
     2,
     NIGHTLY,
-    { days: [closedDay('2026-10-18', 2)] },
+    { days: [closedDay('2026-10-18', 2)], fromCache: false, localDate: '2026-10-19' },
   );
   assert.equal(
     meterAdjustmentLabel(partial, NIGHTLY.currency),
@@ -1928,7 +1928,7 @@ test('year month points price from the sessions attributed into them', () => {
     rangeWindow(bounds.startId, bounds.endId),
     sumSeries(points),
     NIGHTLY,
-    { days },
+    { days, fromCache: false, localDate: '2026-10-03' },
   );
   // Year can price May’s untimed 2 kWh at October’s observed rate.
   assert.ok(Math.abs(summary.cost - 0.3) < 1e-9);
@@ -2404,10 +2404,7 @@ test('both history read paths end with the midnight re-check', () => {
   for (const name of ['readHistory', 'loadAll']) {
     // The Day period is read inside these same two functions, so its read gets
     // the guard too; a forked Day read would fail this pin.
-    assert.match(body(name), /fetchPeriod\(descriptor/, name);
-    // #123: whichever reader paints the range also fetches its overlapping
-    // sessions — dropping the pricing read from either path fails here.
-    assert.match(body(name), /fetchPeriodSessions\(bounds\)/, name);
+    assert.match(body(name), /readPeriod\(descriptor/, name);
   }
   // One read chooser, branching on the descriptor's source rather than a period
   // id: the Day document read cannot acquire a tail of its own. The arguments are
@@ -2426,8 +2423,7 @@ test('both history read paths end with the midnight re-check', () => {
   );
   // The sessions read is the $ counterpart: #210 makes it period-blind — the
   // Day period reads the archive through the same widened started_at window
-  // (sessionsRange) as every range, so a reintroduced Day branch fails here —
-  // The read keeps the archive's provenance for settlement.
+  // (sessionsRange) as every range, so a reintroduced Day branch fails here.
   assert.match(body('fetchPeriodSessions'), /sessionsRange\(bounds\)/);
   assert.doesNotMatch(body('fetchPeriodSessions'), /source === 'day'/);
   assert.match(body('fetchPeriodSessions'), /readRange\(range\)/);
@@ -2438,7 +2434,7 @@ test('both history read paths end with the midnight re-check', () => {
   for (const name of ['readHistory', 'loadAll']) {
     assert.match(
       body(name),
-      /applyHistory\(\s*descriptor,[\s\S]*?readWindow\.anchor,[\s\S]*?\bnow,\s*\{[\s\S]*?\.\.\.observation,/,
+      /applyHistory\(\s*descriptor,[\s\S]*?readWindow\.anchor,[\s\S]*?\bnow,\s*\)/,
       name,
     );
   }
@@ -2464,7 +2460,7 @@ test('both history read paths end with the midnight re-check', () => {
   // another range's sessions.
   assert.match(body('applyHistory'), /periodSessions = Array\.isArray\(sessions\)/);
   // One mechanism for both: the shared guard owns the staleness check.
-  assert.match(body('drainHistory'), /windowStale\(\)/);
+  assert.match(body('finishHistory'), /windowStale\(\)/);
   assert.match(body('drainHistory'), /request\.full \? loadAll : readHistory/);
   assert.match(body('finishHistory'), /drainHistory\(\)/);
 });

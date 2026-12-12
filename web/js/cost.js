@@ -744,38 +744,33 @@ function recordedWh(kwh) {
   return Number.isFinite(total) && total > 0 ? total * 1000 : 0;
 }
 
-export function hasMatchingMeterClose(doc) {
+// At render time a day is settled only with a matching, unreopened server
+// marker, a strictly later server-observed Pi date, and no live overlap.
+// The bridge waits for overlapping pending session writes before closing.
+function isSettledMeterDay(doc, day, { fromCache, localDate, liveSpan }) {
   return (
+    fromCache === false &&
     Number.isFinite(doc.closed_at) &&
     Number.isFinite(doc.closed_kwh) &&
     Math.abs(doc.kwh - doc.closed_kwh) < 1e-6 &&
-    !doc.reopened
+    !doc.reopened &&
+    doc.id < localDate &&
+    !(liveSpan && spanShare(liveSpan, day))
   );
 }
 
-// Status can arrive before the bridge writes `reopened`. Its local date, not
-// the browser's pricing window, says which dates the bridge is past. Only
-// older snapshots fall back to browser-local overlap.
-function settledMeterDifference(
-  spans,
-  window,
-  { days = [], localDate, liveSpan, invalidatedDates } = {},
-) {
+function settledMeterDifference(spans, window, meters = {}) {
   const pricedSpans = Array.isArray(spans) ? spans : [];
   let recorded = 0;
   let covered = 0;
   let complete = true;
-  for (const doc of days) {
+  for (const doc of meters.days ?? []) {
     if (!doc) continue;
     const meterWh = recordedWh(doc.kwh);
     if (!meterWh) continue;
     const day = rangeWindow(doc.id, doc.id);
     if (!day || day.start < window.start || day.end > window.end) continue;
-    if (
-      !hasMatchingMeterClose(doc) ||
-      invalidatedDates?.has(doc.id) ||
-      (localDate ? doc.id >= localDate : liveSpan && spanShare(liveSpan, day))
-    ) {
+    if (!isSettledMeterDay(doc, day, meters)) {
       complete = false;
       continue;
     }

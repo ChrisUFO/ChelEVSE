@@ -685,6 +685,7 @@ for (const { day, coveredWh, kwh, total, cost, caption } of [
     enterHistory();
     const anchor = new Date(2026, 9, day, 12);
     const now = new Date(2026, 9, day + 1, 12);
+    showPiDate(now);
     const id = `2026-10-${day}`;
     const session = {
       wh: coveredWh,
@@ -735,6 +736,7 @@ test('a partially covered week renders the disclosure under the summary $', () =
   resetHistory();
   enterHistory();
   const today = new Date(2026, 10, 19, 12); // Thursday 19 November 2026
+  showPiDate(today);
   const descriptor = periodById('week');
   // Seven usable intervals summing to 48.038 kWh against the record's
   // 15.956 kWh `wh` — reconciliation fails, so the stored span's aggregate is
@@ -800,6 +802,7 @@ test('a gap under the retired tolerance band renders the caption (#211)', () => 
   resetHistory();
   enterHistory();
   const today = new Date(2026, 9, 18, 12);
+  showPiDate(new Date(2026, 9, 19, 12));
   applyHistory(
     periodById('week'),
     { docs: [closedDay('2026-10-18', 2)], fromCache: false },
@@ -822,6 +825,7 @@ test('December Month shows a 28 Wh adjustment only when its price rounds to a ce
   resetHistory();
   enterHistory();
   const today = new Date(2026, 11, 11, 12);
+  showPiDate(today);
   const docs = [closedDay('2026-12-09', 100), closedDay('2026-12-10', 109.225)];
   const sessions = [
     { wh: 100000, started_at: new Date(2026, 11, 9, 1), ended_at: new Date(2026, 11, 9, 3) },
@@ -838,6 +842,8 @@ test('December Month shows a 28 Wh adjustment only when its price rounds to a ce
   const window = rangeWindow('2026-12-01', '2026-12-11');
   const summary = windowCostSummary(sessions, window, 209.225, settings, {
     days: docs,
+    fromCache: false,
+    localDate: dayId(today),
   });
   assert.ok(Math.abs(summary.cost - 209.225 * 0.1127) < 1e-12);
 
@@ -859,6 +865,7 @@ for (const [direction, coveredWh, kwh, rate, expected] of [
     enterHistory();
     const anchor = new Date(2026, 11, 10, 12);
     const now = new Date(2026, 11, 11, 12);
+    showPiDate(now);
     const doc = closedDay('2026-12-10', kwh);
     const session = {
       wh: coveredWh,
@@ -1062,6 +1069,7 @@ test('the rate-scope note composes with the meter adjustment under the summary $
   resetHistory();
   enterHistory();
   const today = new Date(2026, 10, 19, 12); // Thursday 19 November 2026
+  showPiDate(today);
   const reset = {
     id: '1795142880',
     wh: 15956,
@@ -1204,6 +1212,10 @@ function statusAt(state, updatedMs, elapsed, wh, overrides = {}) {
   };
 }
 
+function showPiDate(date) {
+  showHistoryStatus(statusAt(1, +date, 0, 0, { local_date: dayId(date) }));
+}
+
 test("a mid-charge week carries the live estimate in today's bar and the summary", () => {
   resetHistory();
   enterHistory();
@@ -1223,7 +1235,7 @@ test("a mid-charge week carries the live estimate in today's bar and the summary
 
   // 10:00→12:00, 1 kWh at the all-day base: the figure the Status tab shows
   // for the very same write.
-  const charging = statusAt(3, today.getTime(), 7200, 1000);
+  const charging = statusAt(3, today.getTime(), 7200, 1000, { local_date: dayId(today) });
   assert.equal(statusCostLabel(charging, nightly()), fmtMoney(0.3, 'GBP'));
   showHistoryStatus(charging);
   assert.equal(element('history-cost').textContent, fmtMoney(0.3, 'GBP'));
@@ -1295,7 +1307,7 @@ test('resetHistory clears the meter adjustment with its cell', () => {
     [],
   );
   showHistorySettings(nightly());
-  showHistoryStatus(statusAt(3, today.getTime(), 7200, 1000));
+  showHistoryStatus(statusAt(3, today.getTime(), 7200, 1000, { local_date: dayId(today) }));
   assert.equal(element('history-cost-coverage').hidden, false);
 
   // The sign-out/reset path cleared the disclosure when it lived inside the
@@ -1389,58 +1401,6 @@ test('a settle in the status-first order re-reads and prices exactly once', asyn
   showHistorySettings(nightly());
   // With no live span left there is exactly one pricing of the charge — the
   // recorded figure, the same number the estimate promised.
-  assert.equal(element('history-cost').textContent, fmtMoney(0.3, 'GBP'));
-});
-
-test('a settle read that misses the retried session write recovers on the next push', async (t) => {
-  const today = new Date(2026, 9, 18, 12);
-  t.mock.timers.enable({ apis: ['Date'], now: today });
-  resetHistory();
-  enterHistory();
-  const descriptor = periodById('week');
-  applyHistory(
-    descriptor,
-    { docs: [{ id: '2026-10-18', kwh: 1 }], fromCache: false },
-    null,
-    today,
-    [],
-  );
-  showHistorySettings(nightly());
-  showHistoryStatus(statusAt(3, today.getTime(), 7200, 1000));
-  assert.equal(element('history-cost').textContent, fmtMoney(0.3, 'GBP'));
-
-  // The stopped push fires the settle re-read, but the bridge's session write
-  // failed and is retried on its next tick — so the read fetches before the
-  // record commits. In Node the read genuinely rejects, the same outcome for
-  // this path: the settle read ended without the recorded session.
-  showHistoryStatus(statusAt(1, today.getTime() + 60_000, 7200, 1000));
-  await readFailed();
-
-  // An idle push has no live span on either side of it, so nothing but the
-  // event-triggered recheck could move the screen: its loading copy proves it ran.
-  showHistoryStatus(statusAt(1, today.getTime() + 120_000, 7200, 1000));
-  assert.match(element('chart-empty-title').textContent, /Loading/);
-  await readFailed();
-
-  // The retried write has committed: the next recheck's payload — driven
-  // through the same apply seam — prices the recorded session exactly once,
-  // the same number the estimate promised.
-  const recorded = {
-    id: '1765792800',
-    wh: 1000,
-    started_at: new Date(2026, 9, 18, 10),
-    ended_at: new Date(2026, 9, 18, 12, 1),
-  };
-  applyHistory(descriptor, { docs: [closedDay('2026-10-18', 1)], fromCache: false }, null, today, [
-    recorded,
-  ]);
-  showHistorySettings(nightly());
-  assert.equal(element('history-cost').textContent, fmtMoney(0.3, 'GBP'));
-  assert.equal(element('history-total').textContent, '1.00');
-
-  // The marker cleared the invalidation; further idle pushes do not reread.
-  showHistoryStatus(statusAt(1, today.getTime() + 180_000, 7200, 1000));
-  assert.equal(element('history-total').textContent, '1.00');
   assert.equal(element('history-cost').textContent, fmtMoney(0.3, 'GBP'));
 });
 
@@ -1591,123 +1551,40 @@ test("the Day period's hour bars keep the day document's pricing as display", as
   assert.equal(element('history-total').textContent, '0.50');
 });
 
-test('a settle that lands while the tab is hidden is caught up on the next visible push', async (t) => {
+test('a stop while History is hidden is picked up on activation, not on idle delivery', async (t) => {
   const today = new Date(2026, 9, 18, 12);
   t.mock.timers.enable({ apis: ['Date'], now: today });
   resetHistory();
   enterHistory();
-  const descriptor = periodById('week');
-  applyHistory(
-    descriptor,
-    { docs: [{ id: '2026-10-18', kwh: 1 }], fromCache: false },
-    null,
-    today,
-    [],
-  );
   showHistorySettings(nightly());
-  showHistoryStatus(statusAt(3, today.getTime(), 7200, 1000));
-  assert.equal(element('history-cost').textContent, fmtMoney(0.3, 'GBP'));
-
-  // Hidden tab: the stopped push updates the snapshot only — the paint and
-  // the period payload stand exactly as they were.
-  element('panel-history').hidden = true;
-  showHistoryStatus(statusAt(1, today.getTime() + 60_000, 7200, 1000));
-  assert.equal(element('history-cost').textContent, fmtMoney(0.3, 'GBP'));
-
-  // The next visible push consumes the queued settle: one re-read. In Node
-  // the read genuinely rejects, and the failed repaint is itself the proof
-  // the read ran — a hidden push would have left the old paint standing
-  // (the read clears the chart before it fetches, so the total is gone).
-  element('panel-history').hidden = false;
-  showHistoryStatus(statusAt(1, today.getTime() + 120_000, 7200, 1000));
-  await readFailed();
-  assert.equal(element('history-total').textContent, '—');
-  assert.equal(element('history-cost-cell').hidden, true);
-});
-
-test('a settle that lands while the tab is hidden is caught up on the return visit', async (t) => {
-  const today = new Date(2026, 9, 18, 12);
-  t.mock.timers.enable({ apis: ['Date'], now: today });
-  resetHistory();
-  enterHistory();
-  // The real boot: the first visit reads through loadAll, which is what marks
-  // the screen loaded and pins the midnight window — the state the direct
-  // applyHistory seam never touches. In Node the read genuinely rejects, and
-  // the apply step below is the payload it would have delivered.
+  const range = t.mock.method(periodReads, 'range', async () => ({
+    docs: [{ id: dayId(today), kwh: 1 }],
+    fromCache: false,
+  }));
+  let docs = [];
+  t.mock.method(periodReads, 'sessions', async () => ({ docs, fromCache: false }));
+  showHistoryStatus(statusAt(3, +today, 7200, 1000));
   await fire('history-refresh', 'click');
-  const descriptor = periodById('week');
-  applyHistory(
-    descriptor,
-    { docs: [{ id: '2026-10-18', kwh: 1 }], fromCache: false },
-    null,
-    today,
-    [],
-  );
-  showHistorySettings(nightly());
-  showHistoryStatus(statusAt(3, today.getTime(), 7200, 1000));
-  assert.equal(element('history-cost').textContent, fmtMoney(0.3, 'GBP'));
+  assert.equal(element('history-cost').textContent, 'GBP 0.30');
 
-  // A newer charging write while hidden paints nothing — the catch-up render
-  // belongs to the return visit, but no stop or Pi-day advance warrants a read.
-  element('panel-history').hidden = true;
-  showHistoryStatus(statusAt(3, today.getTime() + 60_000, 7440, 1030));
-  assert.equal(element('history-cost').textContent, fmtMoney(0.3, 'GBP'));
-  element('panel-history').hidden = false;
+  const panel = element('panel-history');
+  t.after(() => {
+    panel.hidden = false;
+  });
+  panel.hidden = true;
+  const stopped = statusAt(1, +today + 60_000, 7200, 1000);
+  showHistoryStatus(stopped);
+  assert.equal(range.mock.callCount(), 1);
+  panel.hidden = false;
+  showHistoryStatus(stopped);
+  assert.equal(range.mock.callCount(), 1);
+
+  docs = [{ wh: 1000, started_at: new Date(+today - 7200_000), ended_at: today }];
   activateHistory();
-  assert.equal(element('history-cost').textContent, fmtMoney(0.31, 'GBP'));
-  assert.equal(element('history-cost-coverage').hidden, true);
-
-  // On return, the invalidated day and stopped status warrant a recheck.
-  element('panel-history').hidden = true;
-  showHistoryStatus(statusAt(1, today.getTime() + 120_000, 7440, 1030));
-  element('panel-history').hidden = false;
-  activateHistory();
-  assert.match(element('chart-empty-title').textContent, /Loading/);
-  await readFailed();
-
-  // The retried write has committed: the settle read's payload — driven
-  // through the same apply seam — prices the recorded session exactly once,
-  // the same number the estimate promised.
-  const recorded = {
-    id: '1765792920',
-    wh: 1030,
-    started_at: new Date(2026, 9, 18, 9, 58),
-    ended_at: new Date(2026, 9, 18, 12, 2),
-  };
-  applyHistory(
-    descriptor,
-    { docs: [{ id: '2026-10-18', kwh: 1.03 }], fromCache: false },
-    null,
-    today,
-    [recorded],
-  );
-  showHistorySettings(nightly());
-  assert.equal(element('history-cost').textContent, fmtMoney(0.31, 'GBP'));
-  // The refreshed meter now agrees with the archive.
-  assert.equal(element('history-total').textContent, '1.03');
-
-  // The meter is still unmarked, so the next activation re-arms the recheck.
-  element('panel-history').hidden = true;
-  showHistoryStatus(statusAt(1, today.getTime() + 180_000, 7440, 1030));
-  assert.equal(element('history-total').textContent, '1.03');
-  element('panel-history').hidden = false;
-  activateHistory();
-  assert.match(element('chart-empty-title').textContent, /Loading/);
-  await readFailed();
-  applyHistory(
-    descriptor,
-    { docs: [closedDay('2026-10-18', 1.03)], fromCache: false },
-    null,
-    today,
-    [recorded],
-  );
-  showHistorySettings(nightly());
-  assert.equal(element('history-total').textContent, '1.03');
-
-  // A qualifying marker clears the invalidation; activation only re-renders.
-  activateHistory();
-  assert.equal(element('history-total').textContent, '1.03');
-  assert.equal(element('history-cost').textContent, fmtMoney(0.31, 'GBP'));
+  assert.equal(range.mock.callCount(), 2);
+  await settle();
+  assert.equal(element('history-cost').textContent, 'GBP 0.30');
+  assert.equal(element('history-total').textContent, '1.00');
 });
 
 // ---------- Metered energy and price agree across views ----------
@@ -1777,6 +1654,7 @@ test("a disagreeing day's bar prints its Day summary's kWh beside the same $, in
   enterHistory();
   const { today, docs, sessions, dayDoc } = disagreeingDay();
   const now = new Date(2026, 10, 25, 12);
+  showPiDate(now);
 
   // Week: select yesterday's settled bar.
   await switchTo('week');
@@ -1843,6 +1721,7 @@ test("a Year month bar prints the Month summary's kWh when a month's documents d
   enterHistory();
   const { today, docs, sessions } = disagreeingDay();
   const now = new Date(2026, 10, 25, 12);
+  showPiDate(now);
   // The month's day documents sum to 20.05 kWh; its sessions attribute 30.7.
   // The default view is the Month, so no switch is needed for its summary.
   applyHistory(periodById('month'), { docs, fromCache: false }, null, today, sessions, now);
@@ -1909,7 +1788,14 @@ test('the Day summary and its day bar agree before and after a close marker', as
     );
 
     await switchTo('day');
-    applyHistory(periodById('day'), { ...doc, exists: true }, null, anchor, [session], now);
+    applyHistory(
+      periodById('day'),
+      { ...doc, exists: true, fromCache: false },
+      null,
+      anchor,
+      [session],
+      now,
+    );
     showHistorySettings(settings);
     assert.equal(element('history-cost').textContent, expected);
     assert.equal(element('history-cost-coverage').hidden, doc !== closed);
@@ -1927,6 +1813,7 @@ for (const [day, gapWh] of [
     resetHistory();
     enterHistory();
     const now = new Date(2026, 11, day + 1, 0, 1);
+    showPiDate(now);
     const id = `2026-12-${String(day).padStart(2, '0')}`;
     const kwh = (10000 + gapWh) / 1000;
     const session = {
@@ -2085,7 +1972,8 @@ test('lagging current meter never credits a live charge, but a server-backed clo
     }
   }
 
-  showHistoryStatus(statusAt(1, noon.getTime(), 7200, 5400));
+  showHistoryStatus(statusAt(1, noon.getTime(), 7200, 5400, { local_date: '2026-11-25' }));
+  await settle();
   const final = { ...closedDay(id, 5), exists: true, hours: { 10: 5 }, fromCache: false };
   const now = new Date(2026, 10, 25, 0, 1);
   const loadDay = (doc) => {
@@ -2107,7 +1995,7 @@ test('lagging current meter never credits a live charge, but a server-backed clo
   );
 });
 
-for (const source of ['legacy', 'pricing observation']) {
+for (const source of ['write timestamp', 'pricing observation']) {
   test(`a retained close becomes provisional on live overlap (${source})`, async (t) => {
     const observed = new Date(2026, 10, 24, 23, 58);
     t.mock.timers.enable({ apis: ['Date'], now: observed });
@@ -2116,6 +2004,8 @@ for (const source of ['legacy', 'pricing observation']) {
     await switchTo('day');
     const anchor = new Date(2026, 10, 24, 12);
     const read = new Date(2026, 10, 25, 0, 5);
+    const local_date = dayId(read);
+    showPiDate(read);
     const doc = { ...closedDay('2026-11-24', 1.5), exists: true, fromCache: false };
     const session = { wh: 2000, started_at: new Date(2026, 10, 24, 22), ended_at: observed };
     const settings = { ...nightly(), currency: 'USD' };
@@ -2143,13 +2033,14 @@ for (const source of ['legacy', 'pricing observation']) {
     loadDay(doc);
     expectSettled();
     // A live span wholly after this day leaves its credit alone.
-    showHistoryStatus(statusAt(3, read.getTime(), 240, 2000));
+    showHistoryStatus(statusAt(3, read.getTime(), 240, 2000, { local_date }));
     expectSettled();
     // The status push is the only update: the on-screen marker still matches.
     const status =
-      source === 'legacy'
-        ? statusAt(3, observed.getTime(), 240, 2000)
+      source === 'write timestamp'
+        ? statusAt(3, observed.getTime(), 240, 2000, { local_date })
         : statusAt(3, read.getTime(), 240, 2000, {
+            local_date,
             pricing_observed_at: { toMillis: () => observed.getTime() },
           });
     showHistoryStatus(status);
@@ -2157,9 +2048,8 @@ for (const source of ['legacy', 'pricing observation']) {
     loadDay({ ...doc, reopened: true });
     expectProvisional();
 
-    showHistoryStatus(statusAt(1, read.getTime(), 240, 2000));
-    assert.match(element('chart-empty-title').textContent, /Loading/);
-    await readFailed();
+    showHistoryStatus(statusAt(1, read.getTime(), 240, 2000, { local_date }));
+    await settle();
     loadDay({ ...doc, reopened: true });
     expectProvisional();
     loadDay({ ...doc, reopened: false });
@@ -2209,17 +2099,16 @@ test('the Pi date suppresses a retained close before reopen even in an Apia brow
     }),
   );
   expect(false);
-  loadDay(doc); // Even a server read can beat the bridge's reopen write.
+  loadDay(doc); // A matching marker is insufficient on the bridge's current day.
   expect(false);
   loadDay({ ...doc, reopened: true });
   expect(false);
   showHistoryStatus(statusAt(1, +observed + 2000, 240, 2000, { local_date: id }));
-  assert.match(element('chart-empty-title').textContent, /Loading/);
-  await readFailed();
+  await settle();
   loadDay(doc); // A matching close cannot settle a day the Pi is still on.
   expect(false);
   showHistoryStatus(statusAt(1, +observed + 86400000, 240, 2000, { local_date: '2026-11-25' }));
-  await readFailed();
+  await settle();
   loadDay({ ...doc, fromCache: true });
   expect(false);
   loadDay(doc);
@@ -2358,54 +2247,7 @@ test('a stop during refresh queues one recheck; cache and later settled statuses
   assert.equal(read.mock.callCount(), 2, 'idle delivery cannot recheck a settled day');
 });
 
-test('activation joins an in-flight stop recheck and only the next server stop reads the retry', async (t) => {
-  const observed = new Date(2026, 10, 24, 23, 58);
-  t.mock.timers.enable({ apis: ['Date'], now: observed });
-  resetHistory();
-  enterHistory();
-  await switchTo('day');
-  const id = dayId(observed);
-  const doc = { ...closedDay(id, 1.5), exists: true, fromCache: false, hours: { 23: 1.5 } };
-  const refreshRead = Promise.withResolvers();
-  const stopRead = Promise.withResolvers();
-  const read = t.mock.method(periodReads, 'day', async () => doc);
-  read.mock.mockImplementationOnce(() => refreshRead.promise);
-  read.mock.mockImplementationOnce(() => stopRead.promise, 1);
-  let sessions = [];
-  t.mock.method(periodReads, 'sessions', async () => ({ docs: sessions }));
-  showHistorySettings({ ...nightly(), currency: 'USD' });
-
-  showHistoryStatus(statusAt(3, +observed, 240, 1000, { local_date: id }));
-  const refresh = fire('history-refresh', 'click');
-  const stopped = statusAt(1, +observed + 1000, 240, 1000, { local_date: '2026-11-25' });
-  showHistoryStatus(stopped, { fromCache: true });
-  refreshRead.resolve(doc);
-  await refresh;
-  assert.equal(read.mock.callCount(), 1, 'refresh completion leaves the cached stop pending');
-  activateHistory();
-  assert.equal(read.mock.callCount(), 1, 'activation leaves the cached stop pending');
-
-  showHistoryStatus(stopped);
-  assert.equal(read.mock.callCount(), 2, 'the server confirmation starts a recheck');
-  activateHistory();
-  assert.equal(read.mock.callCount(), 2, 'activation joins the in-flight recheck');
-  stopRead.resolve(doc);
-  await settle();
-  assert.equal(read.mock.callCount(), 2, 'activation did not reserve a tail read');
-  assert.equal(element('history-cost-cell').hidden, true, 'the stop read missed the session');
-  showHistoryStatus(stopped, { fromCache: true });
-  activateHistory();
-  assert.equal(read.mock.callCount(), 2);
-  sessions = [
-    { wh: 2000, started_at: new Date(2026, 10, 24, 22), ended_at: new Date(2026, 10, 24, 23) },
-  ];
-  showHistoryStatus(stopped);
-  assert.equal(read.mock.callCount(), 3, 'a server trigger reads the retried session write');
-  await settle();
-  assert.equal(element('history-cost').textContent, 'USD 0.45');
-});
-
-function recheckFixture(t) {
+function meterFixture(t) {
   const observed = new Date(2026, 10, 24, 23, 58);
   t.mock.timers.enable({ apis: ['Date'], now: observed });
   resetHistory();
@@ -2426,239 +2268,172 @@ function recheckFixture(t) {
   };
 }
 
-test('a Pi-day advance rechecks once after two stops finish on D', async (t) => {
-  const { doc, sessions, current, charging, later } = recheckFixture(t);
+test('an unsettled day never polls after a confirmed stop and advance', async (t) => {
+  const { doc, sessions, observed, current, charging, later } = meterFixture(t);
+  t.mock.timers.setTime(+observed - 12 * 3600_000);
   await switchTo('day');
-  const read = t.mock.method(periodReads, 'day', async () => doc);
-  t.mock.method(periodReads, 'sessions', async () => ({ docs: sessions, fromCache: false }));
-  showHistoryStatus(charging);
-  showHistoryStatus(current);
-  await settle();
-  showHistoryStatus(current);
-  await settle();
-  assert.equal(read.mock.callCount(), 2);
-  assert.equal(element('history-cost').textContent, 'USD 0.60 (provisional)');
-
-  // The advance itself must trigger a read, even without a stopped state.
-  // Browser Day stays on D.
-  const advanced = { ...later, state_label: 'charging' };
-  showHistoryStatus(advanced, { fromCache: true });
-  assert.equal(read.mock.callCount(), 2, 'a cached Pi-day advance is not a trigger');
-  showHistoryStatus(advanced);
-  assert.equal(read.mock.callCount(), 3, 'the first server advance rechecks D');
-  await settle();
-  assert.equal(element('history-cost').textContent, 'USD 0.45');
-  showHistoryStatus(later);
-  await settle();
-  assert.equal(read.mock.callCount(), 3);
-});
-
-test('a Pi-day recheck that beats marker publication waits for the next trigger', async (t) => {
-  const { doc, sessions, current, later } = recheckFixture(t);
-  await switchTo('day');
-  let marker = { ...doc, closed_at: null };
-  const read = t.mock.method(periodReads, 'day', async () => marker);
-  t.mock.method(periodReads, 'sessions', async () => ({ docs: sessions, fromCache: false }));
-  showHistoryStatus(current);
-  showHistoryStatus(later);
-  await settle();
-  assert.equal(read.mock.callCount(), 1, 'a miss does not poll');
-  assert.equal(element('history-cost').textContent, 'USD 0.60 (provisional)');
-
-  marker = doc;
-  showHistoryStatus(later);
-  await settle();
-  assert.equal(read.mock.callCount(), 2);
-  assert.equal(element('history-cost').textContent, 'USD 0.45');
-});
-
-test('idle heartbeat rechecks back off, exhaust, and re-arm on a new invalidation', async (t) => {
-  const { doc, sessions, observed, current, charging, later } = recheckFixture(t);
-  const started = +observed - 12 * 3600_000;
-  t.mock.timers.setTime(started);
-  await switchTo('day');
-  let marker = { ...doc, closed_at: null, reopened: true };
-  applyHistory(periodById('day'), marker, null, new Date(), sessions);
-  const readMinutes = [];
-  const read = t.mock.method(periodReads, 'day', async () => {
-    readMinutes.push((Date.now() - started) / 60_000);
-    return marker;
-  });
+  const read = t.mock.method(periodReads, 'day', async () => ({ ...doc, closed_at: null }));
   const archive = t.mock.method(periodReads, 'sessions', async () => ({
     docs: sessions,
     fromCache: false,
   }));
+  showHistoryStatus(charging);
   showHistoryStatus(current);
-  for (let heartbeat = 0; heartbeat <= 24; heartbeat++) {
-    t.mock.timers.setTime(started + heartbeat * 300_000);
-    showHistoryStatus(later);
+  await settle();
+  assert.equal(read.mock.callCount(), 1, 'the stop gets one read');
+  showHistoryStatus({ ...later, state_label: 'charging' }, { fromCache: true });
+  assert.equal(read.mock.callCount(), 1, 'cache-only advance does not read');
+  showHistoryStatus(later);
+  await settle();
+  assert.equal(read.mock.callCount(), 2, 'the advance alone gets one read');
+  for (let heartbeat = 1; heartbeat <= 24; heartbeat++) {
+    t.mock.timers.tick(300_000);
+    showHistoryStatus({ ...later, updated_at: { toMillis: () => Date.now() } });
     await settle();
   }
-  assert.deepEqual(readMinutes, [0, 5, 15, 35, 75]);
-  assert.equal(archive.mock.callCount(), 5);
+  assert.equal(read.mock.callCount(), 2);
+  assert.equal(archive.mock.callCount(), 2);
   assert.equal(element('history-cost').textContent, 'USD 0.60 (provisional)');
-  showHistoryStatus({ ...later, local_date: '2026-11-26' });
-  assert.equal(read.mock.callCount(), 5, 'a later Pi-day advance does not re-arm this past day');
-
-  showHistoryStatus(charging);
-  marker = { ...doc, closed_at: null };
-  showHistoryStatus(later);
-  await settle();
-  assert.equal(read.mock.callCount(), 6, 'revisiting D re-arms the exhausted day');
-  marker = doc;
-  showHistoryStatus(later);
-  await settle();
-  assert.equal(read.mock.callCount(), 7, 'a later qualifying marker settles on an eligible retry');
-  assert.equal(element('history-cost').textContent, 'USD 0.45');
-  showHistoryStatus(later);
-  assert.equal(read.mock.callCount(), 7, 'settlement stops retries');
 });
 
-test('a Refresh marker captured before a D+1 → D → D+1 replay cannot clear D', async (t) => {
-  const { doc, sessions, current, later } = recheckFixture(t);
+test('rollback repaints the retained meter and re-advance reads the reopened marker once', async (t) => {
+  const { doc, sessions, current, later } = meterFixture(t);
   await switchTo('day');
-  const archive = Promise.withResolvers();
   let marker = doc;
   const read = t.mock.method(periodReads, 'day', async () => marker);
-  const readArchive = t.mock.method(periodReads, 'sessions', async () => ({
-    docs: sessions,
-    fromCache: false,
-  }));
-  readArchive.mock.mockImplementationOnce(() => archive.promise);
+  t.mock.method(periodReads, 'sessions', async () => ({ docs: sessions, fromCache: false }));
   showHistoryStatus(later);
-  const refresh = fire('history-refresh', 'click');
-  assert.equal(read.mock.callCount(), 1, 'Refresh has already captured the old marker');
+  await fire('history-refresh', 'click');
+  assert.equal(element('history-cost').textContent, 'USD 0.45');
+
   showHistoryStatus(current);
-  showHistoryStatus(later);
-  assert.equal(read.mock.callCount(), 1);
-  marker = { ...doc, reopened: true };
-  // Inspect the Refresh paint without letting the queued recheck mask it.
-  const panel = element('panel-history');
-  panel.hidden = true;
-  t.after(() => {
-    panel.hidden = false;
-  });
-  archive.resolve({ docs: sessions, fromCache: false });
-  await refresh;
   assert.equal(element('history-cost').textContent, 'USD 0.60 (provisional)');
-  assert.equal(element('history-cost-coverage').hidden, true);
-  panel.hidden = false;
-  activateHistory();
+  assert.equal(read.mock.callCount(), 1, 'rollback needs no read');
+  marker = { ...doc, reopened: true };
+  showHistoryStatus(later);
+  showHistoryStatus(later);
   await settle();
   assert.equal(read.mock.callCount(), 2);
   assert.equal(element('history-cost').textContent, 'USD 0.60 (provisional)');
+
+  marker = { ...doc, closed_at: doc.closed_at + 1000 };
+  activateHistory();
+  activateHistory();
+  await settle();
+  assert.equal(read.mock.callCount(), 3, 'activation joins the current flight');
+  assert.equal(element('history-cost').textContent, 'USD 0.45');
 });
 
-test('first server confirmation past a cached startup day rechecks the marker', async (t) => {
-  const { doc, sessions, current, later } = recheckFixture(t);
+test('a pre-rollback Refresh completion cannot paint after the re-advance queues a read', async (t) => {
+  const { doc, sessions, current, later } = meterFixture(t);
+  await switchTo('day');
+  const afterAdvance = Promise.withResolvers();
+  const oldArchive = Promise.withResolvers();
+  const read = t.mock.method(periodReads, 'day', async () => doc);
+  read.mock.mockImplementationOnce(() => afterAdvance.promise, 1);
+  const archive = t.mock.method(periodReads, 'sessions', async () => ({
+    docs: sessions,
+    fromCache: false,
+  }));
+  archive.mock.mockImplementationOnce(() => oldArchive.promise);
+  showHistoryStatus(later);
+  const refresh = fire('history-refresh', 'click');
+  await settle();
+  assert.equal(archive.mock.callCount(), 1);
+  showHistoryStatus(current);
+  showHistoryStatus(later);
+  assert.equal(read.mock.callCount(), 1);
+  oldArchive.resolve({ docs: sessions, fromCache: false });
+  await refresh;
+  assert.equal(read.mock.callCount(), 2);
+  assert.equal(element('history-cost-cell').hidden, true, 'stale marker did not paint');
+  afterAdvance.resolve({ ...doc, reopened: true });
+  await settle();
+  assert.equal(element('history-cost').textContent, 'USD 0.60 (provisional)');
+});
+
+test('the first server date later than a cached startup date triggers one read', async (t) => {
+  const { doc, sessions, current, later } = meterFixture(t);
   await switchTo('day');
   const read = t.mock.method(periodReads, 'day', async () => doc);
   t.mock.method(periodReads, 'sessions', async () => ({ docs: sessions, fromCache: false }));
   showHistoryStatus(current, { fromCache: true });
   await fire('history-refresh', 'click');
   assert.equal(element('history-cost').textContent, 'USD 0.60 (provisional)');
-  activateHistory();
-  assert.equal(read.mock.callCount(), 1);
-  showHistoryStatus(later);
-  assert.equal(read.mock.callCount(), 2);
-  await settle();
-  assert.equal(element('history-cost').textContent, 'USD 0.45');
-});
-
-test('a cached browser-rollover reload leaves the next server stop free to recheck', async (t) => {
-  const { doc, sessions, observed, charging, later } = recheckFixture(t);
-  let marker = { ...doc, closed_at: null };
-  let fromCache = false;
-  const read = t.mock.method(periodReads, 'range', async () => ({ docs: [marker], fromCache }));
-  t.mock.method(periodReads, 'sessions', async () => ({ docs: sessions, fromCache }));
-  showHistoryStatus(charging);
-  await fire('history-refresh', 'click');
   showHistoryStatus(later);
   await settle();
   assert.equal(read.mock.callCount(), 2);
-  assert.equal(element('history-cost').textContent, 'USD 0.60');
-
-  t.mock.timers.setTime(+observed + 180_000);
-  fromCache = true;
-  marker = doc;
-  showHistoryStatus(later, { fromCache });
-  assert.equal(read.mock.callCount(), 2);
-  activateHistory();
-  await settle();
-  assert.equal(read.mock.callCount(), 3, 'ordinary browser rollover reloads the window once');
-  assert.equal(element('history-cost').textContent, 'USD 0.60');
-  activateHistory();
-  assert.equal(read.mock.callCount(), 3, 'same-window activation while cached does not recheck');
-
-  fromCache = false;
-  showHistoryStatus(later, { fromCache });
-  await settle();
-  assert.equal(read.mock.callCount(), 4);
   assert.equal(element('history-cost').textContent, 'USD 0.45');
 });
 
-test('an offline charging status keeps a legacy close invalidated and the stop re-read pending', async (t) => {
-  const observed = new Date(2026, 10, 24, 23, 58);
-  t.mock.timers.enable({ apis: ['Date'], now: observed });
-  resetHistory();
-  enterHistory();
+test('charger offline is not a stop and the next confirmed stop still reads', async (t) => {
+  const { doc, sessions, current, charging } = meterFixture(t);
   await switchTo('day');
-  const doc = {
-    ...closedDay('2026-11-24', 1.5),
-    exists: true,
-    fromCache: false,
-    hours: { 23: 1.5 },
-  };
-  const sessions = [
-    {
-      wh: 2000,
-      counter_close_wh: 2000,
-      started_at: new Date(2026, 10, 24, 22),
-      ended_at: new Date(2026, 10, 24, 23),
-    },
-  ];
-  const settings = { ...nightly(), currency: 'USD' };
-  const loadDay = (day) => {
-    applyHistory(periodById('day'), day, null, observed, sessions, observed);
-    showHistorySettings(settings);
-  };
-  const cost = () => element('history-cost').textContent;
-  const provisional = () => {
-    assert.equal(cost(), 'USD 0.60 (provisional)');
-    assert.equal(element('history-cost-coverage').hidden, true);
-  };
-  const read = t.mock.method(periodReads, 'day', async () => {
-    throw new Error('simulated failed period read');
-  });
-  loadDay(doc);
-  assert.equal(cost(), 'USD 0.45');
-  const charging = statusAt(3, +observed, 240, 1000);
+  const read = t.mock.method(periodReads, 'day', async () => doc);
+  t.mock.method(periodReads, 'sessions', async () => ({ docs: sessions, fromCache: false }));
+  await fire('history-refresh', 'click');
   showHistoryStatus(charging);
-  assert.equal(cost(), 'USD 0.90 (provisional)');
   showHistoryStatus({ ...charging, charger_online: false });
-  provisional();
-  assert.equal(read.mock.callCount(), 0);
-  loadDay(doc);
-  provisional();
-  loadDay({ ...doc, reopened: true });
-  provisional();
-
-  const stopped = statusAt(1, +observed + 1000, 240, 1000);
-  showHistoryStatus(stopped);
   assert.equal(read.mock.callCount(), 1);
-  await readFailed();
-  showHistoryStatus(stopped);
+  showHistoryStatus(current);
+  showHistoryStatus(current);
+  await settle();
   assert.equal(read.mock.callCount(), 2);
-  await readFailed();
-  showHistoryStatus(stopped);
-  assert.equal(read.mock.callCount(), 2, 'an immediate third stop is backed off');
-  loadDay({ ...doc, fromCache: true });
-  provisional();
-  loadDay({ ...doc, reopened: true });
-  provisional();
-  loadDay(doc);
-  assert.equal(cost(), 'USD 0.45');
-  assert.equal(element('history-cost-coverage').hidden, false);
+  assert.equal(element('history-cost').textContent, 'USD 0.60 (provisional)');
+});
+
+for (const dated of [true, false]) {
+  test(`cached charging followed by a confirmed same-day stop reads once (${dated ? 'Pi date' : 'legacy'})`, async (t) => {
+    const { doc, sessions, charging, current } = meterFixture(t);
+    await switchTo('day');
+    let meter = { ...doc, kwh: 1 };
+    const read = t.mock.method(periodReads, 'day', async () => meter);
+    t.mock.method(periodReads, 'sessions', async () => ({ docs: sessions, fromCache: false }));
+    const stopped = { ...current, local_date: dated ? current.local_date : undefined };
+    await fire('history-refresh', 'click');
+    showHistoryStatus({ ...charging, local_date: stopped.local_date }, { fromCache: true });
+    showHistoryStatus(stopped, { fromCache: true });
+    activateHistory();
+    assert.equal(
+      read.mock.callCount(),
+      1,
+      'cache-only status and same-window activation do not read',
+    );
+    assert.equal(element('history-total').textContent, '1.00');
+
+    meter = doc;
+    showHistoryStatus(stopped);
+    showHistoryStatus(stopped);
+    await settle();
+    assert.equal(read.mock.callCount(), 2);
+    assert.equal(element('history-total').textContent, '1.50');
+    assert.equal(element('history-cost').textContent, 'USD 0.60 (provisional)');
+  });
+}
+
+test('the stop read requests the archive only after it sees the meter marker', async (t) => {
+  const { doc, observed, charging, later } = meterFixture(t);
+  await switchTo('day');
+  const meter = Promise.withResolvers();
+  const read = t.mock.method(periodReads, 'day', () => meter.promise);
+  const session = (start, end) => ({
+    wh: 1000,
+    started_at: new Date(start),
+    ended_at: new Date(end),
+  });
+  const offPeak = session(+observed - 23 * 3600_000, +observed - 22 * 3600_000);
+  const peak = session(+observed - 240_000, +observed);
+  let docs = [offPeak];
+  const archive = t.mock.method(periodReads, 'sessions', async () => ({ docs, fromCache: false }));
+  showHistoryStatus(charging);
+  showHistoryStatus(later);
+  assert.equal(read.mock.callCount(), 1);
+  assert.equal(archive.mock.callCount(), 0, 'an earlier archive could miss the new session');
+  docs = [offPeak, peak]; // The session commits before the bridge can close the day.
+  meter.resolve({ ...doc, kwh: 2, closed_kwh: 2 });
+  await settle();
+  assert.equal(archive.mock.callCount(), 1);
+  assert.equal(element('history-cost').textContent, 'USD 0.40');
 });
 
 test('a prior day without a close stays provisional with a live charge crossing midnight', async () => {
@@ -2680,7 +2455,7 @@ test('a prior day without a close stays provisional with a live charge crossing 
   assert.equal(element('history-cost-coverage').hidden, true);
 });
 
-test('a day no session covers keeps its recorded kWh while its $ hides', async () => {
+test('a day with no archived span still reconciles in a priced period', async () => {
   resetHistory();
   enterHistory();
   const today = new Date(2026, 10, 24, 15, 50);
@@ -2709,6 +2484,7 @@ test('a day no session covers keeps its recorded kWh while its $ hides', async (
   assert.equal(element('history-cost-cell').hidden, true);
 
   // The month has a blended rate even though the uncovered day does not.
+  showPiDate(new Date(2026, 10, 25, 12));
   await switchTo('month');
   applyHistory(
     periodById('month'),
@@ -2756,6 +2532,7 @@ test('a replaced payload re-attributes its bars with settings and status identit
   // Node the read genuinely rejects; the apply step is the payload.
   await fire('history-refresh', 'click');
   const today = new Date(2026, 10, 24, 15, 50);
+  showPiDate(new Date(2026, 10, 25, 12));
   const { docs, sessions } = disagreeingDay();
   // The default view is the Month, with today the selected slot.
   applyHistory(periodById('month'), { docs, fromCache: false }, null, today, sessions, today);
@@ -2785,6 +2562,7 @@ test('a replaced payload re-attributes its bars with settings and status identit
     today,
   );
   activateHistory();
+  await settle();
   assert.equal(element('chart-kwh').textContent, '5.00');
   assert.equal(drawnBars().at(-1).getAttribute('aria-label'), 'Tue 24 Nov: 5.00 kWh, USD 0.56');
 });
@@ -2793,6 +2571,7 @@ test('a different schedule re-prices the retained payload', () => {
   resetHistory();
   enterHistory();
   const today = new Date(2026, 10, 24, 15, 50);
+  showPiDate(new Date(2026, 10, 25, 12));
   const { docs, sessions } = disagreeingDay();
   applyHistory(
     periodById('month'),
@@ -3942,6 +3721,7 @@ test('a failed reload keeps the schedule figures priced for the window on screen
   try {
     resetHistory();
     enterHistory();
+    showPiDate(new Date());
     showHistorySettings(nightly());
     element('period-switch').contains = () => true;
     const switchTo = element('period-switch').listeners.get('click')[0];

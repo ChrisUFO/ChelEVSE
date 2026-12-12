@@ -197,14 +197,13 @@ live session and the whole history immediately.
   overlapping sessions (including any live contribution) at their scheduled rates. For settled
   days with usable meter readings, it prices the remaining difference at the period's blended
   rate: an addition for energy the sessions cannot explain, or a credit when sessions account for
-  more energy than the meter recorded. A server read settles a day when the bridge has published
-  `closed_at`, the meter still matches `closed_kwh`, the day is not `reopened`, and the Pi's
-  server-backed `local_date` is strictly later. A cached status withholds settlement. With
-  older bridges that omit the date, a live span overlapping the day blocks settlement instead.
-  Going offline removes the live estimate but cannot restore a credit. An online server stop,
-  a confirmed Pi-day advance, or returning to History can recheck affected days in the view.
-  Rechecks share one in-flight History read and back off after misses. If automatic retries run out
-  before a marker appears, use Refresh. A cached or older read cannot clear a newer invalidation.
+  more energy than the meter recorded. At render time, a day settles only if its meter is from the
+  server, it has `closed_at`, its kWh differs from `closed_kwh` by less than `1e-6` kWh, it is not
+  `reopened`, the Pi's server-backed `local_date` is strictly later, and no live charge span
+  overlaps the day. Cached data and older bridges without the date cannot settle a meter.
+  A confirmed charging stop, a confirmed Pi-day advance, or returning to History with confirmed
+  status refreshes the period once. In-flight reads are coalesced; idle updates and cached status
+  do not trigger reads. If the marker is not yet present, use Refresh or return to History later.
   There is no browser-clock grace. The marker certifies the recorded meter, not charger agreement
   or complete session attribution. The difference is still priced into the period total if
   either its kWh or money label rounds to zero (such as `USD 0.00`); only the line is hidden.

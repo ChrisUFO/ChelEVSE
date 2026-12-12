@@ -178,16 +178,16 @@ status write, and verify marker coverage with read-only Firestore reads: both
 `abs(kwh - closed_kwh) < 1e-6`, and no active `reopened` flag. If either is missing or
 inconsistent, hold the Hosting deploy until the bridge provides coverage; do not write markers manually.
 
-**History recheck replay (local fixtures only):** On a visible invalidated day, pause the stop read
-and activate History; activation must join it, and the next server stop must recover a missed session
-write. If two stop reads finish on Pi day D, a server advance to D+1 must recheck once without a
-browser-window change. Pause Refresh after its marker fetch, replay D+1 → D → D+1, and release the
-session fetch: the old marker must not clear the newer invalidation. Repeat status deliveries from
-cache; they must not trigger a recheck or clear invalidation, even on same-window activation.
-With no qualifying marker, five-minute idle heartbeats must produce only five rechecks (at minutes
-0, 5, 15, 35 and 75); revisiting the invalidated Pi day re-arms it. Pause a Refresh, reset History
+**History settlement replay (local fixtures only):** A confirmed stop requests one period read,
+including when the preceding charging snapshot came from cache. Duplicate stops and cache-only
+deliveries do not queue another read; an activation joins an in-flight read. A day with no qualifying
+marker remains provisional through idle heartbeats without polling. Replay D+1 → D → D+1: on D,
+the retained marker becomes provisional with no read. The advance triggers one read; an answer
+with `reopened` stays provisional until activation or Refresh reads the new close. Check that a
+pre-rollback Refresh completing after the advance cannot paint. Pause a Refresh, reset History
 and re-enter: a new read must start without waiting, and the abandoned Refresh must not drain its
-queue.
+queue. Matching markers in cached meter payloads, missing server Pi dates, and live spans
+overlapping the day also prevent settlement.
 
 Costs are recomputed on read only: change the schedule and both screens re-price without a reload or
 any history rewrite. History bar kWh stays tied to the recorded meters (H.21).

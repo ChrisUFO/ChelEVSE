@@ -632,7 +632,6 @@ class StatusSink:
         self._applies += 1
         if status_fresh:
             self._latest_fresh_apply = self._applies
-        self._consider_publish()
         # The history accumulator's charging interval resolves on every apply
         # (issue #94); rollover and session-close flushes fired inside the
         # record/observe calls above.
@@ -664,7 +663,9 @@ class StatusSink:
                     except (OverflowError, ValueError):
                         pass  # Unknown start: keep the hold until a confirmed stop.
             self._day_close_ready = True
+        # Write any reopen before exposing the new date to History readers.
         self._check_day_close(observed=True)
+        self._consider_publish()
 
 
 def mqtt_health_fields(mqtt):

@@ -717,6 +717,25 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(doc["kwh"], doc["closed_kwh"])
         self.assertIs(doc["reopened"], False)
 
+    def test_apply_publishes_reopen_before_status_for_the_revisited_day(self):
+        self.sink.policy = bridge.WritePolicy(clock=lambda: self.clock)
+        self.observe()
+        self.observe()
+        self.assertIn("closed_at", self.db.data["history"][DAY])
+        self.db.writes.clear()
+
+        self.now -= timedelta(hours=2)
+        self.clock += self.sink.policy.config.min_gap
+        self.observe(state=1)
+
+        reopen, status = [
+            w
+            for w in self.db.writes
+            if w[3].get("reopened") is True or w[1:3] == ("status", "current")
+        ]
+        self.assertEqual(reopen[1:4], ("history", DAY, {"reopened": True}))
+        self.assertEqual(status[3]["local_date"], DAY)
+
     def test_forward_replay_reopens_the_next_marked_day_before_flush(self):
         replay_day = "2026-11-01"
         self.db.data["history"][replay_day] = dict(DAY_DOC)
