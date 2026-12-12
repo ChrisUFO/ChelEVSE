@@ -202,8 +202,8 @@ live session and the whole history immediately.
   server-backed `local_date` is strictly later. A cached status withholds settlement. With
   older bridges that omit the date, a live span overlapping the day blocks settlement instead.
   Going offline removes the live estimate but cannot restore
-  a credit: affected days remain provisional until a qualifying server read. The first online
-  stopped status triggers the bounded re-read.
+  a credit: affected days remain provisional until a qualifying server read. The bounded stop
+  re-read and its one verification wait for a server-backed stopped status from an online charger.
   There is no browser-clock grace. The marker certifies the recorded meter, not charger agreement
   or complete session attribution. The difference is still priced into the period total if
   either its kWh or money label rounds to zero (such as `USD 0.00`); only the line is hidden.

@@ -129,10 +129,8 @@ let awaitingStop = false;
 let settlePending = false;
 // One verification re-read follows a settle re-read: the bridge keeps a failed
 // session write pending and retries it on its next tick, so the settle read can
-// fetch just before the record commits. The next status push — or the next
-// History activation — earns exactly one more re-read: one-shot, so an idle
-// status stream never re-reads forever, and idempotent under the render-time
-// settle guard.
+// fetch just before the record commits. A server-backed stopped status can
+// spend this on a push or on History activation, once per stop.
 let settleVerify = false;
 // Today's daily total, kept separately because a day with no hourly buckets has
 // a real total the series cannot carry (the chart refuses to draw it as zeros).
@@ -837,15 +835,19 @@ function windowStale() {
   return !chartWindow || chartWindow.anchorDay !== dayId(new Date());
 }
 
+function subsumeStopReads() {
+  // A full window reload replaces the older window's reads, but a cached
+  // status cannot confirm the stop or that a retried session is available.
+  if (!hasServerBackedStop()) return;
+  settlePending = false;
+  settleVerify = false;
+}
+
 // Reload once the local date moves past the day the window was built for.
 function recheckWindow() {
   if (!windowStale()) return;
   loaded = false;
-  // A full reload re-reads the period, so a settle queued against the older
-  // window — and the verification re-read behind it — is subsumed rather than
-  // re-fired on top of it.
-  settlePending = false;
-  settleVerify = false;
+  subsumeStopReads();
   if (!loading) loadAll();
 }
 
@@ -862,8 +864,7 @@ function reloadIfWindowStale() {
     return;
   }
   loaded = false;
-  settlePending = false;
-  settleVerify = false;
+  subsumeStopReads();
   loadAll();
 }
 
@@ -1314,10 +1315,26 @@ export function enterHistory() {
   active = true;
 }
 
+function hasServerBackedStop() {
+  return (
+    liveStatus?.fromCache === false &&
+    liveStatus.charger_online !== false &&
+    Boolean(liveStatus.state_label) &&
+    !liveCharging(liveStatus)
+  );
+}
+
 function readAfterStop() {
-  if (!settlePending || loading || liveStatus?.charger_online === false) return false;
+  if (!settlePending || loading || !hasServerBackedStop()) return false;
   settlePending = false;
   settleVerify = true;
+  readHistory();
+  return true;
+}
+
+function verifyAfterStop() {
+  if (!settleVerify || loading || !hasServerBackedStop()) return false;
+  settleVerify = false;
   readHistory();
   return true;
 }
@@ -1328,14 +1345,7 @@ export function activateHistory() {
   // label it "Today"; reload once when the local date has changed.
   recheckWindow();
   if (!loaded && !loading) loadAll();
-  else if (readAfterStop()) return;
-  else if (settleVerify && !loading && liveStatus?.charger_online !== false) {
-    // The settle read's verification, same contract as the push route in
-    // showHistoryStatus: after a stop the bridge goes quiet, so the return
-    // visit — not the next push — spends the one re-read.
-    settleVerify = false;
-    readHistory();
-  } else {
+  else if (!readAfterStop() && !verifyAfterStop()) {
     // Status pushes that arrived while the tab was hidden left any live
     // figure unpainted; the return visit renders them (#126).
     renderKeepingFocus();
@@ -1386,17 +1396,7 @@ export function showHistoryStatus(data, { fromCache = false } = {}) {
   }
   if (!active) return;
   if ($('panel-history').hidden) return;
-  if (readAfterStop()) return;
-  // The settle read's verification: exactly one more re-read on the next
-  // status push, for the session write the bridge retried after the settle
-  // read fetched. Hidden pushes hold it for a visible one — or the return
-  // visit spends it, in activateHistory — and once spent the idle stream
-  // re-reads nothing further.
-  if (settleVerify && !loading && liveStatus?.charger_online !== false) {
-    settleVerify = false;
-    readHistory();
-    return;
-  }
+  if (data && (readAfterStop() || verifyAfterStop())) return;
   if (
     series.length &&
     (live ||

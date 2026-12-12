@@ -2259,7 +2259,7 @@ test('a matching server marker waits for a server-backed status date', async () 
   assert.equal(element('history-cost-coverage').hidden, false);
 });
 
-test('a stop during a full refresh triggers exactly one settle read without another push', async (t) => {
+test('a stop during refresh settles once and verifies only on server confirmation after disconnect', async (t) => {
   const observed = new Date(2026, 10, 24, 23, 58);
   t.mock.timers.enable({ apis: ['Date'], now: observed });
   resetHistory();
@@ -2272,15 +2272,18 @@ test('a stop during a full refresh triggers exactly one settle read without anot
   ];
   const refreshRead = Promise.withResolvers();
   const settleRead = Promise.withResolvers();
-  const read = t.mock.method(periodReads, 'day', () => settleRead.promise);
+  let fromCache = false;
+  const read = t.mock.method(periodReads, 'day', async () => ({ ...doc, fromCache }));
   read.mock.mockImplementationOnce(() => refreshRead.promise);
+  read.mock.mockImplementationOnce(() => settleRead.promise, 1);
   t.mock.method(periodReads, 'sessions', async () => ({ docs: sessions }));
   showHistorySettings({ ...nightly(), currency: 'USD' });
 
   showHistoryStatus(statusAt(3, +observed, 240, 1000, { local_date: id }));
   const refresh = fire('history-refresh', 'click');
   assert.equal(read.mock.callCount(), 1);
-  showHistoryStatus(statusAt(1, +observed + 1000, 240, 1000, { local_date: '2026-11-25' }));
+  const stopped = statusAt(1, +observed + 1000, 240, 1000, { local_date: '2026-11-25' });
+  showHistoryStatus(stopped);
   assert.equal(read.mock.callCount(), 1, 'the stop waits for the in-flight refresh');
   refreshRead.resolve(doc);
   await refresh;
@@ -2289,6 +2292,63 @@ test('a stop during a full refresh triggers exactly one settle read without anot
   assert.equal(element('history-cost').textContent, 'USD 0.45');
   assert.equal(element('history-cost-coverage').hidden, false);
   assert.equal(read.mock.callCount(), 2, 'one post-stop read followed the refresh');
+
+  fromCache = true;
+  showHistoryStatus(stopped, { fromCache });
+  await settle();
+  assert.equal(read.mock.callCount(), 2, 'cached delivery cannot spend verification');
+  assert.equal(element('history-cost').textContent, 'USD 0.60 (provisional)');
+  activateHistory();
+  assert.equal(read.mock.callCount(), 2, 'activation cannot spend verification on cached status');
+
+  fromCache = false;
+  showHistoryStatus(stopped, { fromCache });
+  assert.equal(read.mock.callCount(), 3, 'the identical server status spends verification once');
+  await settle();
+  assert.equal(element('history-cost').textContent, 'USD 0.45');
+  assert.equal(element('history-cost-coverage').hidden, false);
+  showHistoryStatus(stopped, { fromCache });
+  assert.equal(read.mock.callCount(), 3, 'idle delivery has no verification left to spend');
+});
+
+test('a cached stop survives refresh completion and activation until a server-backed stop', async (t) => {
+  const observed = new Date(2026, 10, 24, 23, 58);
+  t.mock.timers.enable({ apis: ['Date'], now: observed });
+  resetHistory();
+  enterHistory();
+  await switchTo('day');
+  const id = dayId(observed);
+  const doc = { ...closedDay(id, 1.5), exists: true, fromCache: false, hours: { 23: 1.5 } };
+  const refreshRead = Promise.withResolvers();
+  const read = t.mock.method(periodReads, 'day', async () => doc);
+  read.mock.mockImplementationOnce(() => refreshRead.promise);
+  let sessions = [];
+  t.mock.method(periodReads, 'sessions', async () => ({ docs: sessions }));
+  showHistorySettings({ ...nightly(), currency: 'USD' });
+
+  showHistoryStatus(statusAt(3, +observed, 240, 1000, { local_date: id }));
+  const refresh = fire('history-refresh', 'click');
+  const stopped = statusAt(1, +observed + 1000, 240, 1000, { local_date: '2026-11-25' });
+  showHistoryStatus(stopped, { fromCache: true });
+  refreshRead.resolve(doc);
+  await refresh;
+  assert.equal(read.mock.callCount(), 1, 'refresh completion leaves the cached stop pending');
+  activateHistory();
+  assert.equal(read.mock.callCount(), 1, 'activation leaves the cached stop pending');
+
+  showHistoryStatus(stopped);
+  assert.equal(read.mock.callCount(), 2, 'the server confirmation spends the pending stop read');
+  await settle();
+  assert.equal(element('history-cost-cell').hidden, true, 'the stop read missed the session');
+  showHistoryStatus(stopped, { fromCache: true });
+  assert.equal(read.mock.callCount(), 2);
+  sessions = [
+    { wh: 2000, started_at: new Date(2026, 10, 24, 22), ended_at: new Date(2026, 10, 24, 23) },
+  ];
+  showHistoryStatus(stopped);
+  assert.equal(read.mock.callCount(), 3, 'verification reads the retried session write');
+  await settle();
+  assert.equal(element('history-cost').textContent, 'USD 0.45');
 });
 
 test('an offline charging status keeps a legacy close invalidated and the stop re-read pending', async (t) => {
