@@ -194,16 +194,22 @@ live session and the whole history immediately.
   over the plug-in span, so a paused-then-resumed legacy one can read under or over its true cost by
   the rate difference across the gap.
 - **Period costs reconcile settled day meters.** Under a rate plan, History first prices the
-  overlapping sessions (including any live contribution) at their scheduled rates. For settled
-  days with usable meter readings, it prices the remaining difference at the period's blended
+  overlapping sessions (including any live contribution) at their scheduled rates. One read-only
+  Firestore transaction supplies the meters, sessions and live status. A day settles only if its
+  bridge close marker matches its meter, it was not reopened, it precedes the bridge's current
+  date, and no live span overlaps its published Pi-local bounds. The browser clock does not settle
+  a day; cached data cannot settle it either. For settled days, History prices the difference at the period's blended
   rate: an addition for energy the sessions cannot explain, or a credit when sessions account for
   more energy than the meter recorded. The difference is still priced into the period total if
   either its kWh or money label rounds to zero (such as `USD 0.00`); only the line is hidden.
   Reconciliation is shown at the screen's display resolution, not as exact Wh equality across a
-  period that includes unsettled days. Today has no meter adjustment. The line under **Cost**
+  period that includes unsettled days. The Day summary and its day bar both mark a visible
+  unreconciled gap `(provisional)`. The line under **Cost**
   shows the settled quantity and its price, not when that energy was drawn. If no session energy
   can supply a rate, History shows the meter total without a cost. Day's hourly bars still price
-  their own recorded buckets; **One rate** is unchanged.
+  their own recorded buckets; **One rate** is unchanged. Refresh or return to History for a new
+  snapshot; a server-confirmed stop or Pi date change also triggers a read. Status updates never
+  reprice the retained snapshot.
 - The plan banner flags dates or hours outside every rate row and what they cost (the flat rate,
   or 0.00 if none is stored). A separate note appears only when the _viewed_ period itself contains
   time outside every row, for example `Part of this month prices at your flat rate USD 0.12.`

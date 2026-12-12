@@ -445,7 +445,13 @@ export const SESSIONS_LOOKBACK_DAYS = 7;
 // The end is the midnight after the last day — a session starting on the last
 // day must be included — and the start is the range's first midnight minus the
 // plug-in lookback above.
-export function sessionsRange(bounds) {
+export function sessionsRange(bounds, window) {
+  if (window) {
+    return {
+      start: new Date(window.start - SESSIONS_LOOKBACK_DAYS * 86_400_000),
+      end: new Date(window.end),
+    };
+  }
   const first = dayStartFromId(bounds && bounds.startId);
   const last = dayStartFromId(bounds && bounds.endId);
   if (!first || !last) return null;

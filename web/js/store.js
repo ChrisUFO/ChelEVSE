@@ -2,6 +2,7 @@
 // The app starts these only after access is confirmed and stops them on sign-out.
 
 import {
+  auth,
   db,
   doc,
   collection,
@@ -21,7 +22,8 @@ import {
   documentId,
 } from './firebase.js';
 import { settingsPayload } from './settings.js';
-import { SESSION_LIMIT } from './history.js';
+import { SESSION_LIMIT, sessionsRange } from './history.js';
+import { meterRangeWindow, rangeWindow } from './cost.js';
 import { acknowledgeableId } from './health.js';
 
 let unsubStatus = null;
@@ -91,6 +93,7 @@ export function startStore(options) {
 
   unsubStatus = onSnapshot(
     doc(db, 'status', 'current'),
+    { includeMetadataChanges: true },
     (snap) => onStatus(snap),
     (err) => {
       if (!denied(err)) onStatus(null);
@@ -243,9 +246,8 @@ export function sendCommand(payload) {
 // firestore.rules both refuse a document outside it, so sending one would only
 // leave a failed command nobody can act on. Everything else is the one command
 // path: `sendCommand` stamps `status: pending` and `created_at`, and the bridge
-// POSTs the charger and settles the document. `write` is the test seam the
-// history range read already uses (`fetchSessionsInRange`): the call under test
-// is the shipping one.
+// POSTs the charger and settles the document. `write` lets tests inject the
+// transport without bypassing this validation.
 export function ackNotification(id, write = sendCommand) {
   if (!acknowledgeableId(id)) throw new Error('invalid notification id');
   return write({ type: 'ack_notification', notification_id: id });
@@ -384,6 +386,115 @@ export async function fetchHistoryDay(dayId) {
   };
 }
 
+// The browser SDK's Transaction.get accepts only document references. Use the
+// Firestore REST read-only transaction API so both range queries can join the
+// same snapshot as status, with the same Firebase user and security rules.
+async function historyRpc() {
+  const user = auth.currentUser;
+  if (!user) throw new Error('History requires a signed-in user');
+  const token = await user.getIdToken();
+  const root = `projects/${db.app.options.projectId}/databases/(default)/documents`;
+  const signal = AbortSignal.timeout(20_000);
+  return {
+    root,
+    async call(method, body) {
+      let response, payload;
+      try {
+        response = await fetch(`https://firestore.googleapis.com/v1/${root}:${method}`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          cache: 'no-store',
+          signal,
+        });
+        payload = await response.json();
+      } catch (cause) {
+        if (cause instanceof SyntaxError) throw cause;
+        throw Object.assign(new Error('History server unreachable', { cause }), {
+          code: 'unavailable',
+        });
+      }
+      const detail = Array.isArray(payload)
+        ? payload.find((row) => row.error)?.error
+        : payload.error;
+      if (!response.ok || detail) {
+        throw Object.assign(new Error(detail?.message || `Firestore HTTP ${response.status}`), {
+          code: detail?.status?.toLowerCase().replaceAll('_', '-'),
+        });
+      }
+      return payload;
+    },
+  };
+}
+
+function firestoreFields(fields) {
+  return Object.fromEntries(
+    Object.entries(fields ?? {}).map(([key, value]) => [key, firestoreValue(value)]),
+  );
+}
+
+function firestoreValue(value) {
+  if ('integerValue' in value) return Number(value.integerValue);
+  if ('timestampValue' in value) {
+    const ms = Date.parse(value.timestampValue);
+    return { toMillis: () => ms };
+  }
+  if ('arrayValue' in value) return (value.arrayValue.values ?? []).map(firestoreValue);
+  if ('mapValue' in value) return firestoreFields(value.mapValue.fields);
+  return value.doubleValue ?? value.stringValue ?? value.booleanValue ?? null;
+}
+
+function filter(fieldPath, op, value) {
+  return { fieldFilter: { field: { fieldPath }, op, value } };
+}
+
+export async function fetchHistorySnapshot({ startId, endId }, open = historyRpc) {
+  const { root, call } = await open();
+  const rows = await call('batchGet', {
+    documents: [`${root}/status/current`],
+    newTransaction: { readOnly: {} },
+  });
+  const transaction = rows.find((row) => row.transaction)?.transaction;
+  if (!transaction) throw new Error('Missing Firestore read-only transaction');
+  const range = async (collectionId, filters, orderBy) => {
+    const rows = await call('runQuery', {
+      transaction,
+      structuredQuery: {
+        from: [{ collectionId }],
+        where: { compositeFilter: { op: 'AND', filters } },
+        ...(orderBy && { orderBy }),
+      },
+    });
+    return rows.flatMap(({ document }) =>
+      document
+        ? [{ ...firestoreFields(document.fields), id: document.name.split('/').at(-1) }]
+        : [],
+    );
+  };
+  try {
+    const status = firestoreFields(rows.find((row) => row.found)?.found.fields);
+    const days = await range('history', [
+      filter('__name__', 'GREATER_THAN_OR_EQUAL', { referenceValue: `${root}/history/${startId}` }),
+      filter('__name__', 'LESS_THAN_OR_EQUAL', { referenceValue: `${root}/history/${endId}` }),
+    ]);
+    const window = meterRangeWindow(rangeWindow(startId, endId), days, startId, endId);
+    const { start, end } = sessionsRange({ startId, endId }, window);
+    const sessions = await range(
+      'sessions',
+      [
+        filter('started_at', 'GREATER_THAN_OR_EQUAL', { timestampValue: start.toISOString() }),
+        filter('started_at', 'LESS_THAN', { timestampValue: end.toISOString() }),
+      ],
+      [{ field: { fieldPath: 'started_at' }, direction: 'DESCENDING' }],
+    );
+    return { status, days, sessions };
+  } finally {
+    // Release the read-only transaction without committing. A cleanup failure
+    // cannot change the reads that already completed; the server expires it.
+    await call('rollback', { transaction }).catch(() => {});
+  }
+}
+
 // The sessions list pages through the whole archive, newest first: page size
 // stays 20, a page continues after the previous page's last document snapshot
 // (`startAfter`), and an optional started_at range narrows it to one month.
@@ -393,27 +504,18 @@ export async function fetchHistoryDay(dayId) {
 // exhaustion from it; re-exported so store importers keep this path.
 export { SESSION_LIMIT };
 
-// The period-$ range read pages the archive in bigger slices than the list:
-// this read must reach exhaustion, and a 20-doc page would cost an
-// archive/20 sequential round trips per Year render (~18–73 for a mature
-// year). The cursor and short-page termination are unchanged by the size.
-export const RANGE_SESSION_LIMIT = 200;
-
 // Pure options passthrough: `after` is the previous page's last document
 // snapshot, `start`/`end` a half-open started_at range (Date values convert
-// to the Timestamps the bridge stores), and `pageSize` a wider page for the
-// internal reads that exhaust the archive (the list keeps SESSION_LIMIT).
-// Options the caller did not ask for stay absent, so the default shape is
-// exactly the pre-paging query.
-export function sessionsQueryOptions({ after, start, end, pageSize } = {}) {
-  const options = { field: 'started_at', direction: 'desc', limit: pageSize ?? SESSION_LIMIT };
+// to the Timestamps the bridge stores).
+export function sessionsQueryOptions({ after, start, end } = {}) {
+  const options = { field: 'started_at', direction: 'desc', limit: SESSION_LIMIT };
   if (after) options.after = after;
   if (start) options.start = start;
   if (end) options.end = end;
   return options;
 }
 
-export async function fetchSessions({ after, range, pageSize } = {}) {
+export async function fetchSessions({ after, range } = {}) {
   const {
     field,
     direction,
@@ -425,7 +527,6 @@ export async function fetchSessions({ after, range, pageSize } = {}) {
     after,
     start: range ? range.start : undefined,
     end: range ? range.end : undefined,
-    pageSize,
   });
   const constraints = [];
   if (start) constraints.push(where(field, '>=', start));
@@ -442,30 +543,4 @@ export async function fetchSessions({ after, range, pageSize } = {}) {
     lastDoc: snap.docs.length ? snap.docs[snap.docs.length - 1] : null,
     fromCache: Boolean(snap.metadata && snap.metadata.fromCache),
   };
-}
-
-// Every session overlapping a range, for the History period's session-primary
-// pricing (#123): the period's $ is the sum of these sessions' own costs, so a
-// short page must never silently truncate a long month. Pages continue after
-// the previous page's last document snapshot until a short page concludes the
-// range (disjoint `startAfter` pages cannot repeat a row), and the caller
-// widens `start` by the plug-in lookback (sessionsRange) so a boundary-spanning
-// session is read too. The page is the archive-wide RANGE_SESSION_LIMIT so a
-// Year's worth of sessions is a handful of round trips, and `fromCache` reports
-// whether any page was cache-served; the docs themselves are used either way,
-// like the history reads. The read itself arrives as a parameter (defaulting
-// to the store's) so an executed test can drive the real loop — Node cannot
-// bind Firestore, and the cursor advance and termination are exactly what a
-// source pin could not guard.
-export async function fetchSessionsInRange(range, readPage = fetchSessions) {
-  const docs = [];
-  let cursor = null;
-  let fromCache = false;
-  for (;;) {
-    const page = await readPage({ after: cursor, range, pageSize: RANGE_SESSION_LIMIT });
-    docs.push(...page.docs);
-    fromCache = fromCache || page.fromCache;
-    if (page.docs.length < RANGE_SESSION_LIMIT) return { docs, fromCache };
-    cursor = page.lastDoc;
-  }
 }

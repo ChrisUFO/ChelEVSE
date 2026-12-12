@@ -18,6 +18,8 @@ import {
   liveSessionContribution,
   liveSessionSpan,
   meterAdjustmentLabel,
+  meterRangeWindow,
+  provisionalMeterCost,
   periodCostSpans,
   rangeWindow,
   sessionBucketCost,
@@ -34,6 +36,110 @@ import { fmtCost, fmtMoney } from '../../web/js/format.js';
 
 const HOUR_MS = 60 * 60 * 1000;
 
+function closedDay(id, kwh, window = rangeWindow(id, id)) {
+  return {
+    id,
+    kwh,
+    closed_kwh: kwh,
+    closed_at: window.end,
+    day_start: window.start,
+    day_end: window.end,
+  };
+}
+
+test('Honolulu cannot credit a Denver day for a charge at 00:10 on the next Pi day', () => {
+  const original = process.env.TZ;
+  const id = '2026-10-19';
+  const doc = closedDay(id, 1);
+  try {
+    process.env.TZ = 'Pacific/Honolulu';
+    const spans = [
+      session(new Date('2026-10-19T19:00:00Z'), new Date('2026-10-19T20:00:00Z'), 1000),
+      session(new Date('2026-10-20T06:10:00Z'), new Date('2026-10-20T06:40:00Z'), 1000),
+    ];
+    const summary = sessionBucketCost(spans, id, 1, nightly(), {
+      days: [doc],
+      server: true,
+      localDate: '2026-10-20',
+    });
+    assert.equal(summary.coveredWh, 1000);
+    assert.equal(summary.adjustment, undefined);
+    assert.equal(provisionalMeterCost(summary), false);
+  } finally {
+    process.env.TZ = original;
+  }
+});
+
+test('the current Year month bar stops where the viewed Pi meter range stops', () => {
+  const id = '2026-10-19';
+  const doc = closedDay(id, 1);
+  const crossing = session(date(2026, 10, 19, 23), date(2026, 10, 20, 1), 2000);
+  const window = meterRangeWindow(rangeWindow('2026-01-01', id), [doc], '2026-01-01', id);
+  const meters = { window, days: [doc], server: true, localDate: '2026-10-20' };
+  const bar = sessionBucketCost([crossing], '2026-10', 1, nightly(), meters);
+  assert.equal(bar.coveredWh, 1000);
+  assert.equal(bar.adjustment, undefined);
+  assert.equal(bar.cost, 0.3);
+});
+
+test('Apia clips observations to the Pi day and settles only after its authoritative date', () => {
+  const original = process.env.TZ;
+  const id = '2026-10-19';
+  const doc = closedDay(id, 2);
+  try {
+    process.env.TZ = 'Pacific/Apia';
+    const archived = session(
+      new Date('2026-10-19T23:00:00Z'),
+      new Date('2026-10-20T00:00:00Z'),
+      1000,
+    );
+    const window = meterRangeWindow(rangeWindow(id, id), [doc], id, id);
+    const summarize = (localDate, live) =>
+      windowCostSummary([archived], window, 2, nightly(), {
+        days: [doc],
+        server: true,
+        localDate,
+        live,
+      });
+    assert.notDeepEqual(window, rangeWindow(id, id));
+    assert.equal(summarize(id).coveredWh, 1000);
+    assert.equal(summarize(id).adjustment, undefined);
+    assert.equal(summarize('2026-10-20', archived).adjustment, undefined);
+    assert.equal(summarize('2026-10-20').adjustment.wh, 1000);
+  } finally {
+    process.env.TZ = original;
+  }
+});
+
+test('a close requires server provenance, matching meter, no reopen, date and both bounds', () => {
+  const id = '2026-10-19';
+  const doc = closedDay(id, 2);
+  const spans = [session(date(2026, 10, 19, 10), date(2026, 10, 19, 11), 1000)];
+  const meters = { days: [doc], server: true, localDate: '2026-10-20' };
+  const price = (overrides) =>
+    sessionBucketCost(spans, id, 2, nightly(), { ...meters, ...overrides });
+  for (const overrides of [
+    { server: false },
+    { server: undefined },
+    { localDate: undefined },
+    { closed_at: undefined },
+    { closed_kwh: 1.999 },
+    { reopened: true },
+    { day_start: undefined },
+    { day_end: undefined },
+    { day_end: doc.day_start },
+  ]) {
+    const summary = price(
+      'server' in overrides || 'localDate' in overrides
+        ? overrides
+        : { days: [{ ...doc, ...overrides }] },
+    );
+    assert.equal(provisionalMeterCost(summary), true, JSON.stringify(overrides));
+    assert.equal(summary.adjustment, undefined);
+  }
+  assert.equal(price({ days: [{ ...doc, closed_kwh: 2.0000005 }] }).adjustment.wh, 1000);
+});
+
 test('meter adjustment uses the energy-weighted window rate, not the flat fallback', () => {
   const day = '2026-10-19';
   const spans = [
@@ -41,8 +147,9 @@ test('meter adjustment uses the energy-weighted window rate, not the flat fallba
     session(date(2026, 10, 19, 7), date(2026, 10, 19, 8), 3000),
   ];
   const summary = windowCostSummary(spans, rangeWindow(day, day), 5.267, nightly(), {
-    days: [{ id: day, kwh: 5.267 }],
-    now: date(2026, 10, 20, 12),
+    days: [closedDay(day, 5.267)],
+    server: true,
+    localDate: '2026-10-20',
   });
   assert.equal(summary.coveredWh, 4000);
   assert.equal(summary.adjustment.wh, 1267);
@@ -59,13 +166,15 @@ test('sub-resolution meter differences change the total without a label', () => 
   const settings = nightly({ rate: 2 });
   for (const kwh of [0.996, 0.9996, 1, 1.0004, 1.004]) {
     const summary = windowCostSummary(spans, window, kwh, settings, {
-      days: [{ id: day, kwh }],
-      now: date(2026, 10, 20, 12),
+      days: [closedDay(day, kwh)],
+      server: true,
+      localDate: '2026-10-20',
     });
     assert.ok(Math.abs(summary.cost - kwh * 2) < 1e-12, `${kwh} kWh`);
     if (kwh === 1) assert.equal(summary.adjustment, undefined);
     else assert.ok(summary.adjustment.hideLabel);
     assert.equal(meterAdjustmentLabel(summary, 'GBP'), null);
+    assert.equal(provisionalMeterCost(summary), false);
   }
 });
 
@@ -81,8 +190,10 @@ test('meter residual excludes an already priced live tail beside an archived pre
     [1000, 2000],
   );
   const summary = windowCostSummary(spans, window, 3, settings, {
-    days: [{ id: day, kwh: 3 }],
-    now: date(2026, 10, 20, 12),
+    days: [closedDay(day, 3)],
+    server: true,
+    localDate: '2026-10-20',
+    live: liveSessionSpan(status),
   });
   assert.equal(summary.coveredWh, 3000);
   assert.equal(meterAdjustmentLabel(summary, 'GBP'), null);
@@ -92,10 +203,13 @@ test('meter residual excludes an already priced live tail beside an archived pre
 test('a settled window preserves span costs when meters are absent, zero or unusable', () => {
   const id = '2026-10-19';
   const spans = [session(date(2026, 10, 19, 10), date(2026, 10, 19, 12), 3998)];
-  const now = date(2026, 10, 20, 12);
   const window = rangeWindow(id, id);
   for (const kwh of [undefined, 0, 'unknown']) {
-    const meters = { days: kwh === undefined ? [] : [{ id, kwh }], now };
+    const meters = {
+      days: kwh === undefined ? [] : [closedDay(id, kwh)],
+      server: true,
+      localDate: '2026-10-20',
+    };
     const summary = windowCostSummary(spans, window, kwh, nightly(), meters);
     assert.equal(summary.recordedWh, 0);
     assert.ok(Math.abs(summary.cost - 1.1994) < 1e-9);
@@ -112,17 +226,17 @@ test('a mixed window adjusts settled readings only, not an overnight live overla
     live,
   ];
   const days = [
-    { id: '2026-10-18', kwh: 1.5 },
-    { id: '2026-10-19', kwh: 0 },
-    { id: '2026-10-20', kwh: 0.25 },
-    { id: '2026-10-21', kwh: 0.1 },
+    closedDay('2026-10-18', 1.5),
+    closedDay('2026-10-19', 0),
+    closedDay('2026-10-20', 0.25),
+    closedDay('2026-10-21', 0.1),
   ];
   const summary = windowCostSummary(
     spans,
     rangeWindow('2026-10-18', '2026-10-21'),
     1.85,
     nightly(),
-    { days, now, live },
+    { days, server: true, localDate: '2026-10-21', live },
   );
   assert.equal(summary.coveredWh, 3000);
   assert.equal(summary.adjustment.wh, 500);
@@ -1296,11 +1410,9 @@ test('a month bucket attributes the energy the month window prices', () => {
   // January: its own session off-peak (0.20) and the crossing session's hour
   // before midnight at the base (0.30) — 3 kWh.
   const meters = {
-    days: [
-      { id: '2026-01-05', kwh: 2 },
-      { id: '2026-01-31', kwh: 0.5 },
-    ],
-    now: date(2026, 2, 1, 12),
+    days: [closedDay('2026-01-05', 2), closedDay('2026-01-31', 0.5)],
+    server: true,
+    localDate: '2026-02-01',
   };
   const january = sessionBucketCost(spans, '2026-01', 2.5, settings, meters);
   assert.ok(Math.abs(january.coveredWh - 3000) < 1e-9);

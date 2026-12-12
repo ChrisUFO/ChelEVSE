@@ -1,16 +1,11 @@
 // History screen: a Day / Week / Month / Year energy chart over hand-rolled SVG
 // bars, plus the sessions list — the 20 most recent by default, pageable deeper
-// into the archive and browsable one month at a time. One-shot reads on first
-// tab activation, on Refresh and on a period switch — deliberately no realtime
-// listener here — with one pushed input beside them (#126): the status snapshot
-// the app's listener fans out, which prices the in-progress session into the
-// current bucket and, on the charging→stopped edge, triggers the settle re-read
-// that takes the recorded session's pricing over — with one verification
-// re-read behind it, for a session write the bridge retried after the settle
-// read fetched.
+// into the archive and browsable one month at a time. The chart prices one
+// read-only transaction at a time. Status pushes only trigger reads; they
+// never reprice an already-applied snapshot.
 
 import { $, el, setText } from '../ui.js';
-import { fetchHistory, fetchHistoryDay, fetchSessions, fetchSessionsInRange } from '../store.js';
+import { fetchHistory, fetchHistoryDay, fetchHistorySnapshot, fetchSessions } from '../store.js';
 import {
   DEFAULT_PERIOD,
   PERIODS,
@@ -31,7 +26,6 @@ import {
   periodSpan,
   sectionView,
   sessionsControls,
-  sessionsRange,
   sumSeries,
 } from '../history.js';
 import {
@@ -41,7 +35,9 @@ import {
   hourCost,
   liveSessionSpan,
   meterAdjustmentLabel,
+  meterRangeWindow,
   periodCostSpans,
+  provisionalMeterCost,
   rangeWindow,
   sessionBucketCost,
   sessionCostLabel,
@@ -65,6 +61,8 @@ let settings = null;
 // the read it superseded.
 let periodId = DEFAULT_PERIOD;
 let historySeq = 0;
+let historyFlight = null;
+let historyQueued = false;
 let series = [];
 let selectedId = null;
 // How many whole calendar units back the chart is paged; 0 is the current unit
@@ -106,22 +104,8 @@ let historyState = 'idle';
 // Session spans and daily meters are applied together for the viewed window.
 let periodSessions = [];
 let periodMeters = null;
-// The latest status/current snapshot pushed by the app's listener (#126) — the
-// input the live contribution prices today's bucket from, kept beside the
-// period payload so either input may land first: the contribution is decided
-// against the merged state at render time, never at arrival time.
-let liveStatus = null;
-// The charging→stopped edge was seen after a live-priced write: the bridge
-// records the session on that same edge, so one re-read must take the recorded
-// pricing over before the estimate could linger or vanish unpinned.
-let settlePending = false;
-// One verification re-read follows a settle re-read: the bridge keeps a failed
-// session write pending and retries it on its next tick, so the settle read can
-// fetch just before the record commits. The next status push — or the next
-// History activation — earns exactly one more re-read: one-shot, so an idle
-// status stream never re-reads forever, and idempotent under the render-time
-// settle guard.
-let settleVerify = false;
+let periodStatus = null;
+let serverStatus = null;
 // Today's daily total, kept separately because a day with no hourly buckets has
 // a real total the series cannot carry (the chart refuses to draw it as zeros).
 let dayTotal = null;
@@ -147,17 +131,16 @@ export {
 
 // Merge the live contribution before pricing either the window or its buckets.
 function pricingSpans() {
-  return periodCostSpans(
-    liveStatus,
-    periodSessions,
-    settings,
-    series.some((point) => point.isCurrent),
-    seriesWindowMs,
-  );
+  return periodCostSpans(periodStatus, periodSessions, settings, true, seriesWindowMs);
 }
 
 function pricingMeters() {
-  return { ...periodMeters, live: liveSessionSpan(liveStatus) };
+  return {
+    ...periodMeters,
+    window: seriesWindowMs,
+    localDate: periodStatus?.local_date,
+    live: liveSessionSpan(periodStatus),
+  };
 }
 
 // Hour bars price timed meter buckets; day and month bars price spans and
@@ -171,10 +154,7 @@ function seriesCost(point) {
   const totals = bucketTotals(point);
   if (totals?.cost == null) return null;
   const cost = fmtMoney(totals.cost, settings.currency);
-  // Only a visible gap not accounted for by settlement makes the cost provisional.
-  const gapWh = totals.recordedWh - totals.coveredWh - (totals.adjustment?.wh ?? 0);
-  const provisional = totals.recordedWh > 0 && fmtK(Math.abs(gapWh) / 1000) !== '0.00';
-  return provisional ? `${cost} (provisional)` : cost;
+  return provisionalMeterCost(totals) ? `${cost} (provisional)` : cost;
 }
 
 // Cache each bucket’s cost for both the chart and the selection readout.
@@ -186,22 +166,28 @@ function bucketTotals(point) {
     attribution.series !== series ||
     attribution.sessions !== periodSessions ||
     attribution.settings !== settings ||
-    attribution.status !== liveStatus
+    attribution.meters !== periodMeters
   ) {
     attribution = {
       series,
       sessions: periodSessions,
       settings,
-      status: liveStatus,
+      meters: periodMeters,
       spans: pricingSpans(),
-      meters: pricingMeters(),
+      pricingMeters: pricingMeters(),
       buckets: new Map(),
     };
   }
   if (!attribution.buckets.has(point.id)) {
     attribution.buckets.set(
       point.id,
-      sessionBucketCost(attribution.spans, point.id, point.kwh, settings, attribution.meters),
+      sessionBucketCost(
+        attribution.spans,
+        point.id,
+        point.kwh,
+        settings,
+        attribution.pricingMeters,
+      ),
     );
   }
   return attribution.buckets.get(point.id);
@@ -350,7 +336,7 @@ function renderSummary() {
   renderWindowNote();
   const isDay = currentPeriod().source === 'day';
   const summary =
-    hasRateSchedule(settings) && series.length && seriesWindowMs
+    hasRateSchedule(settings) && (series.length || (isDay && dayTotal != null)) && seriesWindowMs
       ? windowCostSummary(
           pricingSpans(),
           seriesWindowMs,
@@ -389,7 +375,12 @@ function renderSummary() {
   if (summary && !cost) $('history-window-note').hidden = true;
   $('history-cost-cell').hidden = !cost;
   $('history-summary').classList.toggle('solo', !cost);
-  setText($('history-cost'), cost || '');
+  setText(
+    $('history-cost'),
+    cost && isDay && summary && provisionalMeterCost(summary)
+      ? `${cost} (provisional)`
+      : cost || '',
+  );
   $('history-cost-coverage').hidden = !(cost && disclosure);
   setText($('history-cost-coverage'), disclosure || '');
   $('history-cost-coverage').title = disclosure
@@ -821,31 +812,6 @@ function windowStale() {
   return !chartWindow || chartWindow.anchorDay !== dayId(new Date());
 }
 
-// Reload once the local date moves past the day the window was built for.
-function recheckWindow() {
-  if (!windowStale()) return;
-  loaded = false;
-  // A full reload re-reads the period, so a settle queued against the older
-  // window — and the verification re-read behind it — is subsumed rather than
-  // re-fired on top of it.
-  settlePending = false;
-  settleVerify = false;
-  if (!loading) loadAll();
-}
-
-// Every one-shot read ends here: a read that was in flight across local midnight
-// has painted yesterday's window under today's labels, so re-enter it once with
-// today's ids instead of leaving "Today · <yesterday>" on screen. Re-entry
-// captures a fresh window, so this check can only fire again at the next local
-// midnight, never in a loop.
-function reloadIfWindowStale() {
-  if (!active || !windowStale()) return;
-  loaded = false;
-  settlePending = false;
-  settleVerify = false;
-  loadAll();
-}
-
 // The window the selected period is paged to. `now` is captured once per read,
 // and the anchor, the bounds, the span wording and the midnight check all come
 // from it: the anchor decides which window is drawn, `now` decides which bucket
@@ -860,44 +826,17 @@ function buildWindow(descriptor, now) {
   };
 }
 
-// The store reads behind one period: the Day period's single document and the
-// day-id range every other period reads. They are indirected through this object
-// for the reason fetchPeriodSessions takes its range read as a parameter — Node
-// cannot bind Firestore, so in the executed harness every store read rejects, and
-// a rejection cannot express *when* a read settles. Substituting the read is what
-// lets the harness drive a read that succeeds and the two orders in which a read
-// and the one that superseded it can settle (#154). The screen only ever reads
-// this object; production never assigns to it.
+// The harness substitutes these reads to drive real screen lifecycles.
 export const periodReads = {
+  snapshot: fetchHistorySnapshot,
   day: (day) => fetchHistoryDay(day),
   range: (startId, endId) => fetchHistory(startId, endId),
 };
 
-// The selected period's read, chosen by the descriptor: the Day period reads its
-// one document, every other period its contiguous day-id range. Both resolve to
-// the input applyHistory classifies, so no caller special-cases a period id.
-function fetchPeriod(descriptor, bounds) {
+function fetchDisplayMeters(descriptor, bounds) {
   return descriptor.source === 'day'
     ? periodReads.day(bounds.endId)
     : periodReads.range(bounds.startId, bounds.endId);
-}
-
-// The period's session archive read, the $ counterpart of fetchPeriod (#123,
-// #210): every session overlapping the range — the Day period's included,
-// because its summary prices the same session basis every period does; its
-// hour bars alone price the day document's own buckets (display). A rejected
-// range read settles empty in the callers' allSettled: the history read still
-// paints its kWh while the cost hides rather than pricing energy it has no
-// session for. The paged read's envelope ({docs, fromCache}) is unwrapped to
-// its docs at exactly this point — applyHistory expects the sessions
-// themselves, and `fromCache` has no consumer on this path. The read itself
-// arrives as a parameter (defaulting to the store's) so the executed harness
-// can drive a successful read through the real function — Node cannot bind
-// Firestore, and this unwrap is exactly the wiring a source pin could not
-// guard. `descriptor` is deliberately unread: no period branches here anymore.
-export function fetchPeriodSessions(descriptor, bounds, readRange = fetchSessionsInRange) {
-  const range = sessionsRange(bounds);
-  return range ? readRange(range).then((read) => read.docs) : Promise.resolve([]);
 }
 
 // Apply one settled history read. A failed read and an offline cache miss set
@@ -908,29 +847,41 @@ export function fetchPeriodSessions(descriptor, bounds, readRange = fetchSession
 // clock it was captured at (defaulting to the anchor, the pre-paging shape): the
 // series marks a current bucket only when its window contains now, so a paged
 // window marks none. Exported for the fetch→apply test harness.
-export function applyHistory(descriptor, result, failure, anchor, sessions = [], now = anchor) {
+export function applyHistory(
+  descriptor,
+  result,
+  failure,
+  anchor,
+  sessions = [],
+  now = anchor,
+  status,
+) {
   const day = descriptor.source === 'day';
   if (result) historyState = day ? hourReadState(result) : historyReadState(result);
-  else historyState = day ? hourReadFailure(failure) : 'error';
+  else historyState = hourReadFailure(failure);
+  if (historyState === 'offline') periodMeters = { ...periodMeters, server: false };
   if (historyState === 'offline' || historyState === 'error') return;
   // A Day read's payload is the day document itself; a range read's is its list
   // of daily documents.
   periodSessions = Array.isArray(sessions) ? sessions : [];
+  periodStatus = status ? statusForPricing(status) : null;
   series = periodSeries(descriptor, day ? result : result.docs, anchor, now);
   // The window these points were built for — the only place a series acquires the
   // window it is labelled by (see seriesSpan), and the one the span pass prices
   // (see seriesWindowMs).
   seriesSpan = periodSpan(descriptor, anchor, now);
   const bounds = periodBounds(descriptor, anchor, now);
-  seriesWindowMs = rangeWindow(bounds.startId, bounds.endId);
+  const days = day ? (result.exists !== false ? [result] : []) : result.docs;
+  seriesWindowMs = meterRangeWindow(
+    rangeWindow(bounds.startId, bounds.endId),
+    days,
+    bounds.startId,
+    bounds.endId,
+  );
   const kwh = Number(result.kwh);
   dayTotal = day && Number.isFinite(kwh) && kwh > 0 ? kwh : null;
   historyServer = historyState === 'fresh' || historyState === 'empty';
-  // Keep the read's clock with the meters: a retained or cached payload must
-  // not acquire a settled adjustment just because midnight passed since it loaded.
-  periodMeters = result.fromCache
-    ? null
-    : { now, days: day ? (result.exists ? [result] : []) : result.docs };
+  periodMeters = { days, server: result.fromCache === false && status != null };
   if (!series.some((point) => point.id === selectedId)) {
     // Prefer the slot the series marks as current (today, this month, the hour
     // in progress), else the newest slot — which is what a paged window, whose
@@ -940,20 +891,7 @@ export function applyHistory(descriptor, result, failure, anchor, sessions = [],
   }
 }
 
-// A period switch re-reads history only: the sessions list keeps its own read.
-// The chart is cleared before the read, so a cache miss shows that period's
-// offline copy instead of the previous range's bars.
-async function readHistory() {
-  const gen = generation;
-  const seq = ++historySeq;
-  const descriptor = currentPeriod();
-  const now = new Date();
-  // One window build owns the anchor, the range, the span wording and the
-  // midnight guard's day; the value is kept so the guard can ask what date the
-  // window on screen was anchored to.
-  const readWindow = buildWindow(descriptor, now);
-  chartWindow = readWindow;
-  const { bounds } = readWindow;
+function clearPeriod() {
   // A paging keystroke arrives with the focus on a bar, and the loading paint
   // below removes it; the pager holds the focus until the settled window hands it
   // back (see releaseChartFocus).
@@ -962,6 +900,7 @@ async function readHistory() {
   selectedId = null;
   dayTotal = null;
   periodSessions = [];
+  periodStatus = null;
   periodMeters = null;
   historyServer = false;
   // The previous window's series leaves with its span and its pricing window:
@@ -970,24 +909,76 @@ async function readHistory() {
   seriesSpan = null;
   seriesWindowMs = null;
   historyState = 'loading';
-  renderHistory();
-  // The session read is a sibling: a failure hides cost, not meter readings.
-  const [hist, sess] = await Promise.allSettled([
-    fetchPeriod(descriptor, bounds),
-    fetchPeriodSessions(descriptor, bounds),
-  ]);
-  if (gen !== generation || seq !== historySeq) return;
-  applyHistory(
-    descriptor,
-    hist.status === 'fulfilled' ? hist.value : null,
-    hist.status === 'rejected' ? hist.reason : null,
-    readWindow.anchor,
-    sess.status === 'fulfilled' ? sess.value : [],
-    now,
-  );
+}
+
+async function readHistory(seq) {
+  const descriptor = currentPeriod();
+  const now = new Date();
+  const { anchor, bounds } = (chartWindow = buildWindow(descriptor, now));
+  parkChartFocus();
+  let result, failure, snapshot;
+  try {
+    snapshot = await periodReads.snapshot(bounds);
+    result =
+      descriptor.source === 'day'
+        ? { ...(snapshot.days[0] ?? { id: bounds.endId, exists: false }), fromCache: false }
+        : { docs: snapshot.days, fromCache: false };
+  } catch (error) {
+    failure = error;
+    if (seq !== historySeq) return;
+    if (hourReadFailure(error) === 'offline') {
+      // Cache can still display meter readings, but cannot supply snapshot pricing.
+      try {
+        result = await fetchDisplayMeters(descriptor, bounds);
+      } catch {
+        // An offline cache miss is an offline state, not a chart error.
+      }
+    }
+  }
+  if (seq !== historySeq) return;
+  if (windowStale() && historyVisible()) {
+    requestHistory();
+    return;
+  }
+  applyHistory(descriptor, result, failure, anchor, snapshot?.sessions, now, snapshot?.status);
   renderHistory();
   releaseChartFocus();
-  reloadIfWindowStale();
+}
+
+function historyVisible() {
+  return active && !$('panel-history').hidden && document.visibilityState !== 'hidden';
+}
+
+function requestHistory(clear = false) {
+  historySeq += 1;
+  historyQueued = true;
+  parkChartFocus();
+  if (clear || historyState === 'idle') {
+    chartWindow = buildWindow(currentPeriod(), new Date());
+    clearPeriod();
+    renderHistory();
+  }
+  return drainHistory();
+}
+
+// Queueing supersedes immediately, not when the next transaction starts. Hidden
+// edges leave one obligation for activation, even if a prior read is in flight.
+function drainHistory() {
+  if (historyFlight || !historyVisible()) return historyFlight;
+  const flight = Promise.resolve().then(async () => {
+    while (historyFlight === flight && historyQueued && historyVisible()) {
+      historyQueued = false;
+      await readHistory(historySeq);
+    }
+  });
+  historyFlight = flight;
+  const finish = () => {
+    if (historyFlight !== flight) return;
+    historyFlight = null;
+    if (historyQueued) drainHistory();
+  };
+  flight.then(finish, finish);
+  return flight;
 }
 
 async function switchPeriod(id) {
@@ -998,7 +989,7 @@ async function switchPeriod(id) {
   // the default view.
   periodOffset = 0;
   paintPeriodSwitch();
-  await readHistory();
+  await requestHistory(true);
 }
 
 // Page the window by one calendar unit: +1 goes back in time, -1 toward the
@@ -1008,7 +999,7 @@ async function pageBy(step) {
   const next = Math.max(0, periodOffset + step);
   if (next === periodOffset) return;
   periodOffset = next;
-  await readHistory();
+  await requestHistory(true);
 }
 
 // Page one of the view the picker names (a month, or the recent list when it
@@ -1066,63 +1057,29 @@ async function loadAll() {
   loading = true;
   loaded = true;
   const gen = generation;
-  // The same focus continuity a paged read keeps: this reload can land under a
-  // keyboard user (the midnight re-entry a paged read triggers), and its repaint
-  // must not leave the focus on <body>.
-  parkChartFocus();
-  const first = historyState === 'idle' && sessionsView.state === 'idle';
-  if (first) {
-    historyState = 'loading';
+  if (sessionsView.state === 'idle') {
     sessionsView = { ...sessionsView, state: 'loading' };
-    renderHistory();
     renderSessions();
   }
   setRefreshBusy(true);
   setFeedback('Refreshing…');
-  const seq = ++historySeq;
   // The sessions read takes its own sequence: a month pick or a "show more"
   // during the refresh supersedes this page, and this page supersedes theirs.
   const sessSeq = ++sessionsSeq;
   sessionsBusy = true;
-  const descriptor = currentPeriod();
-  const now = new Date();
-  const readWindow = buildWindow(descriptor, now);
-  chartWindow = readWindow;
-  const { bounds } = readWindow;
   // Refresh re-reads the current view's first page — the month the picker
   // names, or the recent list when none is picked — beside the period's own
   // day documents and overlapping sessions.
   const month = pickedMonth();
-  const [hist, sess, periodSess] = await Promise.allSettled([
-    fetchPeriod(descriptor, bounds),
+  const [, sess] = await Promise.allSettled([
+    requestHistory(),
     fetchSessions({ range: monthRange(month) }),
-    fetchPeriodSessions(descriptor, bounds),
   ]);
   // Signed out (or reset) while the reads were in flight.
   if (gen !== generation) return;
 
   loading = false;
   setRefreshBusy(false);
-  // A period switch during the read owns the chart; this payload belongs to the
-  // superseded range and must not be painted. The settle repaint and the focus
-  // handoff belong to the newest read for the same reason: repainting here would
-  // rebuild the bars the newest read has just focused (a superseded reload landing
-  // second would drop the focus to <body>), and releasing here would consume the
-  // reservation before the window that earned it is on screen. `loading` and the
-  // refresh control are finished above either way — they belong to this reload,
-  // not to the chart.
-  if (seq === historySeq) {
-    applyHistory(
-      descriptor,
-      hist.status === 'fulfilled' ? hist.value : null,
-      hist.status === 'rejected' ? hist.reason : null,
-      readWindow.anchor,
-      periodSess.status === 'fulfilled' ? periodSess.value : [],
-      now,
-    );
-    renderHistory();
-    releaseChartFocus();
-  }
   // Same contract for the sessions view: only the newest sessions read paints,
   // and a failed read or an offline cache miss keeps the previous payload with
   // `nextSessionsView` deciding whether it is still safe to show as stale.
@@ -1135,8 +1092,6 @@ async function loadAll() {
   }
   renderSessions();
   renderLoadFeedback();
-
-  reloadIfWindowStale();
 }
 
 // ---------- screen lifecycle ----------
@@ -1263,12 +1218,6 @@ export function initHistory() {
   // re-check the local date: no route change happens, so the router hook alone
   // would leave yesterday's window on screen.
   const resume = () => {
-    if (!active) return;
-    if ($('panel-history').hidden) {
-      // Off-screen: mark the window stale so the next activation reloads it.
-      if (windowStale()) loaded = false;
-      return;
-    }
     activateHistory();
   };
   document.addEventListener('visibilitychange', () => {
@@ -1282,28 +1231,11 @@ export function enterHistory() {
 }
 
 export function activateHistory() {
-  if (!active) return;
-  // A tab left open across local midnight would keep yesterday's window and
-  // label it "Today"; reload once when the local date has changed.
-  recheckWindow();
-  if (!loaded && !loading) loadAll();
-  else if (settlePending && !loading) {
-    // The charge ended while another tab was showing: take the recorded
-    // pricing over exactly once, now that this screen is visible again.
-    settlePending = false;
-    settleVerify = true;
-    readHistory();
-  } else if (settleVerify && !loading) {
-    // The settle read's verification, same contract as the push route in
-    // showHistoryStatus: after a stop the bridge goes quiet, so the return
-    // visit — not the next push — spends the one re-read.
-    settleVerify = false;
-    readHistory();
-  } else {
-    // Status pushes that arrived while the tab was hidden left any live
-    // figure unpainted; the return visit renders them (#126).
-    renderKeepingFocus();
-  }
+  if (!historyVisible()) return;
+  if (!loaded) loadAll();
+  else if (windowStale()) requestHistory();
+  else if (historyQueued) drainHistory();
+  else if (!historyFlight) requestHistory();
 }
 
 // settings/current — costs update in place; no reload needed. The whole document
@@ -1316,51 +1248,17 @@ export function showHistorySettings(data) {
   if (sessionsView.sessions.length) renderSessions();
 }
 
-// status/current — the live session's pricing input (#126). The snapshot is
-// priced per render, with the same observation anchor as the Status tab so it cannot
-// slide on a repaint. The charging→stopped edge is also the bridge's
-// session-record edge, so it queues one settle re-read through the same
-// guarded path a period switch takes; the guard inside pricingSpans covers
-// the listener that lands first. Bounded to the visible tab: a push while
-// hidden only updates the snapshot, and activateHistory renders or re-reads
-// on return.
-export function showHistoryStatus(data) {
-  const previous = liveStatus;
-  // A null push is the listener's error state, not a charger observation:
-  // keep the last write rather than dropping the screen's input — the figure
-  // is anchored to that write and cannot slide while it is held.
-  if (data) liveStatus = statusForPricing(data);
-  if (!active) return;
-  // The settle edge: a write that ended charging after one that priced live.
-  // The bridge's offline markers keep the charging label and are not an edge —
-  // the charge has not ended, the contribution simply hides until a live
-  // write returns.
-  if (liveSessionSpan(previous) && data && data.state_label !== 'charging') {
-    settlePending = true;
-  }
-  if ($('panel-history').hidden) return;
-  if (settlePending && !loading) {
-    settlePending = false;
-    settleVerify = true;
-    readHistory();
-    return;
-  }
-  // The settle read's verification: exactly one more re-read on the next
-  // status push, for the session write the bridge retried after the settle
-  // read fetched. Hidden pushes hold it for a visible one — or the return
-  // visit spends it, in activateHistory — and once spent the idle stream
-  // re-reads nothing further.
-  if (settleVerify && !loading) {
-    settleVerify = false;
-    readHistory();
-    return;
-  }
-  // A repaint only when the push could move a live figure — a live span on
-  // either side of it — so idle polls of a hidden charge never rebuild the
-  // chart.
-  if (series.length && (liveSessionSpan(liveStatus) || liveSessionSpan(previous))) {
-    renderKeepingFocus();
-  }
+export function showHistoryStatus(data, { fromCache, hasPendingWrites } = {}) {
+  if (!data || fromCache !== false || hasPendingWrites) return;
+  const previous = serverStatus ?? periodStatus;
+  const stopped =
+    previous?.state_label === 'charging' &&
+    Boolean(data.state_label) &&
+    data.state_label !== 'charging' &&
+    data.charger_online !== false;
+  const dateChanged = Boolean(data.local_date && previous?.local_date !== data.local_date);
+  serverStatus = data;
+  if (loaded && (stopped || dateChanged)) requestHistory();
 }
 
 // A repaint that keeps chart focus: the rebuild replaces the bars, so a
@@ -1375,6 +1273,8 @@ function renderKeepingFocus() {
 export function resetHistory() {
   generation += 1;
   historySeq += 1;
+  historyFlight = null;
+  historyQueued = false;
   sessionsSeq += 1;
   active = false;
   loaded = false;
@@ -1395,9 +1295,8 @@ export function resetHistory() {
   periodSessions = [];
   attribution = null;
   periodMeters = null;
-  liveStatus = null;
-  settlePending = false;
-  settleVerify = false;
+  periodStatus = null;
+  serverStatus = null;
   chartFocusReserved = false;
   sessionsView = emptySessionsView();
   sessionsBusy = false;

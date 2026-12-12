@@ -5,15 +5,136 @@ import { readFileSync } from 'node:fs';
 import {
   COMMAND_LIMIT,
   ackNotification,
-  RANGE_SESSION_LIMIT,
   RAPI_LIMIT,
   SESSION_LIMIT,
-  fetchSessionsInRange,
+  fetchHistorySnapshot,
   mergeCommandWindows,
   retryStore,
   sessionsQueryOptions,
   stopStore,
 } from '../../web/js/store.js';
+
+test('History uses one read-only transaction and queries the Denver day from Honolulu', async () => {
+  const zone = process.env.TZ;
+  process.env.TZ = 'Pacific/Honolulu';
+  const root = 'projects/demo-chelevse/databases/(default)/documents';
+  const day = '2026-10-19';
+  const start = '2026-10-19T06:00:00.000Z';
+  const end = '2026-10-20T06:00:00.000Z';
+  const document = (path, fields) => ({ name: `${root}/${path}`, fields });
+  const requests = [];
+  try {
+    const snapshot = await fetchHistorySnapshot({ startId: day, endId: day }, async () => ({
+      root,
+      call: async (method, body) => {
+        requests.push([method, body]);
+        if (method === 'batchGet') {
+          return [
+            { transaction: 'tx' },
+            {
+              found: document('status/current', {
+                local_date: { stringValue: '2026-10-20' },
+                charger_online: { booleanValue: true },
+                pricing_observed_at: { timestampValue: end },
+              }),
+            },
+          ];
+        }
+        assert.equal(body.transaction, 'tx');
+        if (method === 'rollback') return {};
+        const q = body.structuredQuery;
+        const filters = q.where.compositeFilter.filters.map(({ fieldFilter }) => fieldFilter);
+        if (q.from[0].collectionId === 'history') {
+          assert.deepEqual(filters, [
+            {
+              field: { fieldPath: '__name__' },
+              op: 'GREATER_THAN_OR_EQUAL',
+              value: { referenceValue: `${root}/history/${day}` },
+            },
+            {
+              field: { fieldPath: '__name__' },
+              op: 'LESS_THAN_OR_EQUAL',
+              value: { referenceValue: `${root}/history/${day}` },
+            },
+          ]);
+          return [
+            {
+              document: document(`history/${day}`, {
+                kwh: { integerValue: '1' },
+                closed_kwh: { doubleValue: 1 },
+                closed_at: { timestampValue: end },
+                reopened: { booleanValue: false },
+                day_start: { timestampValue: start },
+                day_end: { timestampValue: end },
+                hours: { mapValue: { fields: { 13: { integerValue: '1' } } } },
+              }),
+            },
+          ];
+        }
+        assert.equal(q.from[0].collectionId, 'sessions');
+        assert.deepEqual(q.orderBy, [
+          { field: { fieldPath: 'started_at' }, direction: 'DESCENDING' },
+        ]);
+        assert.deepEqual(filters, [
+          {
+            field: { fieldPath: 'started_at' },
+            op: 'GREATER_THAN_OR_EQUAL',
+            value: { timestampValue: '2026-10-12T06:00:00.000Z' },
+          },
+          { field: { fieldPath: 'started_at' }, op: 'LESS_THAN', value: { timestampValue: end } },
+        ]);
+        return [
+          {
+            document: document('sessions/s1', {
+              wh: { integerValue: '1000' },
+              intervals: {
+                arrayValue: {
+                  values: [{ mapValue: { fields: { wh: { integerValue: '1000' } } } }],
+                },
+              },
+            }),
+          },
+          { readTime: end },
+        ];
+      },
+    }));
+    assert.deepEqual(
+      requests.map(([method]) => method),
+      ['batchGet', 'runQuery', 'runQuery', 'rollback'],
+    );
+    assert.deepEqual(requests[0][1], {
+      documents: [`${root}/status/current`],
+      newTransaction: { readOnly: {} },
+    });
+    assert.equal(snapshot.status.local_date, '2026-10-20');
+    assert.equal(snapshot.status.pricing_observed_at.toMillis(), Date.parse(end));
+    assert.equal(snapshot.days[0].closed_at.toMillis(), Date.parse(end));
+    assert.equal(snapshot.days[0].closed_kwh, 1);
+    assert.equal(snapshot.days[0].reopened, false);
+    assert.deepEqual(snapshot.days[0].hours, { 13: 1 });
+    assert.deepEqual(snapshot.sessions, [{ id: 's1', wh: 1000, intervals: [{ wh: 1000 }] }]);
+  } finally {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  }
+});
+
+test('an offline snapshot rejects without reading cache or returning a partial tuple', async () => {
+  const error = Object.assign(new Error('offline'), { code: 'unavailable' });
+  const methods = [];
+  await assert.rejects(
+    fetchHistorySnapshot({ startId: '2026-10-19', endId: '2026-10-19' }, async () => ({
+      root: 'test',
+      call: async (method) => {
+        methods.push(method);
+        if (method === 'batchGet') return [{ transaction: 'tx' }];
+        throw error;
+      },
+    })),
+    error,
+  );
+  assert.deepEqual(methods, ['batchGet', 'runQuery', 'rollback']);
+});
 
 test('sessionsQueryOptions selects the 20 newest sessions', () => {
   assert.deepEqual(sessionsQueryOptions(), {
@@ -49,20 +170,6 @@ test('sessionsQueryOptions carries the paging cursor and month range only when a
   assert.equal(ranged.start, start);
   assert.equal(ranged.end, end);
   assert.equal('after' in ranged, false);
-});
-
-test('sessionsQueryOptions widens a page only when a read asks for it', () => {
-  // The sessions list keeps its 20-doc page; the period-$ range read is the
-  // caller that exhausts the archive, so it is the one that asks for the
-  // wider page. Anything else that asks still gets the exact shape it named.
-  assert.deepEqual(sessionsQueryOptions({ pageSize: RANGE_SESSION_LIMIT }), {
-    field: 'started_at',
-    direction: 'desc',
-    limit: RANGE_SESSION_LIMIT,
-  });
-  assert.equal(RANGE_SESSION_LIMIT, 200);
-  // An absent page size is the list's own page, never a wider default.
-  assert.equal(sessionsQueryOptions().limit, SESSION_LIMIT);
 });
 
 test('a pending control survives more than twenty newer RAPI docs', () => {
@@ -139,99 +246,6 @@ test("the Day period's single-document read keeps its hours normalization", () =
     body,
     /hours: exists && hours && typeof hours === 'object' && !Array\.isArray\(hours\) \? hours : null,/,
   );
-});
-
-// ---------- the range read's paging loop, executed ----------
-//
-// fetchSessionsInRange's loop is the sole $ source for Week/Month/Year, and
-// its body runs through no other test: the screen harness stubs the whole
-// read. The page reader is injectable for exactly this — Node cannot bind
-// Firestore — so these drive the real loop against scripted pages the way the
-// screen harness drives fetchPeriodSessions.
-
-test('fetchSessionsInRange pages the range read to exhaustion', async () => {
-  const doc = (n) => ({ id: `s${n}`, wh: 1000 });
-  const cursorFor = (page) => ({ id: `cursor-${page}` });
-  const range = { start: new Date(2026, 9, 1), end: new Date(2026, 10, 1) };
-  const calls = [];
-  // Two full pages, then the archive's short tail. Each page hands back the
-  // snapshot the next page must continue after.
-  const readPage = async (options) => {
-    const page = calls.push(options);
-    const first = (page - 1) * RANGE_SESSION_LIMIT;
-    const size = page === 3 ? 7 : RANGE_SESSION_LIMIT;
-    const docs = Array.from({ length: size }, (_, i) => doc(first + i));
-    return { docs, lastDoc: cursorFor(page), fromCache: page === 2 };
-  };
-  const read = await fetchSessionsInRange(range, readPage);
-
-  // Fan-in: every page's rows, in order, exactly once.
-  assert.equal(read.docs.length, RANGE_SESSION_LIMIT * 2 + 7);
-  assert.deepEqual(read.docs[0], doc(0));
-  assert.deepEqual(read.docs[RANGE_SESSION_LIMIT], doc(RANGE_SESSION_LIMIT));
-  assert.deepEqual(read.docs[read.docs.length - 1], doc(RANGE_SESSION_LIMIT * 2 + 6));
-  // Three pages: the first continues after nothing, every later one after the
-  // cursor the page before returned, each against the same range and the
-  // archive-wide page size.
-  assert.equal(calls.length, 3);
-  assert.deepEqual(calls[0], { after: null, range, pageSize: RANGE_SESSION_LIMIT });
-  assert.deepEqual(calls[1], { after: cursorFor(1), range, pageSize: RANGE_SESSION_LIMIT });
-  assert.deepEqual(calls[2], { after: cursorFor(2), range, pageSize: RANGE_SESSION_LIMIT });
-  // One cache-served page makes the whole read cache-served.
-  assert.equal(read.fromCache, true);
-});
-
-test('a short page ends the range read even though it carries a cursor', async () => {
-  const calls = [];
-  const read = await fetchSessionsInRange({ start: 0, end: 1 }, async (options) => {
-    calls.push(options);
-    return {
-      docs: [{ id: 's1' }, { id: 's2' }, { id: 's3' }],
-      lastDoc: { id: 'cursor-1' },
-      fromCache: false,
-    };
-  });
-  // A short page is the range's end: a further page is never queried, so an
-  // archive that shrank between pages cannot loop on a stale cursor.
-  assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0], {
-    after: null,
-    range: { start: 0, end: 1 },
-    pageSize: RANGE_SESSION_LIMIT,
-  });
-  assert.deepEqual(read, { docs: [{ id: 's1' }, { id: 's2' }, { id: 's3' }], fromCache: false });
-});
-
-test('an empty range read resolves empty after one page', async () => {
-  const calls = [];
-  const read = await fetchSessionsInRange({ start: 0, end: 1 }, async (options) => {
-    calls.push(options);
-    return { docs: [], lastDoc: null, fromCache: true };
-  });
-  assert.equal(calls.length, 1);
-  assert.deepEqual(read, { docs: [], fromCache: true });
-});
-
-test("the range read's default page reader forwards its page size into the query", () => {
-  // The loop above drives an injected reader, so its executed pins see the
-  // page size it asks for — never whether the production reader honors it.
-  // fetchSessions needs a live Firestore `db` (Node cannot bind it), so its
-  // forwarding is pinned from source, the same sw-shell pattern as the
-  // history reads above: the loop requests RANGE_SESSION_LIMIT-sized pages
-  // and terminates on a page shorter than that request, so a lost `pageSize`
-  // forwarding falls every range page back to the list's 20-doc default and
-  // silently truncates the period $ (the newest 20 sessions read as a
-  // "short" page) with no failing test and no note on screen.
-  const source = readFileSync(new URL('../../web/js/store.js', import.meta.url), 'utf8');
-  const start = source.indexOf('export async function fetchSessions(');
-  assert.ok(start >= 0, 'store.js declares fetchSessions');
-  const end = source.indexOf('\n}\n', start);
-  assert.ok(end > start, 'store.js closes fetchSessions');
-  const body = source.slice(start, end + 2).replace(/\s+/g, ' ');
-  // The size the caller asked for reaches the options, and the options'
-  // limit reaches the query's constraints.
-  assert.match(body, /sessionsQueryOptions\(\{[^}]*pageSize,/);
-  assert.match(body, /constraints\.push\(limit\(max\)\)/);
 });
 
 // ---------- the in-place retry path (#153) ----------
