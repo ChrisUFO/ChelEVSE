@@ -1661,6 +1661,17 @@ test('a week covered by its sessions prices their sum, not its buckets', () => {
   assert.equal(monday.adjustment, undefined);
 });
 
+function closedMeters(days, localDate) {
+  return {
+    server: true,
+    localDate,
+    days: days.map((doc) => {
+      const { start, end } = rangeWindow(doc.id, doc.id);
+      return { ...doc, day_start: start, day_end: end, closed_at: end, closed_kwh: doc.kwh };
+    }),
+  };
+}
+
 test('a day whose energy has no covering session is disclosed, never priced free', () => {
   const today = new Date(2026, 9, 18, 12);
   const sessions = [
@@ -1681,7 +1692,7 @@ test('a day whose energy has no covering session is disclosed, never priced free
     rangeWindow(bounds.startId, bounds.endId),
     sumSeries(points),
     NIGHTLY,
-    { days: points, now: today },
+    closedMeters(points, dayId(today)),
   );
   // The week can price the otherwise untimed 4.2 kWh at its blended rate.
   assert.ok(Math.abs(summary.cost - 0.72) < 1e-9);
@@ -1908,7 +1919,7 @@ test("the Day period's summary prices the session basis; its bars stay display",
     window,
     2,
     NIGHTLY,
-    { days: [{ id: '2026-10-18', kwh: 2 }], now: new Date(2026, 9, 19, 12) },
+    closedMeters([{ id: '2026-10-18', kwh: 2 }], '2026-10-19'),
   );
   assert.equal(
     meterAdjustmentLabel(partial, NIGHTLY.currency),
@@ -1933,7 +1944,7 @@ test('year month points price from the sessions attributed into them', () => {
     rangeWindow(bounds.startId, bounds.endId),
     sumSeries(points),
     NIGHTLY,
-    { days, now: today },
+    closedMeters(days, dayId(today)),
   );
   // Year can price May’s untimed 2 kWh at October’s observed rate.
   assert.ok(Math.abs(summary.cost - 0.3) < 1e-9);
@@ -2011,12 +2022,12 @@ test('the chart caches bucket costs and reads energy from the meters', () => {
   // That one site is the cache, fed the recorded figure for coverage…
   assert.match(
     body('bucketTotals'),
-    /sessionBucketCost\(attribution\.spans, point\.id, point\.kwh, settings, attribution\.meters\)/,
+    /sessionBucketCost\(\s*attribution\.spans,\s*point\.id,\s*point\.kwh,\s*settings,\s*attribution\.pricingMeters,?\s*\)/,
   );
   // …and rebuilt whenever an input the figures read is replaced, so no
-  // settings save, status push or new payload can be answered from a stale
+  // settings save or new payload can be answered from a stale
   // render.
-  for (const input of ['series', 'periodSessions', 'settings', 'liveStatus']) {
+  for (const input of ['series', 'periodSessions', 'settings', 'periodMeters']) {
     assert.match(body('bucketTotals'), new RegExp(`!== ${input}\\b`), input);
   }
   assert.match(body('seriesCost'), /bucketTotals\(point\)/);
@@ -2119,7 +2130,7 @@ test('a fully reconciled window shows covered == recorded on every period (#210)
       rangeWindow(bounds.startId, bounds.endId),
       recorded,
       NIGHTLY,
-      { days: docs, now },
+      closedMeters(docs, dayId(now)),
     );
     assert.ok(summary.cost != null, period);
     assert.ok(Math.abs(summary.coveredWh - summary.recordedWh) < 1e-6, period);
@@ -2388,88 +2399,6 @@ test('the day period keeps its captured day until local midnight', () => {
   } finally {
     mock.timers.reset();
   }
-});
-
-test('both history read paths end with the midnight re-check', () => {
-  // A period switch reads through readHistory; Refresh and activation read
-  // through loadAll. Both must end with the same guard, but the guard needs a
-  // DOM and a Firebase read, so the wiring is held statically (the sw-shell
-  // pattern) rather than through a browser harness this repo does not have.
-  const source = readFileSync(new URL('../../web/js/screens/history.js', import.meta.url), 'utf8');
-  const body = (name) => {
-    const start = source.indexOf(`function ${name}(`);
-    assert.ok(start >= 0, `screens/history.js declares ${name}`);
-    const end = source.indexOf('\n}\n', start);
-    assert.ok(end > start, `screens/history.js closes ${name}`);
-    return source.slice(start, end + 2);
-  };
-  for (const name of ['readHistory', 'loadAll']) {
-    // The guard is the last statement of the read, not a conditional aside.
-    assert.match(body(name), /\n\s*reloadIfWindowStale\(\);\n}$/, name);
-    // The Day period is read inside these same two functions, so its read gets
-    // the guard too; a forked Day read would fail this pin.
-    assert.match(body(name), /fetchPeriod\(descriptor/, name);
-    // #123: whichever reader paints the range also fetches its overlapping
-    // sessions — dropping the pricing read from either path fails here.
-    assert.match(body(name), /fetchPeriodSessions\(descriptor, bounds\)/, name);
-  }
-  // One read chooser, branching on the descriptor's source rather than a period
-  // id: the Day document read cannot acquire a tail of its own. The arguments are
-  // pinned to the window's bounds, not just the call: the Day period's whole claim
-  // is that it reads the day its window names, and `dayId(new Date())` there would
-  // read today's document for every paged day with nothing else failing.
-  assert.match(body('fetchPeriod'), /descriptor\.source === 'day'/);
-  assert.match(body('fetchPeriod'), /periodReads\.day\(bounds\.endId\)/);
-  assert.match(body('fetchPeriod'), /periodReads\.range\(bounds\.startId, bounds\.endId\)/);
-  // The read it chooses between is indirected (the harness substitutes it to drive
-  // a read it controls), so the object must hold both of the store's reads: an
-  // indirected read that stopped being the store's would fail no other test.
-  assert.match(
-    source,
-    /export const periodReads = \{[\s\S]*?day: \(day\) => fetchHistoryDay\(day\),[\s\S]*?range: \(startId, endId\) => fetchHistory\(startId, endId\),[\s\S]*?\};/,
-  );
-  // The sessions read is the $ counterpart: #210 makes it period-blind — the
-  // Day period reads the archive through the same widened started_at window
-  // (sessionsRange) as every range, so a reintroduced Day branch fails here —
-  // and only Firestore can reject it; the unwrap of the paged read's envelope
-  // into its docs is executed by the history-screen harness, not pinned here.
-  assert.match(body('fetchPeriodSessions'), /sessionsRange\(bounds\)/);
-  assert.doesNotMatch(body('fetchPeriodSessions'), /source === 'day'/);
-  assert.match(body('fetchPeriodSessions'), /readRange\(range\)\.then\(\(read\) => read\.docs\)/);
-  // `now` is the clock the window was captured at, passed as applyHistory's 6th
-  // argument: dropping it makes the series mark a past bucket current again.
-  // The pure tests prove periodSeries honours `now`; only this pin proves the
-  // read paths pass it.
-  for (const name of ['readHistory', 'loadAll']) {
-    assert.match(
-      body(name),
-      /applyHistory\(\s*descriptor,[\s\S]*?readWindow\.anchor,[\s\S]*?\bnow,?\s*\)/,
-      name,
-    );
-  }
-  // Only the newest read repaints the chart or spends the focus reservation, so
-  // each path holds its paint and release behind its own sequence guard: the
-  // paged read returns at the guard, the reload wraps them in `if (seq ===
-  // historySeq)`. Deleting either guard re-opens the superseded-read repaint the
-  // history-screen harness drives from both sides (a read vs a reload, and a
-  // paged read vs a paged read).
-  assert.match(
-    body('readHistory'),
-    /if \(gen !== generation \|\| seq !== historySeq\) return;[\s\S]*?renderHistory\(\);[\s\S]*?releaseChartFocus\(\);/,
-  );
-  assert.match(
-    body('loadAll'),
-    /if \(seq === historySeq\) \{\n\s+applyHistory\([\s\S]*?\n\s+renderHistory\(\);\n\s+releaseChartFocus\(\);\n {2}\}/,
-  );
-  // The window build takes `now` for the bounds as well as the span: a paged
-  // Year window is whole months only while the third argument is passed.
-  assert.match(body('buildWindow'), /periodBounds\(descriptor, anchor, now\)/);
-  assert.match(body('buildWindow'), /anchorDay: dayId\(now\)/);
-  // The payload is applied with the points it prices — never painted beside
-  // another range's sessions.
-  assert.match(body('applyHistory'), /periodSessions = Array\.isArray\(sessions\)/);
-  // One mechanism for both: the shared guard owns the staleness check.
-  assert.match(body('reloadIfWindowStale'), /windowStale\(\)/);
 });
 
 test('the span and its bounds default their clock alike', () => {

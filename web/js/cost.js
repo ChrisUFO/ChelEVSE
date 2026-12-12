@@ -87,7 +87,7 @@ import {
   intervalUsable,
   normalizeRateSchedule,
 } from './rates.js';
-import { dayStartFromId } from './history.js';
+import { dayId, dayStartFromId } from './history.js';
 
 // Stored settings as a usable schedule: {rate, currency, rates}. Invalid rows are
 // dropped by the shared normalizer, so a corrupt list falls back to the flat rate.
@@ -489,9 +489,15 @@ function spansTotals(spans, window, settings) {
 // with its own window and blended rate. Hour bars use hourCost instead.
 export function sessionBucketCost(spans, id, kwh, settings, meters) {
   const normalized = costSettings(settings);
-  const window = bucketWindow(id);
+  const days = meters?.days?.filter((day) => day.id === id || day.id.startsWith(`${id}-`));
+  const fallback = bucketWindow(id);
+  const window = meterRangeWindow(fallback, meters?.days);
   if (!window || !hasRateSchedule(normalized)) return null;
-  return meteredWindowCost(spans, window, kwh, normalized, meters);
+  if (meters?.window) {
+    window.start = Math.max(window.start, meters.window.start);
+    window.end = Math.min(window.end, meters.window.end);
+  }
+  return meteredWindowCost(spans, window, kwh, normalized, { ...meters, days });
 }
 
 // The ms window a day-id range names — a period's whole bounds: the first
@@ -744,27 +750,58 @@ function recordedWh(kwh) {
   return Number.isFinite(total) && total > 0 ? total * 1000 : 0;
 }
 
-// The bridge rolls over on an observation and normally flushes within 300 s
-// while charging (pi/history_accumulator.py). Metering v2 should replace this
-// client-clock grace with a bridge-published day-close watermark.
-const METER_FLUSH_GRACE_MS = 300_000;
+export function meterDayWindow(day) {
+  const start = valueMillis(day?.day_start);
+  const end = valueMillis(day?.day_end);
+  return start != null && end != null && start < end ? { start, end } : null;
+}
 
-function settledMeterDifference(spans, window, { days = [], now, live } = {}) {
-  if (!days.length || !Number.isFinite(now?.getTime())) return null;
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  const latestEnd = Math.min(today, now.getTime() - METER_FLUSH_GRACE_MS);
+// Both sides of a calendar boundary use the same instant, even if either
+// bordering day is missing. Distant bounds constrain the browser fallback so
+// that it cannot cut into a recorded Pi day.
+function meterBoundary(fallback, days) {
+  const nextId = dayId(new Date(fallback));
+  const previousId = dayId(new Date(fallback - 1));
+  let nextStart, previousEnd;
+  let earliest = -Infinity;
+  let latest = Infinity;
+  for (const doc of days) {
+    const day = meterDayWindow(doc);
+    if (!day) continue;
+    if (doc.id === nextId) nextStart = day.start;
+    if (doc.id === previousId) previousEnd = day.end;
+    if (doc.id < nextId) earliest = Math.max(earliest, day.end);
+    else latest = Math.min(latest, day.start);
+  }
+  return nextStart ?? previousEnd ?? Math.min(latest, Math.max(earliest, fallback));
+}
+
+export function meterRangeWindow(fallback, days = []) {
+  if (!fallback) return null;
+  return { start: meterBoundary(fallback.start, days), end: meterBoundary(fallback.end, days) };
+}
+
+function settledMeterDifference(spans, window, { days = [], server, localDate, live } = {}) {
+  if (server !== true || !/^\d{4}-\d{2}-\d{2}$/.test(localDate ?? '')) return null;
   const pricedSpans = Array.isArray(spans) ? spans : [];
   let recorded = 0;
   let covered = 0;
   for (const doc of days) {
-    if (!doc) continue;
+    if (
+      !doc ||
+      valueMillis(doc.closed_at) == null ||
+      !Number.isFinite(doc.closed_kwh) ||
+      !(Math.abs(doc.kwh - doc.closed_kwh) < 1e-6) ||
+      doc.reopened ||
+      !(doc.id < localDate)
+    )
+      continue;
     const meterWh = recordedWh(doc.kwh);
     if (!meterWh) continue;
-    const day = rangeWindow(doc.id, doc.id);
-    if (!day || day.start < window.start || day.end > window.end || day.end > latestEnd) continue;
-    // Use the raw live span even when its tail cannot be priced. The observation
-    // at the span's end counts, including at the start of this half-open day.
-    if (live && live.started_at < day.end && live.ended_at >= day.start) continue;
+    const day = meterDayWindow(doc);
+    if (!day || day.start < window.start || day.end > window.end) continue;
+    // Use the raw live span even when its tail cannot be priced.
+    if (live && spanShare(live, day)) continue;
     recorded += meterWh;
     for (const span of pricedSpans) {
       if (!span || typeof span !== 'object') continue;
@@ -824,6 +861,11 @@ export function meterAdjustmentLabel(summary, currency) {
       ? 'meter credit for excess session energy'
       : 'metered, not attributable to a recorded session';
   return `${reason} — ${(Math.abs(wh) / 1000).toFixed(2)} kWh × ${fmtRate(rate, currency)} = ${fmtMoney(Math.abs(cost), currency)}`;
+}
+
+export function provisionalMeterCost(summary) {
+  const gapWh = summary.recordedWh - summary.coveredWh - (summary.adjustment?.wh ?? 0);
+  return summary.recordedWh > 0 && (Math.abs(gapWh) / 1000).toFixed(2) !== '0.00';
 }
 
 // ---------- the per-window rate-scope flag (#193) ----------

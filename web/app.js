@@ -284,8 +284,7 @@ function enterApp(user) {
       showLiveStatus(data);
       // Lifetime kWh lives on the Charger screen now (#116).
       showLifetimeEnergy(data && data.total_energy);
-      // History prices the in-progress session from the same snapshot (#126).
-      showHistoryStatus(data);
+      showHistoryStatus(data, snap.metadata);
     },
     onCommands: showCommands,
     onSettings: (settings, meta) => {
@@ -458,6 +457,7 @@ async function main() {
   const redirectError = await completeRedirect();
   subscribeAuth({
     onSignedOut: showSignedOut,
+    onAccountChanged: showSignedOut,
     onGranted: enterApp,
     onNoAccess: showNoAccess,
     onAccessError: (user) => showNoAccess(user, 'error'),

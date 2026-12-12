@@ -1,19 +1,256 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 
 import {
   COMMAND_LIMIT,
   ackNotification,
-  RANGE_SESSION_LIMIT,
   RAPI_LIMIT,
   SESSION_LIMIT,
-  fetchSessionsInRange,
+  fetchHistorySnapshot,
   mergeCommandWindows,
   retryStore,
   sessionsQueryOptions,
   stopStore,
 } from '../../web/js/store.js';
+
+const historyProject = 'demo-chelevse';
+const historyRoot = `projects/${historyProject}/databases/(default)/documents`;
+const historyConnection = {
+  user: { getIdToken: async () => 'fixture-token' },
+  projectId: historyProject,
+};
+
+async function historyEndpoint(t, reply) {
+  const errors = [];
+  const server = createServer(async (req, res) => {
+    try {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      assert.equal(req.method, 'POST');
+      assert.equal(req.headers.authorization, 'Bearer fixture-token');
+      assert.equal(req.headers['content-type'], 'application/json');
+      const method = req.url.slice(1);
+      const payload = reply(method, JSON.parse(Buffer.concat(chunks)));
+      res.setHeader('Content-Type', 'application/json');
+      if (payload === 'stall') {
+        res.write('[');
+        return;
+      }
+      if (payload === 'invalid') {
+        res.end('[');
+        return;
+      }
+      const json = JSON.stringify(payload);
+      const midpoint = Math.ceil(json.length / 2);
+      res.write(json.slice(0, midpoint));
+      setImmediate(() => res.end(json.slice(midpoint)));
+    } catch (error) {
+      errors.push(error);
+      res.writeHead(500).end('{}');
+    }
+  }).listen(0, '127.0.0.1');
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+    assert.deepEqual(errors, []);
+  });
+  await once(server, 'listening');
+  const fetch = globalThis.fetch;
+  return (url, options) => {
+    assert.ok(url.startsWith(`https://firestore.googleapis.com/v1/${historyRoot}:`));
+    assert.equal(options.cache, 'no-store');
+    return fetch(`http://127.0.0.1:${server.address().port}/${url.split(':').at(-1)}`, options);
+  };
+}
+
+test('History uses one streamed REST transaction and queries the Denver day from Honolulu', async (t) => {
+  const zone = process.env.TZ;
+  process.env.TZ = 'Pacific/Honolulu';
+  const root = historyRoot;
+  const day = '2026-10-19';
+  const start = '2026-10-19T06:00:00.000Z';
+  const end = '2026-10-20T06:00:00.000Z';
+  const document = (path, fields) => ({ name: `${root}/${path}`, fields });
+  const requests = [];
+  try {
+    const fetch = await historyEndpoint(t, (method, body) => {
+      requests.push([method, body]);
+      if (method === 'batchGet') {
+        return [
+          { transaction: 'tx' },
+          {
+            found: document('status/current', {
+              local_date: { stringValue: '2026-10-20' },
+              charger_online: { booleanValue: true },
+              pricing_observed_at: { timestampValue: end },
+            }),
+          },
+        ];
+      }
+      assert.equal(body.transaction, 'tx');
+      if (method === 'rollback') return {};
+      const q = body.structuredQuery;
+      const filters = q.where.compositeFilter.filters.map(({ fieldFilter }) => fieldFilter);
+      if (q.from[0].collectionId === 'history') {
+        assert.deepEqual(filters, [
+          {
+            field: { fieldPath: '__name__' },
+            op: 'GREATER_THAN_OR_EQUAL',
+            value: { referenceValue: `${root}/history/${day}` },
+          },
+          {
+            field: { fieldPath: '__name__' },
+            op: 'LESS_THAN_OR_EQUAL',
+            value: { referenceValue: `${root}/history/${day}` },
+          },
+        ]);
+        return [
+          {
+            document: document(`history/${day}`, {
+              kwh: { integerValue: '1' },
+              closed_kwh: { doubleValue: 1 },
+              closed_at: { timestampValue: end },
+              reopened: { booleanValue: false },
+              day_start: { timestampValue: start },
+              day_end: { timestampValue: end },
+              hours: { mapValue: { fields: { 13: { integerValue: '1' } } } },
+            }),
+          },
+        ];
+      }
+      assert.equal(q.from[0].collectionId, 'sessions');
+      assert.deepEqual(q.orderBy, [
+        { field: { fieldPath: 'started_at' }, direction: 'DESCENDING' },
+      ]);
+      assert.deepEqual(filters, [
+        {
+          field: { fieldPath: 'started_at' },
+          op: 'GREATER_THAN_OR_EQUAL',
+          value: { timestampValue: '2026-10-12T06:00:00.000Z' },
+        },
+        { field: { fieldPath: 'started_at' }, op: 'LESS_THAN', value: { timestampValue: end } },
+      ]);
+      return [
+        {
+          document: document('sessions/s1', {
+            wh: { integerValue: '1000' },
+            intervals: {
+              arrayValue: {
+                values: [{ mapValue: { fields: { wh: { integerValue: '1000' } } } }],
+              },
+            },
+          }),
+        },
+        { readTime: end },
+      ];
+    });
+    t.mock.method(globalThis, 'fetch', fetch);
+    const snapshot = await fetchHistorySnapshot({ startId: day, endId: day }, historyConnection);
+    assert.deepEqual(
+      requests.map(([method]) => method),
+      ['batchGet', 'runQuery', 'runQuery', 'rollback'],
+    );
+    assert.deepEqual(requests[0][1], {
+      documents: [`${root}/status/current`],
+      newTransaction: { readOnly: {} },
+    });
+    assert.equal(snapshot.status.local_date, '2026-10-20');
+    assert.equal(snapshot.status.pricing_observed_at.toMillis(), Date.parse(end));
+    assert.equal(snapshot.days[0].closed_at.toMillis(), Date.parse(end));
+    assert.equal(snapshot.days[0].closed_kwh, 1);
+    assert.equal(snapshot.days[0].reopened, false);
+    assert.deepEqual(snapshot.days[0].hours, { 13: 1 });
+    assert.deepEqual(snapshot.sessions, [{ id: 's1', wh: 1000, intervals: [{ wh: 1000 }] }]);
+  } finally {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  }
+});
+
+test('the REST adapter never returns a partial tuple and rolls back after archive failure or timeout', async (t) => {
+  const methods = [];
+  let mode, controller, rollbackSignal;
+  const cleanupSignals = [];
+  t.mock.method(AbortSignal, 'timeout', (ms) => {
+    if (ms === 2_000) {
+      const signal = new AbortController().signal;
+      cleanupSignals.push(signal);
+      return signal;
+    }
+    assert.equal(ms, 20_000);
+    controller = new AbortController();
+    return controller.signal;
+  });
+  const fetch = await historyEndpoint(t, (method, body) => {
+    methods.push(body.structuredQuery?.from[0].collectionId ?? method);
+    if (method === 'batchGet') return [{ transaction: 'tx' }];
+    assert.equal(body.transaction, 'tx');
+    if (method === 'rollback') return {};
+    if (body.structuredQuery.from[0].collectionId === 'history') return [{ readTime: 'now' }];
+    if (mode === 'timeout') return 'stall';
+    if (mode === 'parse') return 'invalid';
+    return [{ error: { status: 'UNAUTHENTICATED' } }];
+  });
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const body = JSON.parse(options.body);
+    const method = body.structuredQuery?.from[0].collectionId ?? url.split(':').at(-1);
+    if (method === 'rollback') rollbackSignal = options.signal;
+    else assert.equal(options.signal, controller.signal);
+    const response = await fetch(url, options);
+    if (method === 'sessions' && mode === 'timeout') controller.abort();
+    return response;
+  });
+  for (const [scenario, expected] of [
+    ['auth', { code: 'unauthenticated' }],
+    ['parse', SyntaxError],
+    ['timeout', { code: 'unavailable' }],
+  ]) {
+    mode = scenario;
+    methods.length = 0;
+    await assert.rejects(
+      fetchHistorySnapshot({ startId: '2026-10-19', endId: '2026-10-19' }, historyConnection),
+      expected,
+    );
+    assert.deepEqual(methods, ['batchGet', 'history', 'sessions', 'rollback']);
+    assert.equal(rollbackSignal, cleanupSignals.at(-1));
+    assert.notEqual(rollbackSignal, controller.signal);
+    assert.equal(rollbackSignal.aborted, false);
+  }
+  assert.equal(cleanupSignals.length, 3);
+});
+
+test('an empty archive is valid and a large snapshot archive is not capped at a list page', async (t) => {
+  let count = 0;
+  const fetch = await historyEndpoint(t, (method, body) => {
+    if (method === 'batchGet') {
+      return [{ transaction: 'tx' }, { missing: `${historyRoot}/status/current` }];
+    }
+    if (method === 'rollback') return {};
+    assert.equal(body.structuredQuery.limit, undefined);
+    if (body.structuredQuery.from[0].collectionId === 'history') return [];
+    return [
+      ...Array.from({ length: count }, (_, i) => ({
+        document: {
+          name: `${historyRoot}/sessions/s${i}`,
+          fields: { wh: { integerValue: '1000' } },
+        },
+      })),
+      { readTime: 'now' },
+    ];
+  });
+  t.mock.method(globalThis, 'fetch', fetch);
+  const range = { startId: '2026-01-01', endId: '2026-12-31' };
+  const empty = await fetchHistorySnapshot(range, historyConnection);
+  assert.deepEqual(empty.sessions, []);
+  assert.equal(empty.status, null);
+  count = 501;
+  const { sessions } = await fetchHistorySnapshot(range, historyConnection);
+  assert.equal(sessions.length, count);
+  assert.equal(sessions.at(-1).id, 's500');
+});
 
 test('sessionsQueryOptions selects the 20 newest sessions', () => {
   assert.deepEqual(sessionsQueryOptions(), {
@@ -49,20 +286,6 @@ test('sessionsQueryOptions carries the paging cursor and month range only when a
   assert.equal(ranged.start, start);
   assert.equal(ranged.end, end);
   assert.equal('after' in ranged, false);
-});
-
-test('sessionsQueryOptions widens a page only when a read asks for it', () => {
-  // The sessions list keeps its 20-doc page; the period-$ range read is the
-  // caller that exhausts the archive, so it is the one that asks for the
-  // wider page. Anything else that asks still gets the exact shape it named.
-  assert.deepEqual(sessionsQueryOptions({ pageSize: RANGE_SESSION_LIMIT }), {
-    field: 'started_at',
-    direction: 'desc',
-    limit: RANGE_SESSION_LIMIT,
-  });
-  assert.equal(RANGE_SESSION_LIMIT, 200);
-  // An absent page size is the list's own page, never a wider default.
-  assert.equal(sessionsQueryOptions().limit, SESSION_LIMIT);
 });
 
 test('a pending control survives more than twenty newer RAPI docs', () => {
@@ -139,99 +362,6 @@ test("the Day period's single-document read keeps its hours normalization", () =
     body,
     /hours: exists && hours && typeof hours === 'object' && !Array\.isArray\(hours\) \? hours : null,/,
   );
-});
-
-// ---------- the range read's paging loop, executed ----------
-//
-// fetchSessionsInRange's loop is the sole $ source for Week/Month/Year, and
-// its body runs through no other test: the screen harness stubs the whole
-// read. The page reader is injectable for exactly this — Node cannot bind
-// Firestore — so these drive the real loop against scripted pages the way the
-// screen harness drives fetchPeriodSessions.
-
-test('fetchSessionsInRange pages the range read to exhaustion', async () => {
-  const doc = (n) => ({ id: `s${n}`, wh: 1000 });
-  const cursorFor = (page) => ({ id: `cursor-${page}` });
-  const range = { start: new Date(2026, 9, 1), end: new Date(2026, 10, 1) };
-  const calls = [];
-  // Two full pages, then the archive's short tail. Each page hands back the
-  // snapshot the next page must continue after.
-  const readPage = async (options) => {
-    const page = calls.push(options);
-    const first = (page - 1) * RANGE_SESSION_LIMIT;
-    const size = page === 3 ? 7 : RANGE_SESSION_LIMIT;
-    const docs = Array.from({ length: size }, (_, i) => doc(first + i));
-    return { docs, lastDoc: cursorFor(page), fromCache: page === 2 };
-  };
-  const read = await fetchSessionsInRange(range, readPage);
-
-  // Fan-in: every page's rows, in order, exactly once.
-  assert.equal(read.docs.length, RANGE_SESSION_LIMIT * 2 + 7);
-  assert.deepEqual(read.docs[0], doc(0));
-  assert.deepEqual(read.docs[RANGE_SESSION_LIMIT], doc(RANGE_SESSION_LIMIT));
-  assert.deepEqual(read.docs[read.docs.length - 1], doc(RANGE_SESSION_LIMIT * 2 + 6));
-  // Three pages: the first continues after nothing, every later one after the
-  // cursor the page before returned, each against the same range and the
-  // archive-wide page size.
-  assert.equal(calls.length, 3);
-  assert.deepEqual(calls[0], { after: null, range, pageSize: RANGE_SESSION_LIMIT });
-  assert.deepEqual(calls[1], { after: cursorFor(1), range, pageSize: RANGE_SESSION_LIMIT });
-  assert.deepEqual(calls[2], { after: cursorFor(2), range, pageSize: RANGE_SESSION_LIMIT });
-  // One cache-served page makes the whole read cache-served.
-  assert.equal(read.fromCache, true);
-});
-
-test('a short page ends the range read even though it carries a cursor', async () => {
-  const calls = [];
-  const read = await fetchSessionsInRange({ start: 0, end: 1 }, async (options) => {
-    calls.push(options);
-    return {
-      docs: [{ id: 's1' }, { id: 's2' }, { id: 's3' }],
-      lastDoc: { id: 'cursor-1' },
-      fromCache: false,
-    };
-  });
-  // A short page is the range's end: a further page is never queried, so an
-  // archive that shrank between pages cannot loop on a stale cursor.
-  assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0], {
-    after: null,
-    range: { start: 0, end: 1 },
-    pageSize: RANGE_SESSION_LIMIT,
-  });
-  assert.deepEqual(read, { docs: [{ id: 's1' }, { id: 's2' }, { id: 's3' }], fromCache: false });
-});
-
-test('an empty range read resolves empty after one page', async () => {
-  const calls = [];
-  const read = await fetchSessionsInRange({ start: 0, end: 1 }, async (options) => {
-    calls.push(options);
-    return { docs: [], lastDoc: null, fromCache: true };
-  });
-  assert.equal(calls.length, 1);
-  assert.deepEqual(read, { docs: [], fromCache: true });
-});
-
-test("the range read's default page reader forwards its page size into the query", () => {
-  // The loop above drives an injected reader, so its executed pins see the
-  // page size it asks for — never whether the production reader honors it.
-  // fetchSessions needs a live Firestore `db` (Node cannot bind it), so its
-  // forwarding is pinned from source, the same sw-shell pattern as the
-  // history reads above: the loop requests RANGE_SESSION_LIMIT-sized pages
-  // and terminates on a page shorter than that request, so a lost `pageSize`
-  // forwarding falls every range page back to the list's 20-doc default and
-  // silently truncates the period $ (the newest 20 sessions read as a
-  // "short" page) with no failing test and no note on screen.
-  const source = readFileSync(new URL('../../web/js/store.js', import.meta.url), 'utf8');
-  const start = source.indexOf('export async function fetchSessions(');
-  assert.ok(start >= 0, 'store.js declares fetchSessions');
-  const end = source.indexOf('\n}\n', start);
-  assert.ok(end > start, 'store.js closes fetchSessions');
-  const body = source.slice(start, end + 2).replace(/\s+/g, ' ');
-  // The size the caller asked for reaches the options, and the options'
-  // limit reaches the query's constraints.
-  assert.match(body, /sessionsQueryOptions\(\{[^}]*pageSize,/);
-  assert.match(body, /constraints\.push\(limit\(max\)\)/);
 });
 
 // ---------- the in-place retry path (#153) ----------
