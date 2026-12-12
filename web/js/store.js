@@ -386,15 +386,15 @@ export async function fetchHistoryDay(dayId) {
   };
 }
 
-// REST reads don't populate the SDK cache. Keep one exact range per account
-// for offline display; don't persist close markers, status, or session pricing.
-function meterCacheKey() {
-  const uid = auth?.currentUser?.uid;
-  const project = db?.app.options.projectId;
-  return uid && project ? `chelevse:history-meters:${project}:${uid}` : null;
+export function historyConnection(user = auth?.currentUser, projectId = db?.app.options.projectId) {
+  const cacheKey =
+    user?.uid && projectId ? `chelevse:history-meters:${projectId}:${user.uid}` : null;
+  return { user, projectId, cacheKey };
 }
 
-export function rememberHistoryMeters({ startId, endId }, days, key = meterCacheKey()) {
+// REST reads don't populate the SDK cache. Keep one exact range per account
+// for offline display; don't persist close markers, status, or session pricing.
+export function rememberHistoryMeters({ startId, endId }, days, key) {
   if (!key) return;
   try {
     const meters = days.map(({ id, kwh, hours }) => ({ id, kwh, hours }));
@@ -404,7 +404,7 @@ export function rememberHistoryMeters({ startId, endId }, days, key = meterCache
   }
 }
 
-export function readHistoryMeters({ startId, endId }, key = meterCacheKey()) {
+export function readHistoryMeters({ startId, endId }, key) {
   if (!key) return null;
   try {
     const saved = JSON.parse(localStorage.getItem(key));
@@ -420,17 +420,14 @@ export function readHistoryMeters({ startId, endId }, key = meterCacheKey()) {
 // The browser SDK's Transaction.get accepts only document references. Use the
 // Firestore REST read-only transaction API so both range queries can join the
 // same snapshot as status, with the same Firebase user and security rules.
-async function historyRpc({
-  user = auth?.currentUser,
-  projectId = db?.app.options.projectId,
-} = {}) {
+async function historyRpc({ user, projectId } = historyConnection()) {
   if (!user) throw new Error('History requires a signed-in user');
   const token = await user.getIdToken();
   const root = `projects/${projectId}/databases/(default)/documents`;
   const signal = AbortSignal.timeout(20_000);
   return {
     root,
-    async call(method, body) {
+    async call(method, body, requestSignal = signal) {
       let response, payload;
       try {
         response = await fetch(`https://firestore.googleapis.com/v1/${root}:${method}`, {
@@ -438,7 +435,7 @@ async function historyRpc({
           headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
           cache: 'no-store',
-          signal,
+          signal: requestSignal,
         });
         payload = await response.json();
       } catch (cause) {
@@ -505,12 +502,13 @@ export async function fetchHistorySnapshot({ startId, endId }, connection) {
     );
   };
   try {
-    const status = firestoreFields(rows.find((row) => row.found)?.found.fields);
+    const statusDoc = rows.find((row) => row.found)?.found;
+    const status = statusDoc ? firestoreFields(statusDoc.fields) : null;
     const days = await range('history', [
       filter('__name__', 'GREATER_THAN_OR_EQUAL', { referenceValue: `${root}/history/${startId}` }),
       filter('__name__', 'LESS_THAN_OR_EQUAL', { referenceValue: `${root}/history/${endId}` }),
     ]);
-    const window = meterRangeWindow(rangeWindow(startId, endId), days, startId, endId);
+    const window = meterRangeWindow(rangeWindow(startId, endId), days);
     const { start, end } = sessionsRange({ startId, endId }, window);
     const sessions = await range(
       'sessions',
@@ -522,9 +520,9 @@ export async function fetchHistorySnapshot({ startId, endId }, connection) {
     );
     return { status, days, sessions };
   } finally {
-    // Release the read-only transaction without committing. A cleanup failure
-    // cannot change the reads that already completed; the server expires it.
-    await call('rollback', { transaction }).catch(() => {});
+    // The shared read deadline may have expired. Give rollback its own short
+    // deadline; if cleanup fails, the server still expires the transaction.
+    await call('rollback', { transaction }, AbortSignal.timeout(2_000)).catch(() => {});
   }
 }
 

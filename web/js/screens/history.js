@@ -10,6 +10,7 @@ import {
   fetchHistoryDay,
   fetchHistorySnapshot,
   fetchSessions,
+  historyConnection,
   readHistoryMeters,
   rememberHistoryMeters,
 } from '../store.js';
@@ -56,6 +57,7 @@ import { fmtK, fmtRate, formatDuration, fmtMoney, statusForPricing, toNumber } f
 import { BASE, BAR_RATIO, VIEW_W, buildBar, svgEl } from './history-chart.js';
 
 let active = false;
+let accountKey = null;
 let loaded = false;
 let loading = false;
 // Full cost settings ({rate, currency, rates}), re-read on every render:
@@ -851,6 +853,7 @@ function buildWindow(descriptor, now) {
 
 // The harness substitutes these reads to drive real screen lifecycles.
 export const periodReads = {
+  connection: historyConnection,
   snapshot: fetchHistorySnapshot,
   day: (day) => fetchHistoryDay(day),
   range: (startId, endId) => fetchHistory(startId, endId),
@@ -904,12 +907,7 @@ export function applyHistory(
   seriesSpan = periodSpan(descriptor, anchor, now);
   const bounds = (seriesBounds = periodBounds(descriptor, anchor, now));
   const days = day ? (result.exists !== false ? [result] : []) : result.docs;
-  seriesWindowMs = meterRangeWindow(
-    rangeWindow(bounds.startId, bounds.endId),
-    days,
-    bounds.startId,
-    bounds.endId,
-  );
+  seriesWindowMs = meterRangeWindow(rangeWindow(bounds.startId, bounds.endId), days);
   const kwh = Number(result.kwh);
   dayTotal = day && Number.isFinite(kwh) && kwh > 0 ? kwh : null;
   historyServer = historyState === 'fresh' || historyState === 'empty';
@@ -948,37 +946,37 @@ function clearPeriod() {
 
 async function readHistory(seq) {
   const gen = generation;
+  const connection = periodReads.connection();
+  const { cacheKey } = connection;
+  if (cacheKey !== accountKey) return;
+  const ownsView = () => gen === generation && cacheKey === periodReads.connection().cacheKey;
   const descriptor = currentPeriod();
   const now = new Date();
   const { anchor, bounds } = (chartWindow = buildWindow(descriptor, now));
   parkChartFocus();
   let result, failure, snapshot;
   try {
-    snapshot = await periodReads.snapshot(bounds);
+    snapshot = await periodReads.snapshot(bounds, connection);
     result = meterRead(descriptor, bounds, snapshot.days, false);
   } catch (error) {
     failure = error || new Error('History snapshot failed');
     snapshot = null;
+    if (!ownsView()) return;
+    // A rejection invalidates settlement on the displayed window, even if
+    // midnight or a queued replacement made this read's bounds obsolete.
+    if (periodMeters?.server) {
+      revokeSettlement();
+      renderKeepingFocus();
+    }
+    if (seq !== historySeq) return;
     const sameWindow =
       seriesBounds?.startId === bounds.startId && seriesBounds.endId === bounds.endId;
-    if (seq !== historySeq) {
-      // The queued replacement hasn't run yet. Revoke a retained settlement
-      // for this window, but don't let an abandoned account/view repaint it.
-      if (gen === generation && sameWindow && periodMeters?.server) {
-        revokeSettlement();
-        renderKeepingFocus();
-      }
-      return;
-    }
     const retained = sameWindow && (dayTotal != null || sumSeries(series) > 0);
     if (!retained) {
-      const cached = periodReads.cachedMeters(bounds);
+      const cached = periodReads.cachedMeters(bounds, cacheKey);
       if (cached?.length) {
         result = meterRead(descriptor, bounds, cached, true);
       } else if (hourReadFailure(failure) === 'offline') {
-        // A different window may still be drawn while the SDK fallback runs.
-        revokeSettlement();
-        renderKeepingFocus();
         try {
           const meters =
             descriptor.source === 'day'
@@ -991,12 +989,12 @@ async function readHistory(seq) {
       }
     }
   }
-  if (seq !== historySeq) return;
-  if (windowStale() && historyVisible()) {
+  if (!ownsView() || seq !== historySeq) return;
+  if (windowStale()) {
     requestHistory();
     return;
   }
-  if (snapshot) periodReads.rememberMeters(bounds, snapshot.days);
+  if (snapshot && cacheKey) periodReads.rememberMeters(bounds, snapshot.days, cacheKey);
   applyHistory(descriptor, result, failure, anchor, snapshot?.sessions, now, snapshot?.status);
   renderHistory();
   releaseChartFocus();
@@ -1284,6 +1282,7 @@ export function initHistory() {
 }
 
 export function enterHistory() {
+  accountKey = periodReads.connection().cacheKey;
   active = true;
 }
 
@@ -1306,18 +1305,18 @@ export function showHistorySettings(data) {
 }
 
 export function showHistoryStatus(data, { fromCache, hasPendingWrites } = {}) {
-  if (!data || fromCache !== false || hasPendingWrites) return;
+  if (fromCache !== false || hasPendingWrites) return;
   const previous = serverStatus ?? periodStatus;
   const stopped =
     previous?.state_label === 'charging' &&
-    Boolean(data.state_label) &&
+    Boolean(data?.state_label) &&
     data.state_label !== 'charging' &&
     data.charger_online !== false;
-  const date = data.local_date ?? null;
+  const date = data?.local_date ?? null;
   const dateChanged = (previous?.local_date ?? null) !== date;
   const withdrewDate =
     date === null && (dateChanged || Boolean(periodMeters?.server && periodStatus?.local_date));
-  serverStatus = data;
+  serverStatus = data ?? {};
   if (withdrewDate) {
     revokeSettlement();
     renderKeepingFocus();
@@ -1341,6 +1340,7 @@ export function resetHistory() {
   historyQueued = false;
   sessionsSeq += 1;
   active = false;
+  accountKey = null;
   loaded = false;
   loading = false;
   settings = null;

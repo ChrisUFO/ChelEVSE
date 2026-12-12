@@ -74,12 +74,35 @@ test('the current Year month bar stops where the viewed Pi meter range stops', (
   const id = '2026-10-19';
   const doc = closedDay(id, 1);
   const crossing = session(date(2026, 10, 19, 23), date(2026, 10, 20, 1), 2000);
-  const window = meterRangeWindow(rangeWindow('2026-01-01', id), [doc], '2026-01-01', id);
+  const window = meterRangeWindow(rangeWindow('2026-01-01', id), [doc]);
   const meters = { window, days: [doc], server: true, localDate: '2026-10-20' };
   const bar = sessionBucketCost([crossing], '2026-10', 1, nightly(), meters);
   assert.equal(bar.coveredWh, 1000);
   assert.equal(bar.adjustment, undefined);
   assert.equal(bar.cost, 0.3);
+});
+
+test('adjacent month bars share Pi midnight even when the month-end meter is missing', () => {
+  const original = process.env.TZ;
+  const days = [closedDay('2026-10-30', 1), closedDay('2026-11-01', 1)];
+  try {
+    process.env.TZ = 'Pacific/Honolulu';
+    const spans = [
+      session(new Date('2026-10-30T06:00:00Z'), new Date('2026-10-30T07:00:00Z'), 1000),
+      session(new Date('2026-11-01T06:00:00Z'), new Date('2026-11-01T06:30:00Z'), 1000),
+    ];
+    const window = meterRangeWindow(rangeWindow('2026-01-01', '2026-11-02'), days);
+    const meters = { window, days, server: true, localDate: '2026-11-02' };
+    const settings = nightly();
+    const october = sessionBucketCost(spans, '2026-10', 1, settings, meters);
+    const november = sessionBucketCost(spans, '2026-11', 1, settings, meters);
+    const whole = windowCostSummary(spans, window, 2, settings, meters);
+    assert.deepEqual([october.coveredWh, november.coveredWh], [1000, 1000]);
+    assert.equal(october.coveredWh + november.coveredWh, whole.coveredWh);
+    assert.equal(october.cost + november.cost, whole.cost);
+  } finally {
+    process.env.TZ = original;
+  }
 });
 
 test('Apia clips observations to the Pi day and settles only after its authoritative date', () => {
@@ -93,7 +116,7 @@ test('Apia clips observations to the Pi day and settles only after its authorita
       new Date('2026-10-20T00:00:00Z'),
       1000,
     );
-    const window = meterRangeWindow(rangeWindow(id, id), [doc], id, id);
+    const window = meterRangeWindow(rangeWindow(id, id), [doc]);
     const summarize = (localDate, live) =>
       windowCostSummary([archived], window, 2, nightly(), {
         days: [doc],

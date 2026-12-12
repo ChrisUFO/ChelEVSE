@@ -457,6 +457,7 @@ async function main() {
   const redirectError = await completeRedirect();
   subscribeAuth({
     onSignedOut: showSignedOut,
+    onAccountChanged: showSignedOut,
     onGranted: enterApp,
     onNoAccess: showNoAccess,
     onAccessError: (user) => showNoAccess(user, 'error'),

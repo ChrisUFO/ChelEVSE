@@ -310,13 +310,21 @@ advancing the full-publish cadence. Offline/liveness merges preserve the
 date, which is not a `status/health` comparison input.
 
 History reads `status/current`, the relevant `history` days, and the full
-pricing `sessions` range in one read-only Firestore REST transaction.
+pricing `sessions` range in one read-only Firestore REST transaction. Once the
+transaction ID is known, rollback has its own short deadline, even after a read
+timeout. Adjacent bars share a boundary from either bordering Pi day when
+available; only the bar's own days can settle its meters.
 Settlement requires a close marker for a day before `local_date`, usable Pi
 day bounds and `closed_at`, matching meter kWh within `1e-6`, no reopen, and
-no overlap with the raw live span. A failed snapshot or a confirmed Pi date
-withdrawal revokes settlement; withdrawal also queues a replacement read.
+no overlap with the raw live span. A failed snapshot revokes settlement on the
+displayed range, even across local midnight. A confirmed Pi date withdrawal
+(including a deleted status document) also revokes settlement and queues a
+replacement read.
 Only a qualifying transaction restores settlement, never a listener update,
-the browser date, or cached meters.
+the browser date, or cached meters. The display-only cache uses the project,
+account, and date range captured at read start. Results from an old account
+are discarded, and a completion cannot write the cache after sign-out or
+supersession.
 It settles the **meter**, not the session archive: late session repair can
 still change covered Wh and the History adjustment without changing the marker.
 

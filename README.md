@@ -209,8 +209,9 @@ live session and the whole history immediately.
   can supply a rate, History shows the meter total without a cost. Day's hourly bars still price
   their own recorded buckets; **One rate** is unchanged online. Refresh or return to History for
   a new snapshot; a server-confirmed stop or Pi date change also triggers a read. A failed read or
-  confirmed Pi date withdrawal revokes settlement until a qualifying snapshot arrives. After an
-  offline reload, the last viewed date range can show cached kWh and hours, but not prices.
+  confirmed Pi date withdrawal (including a deleted status document) revokes settlement until a
+  qualifying snapshot arrives. After an offline reload, the signed-in account's last viewed date
+  range can show cached kWh and hours, but not prices.
 - The plan banner flags dates or hours outside every rate row and what they cost (the flat rate,
   or 0.00 if none is stored). A separate note appears only when the _viewed_ period itself contains
   time outside every row, for example `Part of this month prices at your flat rate USD 0.12.`

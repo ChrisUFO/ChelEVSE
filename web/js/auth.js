@@ -70,6 +70,8 @@ export function subscribeAuth(next) {
     }
     // Token refreshes re-emit the same user; don't restart the granted app.
     if (user.uid === activeUid && accessState === 'granted') return;
+    // A cross-tab account switch can arrive without a signed-out event.
+    if (activeUid != null && user.uid !== activeUid) handlers.onAccountChanged();
     activeUid = user.uid;
     resolveAccess(user, gen);
   });

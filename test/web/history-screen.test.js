@@ -154,7 +154,7 @@ const {
   showHistorySettings,
   showHistoryStatus,
 } = await import('../../web/js/screens/history.js');
-const { readHistoryMeters, rememberHistoryMeters } = await import('../../web/js/store.js');
+const { historyConnection, readHistoryMeters } = await import('../../web/js/store.js');
 
 initHistory();
 
@@ -1937,11 +1937,8 @@ test('every snapshot rejection revokes a previously settled Day and keeps its me
   }
 });
 
-test('an offline reload has display-only meters even when the SDK cache has nothing', async (t) => {
-  freezeClock();
+function testMeterStorage(t) {
   const storage = new Map();
-  const key = 'test-history-meters';
-  const bounds = { startId: '2026-10-18', endId: '2026-10-18' };
   const originalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   Object.defineProperty(globalThis, 'localStorage', {
     configurable: true,
@@ -1950,10 +1947,82 @@ test('an offline reload has display-only meters even when the SDK cache has noth
       setItem: (key, value) => storage.set(key, value),
     },
   });
-  t.mock.method(periodReads, 'cachedMeters', (bounds) => readHistoryMeters(bounds, key));
-  t.mock.method(periodReads, 'rememberMeters', (bounds, days) =>
-    rememberHistoryMeters(bounds, days, key),
-  );
+  t.after(() => {
+    if (originalStorage) Object.defineProperty(globalThis, 'localStorage', originalStorage);
+    else delete globalThis.localStorage;
+  });
+  return storage;
+}
+
+test('a pending snapshot cannot paint or populate the meter cache after account switch or sign-out', async (t) => {
+  freezeClock();
+  const storage = testMeterStorage(t);
+  const project = 'demo-chelevse';
+  const root = `projects/${project}/databases/(default)/documents`;
+  const user = (uid) => ({ uid, getIdToken: async () => `token-${uid}` });
+  const accountA = user('A');
+  const accountB = user('B');
+  let current = accountA;
+  let complete;
+  const bearers = [];
+  t.mock.method(periodReads, 'connection', () => historyConnection(current, project));
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.ok(url.startsWith(`https://firestore.googleapis.com/v1/${root}:`));
+    bearers.push(options.headers.Authorization);
+    const method = url.split(':').at(-1);
+    if (method === 'batchGet') return Response.json([{ transaction: 'tx' }]);
+    if (method === 'rollback') return Response.json({});
+    const { structuredQuery } = JSON.parse(options.body);
+    if (structuredQuery.from[0].collectionId === 'history') {
+      return Response.json([
+        {
+          document: {
+            name: `${root}/history/2026-10-18`,
+            fields: { kwh: { integerValue: '2' } },
+          },
+        },
+      ]);
+    }
+    return new Promise((resolve) => {
+      complete = () => resolve(Response.json([]));
+    });
+  });
+  try {
+    for (const next of [accountB, null, accountA]) {
+      resetHistory();
+      current = accountA;
+      enterHistory();
+      complete = null;
+      bearers.length = 0;
+      await selectDay();
+      assert.ok(complete, 'A reached the sessions read');
+      current = next;
+      complete();
+      await flushReads();
+      assert.deepEqual(bearers, Array(4).fill('Bearer token-A'));
+      if (next === accountA) {
+        assert.equal(element('history-total').textContent, '2.00');
+        assert.deepEqual([...storage.keys()], [`chelevse:history-meters:${project}:A`]);
+      } else {
+        assert.equal(storage.size, 0);
+        assert.equal(element('history-total').textContent, '—');
+        activateHistory();
+        await flushReads();
+        assert.equal(bearers.length, 4, 'the prior account view cannot start a new snapshot');
+      }
+    }
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('an offline reload has display-only meters even when the SDK cache has nothing', async (t) => {
+  freezeClock();
+  testMeterStorage(t);
+  const connection = historyConnection({ uid: 'offline-fixture' }, 'demo-chelevse');
+  const { cacheKey: key } = connection;
+  const bounds = { startId: '2026-10-18', endId: '2026-10-18' };
+  t.mock.method(periodReads, 'connection', () => connection);
   const sdk = t.mock.method(periodReads, 'day', async () => {
     throw new Error('uncached');
   });
@@ -1988,14 +2057,12 @@ test('an offline reload has display-only meters even when the SDK cache has noth
     assert.equal(element('history-cost-cell').hidden, true);
     assert.equal(element('chart-cost').hidden, true);
   } finally {
-    if (originalStorage) Object.defineProperty(globalThis, 'localStorage', originalStorage);
-    else delete globalThis.localStorage;
     periodReads.snapshot = storePeriodRead;
     mock.timers.reset();
   }
 });
 
-test('confirmed null or missing Pi dates withdraw settlement until a replacement qualifies', async () => {
+test('confirmed null or missing Pi dates and a deleted status withdraw settlement', async () => {
   freezeClock();
   resetHistory();
   enterHistory();
@@ -2009,8 +2076,9 @@ test('confirmed null or missing Pi dates withdraw settlement until a replacement
     await selectDay();
     reads.at(-1).settle(snapshot);
     await flushReads();
-    for (const status of [{ ...missing, local_date: null }, missing]) {
+    for (const status of [{ ...missing, local_date: null }, missing, undefined]) {
       const before = reads.length;
+      showHistoryStatus(undefined); // Listener error, not confirmed absence.
       showHistoryStatus(status, { fromCache: true });
       showHistoryStatus(status, { ...server, hasPendingWrites: true });
       assert.equal(element('history-cost').textContent, 'GBP 0.60');
@@ -2019,7 +2087,11 @@ test('confirmed null or missing Pi dates withdraw settlement until a replacement
       assertUnsettledDay();
       await flushReads();
       assert.equal(reads.length, before + 1);
-      reads.at(-1).settle({ failure: new Error('replacement failed') });
+      reads
+        .at(-1)
+        .settle(
+          status ? { failure: new Error('replacement failed') } : { ...snapshot, status: null },
+        );
       await flushReads();
       assertUnsettledDay();
       showHistoryStatus({ ...missing, local_date: date }, server);
@@ -2031,6 +2103,36 @@ test('confirmed null or missing Pi dates withdraw settlement until a replacement
       assert.equal(element('history-cost').textContent, 'GBP 0.60');
       assert.equal(element('history-cost-coverage').hidden, false);
     }
+  } finally {
+    periodReads.snapshot = storePeriodRead;
+    mock.timers.reset();
+  }
+});
+
+test('a snapshot rejection across midnight revokes displayed settlement before the retry finishes', async () => {
+  freezeClock(new Date(2026, 9, 18, 23, 59, 40).getTime());
+  resetHistory();
+  enterHistory();
+  const reads = controlPeriodReads();
+  try {
+    showHistorySettings(nightly());
+    await selectDay();
+    const snapshot = settledDayFixture();
+    delete snapshot.docs[0].hours;
+    reads[0].settle(snapshot);
+    await flushReads();
+    assert.equal(element('history-cost').textContent, 'GBP 0.60');
+    assert.equal(element('history-cost-coverage').hidden, false);
+    const refresh = fire('history-refresh', 'click');
+    await flushReads();
+    mock.timers.setTime(new Date(2026, 9, 19, 0, 0, 20).getTime());
+    reads[1].settle({ failure: new Error('midnight read failed') });
+    await flushReads();
+    assert.equal(reads.length, 3);
+    assert.equal(reads[2].bounds.endId, '2026-10-19');
+    assertUnsettledDay();
+    reads[2].settle({});
+    await refresh;
   } finally {
     periodReads.snapshot = storePeriodRead;
     mock.timers.reset();

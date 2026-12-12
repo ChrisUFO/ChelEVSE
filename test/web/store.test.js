@@ -172,13 +172,20 @@ test('History uses one streamed REST transaction and queries the Denver day from
 
 test('the REST adapter never returns a partial tuple and rolls back after archive failure or timeout', async (t) => {
   const methods = [];
-  let mode, controller;
+  let mode, controller, rollbackSignal;
+  const cleanupSignals = [];
   t.mock.method(AbortSignal, 'timeout', (ms) => {
+    if (ms === 2_000) {
+      const signal = new AbortController().signal;
+      cleanupSignals.push(signal);
+      return signal;
+    }
     assert.equal(ms, 20_000);
     controller = new AbortController();
     return controller.signal;
   });
   const fetch = await historyEndpoint(t, (method, body) => {
+    methods.push(body.structuredQuery?.from[0].collectionId ?? method);
     if (method === 'batchGet') return [{ transaction: 'tx' }];
     assert.equal(body.transaction, 'tx');
     if (method === 'rollback') return {};
@@ -190,8 +197,8 @@ test('the REST adapter never returns a partial tuple and rolls back after archiv
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     const body = JSON.parse(options.body);
     const method = body.structuredQuery?.from[0].collectionId ?? url.split(':').at(-1);
-    methods.push(method);
-    assert.equal(options.signal, controller.signal);
+    if (method === 'rollback') rollbackSignal = options.signal;
+    else assert.equal(options.signal, controller.signal);
     const response = await fetch(url, options);
     if (method === 'sessions' && mode === 'timeout') controller.abort();
     return response;
@@ -208,13 +215,19 @@ test('the REST adapter never returns a partial tuple and rolls back after archiv
       expected,
     );
     assert.deepEqual(methods, ['batchGet', 'history', 'sessions', 'rollback']);
+    assert.equal(rollbackSignal, cleanupSignals.at(-1));
+    assert.notEqual(rollbackSignal, controller.signal);
+    assert.equal(rollbackSignal.aborted, false);
   }
+  assert.equal(cleanupSignals.length, 3);
 });
 
 test('an empty archive is valid and a large snapshot archive is not capped at a list page', async (t) => {
   let count = 0;
   const fetch = await historyEndpoint(t, (method, body) => {
-    if (method === 'batchGet') return [{ transaction: 'tx' }];
+    if (method === 'batchGet') {
+      return [{ transaction: 'tx' }, { missing: `${historyRoot}/status/current` }];
+    }
     if (method === 'rollback') return {};
     assert.equal(body.structuredQuery.limit, undefined);
     if (body.structuredQuery.from[0].collectionId === 'history') return [];
@@ -230,7 +243,9 @@ test('an empty archive is valid and a large snapshot archive is not capped at a 
   });
   t.mock.method(globalThis, 'fetch', fetch);
   const range = { startId: '2026-01-01', endId: '2026-12-31' };
-  assert.deepEqual((await fetchHistorySnapshot(range, historyConnection)).sessions, []);
+  const empty = await fetchHistorySnapshot(range, historyConnection);
+  assert.deepEqual(empty.sessions, []);
+  assert.equal(empty.status, null);
   count = 501;
   const { sessions } = await fetchHistorySnapshot(range, historyConnection);
   assert.equal(sessions.length, count);

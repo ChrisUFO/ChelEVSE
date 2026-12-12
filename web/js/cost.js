@@ -87,7 +87,7 @@ import {
   intervalUsable,
   normalizeRateSchedule,
 } from './rates.js';
-import { dayStartFromId } from './history.js';
+import { dayId, dayStartFromId } from './history.js';
 
 // Stored settings as a usable schedule: {rate, currency, rates}. Invalid rows are
 // dropped by the shared normalizer, so a corrupt list falls back to the flat rate.
@@ -491,13 +491,7 @@ export function sessionBucketCost(spans, id, kwh, settings, meters) {
   const normalized = costSettings(settings);
   const days = meters?.days?.filter((day) => day.id === id || day.id.startsWith(`${id}-`));
   const fallback = bucketWindow(id);
-  const lastDate = fallback && new Date(fallback.end - 1).getDate();
-  const window = meterRangeWindow(
-    fallback,
-    days,
-    id.length === 7 ? `${id}-01` : id,
-    id.length === 7 ? `${id}-${lastDate}` : id,
-  );
+  const window = meterRangeWindow(fallback, meters?.days);
   if (!window || !hasRateSchedule(normalized)) return null;
   if (meters?.window) {
     window.start = Math.max(window.start, meters.window.start);
@@ -762,22 +756,29 @@ export function meterDayWindow(day) {
   return start != null && end != null && start < end ? { start, end } : null;
 }
 
-// Browser boundaries fill unrecorded edges for display only. Never clip a
-// recorded Pi day at a browser midnight, even when the range's edge is missing.
-export function meterRangeWindow(fallback, days = [], startId, endId) {
-  if (!fallback) return null;
-  let { start, end } = fallback;
-  const first = meterDayWindow(days.find((day) => day.id === startId));
-  const last = meterDayWindow(days.find((day) => day.id === endId));
-  if (first) start = first.start;
-  if (last) end = last.end;
+// Both sides of a calendar boundary use the same instant, even if either
+// bordering day is missing. Distant bounds constrain the browser fallback so
+// that it cannot cut into a recorded Pi day.
+function meterBoundary(fallback, days) {
+  const nextId = dayId(new Date(fallback));
+  const previousId = dayId(new Date(fallback - 1));
+  let nextStart, previousEnd;
+  let earliest = -Infinity;
+  let latest = Infinity;
   for (const doc of days) {
     const day = meterDayWindow(doc);
     if (!day) continue;
-    start = Math.min(start, day.start);
-    end = Math.max(end, day.end);
+    if (doc.id === nextId) nextStart = day.start;
+    if (doc.id === previousId) previousEnd = day.end;
+    if (doc.id < nextId) earliest = Math.max(earliest, day.end);
+    else latest = Math.min(latest, day.start);
   }
-  return { start, end };
+  return nextStart ?? previousEnd ?? Math.min(latest, Math.max(earliest, fallback));
+}
+
+export function meterRangeWindow(fallback, days = []) {
+  if (!fallback) return null;
+  return { start: meterBoundary(fallback.start, days), end: meterBoundary(fallback.end, days) };
 }
 
 function settledMeterDifference(spans, window, { days = [], server, localDate, live } = {}) {
