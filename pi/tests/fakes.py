@@ -328,12 +328,42 @@ class FakeCollection:
         return FakeQuery(self._db, self.name).limit(count)
 
 
+class FakeBatch:
+    """Stage writes and roll them all back on any failed precondition/write."""
+
+    def __init__(self, db):
+        self.db = db
+        self.operations = []
+
+    def update(self, ref, fields, option=None):
+        self.operations.append((ref, fields, option))
+
+    def commit(self, *, retry=None, timeout=None):
+        before = {
+            name: {doc_id: dict(doc) for doc_id, doc in docs.items()}
+            for name, docs in self.db.data.items()
+        }
+        versions = dict(self.db._versions)
+        start = len(self.db.writes)
+        try:
+            for ref, fields, option in self.operations:
+                ref.update(fields, option=option, retry=retry, timeout=timeout)
+        except Exception:
+            self.db.data.clear()
+            self.db.data.update(before)
+            self.db._versions = versions
+            del self.db.writes[start:]
+            raise
+        self.db.commits.append(self.db.writes[start:])
+
+
 class FakeDB:
     """Minimal Firestore client: {collection: {doc_id: dict}} plus fault flags."""
 
     def __init__(self, data=None):
         self.data = data or {}
         self.writes = []
+        self.commits = []
         self.fail_reads = False
         self.fail_writes = False
         self.fail_deletes = False
@@ -366,6 +396,9 @@ class FakeDB:
 
     def collection(self, name):
         return FakeCollection(self, name)
+
+    def batch(self):
+        return FakeBatch(self)
 
 class FakeResponse:
     def __init__(self, status_code=200, payload=None, text=""):

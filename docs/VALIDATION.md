@@ -195,8 +195,10 @@ archive-only day retires until a meter flush lands.
 
 A day cannot close while it is the current local day. After midnight, an
 eligible prior day gains `closed_at` and `closed_kwh` with `reopened: false`
-even if nothing flushes. For a still-active straddler, including a bridge
-restart during the charge, the marker must wait for the stop, all overlapping
+even if nothing flushes. A first close of yesterday also adds `day_start`
+and `day_end` if neither exists and consecutive checks in the same bridge
+process saw yesterday and today. For a still-active straddler, including a
+bridge restart during the charge, the marker must wait for the stop, all overlapping
 session writes to land, and the day's pending kWh to drain. A later unrelated
 session write must not clear an earlier failed session ID. Shutdown attempts
 the meter drain first, then outstanding session payloads once each, oldest
@@ -216,13 +218,55 @@ in the same update. A late landed meter change of at least `1e-6` kWh also
 refreshes the pair. Check the `history closed` or `history re-closed` journal
 line for the meter and trigger.
 
-**PR-4 rollout gate:** Once catch-up has had enough successful checks, verify
-marker coverage for the history PR-4 will price, including the October
-residual cases in #282. A settled document has `closed_at`, matching usable
-`kwh` and `closed_kwh` (difference below `1e-6` kWh), and no active `reopened`
-flag. If required metered dates are older than the startup window or are still
-unmarked, resolve coverage before switching readers; do not silently drop
-their residuals.
+**PR-4a contract (fake-only):** Run the Pi `test_day_close` and
+`test_repair_day_bounds` suites. Check that
+month-end and ordinary days in a non-UTC Pi zone have the correct UTC
+midnights (including the 45-minute offset in Kathmandu) and that the
+spring/fall DST days span exactly 23/25 hours. A marker update is one atomic,
+version-checked commit on the History document. Reopen and re-close under
+a different local zone and verify the original bounds are not rewritten.
+Verify that startup does not add bounds to a marked legacy day even after a
+zone change from UTC to Kathmandu, and that an older unmarked day gets a
+marker without bounds. Dry-run the repair tool against the fake:
+confirm it logs the explicit historical zone and UTC bounds without writing.
+Apply to the fake and verify it writes only the pair on in-range closed days,
+including the day first marked by catch-up.
+An existing or partial pair blocks the entire range; a version conflict
+aborts the batch without overwriting any bounds.
+
+Replay a state observation on D, then step the clock back to D+1 between
+meter attribution and the day-close check. The check must still reopen D
+before status publishes D as `local_date`. With no changed charger fields
+or marker, D+1 → D can publish promptly inside the normal status write gap;
+flapping produces at most one date-only write every ten monotonic seconds.
+The next allowed full write carries the latest date, not intermediate flips.
+Verify that offline and MQTT liveness merges preserve the last observation
+date and that it does not change the health comparison. During cooldown, a
+failed rollback reopen must withdraw the previously authorizing date in the
+same apply. Check that the date stays null even if the clock advances again
+before the retry and is restored only after the original reopen resolves.
+Fail a status date write, age the charging observation past its heartbeat
+period, and verify the retry merges only the date: the stored `updated_at`
+and full-publish/heartbeat watermarks must not advance.
+With slow marker RPCs, verify status and observation delivery wait under the
+apply lock, then complete with the observation intact. Allow up to six
+seconds of configured marker deadlines per check, plus existing meter/session
+I/O and scheduling overhead.
+
+**Web follow-up rollout gate:** Once catch-up has had enough successful
+checks, inspect coverage for the history the new reader will price,
+including the October residual cases in #282. Before switching, use the
+[operator repair tool](../pi/README.md#repair-legacy-history-day-bounds)
+for legacy ranges whose historical attribution zone can be verified.
+Dry-run each approved range and inspect the zone and output before applying.
+Without operator repair, marked days lacking bounds remain provisional.
+Verify that multiple eligible
+past days can settle from one Firestore transaction snapshot of status and
+History: check `closed_at`, matching usable `kwh` and `closed_kwh` (difference
+below `1e-6` kWh), no active `reopened` flag, valid day bounds, and a usable
+`local_date` later than the day. Missing or null `local_date` is provisional. Do not use
+retained payloads or standalone date notifications to authorize settlement.
+Document any cases that remain provisional before switching readers.
 
 The marker settles the meter, not the session archive. Late session repair
 can change covered Wh and the History adjustment without moving the
@@ -243,7 +287,7 @@ Each row can be reverted with the bridge flag or the charger's `mqtt_enabled`.
 | M.2  | Broker refuses anonymous                 | `mosquitto_sub -h <pi-host> -t 'test/#' -C 1 -W 2`                                                                                                                                                                                                                                | `Connection error: Connection Refused: not authorised.`; an authenticated publish/subscribe round-trips                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Terminal output                                                                               |
 | M.3  | Charger is connected                     | `GET http://<charger>/status`                                                                                                                                                                                                                                                     | `mqtt_connected: 1`, `mqtt_status: connected`; `/config` shows `mqtt_enabled: true`, the server/port/topic/user, and `mqtt_pass` redacted                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Endpoints' output                                                                             |
 | M.4  | Topics match the document                | `mosquitto_sub -h <pi-host> -u <mqtt-user> -P "$MQTT_PASS" -v -t 'chelevse/#' -t 'openevse/announce/#'` then compare with `status/current`                                                                                                                                        | Status fields, retained `config`/`override`/`schedule`, and the announce message. `amp` in the topic is mA (÷1000 = `amp`), `session_elapsed` is `elapsed`; the `temp1`–`temp3` topics still arrive (10ths of °C) but are never mapped — they count only as liveness for the outage check, and the health gate reads its temperatures from the `/status` parse on polls, never from the topics — and never reach the document (#159); the document holds only curated fields — no `comm_*`, `ipaddress`, `mqtt_connected` or `temp*` is ever written, and `temp*` values stored by an older bridge may linger in the console, inert (see 2.6)                                                                                                                                                               | Topic sample, `status/current`                                                                |
-| M.5  | Trigger-driven latency                   | Start or stop a charge (or change the setpoint)                                                                                                                                                                                                                                   | `status/current` reflects a discrete change within one scheduler tick (~1 s) whenever the 30 s rate limit allows it — including `state`, `state_label` and a fresh `updated_at`; continuous-only movement publishes on a due heartbeat when a fresh observation is available, not on every snapshot. The snapshot stream itself never writes: a 1 Hz burst still produces at most one write per 30 s                                                                                                                                                                                                                                                                                                                                                                                                        | Before/after `updated_at`, journal `status source: mqtt`                                      |
+| M.5  | Trigger-driven latency                   | Start or stop a charge (or change the setpoint)                                                                                                                                                                                                                                   | `status/current` reflects an ordinary discrete change at the next scheduler opportunity (~1 s tick) once the 30 s gap allows it, subject to marker and other apply I/O above. Continuous-only movement rides a heartbeat backed by fresh data. A 1 Hz burst of ordinary triggers produces at most one write per 30 s; date-only bypass writes are at least ten monotonic seconds apart                                                                                                                                                                                                                                                                                                                                                                                                                      | Before/after `updated_at`, journal `status source: mqtt`                                      |
 | M.6  | Reconciliation cadence                   | Follow the gateway request budget procedure below while MQTT is ready.                                                                                                                                                                                                            | The hourly `gateway totals` counts reflect about one scheduled `/status` reconcile per 120 s in steady MQTT mode. Heartbeats do not add requests. A charger setting change publishing a new `config_version` triggers a config sync.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Journal excerpt, `chelevse/config_version`                                                    |
 | M.7  | Fallback is automatic                    | `sudo systemctl stop mosquitto`, wait for the next tick, then `sudo systemctl start mosquitto`                                                                                                                                                                                    | One `status source: http (mqtt disconnected after N messages)`, 10 s polls resume, `status/health.source` is `http` and `mqtt_connected` `false`; on reconnect one `status source: mqtt (mqtt connected)` and the health fields flip back                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Journal lines, `status/health` before/during/after                                            |
 | M.8  | No duplicate transitions                 | Run a charge start/stop with both sources live (§1.9-style reconcile during an edge)                                                                                                                                                                                              | No push at all for the charge-state edges (they are not notifications, #158 D9), exactly one `sessions/*` doc for the plug-in event, and `history/<date>.kwh` increases by that session's energy (no double count)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | Notification shade capture showing no new push, session doc, history doc                      |

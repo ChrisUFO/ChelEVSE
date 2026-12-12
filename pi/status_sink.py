@@ -77,7 +77,7 @@ EDGE_RECHECKS = 2
 
 SHUTDOWN_STOP_SECONDS = 90
 SHUTDOWN_WRITE_TIMEOUT = 5
-# Each marker date can need both a read and an update. Leave 2 s for overhead.
+# Each marker date can need a read and a commit. Leave 2 s for overhead.
 SHUTDOWN_MARKER_RESERVE = CATCH_UP_DAYS * 2 * MARKER_RPC_TIMEOUT + 2
 
 
@@ -282,7 +282,7 @@ class StatusSink:
                 return False
             if seed is not None and seed() is False:
                 return False
-            observed_local = _localnow() if after_apply is not None else None
+            observed_local = _localnow()
             self._apply(
                 fields, source, complete, counter_fresh, status_fresh, observed_at, observed_local
             )
@@ -401,6 +401,29 @@ class StatusSink:
         if changed:
             self.policy.triggered = True
 
+    def _observation_is_recent(self, now):
+        return (
+            self._last_observed_at is not None
+            and now - self._last_observed_at <= self.policy.heartbeat_period(self.tracker.state)
+        )
+
+    def _merge_date(self, local_date):
+        payload = {"local_date": local_date}
+        self._write_status(payload)
+        self.policy.note_external(payload)
+        return True
+
+    def _write_status(self, payload):
+        try:
+            self.counter.counted("status", self.status_doc.set, payload, merge=True)
+        except Exception:
+            written = self.policy.last_written
+            if written and "local_date" in payload and payload["local_date"] != written.get("local_date"):
+                # The RPC can fail after the commit. Do not trust the previous
+                # date as a safety or no-op baseline until a write lands.
+                written.pop("local_date", None)
+            raise
+
     def _consider_publish(self, heartbeat=False):
         """Publish now when the policy owes a write (the lock is held).
 
@@ -415,19 +438,45 @@ class StatusSink:
             # not an observation: the first publish follows the first apply
             # (issue #93: the first snapshot after start publishes).
             return False
+        local_date = self._latest.get("local_date")
+        written = self.policy.last_written or {}
+        published_date = written.get("local_date")
+        unresolved = self._day_close and self._day_close.oldest_unresolved_reopen
+        if unresolved is not None:
+            first = unresolved.isoformat()
+            if published_date is None or published_date > first or (
+                local_date is not None and local_date > first
+            ):
+                # Withdraw even during cooldown. Keep the observed date in
+                # _latest, but do not restore it until the reopen is resolved.
+                local_date = None
+                if published_date is not None or "local_date" not in written:
+                    return self._merge_date(None)
+
         now = self.policy.clock()
-        reason = self.policy.decision(now, self.tracker.state, heartbeat=heartbeat)
+        reason = self.policy.decision(
+            now, self.tracker.state, heartbeat=heartbeat, local_date=local_date
+        )
         if reason is None:
             return False
-        if reason == "trigger" and self.policy.suppressed(self._latest):
+        if reason == "date" and not self._observation_is_recent(now):
+            # Date safety is independent of the Status screen's liveness.
+            self._merge_date(local_date)
+            self.policy.record_date_write()
+            return True
+        payload = dict(self._latest)
+        if local_date is not None or "local_date" in payload or "local_date" in written:
+            payload["local_date"] = local_date
+        if reason == "trigger" and self.policy.suppressed(payload):
             # The owed trigger's values all match the document: writing them
             # again would move nothing (a due heartbeat is never skipped).
             self.policy.triggered = False
             return False
-        payload = dict(self._latest)
-        self.counter.counted("status", self.status_doc.set, payload, merge=True)
+        self._write_status(payload)
         self._published_applies = self._applies
         self.policy.record_write(payload, now)
+        if reason == "date":
+            self.policy.record_date_write()
         return True
 
     def publish_pending(self):
@@ -470,25 +519,26 @@ class StatusSink:
         with self._lock:
             self.tracker.history.flush("shutdown", write_timeout=write_timeout)
             self.tracker.drain_session(write_timeout=write_timeout)
-            self._check_day_close(observed=True)
+            self._check_day_close(draining=True)
 
-    def _check_day_close(self, *, observed=False):
+    def _check_day_close(self, *, observation_day=None, draining=False):
         history = self.tracker.history
         if self._day_close is None:
             history.last_drained_on = None
             history.last_landed_days.clear()
             return
-        if not self._day_close_ready:
-            return
         drained_on = history.last_drained_on
         landed_days = history.last_landed_days
-        if observed or drained_on is not None or landed_days:
-            if self._day_close.check(
-                self.tracker, drained_on=drained_on, landed_days=landed_days,
-                startup_charge_day=self._startup_charge_day,
-            ):
-                history.last_drained_on = None
-                landed_days.clear()
+        if (
+            self._day_close_ready
+            and (observation_day is not None or draining or drained_on is not None or landed_days)
+            and self._day_close.check(
+                self.tracker, observation_day=observation_day, drained_on=drained_on,
+                landed_days=landed_days, startup_charge_day=self._startup_charge_day,
+            )
+        ):
+            history.last_drained_on = None
+            landed_days.clear()
 
     def heartbeat_due(self):
         """(due, watermark) for a heartbeat write, under the lock.
@@ -513,7 +563,7 @@ class StatusSink:
                 return False
             if self._latest_fresh_apply <= max(watermark, self._published_applies):
                 return False
-            if now - self._last_observed_at > self.policy.heartbeat_period(self.tracker.state):
+            if not self._observation_is_recent(now):
                 return False
             return self._consider_publish(heartbeat=True)
 
@@ -577,9 +627,12 @@ class StatusSink:
         # of it may carry them (#159, #161).
         drop = TEMP_FIELDS + PERIOD_COUNTER_FIELDS
         fields = {k: v for k, v in fields.items() if k not in drop}
+        observation_day = observed_local.date()
         if status_fresh:
             now = self.policy.clock()
             self._last_observed_at = now if observed_at is None else observed_at
+            if complete and fields.get("state") is not None:
+                fields["local_date"] = observation_day.isoformat()
             # An unrelated MQTT field can replay the cached energy and timer.
             # Keep their anchor unless this observation updates either reading.
             if (
@@ -627,7 +680,6 @@ class StatusSink:
         self._applies += 1
         if status_fresh:
             self._latest_fresh_apply = self._applies
-        self._consider_publish()
         # The history accumulator's charging interval resolves on every apply
         # (issue #94); rollover and session-close flushes fired inside the
         # record/observe calls above.
@@ -659,7 +711,10 @@ class StatusSink:
                     except (OverflowError, ValueError):
                         pass  # Unknown start: keep the hold until a confirmed stop.
             self._day_close_ready = True
-        self._check_day_close(observed=True)
+        self._check_day_close(observation_day=observation_day)
+        # Finish marker attempts before status can trigger a History read. The
+        # shared per-check budget bounds this to three reads and three commits.
+        self._consider_publish()
 
 
 def mqtt_health_fields(mqtt):

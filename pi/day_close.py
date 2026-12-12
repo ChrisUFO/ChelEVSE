@@ -1,6 +1,6 @@
 """Publish the bridge's meter settlement for prior history days."""
 
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from math import isfinite
 from time import monotonic
 
@@ -57,6 +57,11 @@ def _valid_meter(value):
     return type(value) in (int, float) and isfinite(value)
 
 
+def _local_midnight(day):
+    # Resolve each midnight through the Pi's zone rules, not today's fixed offset.
+    return datetime.combine(day, time.min).astimezone(UTC)
+
+
 class DayClosePublisher:
     def __init__(self, db, *, counter, localnow, clock=monotonic, historical_days=HISTORICAL_DAYS):
         self.db = db
@@ -65,14 +70,23 @@ class DayClosePublisher:
         self.clock = clock
         self.historical_days = historical_days
         self._last_today = None
+        self._bounds_day = None
         self._next_day = None
         self._candidates = {}
         self._reopens = {}
 
-    def check(self, tracker, *, drained_on=None, landed_days=(), startup_charge_day=None):
+    @property
+    def oldest_unresolved_reopen(self):
+        """Earliest date whose reopen has not succeeded or proved unnecessary."""
+        return min(self._reopens, default=None)
+
+    def check(
+        self, tracker, *, observation_day=None, drained_on=None, landed_days=(),
+        startup_charge_day=None,
+    ):
         """Enroll elapsed local days and retry held ones, under the sink apply lock."""
         try:
-            today = self.localnow().date()
+            today = observation_day if observation_day is not None else self.localnow().date()
         except Exception as exc:
             log(f"history close check has no local day ({exc}); will retry")
             return False
@@ -80,6 +94,9 @@ class DayClosePublisher:
         if startup:
             self._next_day = today - timedelta(days=self.historical_days)
         if today != self._last_today:
+            # Catch-up alone cannot establish the zone used to attribute a day.
+            yesterday = today - timedelta(days=1)
+            self._bounds_day = yesterday if self._last_today == yesterday else None
             # A marked day can become current at startup or on either leg of a clock replay.
             self._reopens.setdefault(today, float("-inf"))
         self._last_today = today
@@ -167,19 +184,34 @@ class DayClosePublisher:
                 return
             if not _valid_meter(meter):
                 raise ValueError("history meter is invalid")
-            if marked and not reopened and _valid_meter(previous) and abs(meter - previous) < 1e-6:
+            unchanged = (
+                marked and not reopened and _valid_meter(previous) and abs(meter - previous) < 1e-6
+            )
+            if unchanged:
                 return
-            fields = {"closed_at": firestore.SERVER_TIMESTAMP, "closed_kwh": meter, "reopened": False}
-        if snapshot.update_time is None:
-            raise ValueError("history snapshot version is unknown")
-        ref.update(
-            fields, option=self.db.write_option(last_update_time=snapshot.update_time),
-            retry=None, timeout=MARKER_RPC_TIMEOUT,
-        )
+            fields = {
+                "closed_at": firestore.SERVER_TIMESTAMP, "closed_kwh": meter, "reopened": False,
+            }
+            if (
+                day == self._bounds_day and not marked
+                and "day_start" not in doc and "day_end" not in doc
+            ):
+                fields.update(
+                    day_start=_local_midnight(day), day_end=_local_midnight(day + timedelta(days=1))
+                )
+        # Commit all marker fields together, only against the meter read above.
+        batch = self.db.batch()
+        batch.update(ref, fields, option=self._version(snapshot))
+        batch.commit(retry=None, timeout=MARKER_RPC_TIMEOUT)
         self.counter.record("history")
         if reopen:
             log(f"history reopened {day_id}")
         elif marked:
             log(f"history re-closed {day_id}: {previous} -> {meter} kWh ({reason})")
-        else:
+        elif not marked:
             log(f"history closed {day_id}: {meter} kWh ({reason})")
+
+    def _version(self, snapshot):
+        if snapshot.update_time is None:
+            raise ValueError("settlement snapshot version is unknown")
+        return self.db.write_option(last_update_time=snapshot.update_time)

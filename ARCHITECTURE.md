@@ -270,18 +270,51 @@ The first-unprocessed-date pointer starts 90 Pi-local dates back by default
 and enrolls up to three elapsed dates per check, oldest first, including
 after live gaps. Landed flushes re-enroll days; a missing or meterless
 document is retired until a flush lands. Each check attempts at most three
-marker dates, including reopens, with a one-second deadline per read/update,
+marker dates, including reopens, with a one-second deadline per read/commit,
 no SDK retry, and 30-second backoff on failure.
 
-A marker-only update conditioned on the snapshot version writes `closed_at`
-(server timestamp), `closed_kwh` (persisted `kwh`), and `reopened: false`
-together. At startup and whenever the Pi-local date changes in either
-direction, the bridge checks the current date first and writes `reopened: true`
-if it was marked, independently of any flush. Settlement requires `closed_at`,
-a usable `closed_kwh` matching `kwh` within `1e-6` kWh, and no active `reopened`
-flag. Only a reopened or changed meter needs a new pair once eligible;
-unchanged prior-day markers survive a restart. Marker writes do not touch
-`kwh`, `hours`, or `gap_wh`.
+At startup and whenever the Pi-local date moves in either direction, the
+bridge checks the current date first and writes `reopened: true` if it was
+marked, independently of any flush. Each close writes `closed_at` (server time),
+`closed_kwh` (persisted `kwh`), and `reopened: false`. The bridge adds
+`day_start`/`day_end` only on a first close of yesterday after consecutive
+checks saw yesterday and today in the same bridge process, and only if neither
+bound exists. These bounds are UTC instants for midnight and the next midnight
+in the Pi's zone. The interval can be 23 or 25 hours; the browser's zone cannot
+substitute for it.
+
+The marker update is atomic on the day document, with a version precondition
+on the meter snapshot. Bounds are write-once and survive reopens, re-closes
+and restarts. A first close outside the observed window does not add bounds:
+today's zone does not prove the day's attribution zone. Marked
+days without bounds remain provisional; only
+[`repair_day_bounds.py`](pi/README.md#repair-legacy-history-day-bounds) can add
+the pair after an operator verifies the historical zone. Marker writes do not
+touch `kwh`, `hours`, or `gap_wh`.
+
+`status/current.local_date` is the state observation's Pi-local `YYYY-MM-DD`,
+captured from the same timestamp as History attribution. Apply-time reopen
+uses that captured date, even if the wall clock changes during the apply.
+Non-observation checks still use wall time. Marker attempts precede status
+publication under the same lock. This adds up to six seconds of configured
+marker RPC deadlines (three reads and three commits), excluding existing
+meter/session I/O and scheduler overhead. Status, heartbeats and health
+observation delivery can all be delayed. An isolated date change can bypass
+the status gap; ordinary date-only writes are at least ten monotonic seconds
+apart. If a reopen is unresolved and the published date could settle that
+day, the bridge immediately merges `local_date: null` outside the cooldown
+and does not restore a date that would settle the day while the reopen is
+unresolved. A date-only retry backed by an observation older than the active
+heartbeat period merges just the date without refreshing `updated_at` or
+advancing the full-publish cadence. Offline/liveness merges preserve the
+date, which is not a `status/health` comparison input.
+
+The web follow-up will read status and the relevant History days in one
+Firestore transaction snapshot. A retained payload or a date notification
+alone cannot authorize settlement. A missing or null `local_date` means
+provisional, not a fallback to the browser date. In the snapshot, the marker
+must certify a day before `local_date`, have usable bounds and `closed_at`, match the meter within
+`1e-6` kWh, and not be reopened.
 It settles the **meter**, not the session archive: late session repair can
 still change covered Wh and the History adjustment without changing the marker.
 
