@@ -597,10 +597,11 @@ read and commit deadlines, no SDK retry, and 30-second per-date backoff.
 The marker fields on `history/<date>` are `closed_at` (server timestamp),
 `closed_kwh` (persisted `kwh`), `reopened`, `day_start` and `day_end` (UTC
 timestamps for the Pi-local midnight and the next, exclusive). Marker changes
-commit atomically against the day document's read version. Bounds are
-write-once and survive reopens and re-closes. The bridge does not fill in bounds
-for legacy closes; they stay provisional unless explicitly repaired with a
-verified historical attribution zone.
+commit atomically against the day document's read version. The bridge adds
+bounds only on a first close of yesterday after consecutive checks saw
+yesterday and today in the same bridge process, and only if neither bound
+exists. Bounds are write-once and survive reopens and re-closes. A first close
+outside that observed window does not add bounds.
 
 At startup and each Pi-local date change in either direction, the bridge
 checks the current date first and sets `reopened: true` if it was marked,
@@ -650,7 +651,10 @@ the same command with `--apply`. The tool refuses the entire range if any day
 already has either bound, even a partial or invalid pair. Apply writes only
 `day_start` and `day_end` in one version-checked batch. On a conflict, start
 with a fresh dry run; use separate ranges for eligible days around existing
-bounds. Legacy days left unrepaired remain provisional after the switch.
+bounds. Marked days with neither bound, including days first marked by
+catch-up outside the observed window, remain provisional until this tool
+backfills their bounds using a verified historical attribution zone. The
+bridge never adds bounds to an already marked day.
 
 ### Write budget and counter (issue #96)
 

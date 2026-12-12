@@ -194,10 +194,11 @@ check retries from a fresh snapshot after 30 seconds; a missing or
 archive-only day retires until a meter flush lands.
 
 A day cannot close while it is the current local day. After midnight, an
-eligible prior day gains `closed_at`, `closed_kwh`, `day_start`, and `day_end`
-with `reopened: false` even if nothing flushes. For a
-still-active straddler, including a bridge
-restart during the charge, the marker must wait for the stop, all overlapping
+eligible prior day gains `closed_at` and `closed_kwh` with `reopened: false`
+even if nothing flushes. A first close of yesterday also adds `day_start`
+and `day_end` if neither exists and consecutive checks in the same bridge
+process saw yesterday and today. For a still-active straddler, including a
+bridge restart during the charge, the marker must wait for the stop, all overlapping
 session writes to land, and the day's pending kWh to drain. A later unrelated
 session write must not clear an earlier failed session ID. Shutdown attempts
 the meter drain first, then outstanding session payloads once each, oldest
@@ -224,10 +225,12 @@ midnights (including the 45-minute offset in Kathmandu) and that the
 spring/fall DST days span exactly 23/25 hours. A marker update is one atomic,
 version-checked commit on the History document. Reopen and re-close under
 a different local zone and verify the original bounds are not rewritten.
-Verify that startup does not add bounds to a legacy day even after a zone
-change from UTC to Kathmandu. Dry-run the repair tool against the fake:
+Verify that startup does not add bounds to a marked legacy day even after a
+zone change from UTC to Kathmandu, and that an older unmarked day gets a
+marker without bounds. Dry-run the repair tool against the fake:
 confirm it logs the explicit historical zone and UTC bounds without writing.
-Apply to the fake and verify it writes only the pair on in-range closed days.
+Apply to the fake and verify it writes only the pair on in-range closed days,
+including the day first marked by catch-up.
 An existing or partial pair blocks the entire range; a version conflict
 aborts the batch without overwriting any bounds.
 
@@ -256,7 +259,7 @@ including the October residual cases in #282. Before switching, use the
 [operator repair tool](../pi/README.md#repair-legacy-history-day-bounds)
 for legacy ranges whose historical attribution zone can be verified.
 Dry-run each approved range and inspect the zone and output before applying.
-Without repair, legacy days lacking bounds remain provisional.
+Without operator repair, marked days lacking bounds remain provisional.
 Verify that multiple eligible
 past days can settle from one Firestore transaction snapshot of status and
 History: check `closed_at`, matching usable `kwh` and `closed_kwh` (difference

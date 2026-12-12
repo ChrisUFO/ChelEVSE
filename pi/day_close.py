@@ -70,6 +70,7 @@ class DayClosePublisher:
         self.clock = clock
         self.historical_days = historical_days
         self._last_today = None
+        self._bounds_day = None
         self._next_day = None
         self._candidates = {}
         self._reopens = {}
@@ -93,6 +94,9 @@ class DayClosePublisher:
         if startup:
             self._next_day = today - timedelta(days=self.historical_days)
         if today != self._last_today:
+            # Catch-up alone cannot establish the zone used to attribute a day.
+            yesterday = today - timedelta(days=1)
+            self._bounds_day = yesterday if self._last_today == yesterday else None
             # A marked day can become current at startup or on either leg of a clock replay.
             self._reopens.setdefault(today, float("-inf"))
         self._last_today = today
@@ -188,8 +192,10 @@ class DayClosePublisher:
             fields = {
                 "closed_at": firestore.SERVER_TIMESTAMP, "closed_kwh": meter, "reopened": False,
             }
-            # Legacy attribution is not known. Only a first close can add bounds.
-            if not marked and "day_start" not in doc and "day_end" not in doc:
+            if (
+                day == self._bounds_day and not marked
+                and "day_start" not in doc and "day_end" not in doc
+            ):
                 fields.update(
                     day_start=_local_midnight(day), day_end=_local_midnight(day + timedelta(days=1))
                 )

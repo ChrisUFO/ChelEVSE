@@ -276,17 +276,21 @@ no SDK retry, and 30-second backoff on failure.
 At startup and whenever the Pi-local date moves in either direction, the
 bridge checks the current date first and writes `reopened: true` if it was
 marked, independently of any flush. Each close writes `closed_at` (server time),
-`closed_kwh` (persisted `kwh`), `reopened: false`, and `day_start`/`day_end` (UTC
-instants for midnight and the next midnight in the Pi's zone). The interval
-can be 23 or 25 hours; the browser's zone cannot substitute for it.
+`closed_kwh` (persisted `kwh`), and `reopened: false`. The bridge adds
+`day_start`/`day_end` only on a first close of yesterday after consecutive
+checks saw yesterday and today in the same bridge process, and only if neither
+bound exists. These bounds are UTC instants for midnight and the next midnight
+in the Pi's zone. The interval can be 23 or 25 hours; the browser's zone cannot
+substitute for it.
 
 The marker update is atomic on the day document, with a version precondition
 on the meter snapshot. Bounds are write-once and survive reopens, re-closes
-and restarts. The bridge never adds bounds to legacy closes: today's zone
-does not prove their attribution zone. Legacy days without bounds remain
-provisional unless an operator verifies the historical zone and uses
-[`repair_day_bounds.py`](pi/README.md#repair-legacy-history-day-bounds) before
-the reader switches. Marker writes do not touch `kwh`, `hours`, or `gap_wh`.
+and restarts. A first close outside the observed window does not add bounds:
+today's zone does not prove the day's attribution zone. Marked
+days without bounds remain provisional; only
+[`repair_day_bounds.py`](pi/README.md#repair-legacy-history-day-bounds) can add
+the pair after an operator verifies the historical zone. Marker writes do not
+touch `kwh`, `hours`, or `gap_wh`.
 
 `status/current.local_date` is the state observation's Pi-local `YYYY-MM-DD`,
 captured from the same timestamp as History attribution. Apply-time reopen

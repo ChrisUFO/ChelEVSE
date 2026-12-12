@@ -379,6 +379,10 @@ class PublisherTests(unittest.TestCase):
         self.assertFalse(self.db.commits)
 
     def test_reclose_after_zone_change_keeps_original_bounds(self):
+        advanced = self.now
+        self.now -= timedelta(hours=2)
+        self.observe()
+        self.now = advanced
         self.observe()
         self.observe()
         original = self.db.data["history"][DAY]
@@ -407,6 +411,9 @@ class PublisherTests(unittest.TestCase):
             self.observe()
             self.assertLessEqual(len(self.marker_reads) - before, 3)
         self.assertEqual([day for day, _, _ in self.marker_writes()], days)
+        for day in days:
+            with self.subTest(day=day):
+                self.assertTrue({"day_start", "day_end"}.isdisjoint(self.db.data["history"][day]))
         self.assertNotIn(outside, self.marker_reads)
         before = len(self.marker_reads)
         self.observe()
@@ -428,6 +435,9 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual([day for day, _, _ in self.marker_writes()], days[:2])
         self.observe()
         self.assertEqual([day for day, _, _ in self.marker_writes()], days)
+        for day in days:
+            with self.subTest(day=day):
+                self.assertTrue({"day_start", "day_end"}.isdisjoint(self.db.data["history"][day]))
 
     def test_idle_midnight_closes_without_flushing_and_preserves_payload(self):
         self.now = datetime(2026, 10, 31, 23, 59, tzinfo=UTC)

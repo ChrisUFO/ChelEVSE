@@ -11,7 +11,9 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import repair_day_bounds as repair  # noqa: E402
+from day_close import DayClosePublisher  # noqa: E402
 from fakes import FakeBatch, FakeDB  # noqa: E402
+from write_counter import WriteCounter  # noqa: E402
 
 
 WINDOW = "2026-10-31..2026-11-02"
@@ -54,6 +56,30 @@ class RepairBoundsTests(unittest.TestCase):
         self.assertEqual(self.db.data["history"]["2026-11-01"], {**LEGACY, **fields})
         self.assertEqual(self.run_tool("--apply"), 1)
         self.assertEqual(len(self.db.writes), 1)
+
+    def test_apply_backfills_day_first_marked_by_startup_catch_up(self):
+        day = "2026-11-01"
+        self.db.data["history"] = {day: {"kwh": 2.5}}
+        tracker = mock.Mock(open_interval=None, pending_sessions={})
+        tracker.history.pending_for_day.return_value = 0
+        publisher = DayClosePublisher(
+            self.db, counter=WriteCounter(), localnow=lambda: datetime(2026, 11, 4, tzinfo=UTC),
+            historical_days=3,
+        )
+        with mock.patch("day_close.log"):
+            publisher.check(tracker)
+        closed = dict(self.db.data["history"][day])
+        self.assertEqual(closed["kwh"], closed["closed_kwh"])
+        self.assertIsNotNone(closed["closed_at"])
+        self.assertIs(closed["reopened"], False)
+        self.assertTrue({"day_start", "day_end"}.isdisjoint(closed))
+
+        self.assertEqual(self.run_tool("--apply"), 0)
+        self.assertEqual(self.db.data["history"][day], {
+            **closed,
+            "day_start": datetime(2026, 11, 1, 6, tzinfo=UTC),
+            "day_end": datetime(2026, 11, 2, 7, tzinfo=UTC),
+        })
 
     def test_existing_pair_or_partial_bounds_refuse_entire_range(self):
         for bounds in ({"day_start": None}, {"day_start": None, "day_end": None}):
