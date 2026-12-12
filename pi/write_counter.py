@@ -22,8 +22,8 @@ def log(message):
 # The write budget is only verifiable if the bridge can see its own writes.
 # Observability constants, deliberately not env tunables: counting is not
 # policy. Kinds: the five the issue names -- status (status/current), history
-# (history/<day>), session (sessions/<id>), config (status/config), command
-# (commands/<id>) -- plus health (status/health, its own transition cadence),
+# (history/<day> and status/settlement), session (sessions/<id>), config
+# (status/config), command (commands/<id>) -- plus health (status/health),
 # claims (status/claims, the claims projection's change-only writes) and fcm
 # (token-prune deletes, which Firestore bills as writes), so the total
 # matches what the console reports.

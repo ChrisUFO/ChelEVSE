@@ -194,8 +194,9 @@ check retries from a fresh snapshot after 30 seconds; a missing or
 archive-only day retires until a meter flush lands.
 
 A day cannot close while it is the current local day. After midnight, an
-eligible prior day gains `closed_at` and `closed_kwh` with `reopened: false`
-even if nothing flushes. For a still-active straddler, including a bridge
+eligible prior day gains `closed_at`, `closed_kwh`, `day_start`, `day_end`,
+and `settled_epoch` with `reopened: false` even if nothing flushes. For a
+still-active straddler, including a bridge
 restart during the charge, the marker must wait for the stop, all overlapping
 session writes to land, and the day's pending kWh to drain. A later unrelated
 session write must not clear an earlier failed session ID. Shutdown attempts
@@ -216,13 +217,34 @@ in the same update. A late landed meter change of at least `1e-6` kWh also
 refreshes the pair. Check the `history closed` or `history re-closed` journal
 line for the meter and trigger.
 
-**PR-4 rollout gate:** Once catch-up has had enough successful checks, verify
-marker coverage for the history PR-4 will price, including the October
-residual cases in #282. A settled document has `closed_at`, matching usable
-`kwh` and `closed_kwh` (difference below `1e-6` kWh), and no active `reopened`
-flag. If required metered dates are older than the startup window or are still
-unmarked, resolve coverage before switching readers; do not silently drop
-their residuals.
+**PR-4a contract (fake-only):** Run the Pi `test_day_close` suite. Check that
+month-end and ordinary days in a non-UTC Pi zone have the correct UTC
+midnights and that the spring/fall DST days span exactly 23/25 hours. Close,
+reopen, and re-close should advance the counter each time, with the marker
+and `status/settlement.epoch` in one commit; a rejected counter write must
+leave both documents unchanged. Check that the new
+`status/current.settlement_epoch` follows the marker in the same apply and
+that a restarted bridge reads the stored counter without needing another
+close. The epoch lets the web follow-up tell whether a retained History
+payload predates a settlement change. Missing day bounds or a missing,
+null, or mismatched epoch cannot certify a retained payload.
+
+Replay a state observation on D, then step the clock back to D+1 between
+meter attribution and the day-close check. The check must still reopen D
+before status publishes D as `local_date`. With no changed charger fields
+or marker, a D+1 → D → D+1 replay inside the normal status write gap still
+publishes both date changes. Verify that offline and MQTT liveness merges
+preserve the last observation date and epoch and that neither field changes
+the health comparison. A failed reopen keeps the published epoch null
+until the marker can be checked successfully.
+
+**Web follow-up rollout gate:** Once catch-up has had enough successful
+checks, inspect coverage for the history the new reader will price,
+including the October residual cases in #282. In addition to `closed_at`,
+matching usable `kwh` and `closed_kwh` (difference below `1e-6` kWh), and no
+active `reopened` flag, check the day bounds and epoch match. Legacy markers
+are not rewritten solely to add metadata. Document any cases that remain
+provisional before switching readers.
 
 The marker settles the meter, not the session archive. Late session repair
 can change covered Wh and the History adjustment without moving the
