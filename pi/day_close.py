@@ -62,15 +62,6 @@ def _local_midnight(day):
     return datetime.combine(day, time.min).astimezone(UTC)
 
 
-def _settlement_epoch(snapshot):
-    if not snapshot.exists:
-        return 0
-    epoch = snapshot.to_dict().get("epoch")
-    if type(epoch) is not int or epoch < 0:
-        raise ValueError("settlement counter is invalid")
-    return epoch
-
-
 class DayClosePublisher:
     def __init__(self, db, *, counter, localnow, clock=monotonic, historical_days=HISTORICAL_DAYS):
         self.db = db
@@ -80,28 +71,9 @@ class DayClosePublisher:
         self.historical_days = historical_days
         self._last_today = None
         self._next_day = None
+        self._backfill_window = None
         self._candidates = {}
         self._reopens = {}
-        self._settlement = db.collection("status").document("settlement")
-        self._epoch = None
-        self._next_epoch_read = float("-inf")
-
-    @property
-    def settlement_epoch(self):
-        # Pending reopen evidence must not authorize a pre-replay marker.
-        return None if self._reopens else self._epoch
-
-    def load_epoch(self):
-        """Read once on startup; retry if the persisted epoch is unknown."""
-        if self._epoch is not None or self.clock() < self._next_epoch_read:
-            return
-        try:
-            self._epoch = _settlement_epoch(
-                self._settlement.get(retry=None, timeout=MARKER_RPC_TIMEOUT)
-            )
-        except Exception as exc:
-            self._next_epoch_read = self.clock() + MARKER_RETRY_DELAY
-            log(f"history settlement counter unavailable ({exc}); will retry")
 
     def check(
         self, tracker, *, observation_day=None, drained_on=None, landed_days=(),
@@ -116,6 +88,7 @@ class DayClosePublisher:
         startup = self._next_day is None
         if startup:
             self._next_day = today - timedelta(days=self.historical_days)
+            self._backfill_window = (self._next_day, today)
         if today != self._last_today:
             # A marked day can become current at startup or on either leg of a clock replay.
             self._reopens.setdefault(today, float("-inf"))
@@ -192,6 +165,8 @@ class DayClosePublisher:
         previous = doc.get("closed_kwh")
         marked = doc.get("closed_at") is not None
         reopened = doc.get("reopened") is True
+        backfill = False
+        unchanged = False
         if reopen:
             if not marked:
                 return
@@ -204,36 +179,36 @@ class DayClosePublisher:
                 return
             if not _valid_meter(meter):
                 raise ValueError("history meter is invalid")
-            if marked and not reopened and _valid_meter(previous) and abs(meter - previous) < 1e-6:
-                return
-            fields = {
+            unchanged = (
+                marked and not reopened and _valid_meter(previous) and abs(meter - previous) < 1e-6
+            )
+            # Legacy attribution is known only under the fixed-zone rollout
+            # assumption. Never replace existing (even partial) bounds here.
+            missing_bounds = "day_start" not in doc and "day_end" not in doc
+            backfill = (
+                marked and missing_bounds and self._backfill_window[0] <= day < self._backfill_window[1]
+            )
+            fields = {} if unchanged else {
                 "closed_at": firestore.SERVER_TIMESTAMP, "closed_kwh": meter, "reopened": False,
-                "day_start": _local_midnight(day), "day_end": _local_midnight(day + timedelta(days=1)),
             }
-        counter = self._settlement.get(retry=None, timeout=MARKER_RPC_TIMEOUT)
-        epoch = _settlement_epoch(counter) + 1
-        # A single atomic Commit with version checks on both reads is an
-        # optimistic transaction. Keep the marker RPCs individually bounded.
+            if backfill or (not marked and missing_bounds):
+                fields.update(
+                    day_start=_local_midnight(day), day_end=_local_midnight(day + timedelta(days=1))
+                )
+            if not fields:
+                return
+        # Commit all marker fields together, only against the meter read above.
         batch = self.db.batch()
-        batch.update(ref, {**fields, "settled_epoch": epoch}, option=self._version(snapshot))
-        if counter.exists:
-            batch.update(self._settlement, {"epoch": epoch}, option=self._version(counter))
-        else:
-            batch.create(self._settlement, {"epoch": epoch})
-        try:
-            batch.commit(retry=None, timeout=MARKER_RPC_TIMEOUT)
-        except Exception:
-            # The server may have committed before the reply was lost.
-            self._epoch = None
-            raise
-        self._epoch = epoch
+        batch.update(ref, fields, option=self._version(snapshot))
+        batch.commit(retry=None, timeout=MARKER_RPC_TIMEOUT)
         self.counter.record("history")
-        self.counter.record("history")
+        if backfill:
+            log(f"history bounds backfilled {day_id} (fixed Pi zone)")
         if reopen:
             log(f"history reopened {day_id}")
-        elif marked:
+        elif marked and not unchanged:
             log(f"history re-closed {day_id}: {previous} -> {meter} kWh ({reason})")
-        else:
+        elif not marked:
             log(f"history closed {day_id}: {meter} kWh ({reason})")
 
     def _version(self, snapshot):

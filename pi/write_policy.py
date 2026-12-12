@@ -12,10 +12,11 @@ from typing import NamedTuple
 
 
 # --- Status write policy (issue #93) -----------------------------------------
-# One scheduler owns every status/current write; MQTT applies state and never
-# writes. No write may land sooner than this after the previous one (the
-# worst-case bound: a flapping charger cannot exceed one write per gap).
+# Ordinary triggers may write no sooner than this after the previous write.
 WRITE_MIN_GAP_SEC = 30
+# Allow a prompt date-only replay write without letting repeated clock steps
+# bypass the ordinary gap on every observation.
+DATE_WRITE_GAP_SEC = 10
 # Charging and idle heartbeat write cadences. Continuous values do not
 # trigger writes themselves; new readings arrive from MQTT or the active
 # HTTP polling cadence, independently of the heartbeat.
@@ -50,8 +51,9 @@ class WritePolicy:
       heartbeats -- ``charging_heartbeat`` while state 3, ``idle_heartbeat``
       otherwise. ``elapsed`` in particular never triggers anything; the app
       interpolates it locally from the write anchor.
-    - A forced write (a completed command, the stop stamp of issue #122, or
-      a settlement field change of issue #282) bypasses both cadences and the gap.
+    - A forced write (a completed command or the stop stamp of issue #122)
+      bypasses both cadences and the gap. A changed bridge date (#282) can
+      also bypass the gap, subject to its own monotonic cooldown.
 
     A heartbeat is always a full curated payload backed by a fresh
     observation, never a timestamp-only merge: a fresh ``updated_at`` on stale
@@ -72,6 +74,7 @@ class WritePolicy:
         self.last_written = None
         self.triggered = False
         self.forced = False
+        self._next_date_write = float("-inf")
 
     def heartbeat_period(self, state):
         """Seconds between heartbeat writes for the current charging state."""
@@ -108,13 +111,12 @@ class WritePolicy:
         else:
             self.last_written.update(payload)
 
-    def decision(self, now, state, heartbeat=False):
+    def decision(self, now, state, heartbeat=False, *, local_date=None):
         """The write owed at ``now``, or None.
 
         Priority: forced, first (no write yet -- the initial payload is due),
         trigger (gap satisfied), heartbeat (only when the caller is serving a
-        due heartbeat; the apply path never publishes on heartbeat grounds --
-        the observation may be stale).
+        due heartbeat), date (cooldown satisfied).
         """
         if self.forced:
             return "forced"
@@ -125,7 +127,17 @@ class WritePolicy:
             return "trigger"
         if heartbeat and gap >= self.heartbeat_period(state):
             return "heartbeat"
+        if (
+            local_date is not None
+            and local_date != self.last_written.get("local_date")
+            and now >= self._next_date_write
+        ):
+            return "date"
         return None
+
+    def record_date_write(self):
+        """Start the date-only cooldown after the write lands."""
+        self._next_date_write = self.clock() + DATE_WRITE_GAP_SEC
 
     def suppressed(self, candidate):
         """True when writing ``candidate`` would change nothing.

@@ -336,10 +336,7 @@ class FakeBatch:
         self.operations = []
 
     def update(self, ref, fields, option=None):
-        self.operations.append(("update", ref, fields, option))
-
-    def create(self, ref, fields):
-        self.operations.append(("create", ref, fields, None))
+        self.operations.append((ref, fields, option))
 
     def commit(self, *, retry=None, timeout=None):
         before = {
@@ -349,13 +346,8 @@ class FakeBatch:
         versions = dict(self.db._versions)
         start = len(self.db.writes)
         try:
-            for kind, ref, fields, option in self.operations:
-                if kind == "create":
-                    if ref.id in self.db.data.get(ref.collection, {}):
-                        raise RuntimeError("Failed precondition: document already exists")
-                    ref.set(fields, retry=retry, timeout=timeout)
-                else:
-                    ref.update(fields, option=option, retry=retry, timeout=timeout)
+            for ref, fields, option in self.operations:
+                ref.update(fields, option=option, retry=retry, timeout=timeout)
         except Exception:
             self.db.data.clear()
             self.db.data.update(before)

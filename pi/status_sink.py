@@ -59,9 +59,6 @@ MQTT_PENDING_QUEUE = MQTT_PENDING_SNAPSHOTS + MQTT_PENDING_EDGES
 # at a constant state 254 changes the label alone, and that change publishes at
 # the next heartbeat rather than arming a write.
 TRIGGER_FIELDS = ("state", "vehicle", "pilot", "charger_online")
-# Settlement changes cannot wait out the normal trigger gap: a clock replay
-# could otherwise return to its previous date before that write is serviced.
-SETTLEMENT_FIELDS = ("local_date", "settlement_epoch")
 # Parsed fields that never reach status/current (S2 #159): the per-sensor temps
 # are parsed solely for the health observations path (``LiveObservations
 # .note_status`` -> the ``thermal.high_temp`` corroboration gate), and the sink
@@ -80,9 +77,8 @@ EDGE_RECHECKS = 2
 
 SHUTDOWN_STOP_SECONDS = 90
 SHUTDOWN_WRITE_TIMEOUT = 5
-# Each marker date can need two reads and a commit. Allow a counter reload
-# and leave 2 s for overhead.
-SHUTDOWN_MARKER_RESERVE = (CATCH_UP_DAYS * 3 + 1) * MARKER_RPC_TIMEOUT + 2
+# Each marker date can need a read and a commit. Leave 2 s for overhead.
+SHUTDOWN_MARKER_RESERVE = CATCH_UP_DAYS * 2 * MARKER_RPC_TIMEOUT + 2
 
 
 class StatusSink:
@@ -401,11 +397,6 @@ class StatusSink:
             for name in TRIGGER_FIELDS
             if name in fields and fields[name] != self._latest.get(name)
         ]
-        if any(
-            name in fields and fields[name] != self._latest.get(name)
-            for name in SETTLEMENT_FIELDS
-        ):
-            self.policy.forced = True
         self._latest.update(fields)
         if changed:
             self.policy.triggered = True
@@ -425,7 +416,9 @@ class StatusSink:
             # (issue #93: the first snapshot after start publishes).
             return False
         now = self.policy.clock()
-        reason = self.policy.decision(now, self.tracker.state, heartbeat=heartbeat)
+        reason = self.policy.decision(
+            now, self.tracker.state, heartbeat=heartbeat, local_date=self._latest.get("local_date")
+        )
         if reason is None:
             return False
         if reason == "trigger" and self.policy.suppressed(self._latest):
@@ -437,6 +430,8 @@ class StatusSink:
         self.counter.counted("status", self.status_doc.set, payload, merge=True)
         self._published_applies = self._applies
         self.policy.record_write(payload, now)
+        if reason == "date":
+            self.policy.record_date_write()
         return True
 
     def publish_pending(self):
@@ -489,7 +484,6 @@ class StatusSink:
             return
         drained_on = history.last_drained_on
         landed_days = history.last_landed_days
-        self._day_close.load_epoch()
         if (
             self._day_close_ready
             and (observation_day is not None or draining or drained_on is not None or landed_days)
@@ -500,7 +494,6 @@ class StatusSink:
         ):
             history.last_drained_on = None
             landed_days.clear()
-        self._accumulate({"settlement_epoch": self._day_close.settlement_epoch})
 
     def heartbeat_due(self):
         """(due, watermark) for a heartbeat write, under the lock.
@@ -674,7 +667,8 @@ class StatusSink:
                         pass  # Unknown start: keep the hold until a confirmed stop.
             self._day_close_ready = True
         self._check_day_close(observation_day=observation_day)
-        # History must see the marker before this status can trigger a read.
+        # Finish marker attempts before status can trigger a History read. The
+        # shared per-check budget bounds this to three reads and three commits.
         self._consider_publish()
 
 

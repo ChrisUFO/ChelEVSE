@@ -94,7 +94,6 @@ class PublisherTests(unittest.TestCase):
         )
         self.sink = self.new_sink()
         self.marker_reads = []
-        self.counter_reads = []
         read = FakeDocument.get
         update = FakeDocument.update
 
@@ -102,9 +101,6 @@ class PublisherTests(unittest.TestCase):
             if ref.collection == "history":
                 self.assert_marker_rpc(kwargs)
                 self.marker_reads.append(ref.id)
-            elif ref.collection == "status" and ref.id == "settlement":
-                self.assert_marker_rpc(kwargs)
-                self.counter_reads.append(ref.id)
             return read(ref, **kwargs)
 
         def observe_update(ref, fields, *, option, **kwargs):
@@ -156,59 +152,6 @@ class PublisherTests(unittest.TestCase):
             if args[0].startswith("history closed ")
         ]
 
-    def test_settlement_epoch_flows_from_atomic_commit_to_status_and_survives_restart(self):
-        self.observe()
-        self.observe()
-        status = self.db.data["status"]
-        self.assertEqual(status["settlement"]["epoch"], 1)
-        self.assertEqual(self.db.data["history"][DAY]["settled_epoch"], 1)
-        self.assertEqual(status["current"]["settlement_epoch"], 1)
-        path = [(write[1], write[2]) for write in self.db.writes]
-        self.assertEqual(path[-3:], [("history", DAY), ("status", "settlement"), ("status", "current")])
-        self.assertEqual(self.db.commits, [self.db.writes[-3:-1]])
-
-        self.now -= timedelta(hours=2)
-        self.observe()
-        self.assertEqual(self.db.data["history"][DAY]["settled_epoch"], 2)
-        self.assertEqual(status["current"]["settlement_epoch"], 2)
-        self.now += timedelta(hours=2)
-        self.observe()
-        self.assertEqual(self.db.data["history"][DAY]["settled_epoch"], 3)
-        self.assertEqual(status["settlement"]["epoch"], 3)
-        self.assertEqual(status["current"]["settlement_epoch"], 3)
-
-        self.sink = self.new_sink()
-        reads = len(self.counter_reads)
-        self.observe()
-        self.observe()
-        self.assertEqual(len(self.counter_reads), reads + 1)
-        self.assertEqual(self.db.writes[-1][3]["settlement_epoch"], 3)
-        self.assertEqual(len(self.db.commits), 3)
-
-    def test_counter_write_failure_discards_day_write_from_same_commit(self):
-        self.db.data["status"] = {"settlement": {"epoch": 9}}
-        self.observe()
-        update = FakeDocument.update
-
-        def fail_counter(ref, fields, **kwargs):
-            if ref.id == "settlement":
-                raise RuntimeError("counter update failed")
-            return update(ref, fields, **kwargs)
-
-        with mock.patch.object(FakeDocument, "update", fail_counter):
-            self.observe()
-        self.assertEqual(self.db.data["history"][DAY], DAY_DOC)
-        self.assertEqual(self.db.data["status"]["settlement"], {"epoch": 9})
-        self.assertFalse(self.db.commits)
-        self.assertFalse(self.marker_writes())
-        self.assertIsNone(self.db.data["status"]["current"]["settlement_epoch"])
-
-        self.clock = 30
-        self.observe()
-        self.assertEqual(self.db.data["history"][DAY]["settled_epoch"], 10)
-        self.assertEqual(self.db.data["status"]["settlement"]["epoch"], 10)
-        self.assertEqual(self.db.data["status"]["current"]["settlement_epoch"], 10)
-
     def test_rollback_reopens_observed_day_even_if_clock_advances_after_meter_record(self):
         self.observe()
         self.observe()
@@ -229,11 +172,10 @@ class PublisherTests(unittest.TestCase):
         self.assertAlmostEqual(tracker.history.pending_for_day(DAY), 0.1)
         self.assertIs(self.db.data["history"][DAY]["reopened"], True)
         self.assertEqual(
-            [(write[1], write[2]) for write in self.db.writes[-3:]],
-            [("history", DAY), ("status", "settlement"), ("status", "current")],
+            [(write[1], write[2]) for write in self.db.writes[-2:]],
+            [("history", DAY), ("status", "current")],
         )
         self.assertEqual(self.db.writes[-1][3]["local_date"], DAY)
-        self.assertEqual(self.db.writes[-1][3]["settlement_epoch"], 2)
 
     def test_date_only_replay_publishes_inside_trigger_gap_and_does_not_change_health(self):
         self.db.data["history"].clear()
@@ -249,10 +191,33 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(self.db.writes[-1][2:4], ("current", {**unchanged, "local_date": DAY}))
         self.now = advanced
         self.observe(session=None)
+        self.assertEqual(self.db.data["status"]["current"]["local_date"], DAY)
+        self.status_clock = 10
+        self.assertTrue(self.sink.publish_pending())
         self.assertEqual(self.db.writes[-1][3], unchanged)
-        self.assertEqual(self.sink.policy.last_write_at, 0)
         self.assertFalse(bridge._mqtt_transport_state(mqtt, transport)[-1])
         self.assertNotIn("health", self.db.data["status"])
+
+    def test_date_flapping_writes_at_most_once_per_ten_seconds(self):
+        advanced = self.now
+        replay = advanced - timedelta(hours=2)
+        self.db.data["history"].clear()
+        self.observe(session=None)
+        self.db.writes.clear()
+        for window, first, second in ((0, replay, advanced), (10, advanced, replay), (20, replay, advanced)):
+            self.status_clock = window
+            for _ in range(8):
+                self.now = first
+                self.observe(session=None)
+                self.now = second
+                self.observe(session=None)
+            self.assertEqual(len(self.db.writes), window // 10 + 1)
+            self.assertEqual(self.db.writes[-1][3]["local_date"], first.date().isoformat())
+        self.status_clock = 29.99
+        self.assertFalse(self.sink.publish_pending())
+        self.status_clock = 30
+        self.assertTrue(self.sink.publish_pending())
+        self.assertEqual(self.db.writes[-1][3]["local_date"], TODAY.isoformat())
 
     def test_offline_and_mqtt_liveness_merges_preserve_settlement_metadata(self):
         self.observe()
@@ -264,35 +229,22 @@ class PublisherTests(unittest.TestCase):
             self.assertEqual(set(write[3]), {"charger_online", "updated_at"})
         current = self.db.data["status"]["current"]
         self.assertEqual(current["local_date"], TODAY.isoformat())
-        self.assertEqual(current["settlement_epoch"], 1)
 
-    def test_failed_reopen_keeps_status_epoch_unknown_until_retry_commits(self):
+    def test_failed_reopen_retries_observed_day_after_clock_advances(self):
         self.observe()
         self.observe()
         advanced = self.now
         self.now -= timedelta(hours=2)
         with mock.patch.object(FakeBatch, "commit", side_effect=RuntimeError("reopen failed")):
             self.observe(total=100.1)
+        self.assertEqual(self.db.data["status"]["current"]["local_date"], DAY)
         self.now = advanced
         self.observe(total=100.1)
         self.assertIs(self.db.data["history"][DAY]["reopened"], False)
-        self.assertIsNone(self.db.data["status"]["current"]["settlement_epoch"])
 
         self.clock = 30
         self.observe(total=100.1)
         self.assertIs(self.db.data["history"][DAY]["reopened"], True)
-        self.assertEqual(self.db.data["status"]["current"]["settlement_epoch"], 2)
-
-    def test_startup_counter_read_failure_does_not_publish_a_guessed_epoch(self):
-        self.db.data["history"].clear()
-        self.db.data["status"] = {"settlement": {"epoch": 9}}
-        self.db.fail_reads = True
-        self.observe()
-        self.assertIsNone(self.db.data["status"]["current"]["settlement_epoch"])
-        self.db.fail_reads = False
-        self.clock = 30
-        self.observe()
-        self.assertEqual(self.db.data["status"]["current"]["settlement_epoch"], 9)
 
     def test_startup_catch_up_is_bounded_and_write_once(self):
         existing = datetime(2026, 10, 31, tzinfo=UTC)
@@ -308,7 +260,7 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual([day for day, _, _ in self.marker_writes()], ["2026-10-29", DAY])
         self.assertEqual(self.db.data["history"]["2026-10-30"]["closed_at"], existing)
         self.assertNotIn("closed_at", self.db.data["history"]["2026-10-28"])
-        self.assertEqual(self.counter.health_fields()["writes_by_kind"]["history"], 4)
+        self.assertEqual(self.counter.health_fields()["writes_by_kind"]["history"], 3)
         self.assertEqual(len(self.close_logs()), 2)
         self.assertIn("2.5 kWh (startup catch-up)", self.close_logs()[0])
         before = dict(self.db.data["history"])
@@ -319,6 +271,56 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(self.db.data["history"], before)
         self.assertEqual(len(self.marker_writes()), 2)
         self.assertEqual(len(self.close_logs()), 2)
+
+    def test_legacy_closed_day_backfills_absent_bounds_once(self):
+        closed = self.now - timedelta(minutes=30)
+        self.db.data["history"][DAY].update(closed_at=closed, closed_kwh=2.5, reopened=False)
+        for _ in range(2):
+            self.sink = self.new_sink()
+            self.observe()
+            self.observe()
+        self.assertEqual(self.db.data["history"][DAY]["closed_at"], closed)
+        bounds = {
+            "day_start": datetime(2026, 10, 31, tzinfo=UTC),
+            "day_end": datetime(2026, 11, 1, tzinfo=UTC),
+        }
+        self.assertEqual([write[3] for write in self.db.writes if write[1] == "history"], [bounds])
+        backfills = [
+            call.args[0] for call in self.logs.call_args_list
+            if call.args[0].startswith("history bounds backfilled ")
+        ]
+        self.assertEqual(backfills, [f"history bounds backfilled {DAY} (fixed Pi zone)"])
+
+    def test_backfill_leaves_partial_and_out_of_window_bounds_provisional(self):
+        legacy = {**DAY_DOC, "closed_at": self.now, "closed_kwh": 2.5}
+        outside = (TODAY - timedelta(days=91)).isoformat()
+        partial = {**legacy, "day_start": self.now - timedelta(days=1)}
+        self.sink = self.new_sink(historical_days=None)
+        self.db.data["history"] = {DAY: partial, outside: legacy}
+        for _ in range(31):
+            self.observe()
+        self.assertEqual(self.db.data["history"], {DAY: partial, outside: legacy})
+        self.assertNotIn(outside, self.marker_reads)
+        self.assertFalse(self.db.commits)
+
+    def test_reclose_after_zone_change_keeps_original_bounds(self):
+        self.observe()
+        self.observe()
+        original = self.db.data["history"][DAY]
+        bounds = {key: original[key] for key in ("day_start", "day_end")}
+        with mock.patch.dict(os.environ, {"TZ": "Asia/Kathmandu"}):
+            time.tzset()
+            self.now = datetime(2026, 10, 31, 10).astimezone()
+            self.observe(total=100.1)
+            self.assertIs(self.db.data["history"][DAY]["reopened"], True)
+            self.now = datetime(2026, 11, 1, 10).astimezone()
+            self.observe(total=100.1)
+            self.sink.drain_history()
+        doc = self.db.data["history"][DAY]
+        self.assertIs(doc["reopened"], False)
+        self.assertAlmostEqual(doc["closed_kwh"], 2.6)
+        self.assertEqual({key: doc[key] for key in bounds}, bounds)
+        self.assertTrue(bounds.keys().isdisjoint(self.marker_writes()[-1][1]))
 
     def test_startup_backfills_ninety_days_oldest_first_with_three_date_budget(self):
         self.sink = self.new_sink(historical_days=None)
@@ -367,7 +369,7 @@ class PublisherTests(unittest.TestCase):
             (
                 DAY,
                 {"closed_at": bridge.firestore.SERVER_TIMESTAMP, "closed_kwh": 2.5,
-                  "reopened": False, "settled_epoch": 1,
+                  "reopened": False,
                   "day_start": datetime(2026, 10, 31, tzinfo=UTC),
                   "day_end": datetime(2026, 11, 1, tzinfo=UTC)},
                 None,
@@ -377,11 +379,43 @@ class PublisherTests(unittest.TestCase):
         doc.pop("closed_at")
         doc.pop("closed_kwh")
         doc.pop("reopened")
-        doc.pop("settled_epoch")
         doc.pop("day_start")
         doc.pop("day_end")
         self.assertEqual(doc, DAY_DOC)
         self.assertIn("status observation", self.close_logs()[0])
+        self.assertEqual(self.db.commits, [[self.db.writes[-2]]])
+        self.assertEqual(set(self.db.data["status"]), {"current"})
+
+    def test_slow_markers_delay_status_but_keep_the_observation(self):
+        self.observe()
+        self.observe()
+        previous_status = dict(self.db.data["status"]["current"])
+        self.now += timedelta(days=3)
+        current = self.now.date().isoformat()
+        for day in (TODAY.isoformat(), "2026-11-02"):
+            self.db.data["history"][day] = dict(DAY_DOC)
+        self.db.data["history"][current] = {**DAY_DOC, "closed_at": self.now, "closed_kwh": 2.5}
+        read, commit = FakeDocument.get, FakeBatch.commit
+
+        def delay(rpc, *args, **kwargs):
+            self.assert_marker_rpc(kwargs)
+            self.assertEqual(self.db.data["status"]["current"], previous_status)
+            self.status_clock += kwargs["timeout"]
+            return rpc(*args, **kwargs)
+
+        delivered = mock.Mock()
+        with (
+            mock.patch.object(FakeDocument, "get", lambda *a, **kw: delay(read, *a, **kw)),
+            mock.patch.object(FakeBatch, "commit", lambda *a, **kw: delay(commit, *a, **kw)),
+        ):
+            self.sink.apply_status({"state": 2, "power": 42}, "http", after_apply=delivered)
+        self.assertEqual(self.status_clock, 6)
+        self.assertEqual(self.sink.policy.last_write_at, 6)
+        self.assertEqual(self.db.data["status"]["current"]["local_date"], current)
+        self.assertEqual(self.db.data["status"]["current"]["power"], 42)
+        self.assertIs(self.db.data["history"][current]["reopened"], True)
+        self.assertEqual([write[1] for write in self.db.writes[-4:]], ["history"] * 3 + ["status"])
+        delivered.assert_called_once_with({"state": 2, "power": 42}, self.now)
 
     def test_missing_document_is_not_created(self):
         self.db.data["history"].clear()
@@ -515,9 +549,7 @@ class PublisherTests(unittest.TestCase):
         self.observe(session=500)
         record, = self.db.data["sessions"].values()
         self.assertEqual(record["started_at"], datetime(2026, 10, 31, 23, 30, tzinfo=UTC))
-        self.assertEqual([write[1] for write in self.db.writes[-4:]], [
-            "sessions", "history", "status", "status",
-        ])
+        self.assertEqual([write[1] for write in self.db.writes[-2:]], ["sessions", "history"])
 
     def test_failed_straddling_session_holds_close_through_retry(self):
         self.now = datetime(2026, 10, 31, 23, 58, tzinfo=UTC)
@@ -543,9 +575,7 @@ class PublisherTests(unittest.TestCase):
         self.observe(total=100.3, session=201)
         self.assertFalse(tracker.pending_sessions)
         self.assertEqual(len(self.marker_writes()), 1)
-        self.assertEqual([write[1] for write in self.db.writes[-4:]], [
-            "sessions", "history", "status", "status",
-        ])
+        self.assertEqual([write[1] for write in self.db.writes[-2:]], ["sessions", "history"])
 
     def test_failed_straddler_survives_a_separate_session_finalize(self):
         self.now = datetime(2026, 10, 31, 23, 58, tzinfo=UTC)
@@ -637,7 +667,7 @@ class PublisherTests(unittest.TestCase):
         self.sink.drain_history()
         self.assertFalse(tracker.pending_sessions)
         self.assertEqual(len(self.marker_writes()), 1)
-        self.assertEqual([write[1] for write in self.db.writes[-3:]], ["sessions", "history", "status"])
+        self.assertEqual([write[1] for write in self.db.writes[-3:]], ["history", "sessions", "history"])
 
     def test_shutdown_attempts_all_pending_sessions_once_before_close(self):
         for fail_older in (False, True):
@@ -684,7 +714,7 @@ class PublisherTests(unittest.TestCase):
                 ):
                     self.sink.drain_history()
                 self.assertEqual(attempts, [
-                    "history", "older", "newer", "close check", *([] if fail_older else ["status"]),
+                    "history", "older", "newer", "close check",
                 ])
                 self.assertEqual(pending, {"older": older} if fail_older else {})
                 self.assertEqual(
@@ -752,7 +782,7 @@ class PublisherTests(unittest.TestCase):
                 # The command loop/teardown can already have used part of the
                 # stop window before handing control to the sink.
                 if commit_latency == 50:
-                    self.clock = 74
+                    self.clock = 78
                 with (
                     mock.patch.object(status_sink, "monotonic", lambda: self.clock),
                     mock.patch.object(FakeDocument, "set", commit),
@@ -768,7 +798,7 @@ class PublisherTests(unittest.TestCase):
                 self.assertLess(self.clock, 90)
                 if commit_latency == 50:
                     self.assertEqual(attempts, [(DAY, 4), ("older", 3)])
-                    self.assertEqual(self.clock, 81)
+                    self.assertEqual(self.clock, 84)
                     self.assertEqual(tracker.pending_sessions, pending)
                     self.assertFalse(self.db.data["sessions"])
                     self.logs.assert_any_call(
@@ -810,8 +840,7 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual([day for day, _, _ in self.marker_writes()], [DAY])
         self.assertEqual(
             [(write[1], write[2]) for write in self.db.writes[first_write:]],
-            [("sessions", "straddler"), ("sessions", "newer"), ("history", DAY),
-             ("status", "settlement")],
+            [("sessions", "straddler"), ("sessions", "newer"), ("history", DAY)],
         )
 
     def test_backward_clock_growth_recloses_with_new_meter(self):
@@ -853,9 +882,7 @@ class PublisherTests(unittest.TestCase):
                 ))
                 writes = [write for write in self.db.writes if write[1:3] == ("history", DAY)]
                 self.assertEqual(len(writes), 4)
-                self.assertEqual(writes[1][3], {
-                    "reopened": True, "settled_epoch": writes[0][3]["settled_epoch"] + 1,
-                })
+                self.assertEqual(writes[1][3], {"reopened": True})
                 self.assertIsInstance(writes[2][3]["kwh"], bridge.firestore.Increment)
                 self.assertFalse(self.sink.tracker.history.last_landed_days)
                 self.sink = self.new_sink()

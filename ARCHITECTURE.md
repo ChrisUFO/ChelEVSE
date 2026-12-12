@@ -260,7 +260,7 @@ One sink lock covers applies and flushes. Shutdown makes a best-effort meter
 drain first, then attempts outstanding session payloads once each, oldest
 first, and checks markers last. Meter and session writes disable SDK retries
 and use up to five seconds per RPC, clipped to a shared monotonic deadline
-that reserves the last twelve seconds of the 90-second stop window for the
+that reserves the last eight seconds of the 90-second stop window for the
 marker check. The window starts on the stop signal; shutdown work before the
 drain counts against it. Skipped IDs are logged and remain pending for overlap
 checks. Each payload is removed only if its own write succeeds. The first
@@ -280,28 +280,35 @@ marked, independently of any flush. Each close writes `closed_at` (server time),
 instants for midnight and the next midnight in the Pi's zone). The interval
 can be 23 or 25 hours; the browser's zone cannot substitute for it.
 
-Every close, reopen, and re-close advances `status/settlement.epoch` and
-sets the day's `settled_epoch` in the same atomic Firestore commit. Version
-preconditions on the day and counter (or create-if-absent for a new counter)
-prevent either write from landing alone or from using stale data. Unchanged
-prior-day markers survive restart and are not rewritten just to add metadata;
-marker writes do not touch `kwh`, `hours`, or `gap_wh`.
+The marker update is atomic on the day document, with a version precondition
+on the meter snapshot. Bounds are write-once and survive reopens, re-closes
+and restarts. Startup catch-up also fills a legacy closed day's bounds when
+both fields are absent, without moving an otherwise unchanged marker. This
+logs `history bounds backfilled` and shares the same 90-day window and
+three-date check budget. Backfill assumes the Pi's zone has never changed
+since the meter was attributed (true for this Pi). A zone change invalidates
+that assumption: treat affected days as provisional until attribution is
+verified. Partial or invalid bounds are not repaired automatically. Marker
+writes do not touch `kwh`, `hours`, or `gap_wh`.
 
 `status/current.local_date` is the state observation's Pi-local `YYYY-MM-DD`,
 captured from the same timestamp as History attribution. Apply-time reopen
 uses that captured date, even if the wall clock changes during the apply.
-Non-observation checks still use wall time. The check runs before status is
-published under the same lock. The bridge reads the persisted epoch at startup
-and mirrors it as `status/current.settlement_epoch` after the marker commit.
-An unknown counter or unresolved reopen publishes a null epoch. Date and
-epoch changes bypass the usual status gap so a short replay cannot be hidden
-by coalescing. Offline/liveness merges preserve both fields; neither is a
-`status/health` comparison input.
+Non-observation checks still use wall time. Marker attempts precede status
+publication under the same lock. This adds up to six seconds of configured
+marker RPC deadlines (three reads and three commits), excluding existing
+meter/session I/O and scheduler overhead. Status, heartbeats and health
+observation delivery can all be delayed. An isolated date change can bypass
+the status gap; date-only writes are at least ten monotonic seconds apart.
+During flapping, the next allowed full write uses the latest observed date
+and no date-only write is needed if it already matches. Offline/liveness
+merges preserve the date, which is not a `status/health` comparison input.
 
-The web follow-up can compare a retained payload's `settled_epoch` to
-`settlement_epoch`: a mismatch means the payload cannot authorize settlement.
-Equality is necessary, not sufficient: the marker must also certify a past
-day, have `closed_at`, match the meter within `1e-6` kWh, and not be reopened.
+The web follow-up will read status and the relevant History days in one
+Firestore transaction snapshot. A retained payload or a date notification
+alone cannot authorize settlement. In the snapshot, the marker must certify a
+past day, have usable bounds and `closed_at`, match the meter within
+`1e-6` kWh, and not be reopened.
 It settles the **meter**, not the session archive: late session repair can
 still change covered Wh and the History adjustment without changing the marker.
 

@@ -469,8 +469,7 @@ timestamped line and the loop carries on at its next interval.
 | Loop          | Firestore document                          | Content                                                                                                                                                                                                                                                                                      |
 | ------------- | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Status        | `status/current`                            | Curated `/status` fields on the write policy's cadence (see below)                                                                                                                                                                                                                           |
-| Status        | `history/<date>`                            | `{kwh, hours: {"00"…"23"}, updated_at}`, accumulated from `total_energy` deltas on the [history flush](#history-flush-issue-94) cadence; `closed_at`, `closed_kwh`, `reopened`, `day_start`, `day_end`, and `settled_epoch` describe meter settlement                                        |
-| Status        | `status/settlement`                         | `epoch`: monotonic generation, advanced atomically with the affected History marker                                                                                                                                                                                                          |
+| Status        | `history/<date>`                            | `{kwh, hours: {"00"…"23"}, updated_at}`, accumulated from `total_energy` deltas on the [history flush](#history-flush-issue-94) cadence; `closed_at`, `closed_kwh`, `reopened`, `day_start`, and `day_end` describe meter settlement                                                         |
 | Status        | `sessions/{id}`                             | `{started_at, ended_at, wh, elapsed, counter_close_wh?, intervals?}` per completed plug-in session                                                                                                                                                                                           |
 | Reconcile     | `history/<date>`, `history/_reconciliation` | The sessions-archive reconciler's additive disclosure fields only: `gap_wh` on a divergent day (once, on a `["gap_wh"]` field-path merge that touches nothing else) and the one-time `recon_from` marker (see [Sessions-archive reconciliation](#sessions-archive-reconciliation-issue-212)) |
 | Schedule      | `status/current`                            | `schedule: {in_window, active_rule_id}` from the firmware's plan, published on change as a write-policy trigger (#95)                                                                                                                                                                        |
@@ -488,10 +487,8 @@ timestamped line and the loop carries on at its next interval.
 `voltage`, `power`, `session_energy`, `total_energy`, `elapsed`, `vehicle`,
 `pilot`, `charger_online`, `updated_at`), not the whole raw `/status` object.
 The bridge adds `local_date` (the state observation's Pi-local `YYYY-MM-DD`,
-from the timestamp used for History attribution) and `settlement_epoch`
-(the current History settlement generation, or null when unknown or a reopen
-is unresolved). Offline and MQTT liveness merges leave both fields intact;
-neither participates in `status/health` change detection.
+from the timestamp used for History attribution). Offline and MQTT liveness
+merges preserve it; it does not participate in `status/health` change detection.
 No temperature field is written (#159): the per-sensor readings are parsed for
 the health gate alone and dropped at the sink, and values stored by an older
 bridge are simply never read again (the schema is additive).
@@ -507,11 +504,10 @@ guards are unchanged). The cadence, by field kind:
   (#95: the schedule loop feeds it every `SCHEDULE_INTERVAL` and a _change_
   arms the trigger; an unchanged window arms nothing; publication still
   waits for the first status apply, so a window that moves before any
-  observation rides that first write), or a **completed
-  command** — publish at the next
+  observation rides that first write) — publish at the next
   scheduler opportunity (the 1 s status-loop tick under MQTT), never sooner
-  than `WRITE_MIN_GAP_SEC` (30 s) after the previous write. That gap is the
-  worst-case bound: a flapping charger cannot exceed one write per 30 s.
+  than `WRITE_MIN_GAP_SEC` (30 s) after the previous write. This bound
+  applies to ordinary triggers, not the documented bypasses.
 - **Continuous values** — `session_energy`, `total_energy`, `elapsed`, `power`,
   `voltage` — never trigger a write. They move constantly while
   charging, so heartbeats carry them when fresh data is available, after
@@ -531,9 +527,11 @@ guards are unchanged). The cadence, by field kind:
   itself fails on the device, so a bridge-reported failure leaves the clock
   frozen until the next status write backed by fresh data, where it
   self-clears.
-- **Settlement changes also force a write.** A change of `local_date` or
-  `settlement_epoch` bypasses the gap so a clock replay can't disappear
-  between ordinary status writes.
+- **A changed `local_date` can bypass the gap.** The first change after a quiet
+  period can publish promptly, but date-only writes are at least ten monotonic
+  seconds apart (`DATE_WRITE_GAP_SEC`). Other full writes can carry the latest
+  date sooner. A suppressed burst that returns to the published date costs no
+  follow-up write.
 - **No-op suppression:** a due trigger whose payload equals the last written
   payload (ignoring `updated_at`) writes nothing. A due heartbeat always
   writes.
@@ -583,7 +581,7 @@ both aggregate and interval spans can hold a date. Under the same lock,
 shutdown attempts meter deltas first, then outstanding session payloads
 once each in oldest-first order. These writes get no SDK retry and at most
 five seconds per RPC, clipped to a shared monotonic budget that reserves
-the last twelve seconds of the 90-second service stop window for checking
+the last eight seconds of the 90-second service stop window for checking
 markers. Skipped session IDs are logged and remain pending for the overlap
 check. Each payload is removed only if its own write succeeds.
 
@@ -596,19 +594,28 @@ read and commit deadlines, no SDK retry, and 30-second per-date backoff.
 
 The marker fields on `history/<date>` are `closed_at` (server timestamp),
 `closed_kwh` (persisted `kwh`), `reopened`, `day_start` and `day_end` (UTC
-timestamps for the Pi-local midnight and the next, exclusive), and
-`settled_epoch`. Every close, reopen, and re-close atomically increments
-`status/settlement.epoch` and stamps the new value on that day. The bridge
-loads the counter at startup; it publishes the new `settlement_epoch` after
-the commit so clients can reject stale one-shot History reads by comparing
-the two epochs without relying on browser time.
+timestamps for the Pi-local midnight and the next, exclusive). Marker changes
+commit atomically against the day document's read version. Bounds are
+write-once and survive reopens and re-closes. For legacy closed days with both
+bounds absent, startup catch-up backfills the pair in the same 90-day window
+and three-date check budget, logging `history bounds backfilled`. This
+assumes the Pi's zone has not changed since attribution, as is true on this
+Pi. If the zone has changed, treat affected days as provisional until the
+original attribution is verified. The bridge does not rewrite existing bounds
+or guess a repair for a partial or invalid pair.
 
 At startup and each Pi-local date change in either direction, the bridge
 checks the current date first and sets `reopened: true` if it was marked,
 even if no meter flush is due. On an apply it uses the captured observation
 date (not a second local-clock sample) and runs the check before publishing
-status, under the same lock. A usable marker requires a past day, a
-`closed_at`, `abs(kwh - closed_kwh) < 1e-6`, and no active `reopened` flag.
+status, under the same lock. Marker I/O adds up to six seconds of configured
+RPC deadlines (three reads and three commits), not counting meter/session I/O
+or scheduling overhead. This can delay status, heartbeats and delivery of
+observations to health. The web follow-up will read status and the relevant
+History days in one transaction snapshot; neither a retained payload nor
+`local_date` alone authorizes settlement. A usable marker requires a past
+day, valid bounds, a `closed_at`, `abs(kwh - closed_kwh) < 1e-6`, and no active
+`reopened` flag.
 Reopened days and meters changed by a late flush get a fresh marker when
 eligible again; unchanged closed markers, including legacy ones, keep their
 timestamps. The `history closed` or `history re-closed` journal line names the date, meter
