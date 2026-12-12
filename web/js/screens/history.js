@@ -127,10 +127,9 @@ let serverStatus = null;
 // Server Pi-day advance | Visible days passed by the Pi     | D < captured Pi date, closed_at,
 // Activation            | Eligible days, join existing read | matching closed kWh, not reopened.
 // Cache-only delivery   | None                              | Never.
-// A miss waits for another trigger; there is no verification stage. Keep
-// charge-affected days eligible until the archive supplies a pricing basis
-// for a live charge that overlapped their displayed window.
+// A miss waits for another eligible trigger; there is no timer.
 // Legacy status has no Pi date: use observed overlap and wait for an online stop.
+const RECHECK_DELAYS_MS = [0, 10 * 60_000, 20 * 60_000, 40 * 60_000];
 const invalidatedDates = new Map();
 const pendingRecheck = new Set();
 let invalidationRevision = 0;
@@ -884,7 +883,16 @@ function drainHistory() {
   const observation = historyObservation();
   if (canRecheck()) {
     for (const id of pendingRecheck) {
-      if (inWindow(id, readWindow.bounds)) pendingRecheck.delete(id);
+      if (!inWindow(id, readWindow.bounds)) continue;
+      pendingRecheck.delete(id);
+      const day = invalidatedDates.get(id);
+      const past = Boolean(observation.localDate && id < observation.localDate);
+      const attempts = (retryFor(day, past)?.attempts ?? 0) + 1;
+      day.retry = {
+        past,
+        attempts,
+        nextAt: +now + (RECHECK_DELAYS_MS[attempts - 1] ?? Infinity),
+      };
     }
   }
   const read = request.full ? loadAll : readHistory;
@@ -898,8 +906,9 @@ function drainHistory() {
 function finishHistory(request, error) {
   if (error) request.reject(error);
   else request.resolve();
+  if (historyFlight !== request) return;
   historyFlight = null;
-  if (!error) drainHistory();
+  drainHistory();
 }
 
 // The window the selected period is paged to. `now` is captured once per read,
@@ -1317,8 +1326,23 @@ export function enterHistory() {
   active = true;
 }
 
-function invalidateDate(id, charge = null) {
-  invalidatedDates.set(id, charge ?? invalidatedDates.get(id) ?? null);
+function invalidateDate(id, { charge, rearm = false, reopened = false } = {}) {
+  const day = invalidatedDates.get(id) ?? {};
+  // Duplicate status/reopened observations still fence off older reads, but
+  // only new evidence about this day should replenish its retry budget.
+  if (
+    rearm ||
+    (reopened && !day.reopened) ||
+    (charge &&
+      (charge.started_at !== day.charge?.started_at ||
+        charge.ended_at !== day.charge?.ended_at ||
+        charge.wh !== day.charge?.wh))
+  ) {
+    day.retry = null;
+  }
+  if (charge) day.charge = charge;
+  if (reopened) day.reopened = true;
+  invalidatedDates.set(id, day);
   invalidationRevision += 1;
 }
 
@@ -1352,7 +1376,7 @@ function applyMeterCloses(days, observation, sessions) {
         continue;
       }
       // A close certifies the meter, not that a retried session is readable.
-      const charge = invalidatedDates.get(doc.id);
+      const { charge } = invalidatedDates.get(doc.id);
       const window = charge && rangeWindow(doc.id, doc.id);
       if (window && spanShare(charge, window)) {
         if (
@@ -1371,7 +1395,11 @@ function applyMeterCloses(days, observation, sessions) {
     invalidationRevision += cleared;
   }
   for (const doc of days) {
-    if (doc.reopened) invalidateDate(doc.id);
+    if (doc.reopened) invalidateDate(doc.id, { reopened: true });
+    else {
+      const day = invalidatedDates.get(doc.id);
+      if (day) day.reopened = false;
+    }
   }
 }
 
@@ -1379,15 +1407,25 @@ function inWindow(id, bounds) {
   return id >= bounds.startId && id <= bounds.endId;
 }
 
+function retryFor(day, past) {
+  // The first observation past D can qualify its marker even if stops on D
+  // exhausted their budget. Further advances don't re-arm that same past day.
+  return past && !day.retry?.past ? undefined : day.retry;
+}
+
 function queueRecheck({ stopped = false, past = false }) {
   if (!canRecheck()) return false;
-  const bounds = buildWindow(currentPeriod(), new Date()).bounds;
+  const now = new Date();
+  const bounds = buildWindow(currentPeriod(), now).bounds;
   const date = liveStatus.local_date;
   let queued = false;
-  for (const [id, charge] of invalidatedDates) {
+  for (const [id, day] of invalidatedDates) {
+    const isPast = Boolean(date && id < date);
+    const retry = retryFor(day, isPast);
     if (
       inWindow(id, bounds) &&
-      ((past && date && id < date) || (stopped && (charge || !date || id < date)))
+      ((past && isPast) || (stopped && (day.charge || !date || isPast))) &&
+      (!retry || +now >= retry.nextAt)
     ) {
       pendingRecheck.add(id);
       queued = true;
@@ -1442,14 +1480,18 @@ export function showHistoryStatus(data, { fromCache = false } = {}) {
     // outage is not a stop; keep invalidating the last observed charging span.
     const currentDate = localDate ?? (offline ? previousDate : undefined);
     const observedSpan = live ?? (offline ? liveSessionSpan(previousServer) : null);
-    if (currentDate) invalidateDate(currentDate, observedSpan);
+    const rearm =
+      localDate !== previousDate || offline !== (previousServer?.charger_online === false);
+    if (currentDate) invalidateDate(currentDate, { charge: observedSpan, rearm });
     else if (observedSpan) {
       const start = dayId(new Date(observedSpan.started_at));
       const last = dayId(new Date(observedSpan.ended_at - 1)); // Exclusive end.
-      for (const id of dayIdsInRange(start, last)) invalidateDate(id, observedSpan);
+      for (const id of dayIdsInRange(start, last)) {
+        invalidateDate(id, { charge: observedSpan, rearm });
+      }
     } else if (offline) {
-      for (const [id, charge] of invalidatedDates) {
-        if (charge) invalidateDate(id, charge);
+      for (const [id, day] of invalidatedDates) {
+        if (day.charge) invalidateDate(id, { rearm });
       }
     }
     if (
@@ -1492,6 +1534,7 @@ export function resetHistory() {
   loaded = false;
   queuedHistory?.resolve();
   queuedHistory = null;
+  historyFlight = null;
   settings = null;
   periodId = DEFAULT_PERIOD;
   const planBanner = $('history-plan-banner');

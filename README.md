@@ -203,8 +203,8 @@ live session and the whole history immediately.
   older bridges that omit the date, a live span overlapping the day blocks settlement instead.
   Going offline removes the live estimate but cannot restore a credit. An online server stop,
   a confirmed Pi-day advance, or returning to History can recheck affected days in the view.
-  Rechecks share one in-flight History read; a miss waits for the next trigger. A cached or
-  older read cannot clear a newer invalidation.
+  Rechecks share one in-flight History read and back off after misses. If automatic retries run out
+  before a marker appears, use Refresh. A cached or older read cannot clear a newer invalidation.
   There is no browser-clock grace. The marker certifies the recorded meter, not charger agreement
   or complete session attribution. The difference is still priced into the period total if
   either its kWh or money label rounds to zero (such as `USD 0.00`); only the line is hidden.

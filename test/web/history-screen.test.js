@@ -2251,6 +2251,60 @@ test('a matching server marker waits for a server-backed status date', async () 
   assert.equal(element('history-cost-coverage').hidden, false);
 });
 
+test('reset detaches a History flight without letting its completion drain the new queue', async (t) => {
+  const observed = new Date(2026, 10, 24, 23, 58);
+  t.mock.timers.enable({ apis: ['Date'], now: observed });
+  resetHistory();
+  enterHistory();
+  const abandoned = Promise.withResolvers();
+  const reopened = Promise.withResolvers();
+  const page = Promise.withResolvers();
+  const read = t.mock.method(periodReads, 'range', () => page.promise);
+  read.mock.mockImplementationOnce(() => abandoned.promise);
+  read.mock.mockImplementationOnce(() => reopened.promise, 1);
+  t.mock.method(periodReads, 'sessions', async () => ({ docs: [], fromCache: false }));
+
+  showHistoryStatus(statusAt(3, +observed, 240, 1000, { local_date: dayId(observed) }));
+  const oldRefresh = fire('history-refresh', 'click');
+  assert.equal(read.mock.callCount(), 1);
+  resetHistory();
+  enterHistory();
+  activateHistory();
+  assert.equal(read.mock.callCount(), 2, 're-entry starts a read before the old Refresh settles');
+
+  const queued = fire('chart-prev', 'click');
+  abandoned.resolve({ docs: [{ id: '2026-11-24', kwh: 99 }], fromCache: false });
+  await oldRefresh;
+  assert.equal(read.mock.callCount(), 2, 'the old completion cannot drain the new flight’s queue');
+  assert.equal(element('history-total').textContent, '—');
+
+  reopened.resolve({ docs: [], fromCache: false });
+  await settle();
+  assert.equal(read.mock.callCount(), 3, 'the current flight drains its own queue');
+  assert.deepEqual(read.mock.calls[2].arguments, ['2026-10-01', '2026-10-31']);
+  page.resolve({ docs: [{ id: '2026-10-18', kwh: 2 }], fromCache: false });
+  await queued;
+  assert.equal(element('history-total').textContent, '2.00');
+});
+
+test('an unexpected History read error drains the queued window', async (t) => {
+  const observed = new Date(2026, 10, 24, 12);
+  t.mock.timers.enable({ apis: ['Date'], now: observed });
+  resetHistory();
+  enterHistory();
+  t.mock.method(periodReads, 'sessions', async () => ({ docs: [], fromCache: false }));
+  const read = t.mock.method(periodReads, 'range', async () => ({ docs: [], fromCache: false }));
+  const error = new Error('synchronous store failure');
+  read.mock.mockImplementationOnce(() => {
+    throw error;
+  });
+  const failing = fire('chart-prev', 'click');
+  const queued = fire('chart-next', 'click');
+  await assert.rejects(failing, error);
+  assert.equal(read.mock.callCount(), 2);
+  await queued;
+});
+
 test('a stop during refresh queues one recheck; cache and later settled statuses queue none', async (t) => {
   const observed = new Date(2026, 10, 24, 23, 58);
   t.mock.timers.enable({ apis: ['Date'], now: observed });
@@ -2418,6 +2472,48 @@ test('a Pi-day recheck that beats marker publication waits for the next trigger'
   assert.equal(element('history-cost').textContent, 'USD 0.45');
 });
 
+test('idle heartbeat rechecks back off, exhaust, and re-arm on a new invalidation', async (t) => {
+  const { doc, sessions, observed, current, charging, later } = recheckFixture(t);
+  const started = +observed - 12 * 3600_000;
+  t.mock.timers.setTime(started);
+  await switchTo('day');
+  let marker = { ...doc, closed_at: null, reopened: true };
+  applyHistory(periodById('day'), marker, null, new Date(), sessions);
+  const readMinutes = [];
+  const read = t.mock.method(periodReads, 'day', async () => {
+    readMinutes.push((Date.now() - started) / 60_000);
+    return marker;
+  });
+  const archive = t.mock.method(periodReads, 'sessions', async () => ({
+    docs: sessions,
+    fromCache: false,
+  }));
+  showHistoryStatus(current);
+  for (let heartbeat = 0; heartbeat <= 24; heartbeat++) {
+    t.mock.timers.setTime(started + heartbeat * 300_000);
+    showHistoryStatus(later);
+    await settle();
+  }
+  assert.deepEqual(readMinutes, [0, 5, 15, 35, 75]);
+  assert.equal(archive.mock.callCount(), 5);
+  assert.equal(element('history-cost').textContent, 'USD 0.60 (provisional)');
+  showHistoryStatus({ ...later, local_date: '2026-11-26' });
+  assert.equal(read.mock.callCount(), 5, 'a later Pi-day advance does not re-arm this past day');
+
+  showHistoryStatus(charging);
+  marker = { ...doc, closed_at: null };
+  showHistoryStatus(later);
+  await settle();
+  assert.equal(read.mock.callCount(), 6, 'revisiting D re-arms the exhausted day');
+  marker = doc;
+  showHistoryStatus(later);
+  await settle();
+  assert.equal(read.mock.callCount(), 7, 'a later qualifying marker settles on an eligible retry');
+  assert.equal(element('history-cost').textContent, 'USD 0.45');
+  showHistoryStatus(later);
+  assert.equal(read.mock.callCount(), 7, 'settlement stops retries');
+});
+
 test('a Refresh marker captured before a D+1 → D → D+1 replay cannot clear D', async (t) => {
   const { doc, sessions, current, later } = recheckFixture(t);
   await switchTo('day');
@@ -2555,8 +2651,7 @@ test('an offline charging status keeps a legacy close invalidated and the stop r
   assert.equal(read.mock.callCount(), 2);
   await readFailed();
   showHistoryStatus(stopped);
-  assert.equal(read.mock.callCount(), 3);
-  await readFailed();
+  assert.equal(read.mock.callCount(), 2, 'an immediate third stop is backed off');
   loadDay({ ...doc, fromCache: true });
   provisional();
   loadDay({ ...doc, reopened: true });
