@@ -744,12 +744,12 @@ function recordedWh(kwh) {
   return Number.isFinite(total) && total > 0 ? total * 1000 : 0;
 }
 
-// At render time a day is settled only with a matching, unreopened server
-// marker, a strictly later server-observed Pi date, and no live overlap.
-// The bridge waits for overlapping pending session writes before closing.
-function isSettledMeterDay(doc, day, { fromCache, localDate, liveSpan }) {
+// The bridge waits for overlapping pending session writes before closing, but
+// a cached archive can still omit them even when the meter came from the server.
+function isSettledMeterDay(doc, day, { fromCache, archiveFromCache, localDate, liveSpan }) {
   return (
     fromCache === false &&
+    archiveFromCache === false &&
     Number.isFinite(doc.closed_at) &&
     Number.isFinite(doc.closed_kwh) &&
     Math.abs(doc.kwh - doc.closed_kwh) < 1e-6 &&

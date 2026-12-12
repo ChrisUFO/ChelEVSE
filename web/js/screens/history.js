@@ -907,20 +907,20 @@ export function fetchPeriodSessions(bounds, readRange = periodReads.sessions) {
 
 // Apply one settled history read. A failed read and an offline cache miss set
 // the state only: points already on screen must never be relabelled as the newly
-// selected period. `sessions` is the same read's session payload and is applied
-// with the points it prices — the previous period's sessions must never price
+// selected period. The archive payload and its provenance are applied with
+// the points it prices — the previous period's sessions must never price
 // this one's bars. `anchor` is the window the read was built for and `now` the
 // clock it was captured at (defaulting to the anchor, the pre-paging shape): the
 // series marks a current bucket only when its window contains now, so a paged
 // window marks none. Exported for the fetch→apply test harness.
-export function applyHistory(descriptor, result, failure, anchor, sessions = [], now = anchor) {
+export function applyHistory(descriptor, result, failure, anchor, archive, now = anchor) {
   const day = descriptor.source === 'day';
   if (result) historyState = day ? hourReadState(result) : historyReadState(result);
   else historyState = day ? hourReadFailure(failure) : 'error';
   if (historyState === 'offline' || historyState === 'error') return;
   // A Day read's payload is the day document itself; a range read's is its list
   // of daily documents.
-  periodSessions = Array.isArray(sessions) ? sessions : [];
+  periodSessions = Array.isArray(archive?.docs) ? archive.docs : [];
   series = periodSeries(descriptor, day ? result : result.docs, anchor, now);
   // The window these points were built for — the only place a series acquires the
   // window it is labelled by (see seriesSpan), and the one the span pass prices
@@ -934,6 +934,7 @@ export function applyHistory(descriptor, result, failure, anchor, sessions = [],
   periodMeters = {
     days: day ? (result.exists ? [result] : []) : result.docs,
     fromCache: result.fromCache,
+    archiveFromCache: archive?.fromCache,
   };
   if (!series.some((point) => point.id === selectedId)) {
     // Prefer the slot the series marks as current (today, this month, the hour
@@ -971,7 +972,7 @@ function preparePeriod() {
 async function readPeriod(descriptor, bounds) {
   const [hist] = await Promise.allSettled([fetchPeriod(descriptor, bounds)]);
   // A server close is written after its overlapping session writes. Read the
-  // archive after the meter, so a query cannot precede the writes it certifies.
+  // archive after the meter, so a server query cannot precede those writes.
   const [sess] = await Promise.allSettled([fetchPeriodSessions(bounds)]);
   return [hist, sess];
 }
@@ -984,7 +985,7 @@ async function readHistory(seq, descriptor, now, readWindow) {
     hist.status === 'fulfilled' ? hist.value : null,
     hist.status === 'rejected' ? hist.reason : null,
     readWindow.anchor,
-    sess.value?.docs,
+    sess.value,
     now,
   );
   renderHistory();
@@ -1103,7 +1104,7 @@ async function loadAll(seq, descriptor, now, readWindow) {
       hist.status === 'fulfilled' ? hist.value : null,
       hist.status === 'rejected' ? hist.reason : null,
       readWindow.anchor,
-      periodSess.value?.docs,
+      periodSess.value,
       now,
     );
     renderHistory();

@@ -1676,7 +1676,7 @@ test('a day whose energy has no covering session is disclosed, never priced free
     rangeWindow(bounds.startId, bounds.endId),
     sumSeries(points),
     NIGHTLY,
-    { days, fromCache: false, localDate: '2026-10-16' },
+    { days, fromCache: false, archiveFromCache: false, localDate: '2026-10-16' },
   );
   // The week can price the otherwise untimed 4.2 kWh at its blended rate.
   assert.ok(Math.abs(summary.cost - 0.72) < 1e-9);
@@ -1903,7 +1903,12 @@ test("the Day period's summary prices the session basis; its bars stay display",
     window,
     2,
     NIGHTLY,
-    { days: [closedDay('2026-10-18', 2)], fromCache: false, localDate: '2026-10-19' },
+    {
+      days: [closedDay('2026-10-18', 2)],
+      fromCache: false,
+      archiveFromCache: false,
+      localDate: '2026-10-19',
+    },
   );
   assert.equal(
     meterAdjustmentLabel(partial, NIGHTLY.currency),
@@ -1928,7 +1933,7 @@ test('year month points price from the sessions attributed into them', () => {
     rangeWindow(bounds.startId, bounds.endId),
     sumSeries(points),
     NIGHTLY,
-    { days, fromCache: false, localDate: '2026-10-03' },
+    { days, fromCache: false, archiveFromCache: false, localDate: '2026-10-03' },
   );
   // Year can price May’s untimed 2 kWh at October’s observed rate.
   assert.ok(Math.abs(summary.cost - 0.3) < 1e-9);
@@ -2456,9 +2461,8 @@ test('both history read paths end with the midnight re-check', () => {
   // Year window is whole months only while the third argument is passed.
   assert.match(body('buildWindow'), /periodBounds\(descriptor, anchor, now\)/);
   assert.match(body('buildWindow'), /anchorDay: dayId\(now\)/);
-  // The payload is applied with the points it prices — never painted beside
-  // another range's sessions.
-  assert.match(body('applyHistory'), /periodSessions = Array\.isArray\(sessions\)/);
+  // The archive docs are applied with the points they price.
+  assert.match(body('applyHistory'), /periodSessions = Array\.isArray\(archive\?\.docs\)/);
   // One mechanism for both: the shared guard owns the staleness check.
   assert.match(body('finishHistory'), /windowStale\(\)/);
   assert.match(body('drainHistory'), /request\.full \? loadAll : readHistory/);

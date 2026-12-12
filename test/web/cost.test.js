@@ -44,6 +44,7 @@ test('meter adjustment uses the energy-weighted window rate, not the flat fallba
   const summary = windowCostSummary(spans, rangeWindow(day, day), 5.267, nightly(), {
     days: [closedDay(day, 5.267)],
     fromCache: false,
+    archiveFromCache: false,
     localDate: '2026-10-20',
   });
   assert.equal(summary.coveredWh, 4000);
@@ -63,6 +64,7 @@ test('sub-resolution meter differences change the total without a label', () => 
     const summary = windowCostSummary(spans, window, kwh, settings, {
       days: [closedDay(day, kwh)],
       fromCache: false,
+      archiveFromCache: false,
       localDate: '2026-10-20',
     });
     assert.ok(Math.abs(summary.cost - kwh * 2) < 1e-12, `${kwh} kWh`);
@@ -86,6 +88,7 @@ test('a live tail is priced once and its meter difference waits for settlement',
   const meters = {
     days: [closedDay(day, 3.5)],
     fromCache: false,
+    archiveFromCache: false,
     localDate: '2026-10-20',
   };
   const provisional = windowCostSummary(spans, window, 3.5, settings, {
@@ -136,7 +139,7 @@ test('a mixed window adjusts settled readings only, not unmarked or missing days
     rangeWindow('2026-10-18', '2026-10-21'),
     1.85,
     nightly(),
-    { days, fromCache: false, localDate: '2026-10-21', liveSpan: live },
+    { days, fromCache: false, archiveFromCache: false, localDate: '2026-10-21', liveSpan: live },
   );
   assert.equal(summary.coveredWh, 3000);
   assert.equal(summary.adjustment.wh, 500);
@@ -157,6 +160,7 @@ for (const [reason, fields] of [
       windowCostSummary(spans, rangeWindow(day, day), 2, nightly(), {
         days: [doc],
         fromCache: false,
+        archiveFromCache: false,
         localDate: '2026-10-20',
       });
     const provisional = price({ ...closed, ...fields });
@@ -186,6 +190,7 @@ test('in UTC+13, browser midnight and clock skew cannot decide settlement', (t) 
     windowCostSummary(spans, window, 2, nightly(), {
       days: [doc],
       fromCache: false,
+      archiveFromCache: false,
       localDate: '2026-10-20',
     });
   assert.equal(price({ id: day, kwh: 2 }).adjustment, undefined);
@@ -204,6 +209,7 @@ test('settlement requires server provenance, a strictly later Pi date and no liv
     windowCostSummary([liveSpan], window, 2, nightly(), {
       days: [closedDay(day, 2)],
       fromCache: false,
+      archiveFromCache: false,
       localDate: '2026-10-20',
       ...guards,
     });
@@ -213,6 +219,8 @@ test('settlement requires server provenance, a strictly later Pi date and no liv
     { localDate: undefined },
     { fromCache: true },
     { fromCache: undefined },
+    { archiveFromCache: true },
+    { archiveFromCache: undefined },
     { liveSpan },
   ]) {
     assert.equal(price(guards).provisional, true);
@@ -1390,6 +1398,7 @@ test('a month bucket attributes the energy the month window prices', () => {
   const meters = {
     days: [closedDay('2026-01-05', 2), closedDay('2026-01-31', 0.5)],
     fromCache: false,
+    archiveFromCache: false,
     localDate: '2026-02-01',
   };
   const january = sessionBucketCost(spans, '2026-01', 2.5, settings, meters);

@@ -197,10 +197,11 @@ live session and the whole history immediately.
   overlapping sessions (including any live contribution) at their scheduled rates. For settled
   days with usable meter readings, it prices the remaining difference at the period's blended
   rate: an addition for energy the sessions cannot explain, or a credit when sessions account for
-  more energy than the meter recorded. At render time, a day settles only if its meter is from the
-  server, it has `closed_at`, its kWh differs from `closed_kwh` by less than `1e-6` kWh, it is not
-  `reopened`, the Pi's server-backed `local_date` is strictly later, and no live charge span
-  overlaps the day. Cached data and older bridges without the date cannot settle a meter.
+  more energy than the meter recorded. At render time, a day settles only if both the meter and
+  session archive reads are server-backed, the meter has `closed_at`, its kWh differs from
+  `closed_kwh` by less than `1e-6` kWh, it is not `reopened`, the Pi's server-backed `local_date`
+  is strictly later, and no live charge span overlaps the day. Older bridges without the date
+  cannot settle a meter.
   A confirmed charging stop, a confirmed Pi-day advance, or returning to History with confirmed
   status refreshes the period once. In-flight reads are coalesced; idle updates and cached status
   do not trigger reads. If the marker is not yet present, use Refresh or return to History later.

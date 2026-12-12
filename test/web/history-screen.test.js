@@ -157,7 +157,7 @@ const {
   monthRange,
   nextSessionsView,
   sessionsControls,
-  applyHistory,
+  applyHistory: applyHistoryRead,
   fetchPeriodSessions,
   periodReads,
   showHistorySettings,
@@ -165,6 +165,11 @@ const {
 } = await import('../../web/js/screens/history.js');
 
 initHistory();
+
+// Direct render fixtures represent server archives.
+function applyHistory(descriptor, result, failure, anchor, sessions, now) {
+  applyHistoryRead(descriptor, result, failure, anchor, { docs: sessions, fromCache: false }, now);
+}
 
 // Fire one element's captured listeners; the last listener's return travels
 // back so an async handler (the real click listener is loadAll itself) can be
@@ -535,15 +540,8 @@ test('the plan banner names the flat fallback, or 0.00 only when none is stored'
 
 // ---------- the period pricing pipeline, executed (#123) ----------
 //
-// The Gap this section exists for: `fetchPeriodSessions` once resolved the
-// paged read's envelope ({docs, fromCache}) verbatim, and `applyHistory`'s
-// Array.isArray guard quietly turned it into zero sessions — Week/Month/Year
-// showed no $ under a schedule while every pure test and regex wiring pin
-// stayed green, because none of them executed the payload crossing the
-// fetch→apply boundary. The store seam is injectable for exactly this read, so
-// this drives the real functions the real read path calls: fetch, then the
-// apply step readHistory/loadAll perform, then the render boot performs when
-// settings land (showHistorySettings re-renders the applied series).
+// Exercise the archive envelope crossing the fetch→apply boundary: its docs
+// still price spans when cached, even though they cannot settle the meter.
 
 // The cost.test.js nightly shape: a visible base at 0.30 with an off-peak
 // 00:00–06:00 window at 0.10.
@@ -594,21 +592,20 @@ test('a successful range read lands its docs in the applied period and prices th
     return { docs: [session], fromCache: true };
   };
 
-  const { docs: sessions, fromCache } = await fetchPeriodSessions(bounds, readRange);
-  assert.deepEqual(sessions, [session]);
-  assert.equal(fromCache, true, 'the read preserves provenance for the caller');
+  const archive = await fetchPeriodSessions(bounds, readRange);
+  assert.deepEqual(archive, { docs: [session], fromCache: true });
   // The read still derives its window from the bounds: the widened started_at
   // range with the 7-day plug-in lookback.
   assert.deepEqual(seen, [sessionsRange(bounds)]);
 
   // The apply step both read paths perform, with the history read's docs
   // beside the session payload…
-  applyHistory(
+  applyHistoryRead(
     descriptor,
     { docs: [{ id: '2026-10-14', kwh: 2 }], fromCache: false },
     null,
     today,
-    sessions,
+    archive,
   );
   // …and the render boot performs when settings land: the summary prices from
   // the applied sessions — 2 kWh off-peak, nothing uncovered, so the figure
@@ -843,6 +840,7 @@ test('December Month shows a 28 Wh adjustment only when its price rounds to a ce
   const summary = windowCostSummary(sessions, window, 209.225, settings, {
     days: docs,
     fromCache: false,
+    archiveFromCache: false,
     localDate: dayId(today),
   });
   assert.ok(Math.abs(summary.cost - 209.225 * 0.1127) < 1e-12);
@@ -2211,7 +2209,7 @@ test('a stop during refresh queues one recheck; cache and later settled statuses
   const read = t.mock.method(periodReads, 'day', async () => ({ ...doc, fromCache }));
   read.mock.mockImplementationOnce(() => refreshRead.promise);
   read.mock.mockImplementationOnce(() => settleRead.promise, 1);
-  t.mock.method(periodReads, 'sessions', async () => ({ docs: sessions }));
+  t.mock.method(periodReads, 'sessions', async () => ({ docs: sessions, fromCache: false }));
   showHistorySettings({ ...nightly(), currency: 'USD' });
 
   showHistoryStatus(statusAt(3, +observed, 240, 1000, { local_date: id }));
@@ -2434,6 +2432,62 @@ test('the stop read requests the archive only after it sees the meter marker', a
   await settle();
   assert.equal(archive.mock.callCount(), 1);
   assert.equal(element('history-cost').textContent, 'USD 0.40');
+});
+
+test('a cached archive cannot settle a server meter on Refresh or confirmed stop', async (t) => {
+  const { doc, observed, charging, later } = meterFixture(t);
+  const marker = { ...doc, kwh: 2, closed_kwh: 2 };
+  const read = t.mock.method(periodReads, 'range', async () => ({
+    docs: [marker],
+    fromCache: false,
+  }));
+  const cachedDocs = [
+    {
+      wh: 1000,
+      started_at: new Date(2026, 10, 24, 4),
+      ended_at: new Date(2026, 10, 24, 5),
+    },
+  ];
+  let payload = { docs: cachedDocs, fromCache: true };
+  const archive = t.mock.method(periodReads, 'sessions', async () => payload);
+  const expectProvisional = () => {
+    assert.equal(element('history-cost').textContent, 'USD 0.10');
+    assert.equal(element('chart-cost').textContent, 'USD 0.10 (provisional)');
+    assert.equal(element('history-cost-coverage').hidden, true);
+    assert.equal(element('history-cost-coverage').textContent, '');
+  };
+
+  showHistoryStatus(later);
+  await fire('history-refresh', 'click');
+  expectProvisional();
+
+  showHistoryStatus(charging);
+  showHistoryStatus(later);
+  await settle();
+  expectProvisional();
+  assert.equal(read.mock.callCount(), 2);
+  assert.equal(archive.mock.callCount(), 2);
+
+  // Change only provenance: byte-identical docs are now eligible to settle.
+  payload = { docs: cachedDocs, fromCache: false };
+  activateHistory();
+  await settle();
+  assert.equal(element('history-cost').textContent, 'USD 0.20');
+  assert.equal(element('chart-cost').textContent, 'USD 0.20');
+  assert.match(element('history-cost-coverage').textContent, /^metered, not attributable/);
+
+  // Once the server archive includes the ended session, use its scheduled rate.
+  payload = {
+    docs: [
+      ...cachedDocs,
+      { wh: 1000, started_at: new Date(+observed - 240_000), ended_at: observed },
+    ],
+    fromCache: false,
+  };
+  await fire('history-refresh', 'click');
+  assert.equal(element('history-cost').textContent, 'USD 0.40');
+  assert.equal(element('chart-cost').textContent, 'USD 0.40');
+  assert.equal(element('history-cost-coverage').hidden, true);
 });
 
 test('a prior day without a close stays provisional with a live charge crossing midnight', async () => {
