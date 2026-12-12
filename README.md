@@ -199,8 +199,9 @@ live session and the whole history immediately.
   rate: an addition for energy the sessions cannot explain, or a credit when sessions account for
   more energy than the meter recorded. A server read settles a day when the bridge has published
   `closed_at`, the meter still matches `closed_kwh`, the day is not `reopened`, and the Pi's
-  last observed `local_date` is strictly later. With older bridges, a live span overlapping
-  the day blocks settlement instead. Going offline removes the live estimate but cannot restore
+  server-backed `local_date` is strictly later. A cached status withholds settlement. With
+  older bridges that omit the date, a live span overlapping the day blocks settlement instead.
+  Going offline removes the live estimate but cannot restore
   a credit: affected days remain provisional until a qualifying server read. The first online
   stopped status triggers the bounded re-read.
   There is no browser-clock grace. The marker certifies the recorded meter, not charger agreement

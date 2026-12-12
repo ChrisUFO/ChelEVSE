@@ -359,6 +359,16 @@ test('the shared watch hands its callbacks the pending-write flag beside the cac
   assert.match(body, /'settings\/current',[\s\S]*?\{ includeMetadataChanges: true \},\s*\);/);
 });
 
+test('History receives status provenance even when only snapshot metadata changes', () => {
+  assert.match(
+    startStoreBody(),
+    /doc\(db, 'status', 'current'\), \{ includeMetadataChanges: true \}, \(snap\) => onStatus\(snap\)/,
+  );
+  const app = readFileSync(new URL('../../web/app.js', import.meta.url), 'utf8');
+  assert.match(app, /const \{ fromCache \} = snap\.metadata;/);
+  assert.match(app, /showHistoryStatus\(data, \{ fromCache \}\);/);
+});
+
 test('every listener error path still asks denied() first', () => {
   // R7: `permission-denied` routes to onAccessDenied and offers no Retry. A
   // retry refactor is exactly the kind of change that could reorder this, so

@@ -2234,6 +2234,63 @@ test('the Pi date suppresses a retained close before reopen even in an Apia brow
   expect(true);
 });
 
+test('a matching server marker waits for a server-backed status date', async () => {
+  resetHistory();
+  enterHistory();
+  await switchTo('day');
+  const id = '2026-11-24';
+  const observed = new Date(2026, 10, 24, 23, 58);
+  const ahead = statusAt(1, +observed, 240, 2000, { local_date: '2026-11-25' });
+  const doc = { ...closedDay(id, 1.5), exists: true, fromCache: false, hours: { 23: 1.5 } };
+  const sessions = [
+    { wh: 2000, started_at: new Date(2026, 10, 24, 22), ended_at: new Date(2026, 10, 24, 23) },
+  ];
+
+  // A fresh history read can still beat the bridge's reopen write.
+  showHistoryStatus(ahead, { fromCache: true });
+  applyHistory(periodById('day'), doc, null, observed, sessions);
+  showHistorySettings({ ...nightly(), currency: 'USD' });
+  assert.equal(element('history-cost').textContent, 'USD 0.60 (provisional)');
+  assert.equal(element('history-cost-coverage').hidden, true);
+
+  // Firestore can confirm the exact same status data with a metadata-only update.
+  showHistoryStatus(ahead, { fromCache: false });
+  assert.equal(element('history-cost').textContent, 'USD 0.45');
+  assert.equal(element('history-cost-coverage').hidden, false);
+});
+
+test('a stop during a full refresh triggers exactly one settle read without another push', async (t) => {
+  const observed = new Date(2026, 10, 24, 23, 58);
+  t.mock.timers.enable({ apis: ['Date'], now: observed });
+  resetHistory();
+  enterHistory();
+  await switchTo('day');
+  const id = dayId(observed);
+  const doc = { ...closedDay(id, 1.5), exists: true, fromCache: false, hours: { 23: 1.5 } };
+  const sessions = [
+    { wh: 2000, started_at: new Date(2026, 10, 24, 22), ended_at: new Date(2026, 10, 24, 23) },
+  ];
+  const refreshRead = Promise.withResolvers();
+  const settleRead = Promise.withResolvers();
+  const read = t.mock.method(periodReads, 'day', () => settleRead.promise);
+  read.mock.mockImplementationOnce(() => refreshRead.promise);
+  t.mock.method(periodReads, 'sessions', async () => ({ docs: sessions }));
+  showHistorySettings({ ...nightly(), currency: 'USD' });
+
+  showHistoryStatus(statusAt(3, +observed, 240, 1000, { local_date: id }));
+  const refresh = fire('history-refresh', 'click');
+  assert.equal(read.mock.callCount(), 1);
+  showHistoryStatus(statusAt(1, +observed + 1000, 240, 1000, { local_date: '2026-11-25' }));
+  assert.equal(read.mock.callCount(), 1, 'the stop waits for the in-flight refresh');
+  refreshRead.resolve(doc);
+  await refresh;
+  settleRead.resolve(doc);
+  await settle();
+  assert.equal(element('history-cost').textContent, 'USD 0.45');
+  assert.equal(element('history-cost-coverage').hidden, false);
+  assert.equal(read.mock.callCount(), 2, 'one post-stop read followed the refresh');
+});
+
 test('an offline charging status keeps a legacy close invalidated and the stop re-read pending', async (t) => {
   resetHistory();
   enterHistory();

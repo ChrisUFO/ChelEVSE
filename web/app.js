@@ -278,14 +278,14 @@ function enterApp(user) {
         showHistoryStatus(null);
         return;
       }
-      setCached(snap.metadata.fromCache);
+      const { fromCache } = snap.metadata;
+      setCached(fromCache);
       const data = snap.data();
       showStatus(snap);
       showLiveStatus(data);
       // Lifetime kWh lives on the Charger screen now (#116).
       showLifetimeEnergy(data && data.total_energy);
-      // History prices the in-progress session from the same snapshot (#126).
-      showHistoryStatus(data);
+      showHistoryStatus(data, { fromCache });
     },
     onCommands: showCommands,
     onSettings: (settings, meta) => {

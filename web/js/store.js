@@ -89,8 +89,10 @@ export function startStore(options) {
       },
     );
 
+  // An unchanged status can become server-backed without another bridge write.
   unsubStatus = onSnapshot(
     doc(db, 'status', 'current'),
+    { includeMetadataChanges: true },
     (snap) => onStatus(snap),
     (err) => {
       if (!denied(err)) onStatus(null);

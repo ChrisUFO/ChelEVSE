@@ -169,7 +169,8 @@ function pricingSpans() {
 }
 
 function pricingMeters() {
-  if (!periodMeters) return undefined;
+  // A cached status cannot establish which day the bridge is currently on.
+  if (!periodMeters || liveStatus?.fromCache) return undefined;
   const localDate = liveStatus?.local_date;
   return {
     ...periodMeters,
@@ -880,17 +881,13 @@ function buildWindow(descriptor, now) {
   };
 }
 
-// The store reads behind one period: the Day period's single document and the
-// day-id range every other period reads. They are indirected through this object
-// for the reason fetchPeriodSessions takes its range read as a parameter — Node
-// cannot bind Firestore, so in the executed harness every store read rejects, and
-// a rejection cannot express *when* a read settles. Substituting the read is what
-// lets the harness drive a read that succeeds and the two orders in which a read
-// and the one that superseded it can settle (#154). The screen only ever reads
-// this object; production never assigns to it.
+// The store reads behind one period: a single day or range plus its session
+// archive. The screen harness substitutes these reads to drive successful
+// payloads and control when they arrive without binding Firestore.
 export const periodReads = {
   day: (day) => fetchHistoryDay(day),
   range: (startId, endId) => fetchHistory(startId, endId),
+  sessions: fetchSessionsInRange,
 };
 
 // The selected period's read, chosen by the descriptor: the Day period reads its
@@ -915,7 +912,7 @@ function fetchPeriod(descriptor, bounds) {
 // can drive a successful read through the real function — Node cannot bind
 // Firestore, and this unwrap is exactly the wiring a source pin could not
 // guard. `descriptor` is deliberately unread: no period branches here anymore.
-export function fetchPeriodSessions(descriptor, bounds, readRange = fetchSessionsInRange) {
+export function fetchPeriodSessions(descriptor, bounds, readRange = periodReads.sessions) {
   const range = sessionsRange(bounds);
   return range ? readRange(range).then((read) => read.docs) : Promise.resolve([]);
 }
@@ -950,7 +947,12 @@ export function applyHistory(descriptor, result, failure, anchor, sessions = [],
   periodMeters = result.fromCache
     ? null
     : { days: day ? (result.exists ? [result] : []) : result.docs };
-  if (invalidatedDates.size && liveStatus?.charger_online !== false && !settlePending) {
+  if (
+    invalidatedDates.size &&
+    !liveStatus?.fromCache &&
+    liveStatus?.charger_online !== false &&
+    !settlePending
+  ) {
     const localDate = liveStatus?.local_date;
     for (const doc of periodMeters?.days ?? []) {
       if (
@@ -1358,12 +1360,12 @@ export function showHistorySettings(data) {
 // the listener that lands first. Bounded to the visible tab: a push while
 // hidden only updates the snapshot, and activateHistory renders or re-reads
 // on return.
-export function showHistoryStatus(data) {
+export function showHistoryStatus(data, { fromCache = false } = {}) {
   const previous = liveStatus;
   // A null push is the listener's error state, not a charger observation:
   // keep the last write rather than dropping the screen's input — the figure
   // is anchored to that write and cannot slide while it is held.
-  if (data) liveStatus = statusForPricing(data);
+  if (data) liveStatus = { ...statusForPricing(data), fromCache };
   const live = liveSessionSpan(liveStatus);
   const localDate = data?.local_date;
   // The bridge can reopen the date on a clock replay even while idle.
@@ -1397,7 +1399,10 @@ export function showHistoryStatus(data) {
   }
   if (
     series.length &&
-    (live || liveSessionSpan(previous) || liveStatus?.local_date !== previous?.local_date)
+    (live ||
+      liveSessionSpan(previous) ||
+      liveStatus?.local_date !== previous?.local_date ||
+      Boolean(liveStatus?.fromCache) !== Boolean(previous?.fromCache))
   ) {
     renderKeepingFocus();
   }
