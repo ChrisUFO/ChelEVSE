@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 
 import {
   COMMAND_LIMIT,
@@ -14,90 +16,139 @@ import {
   stopStore,
 } from '../../web/js/store.js';
 
-test('History uses one read-only transaction and queries the Denver day from Honolulu', async () => {
+const historyProject = 'demo-chelevse';
+const historyRoot = `projects/${historyProject}/databases/(default)/documents`;
+const historyConnection = {
+  user: { getIdToken: async () => 'fixture-token' },
+  projectId: historyProject,
+};
+
+async function historyEndpoint(t, reply) {
+  const errors = [];
+  const server = createServer(async (req, res) => {
+    try {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      assert.equal(req.method, 'POST');
+      assert.equal(req.headers.authorization, 'Bearer fixture-token');
+      assert.equal(req.headers['content-type'], 'application/json');
+      const method = req.url.slice(1);
+      const payload = reply(method, JSON.parse(Buffer.concat(chunks)));
+      res.setHeader('Content-Type', 'application/json');
+      if (payload === 'stall') {
+        res.write('[');
+        return;
+      }
+      if (payload === 'invalid') {
+        res.end('[');
+        return;
+      }
+      const json = JSON.stringify(payload);
+      const midpoint = Math.ceil(json.length / 2);
+      res.write(json.slice(0, midpoint));
+      setImmediate(() => res.end(json.slice(midpoint)));
+    } catch (error) {
+      errors.push(error);
+      res.writeHead(500).end('{}');
+    }
+  }).listen(0, '127.0.0.1');
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+    assert.deepEqual(errors, []);
+  });
+  await once(server, 'listening');
+  const fetch = globalThis.fetch;
+  return (url, options) => {
+    assert.ok(url.startsWith(`https://firestore.googleapis.com/v1/${historyRoot}:`));
+    assert.equal(options.cache, 'no-store');
+    return fetch(`http://127.0.0.1:${server.address().port}/${url.split(':').at(-1)}`, options);
+  };
+}
+
+test('History uses one streamed REST transaction and queries the Denver day from Honolulu', async (t) => {
   const zone = process.env.TZ;
   process.env.TZ = 'Pacific/Honolulu';
-  const root = 'projects/demo-chelevse/databases/(default)/documents';
+  const root = historyRoot;
   const day = '2026-10-19';
   const start = '2026-10-19T06:00:00.000Z';
   const end = '2026-10-20T06:00:00.000Z';
   const document = (path, fields) => ({ name: `${root}/${path}`, fields });
   const requests = [];
   try {
-    const snapshot = await fetchHistorySnapshot({ startId: day, endId: day }, async () => ({
-      root,
-      call: async (method, body) => {
-        requests.push([method, body]);
-        if (method === 'batchGet') {
-          return [
-            { transaction: 'tx' },
-            {
-              found: document('status/current', {
-                local_date: { stringValue: '2026-10-20' },
-                charger_online: { booleanValue: true },
-                pricing_observed_at: { timestampValue: end },
-              }),
-            },
-          ];
-        }
-        assert.equal(body.transaction, 'tx');
-        if (method === 'rollback') return {};
-        const q = body.structuredQuery;
-        const filters = q.where.compositeFilter.filters.map(({ fieldFilter }) => fieldFilter);
-        if (q.from[0].collectionId === 'history') {
-          assert.deepEqual(filters, [
-            {
-              field: { fieldPath: '__name__' },
-              op: 'GREATER_THAN_OR_EQUAL',
-              value: { referenceValue: `${root}/history/${day}` },
-            },
-            {
-              field: { fieldPath: '__name__' },
-              op: 'LESS_THAN_OR_EQUAL',
-              value: { referenceValue: `${root}/history/${day}` },
-            },
-          ]);
-          return [
-            {
-              document: document(`history/${day}`, {
-                kwh: { integerValue: '1' },
-                closed_kwh: { doubleValue: 1 },
-                closed_at: { timestampValue: end },
-                reopened: { booleanValue: false },
-                day_start: { timestampValue: start },
-                day_end: { timestampValue: end },
-                hours: { mapValue: { fields: { 13: { integerValue: '1' } } } },
-              }),
-            },
-          ];
-        }
-        assert.equal(q.from[0].collectionId, 'sessions');
-        assert.deepEqual(q.orderBy, [
-          { field: { fieldPath: 'started_at' }, direction: 'DESCENDING' },
-        ]);
+    const fetch = await historyEndpoint(t, (method, body) => {
+      requests.push([method, body]);
+      if (method === 'batchGet') {
+        return [
+          { transaction: 'tx' },
+          {
+            found: document('status/current', {
+              local_date: { stringValue: '2026-10-20' },
+              charger_online: { booleanValue: true },
+              pricing_observed_at: { timestampValue: end },
+            }),
+          },
+        ];
+      }
+      assert.equal(body.transaction, 'tx');
+      if (method === 'rollback') return {};
+      const q = body.structuredQuery;
+      const filters = q.where.compositeFilter.filters.map(({ fieldFilter }) => fieldFilter);
+      if (q.from[0].collectionId === 'history') {
         assert.deepEqual(filters, [
           {
-            field: { fieldPath: 'started_at' },
+            field: { fieldPath: '__name__' },
             op: 'GREATER_THAN_OR_EQUAL',
-            value: { timestampValue: '2026-10-12T06:00:00.000Z' },
+            value: { referenceValue: `${root}/history/${day}` },
           },
-          { field: { fieldPath: 'started_at' }, op: 'LESS_THAN', value: { timestampValue: end } },
+          {
+            field: { fieldPath: '__name__' },
+            op: 'LESS_THAN_OR_EQUAL',
+            value: { referenceValue: `${root}/history/${day}` },
+          },
         ]);
         return [
           {
-            document: document('sessions/s1', {
-              wh: { integerValue: '1000' },
-              intervals: {
-                arrayValue: {
-                  values: [{ mapValue: { fields: { wh: { integerValue: '1000' } } } }],
-                },
-              },
+            document: document(`history/${day}`, {
+              kwh: { integerValue: '1' },
+              closed_kwh: { doubleValue: 1 },
+              closed_at: { timestampValue: end },
+              reopened: { booleanValue: false },
+              day_start: { timestampValue: start },
+              day_end: { timestampValue: end },
+              hours: { mapValue: { fields: { 13: { integerValue: '1' } } } },
             }),
           },
-          { readTime: end },
         ];
-      },
-    }));
+      }
+      assert.equal(q.from[0].collectionId, 'sessions');
+      assert.deepEqual(q.orderBy, [
+        { field: { fieldPath: 'started_at' }, direction: 'DESCENDING' },
+      ]);
+      assert.deepEqual(filters, [
+        {
+          field: { fieldPath: 'started_at' },
+          op: 'GREATER_THAN_OR_EQUAL',
+          value: { timestampValue: '2026-10-12T06:00:00.000Z' },
+        },
+        { field: { fieldPath: 'started_at' }, op: 'LESS_THAN', value: { timestampValue: end } },
+      ]);
+      return [
+        {
+          document: document('sessions/s1', {
+            wh: { integerValue: '1000' },
+            intervals: {
+              arrayValue: {
+                values: [{ mapValue: { fields: { wh: { integerValue: '1000' } } } }],
+              },
+            },
+          }),
+        },
+        { readTime: end },
+      ];
+    });
+    t.mock.method(globalThis, 'fetch', fetch);
+    const snapshot = await fetchHistorySnapshot({ startId: day, endId: day }, historyConnection);
     assert.deepEqual(
       requests.map(([method]) => method),
       ['batchGet', 'runQuery', 'runQuery', 'rollback'],
@@ -119,21 +170,71 @@ test('History uses one read-only transaction and queries the Denver day from Hon
   }
 });
 
-test('an offline snapshot rejects without reading cache or returning a partial tuple', async () => {
-  const error = Object.assign(new Error('offline'), { code: 'unavailable' });
+test('the REST adapter never returns a partial tuple and rolls back after archive failure or timeout', async (t) => {
   const methods = [];
-  await assert.rejects(
-    fetchHistorySnapshot({ startId: '2026-10-19', endId: '2026-10-19' }, async () => ({
-      root: 'test',
-      call: async (method) => {
-        methods.push(method);
-        if (method === 'batchGet') return [{ transaction: 'tx' }];
-        throw error;
-      },
-    })),
-    error,
-  );
-  assert.deepEqual(methods, ['batchGet', 'runQuery', 'rollback']);
+  let mode, controller;
+  t.mock.method(AbortSignal, 'timeout', (ms) => {
+    assert.equal(ms, 20_000);
+    controller = new AbortController();
+    return controller.signal;
+  });
+  const fetch = await historyEndpoint(t, (method, body) => {
+    if (method === 'batchGet') return [{ transaction: 'tx' }];
+    assert.equal(body.transaction, 'tx');
+    if (method === 'rollback') return {};
+    if (body.structuredQuery.from[0].collectionId === 'history') return [{ readTime: 'now' }];
+    if (mode === 'timeout') return 'stall';
+    if (mode === 'parse') return 'invalid';
+    return [{ error: { status: 'UNAUTHENTICATED' } }];
+  });
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const body = JSON.parse(options.body);
+    const method = body.structuredQuery?.from[0].collectionId ?? url.split(':').at(-1);
+    methods.push(method);
+    assert.equal(options.signal, controller.signal);
+    const response = await fetch(url, options);
+    if (method === 'sessions' && mode === 'timeout') controller.abort();
+    return response;
+  });
+  for (const [scenario, expected] of [
+    ['auth', { code: 'unauthenticated' }],
+    ['parse', SyntaxError],
+    ['timeout', { code: 'unavailable' }],
+  ]) {
+    mode = scenario;
+    methods.length = 0;
+    await assert.rejects(
+      fetchHistorySnapshot({ startId: '2026-10-19', endId: '2026-10-19' }, historyConnection),
+      expected,
+    );
+    assert.deepEqual(methods, ['batchGet', 'history', 'sessions', 'rollback']);
+  }
+});
+
+test('an empty archive is valid and a large snapshot archive is not capped at a list page', async (t) => {
+  let count = 0;
+  const fetch = await historyEndpoint(t, (method, body) => {
+    if (method === 'batchGet') return [{ transaction: 'tx' }];
+    if (method === 'rollback') return {};
+    assert.equal(body.structuredQuery.limit, undefined);
+    if (body.structuredQuery.from[0].collectionId === 'history') return [];
+    return [
+      ...Array.from({ length: count }, (_, i) => ({
+        document: {
+          name: `${historyRoot}/sessions/s${i}`,
+          fields: { wh: { integerValue: '1000' } },
+        },
+      })),
+      { readTime: 'now' },
+    ];
+  });
+  t.mock.method(globalThis, 'fetch', fetch);
+  const range = { startId: '2026-01-01', endId: '2026-12-31' };
+  assert.deepEqual((await fetchHistorySnapshot(range, historyConnection)).sessions, []);
+  count = 501;
+  const { sessions } = await fetchHistorySnapshot(range, historyConnection);
+  assert.equal(sessions.length, count);
+  assert.equal(sessions.at(-1).id, 's500');
 });
 
 test('sessionsQueryOptions selects the 20 newest sessions', () => {

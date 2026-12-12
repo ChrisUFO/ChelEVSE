@@ -5,7 +5,14 @@
 // never reprice an already-applied snapshot.
 
 import { $, el, setText } from '../ui.js';
-import { fetchHistory, fetchHistoryDay, fetchHistorySnapshot, fetchSessions } from '../store.js';
+import {
+  fetchHistory,
+  fetchHistoryDay,
+  fetchHistorySnapshot,
+  fetchSessions,
+  readHistoryMeters,
+  rememberHistoryMeters,
+} from '../store.js';
 import {
   DEFAULT_PERIOD,
   PERIODS,
@@ -101,6 +108,9 @@ let sessionsBusy = false;
 // never speaks for the other, and so freshness is never inferred from how much
 // data is on screen.
 let historyState = 'idle';
+let historyFailure = null;
+let displayOnlyMeters = false;
+let seriesBounds = null;
 // Session spans and daily meters are applied together for the viewed window.
 let periodSessions = [];
 let periodMeters = null;
@@ -146,6 +156,7 @@ function pricingMeters() {
 // Hour bars price timed meter buckets; day and month bars price spans and
 // reconcile only settled meters.
 function seriesCost(point) {
+  if (displayOnlyMeters) return null;
   if (!hasRateSchedule(settings)) return aggregateCostLabel(point.kwh, settings);
   if (currentPeriod().bucket === 'hour') {
     const cost = hourCost(point.dayId, point.id, point.kwh, settings);
@@ -336,7 +347,10 @@ function renderSummary() {
   renderWindowNote();
   const isDay = currentPeriod().source === 'day';
   const summary =
-    hasRateSchedule(settings) && (series.length || (isDay && dayTotal != null)) && seriesWindowMs
+    !displayOnlyMeters &&
+    hasRateSchedule(settings) &&
+    (series.length || (isDay && dayTotal != null)) &&
+    seriesWindowMs
       ? windowCostSummary(
           pricingSpans(),
           seriesWindowMs,
@@ -347,7 +361,7 @@ function renderSummary() {
       : null;
   const total = summary
     ? summary.recordedWh / 1000
-    : historyState === 'no-intraday' && dayTotal != null
+    : isDay && dayTotal != null && (displayOnlyMeters || !sumSeries(series))
       ? dayTotal
       : series.length
         ? sumSeries(series)
@@ -366,13 +380,15 @@ function renderSummary() {
     return;
   }
   setText($('history-total'), fmtK(total));
-  const cost = summary
-    ? summary.cost == null
-      ? null
-      : fmtMoney(summary.cost, settings.currency)
-    : aggregateCostLabel(total, settings);
+  const cost = displayOnlyMeters
+    ? null
+    : summary
+      ? summary.cost == null
+        ? null
+        : fmtMoney(summary.cost, settings.currency)
+      : aggregateCostLabel(total, settings);
   const disclosure = meterAdjustmentLabel(summary, settings?.currency);
-  if (summary && !cost) $('history-window-note').hidden = true;
+  if ((displayOnlyMeters || summary) && !cost) $('history-window-note').hidden = true;
   $('history-cost-cell').hidden = !cost;
   $('history-summary').classList.toggle('solo', !cost);
   setText(
@@ -575,10 +591,15 @@ function setHistoryNote(text) {
 
 // A section note always describes the last read, never the points on screen.
 function historyNote(view) {
-  if (!view.stale) return '';
   const noun = currentPeriod().noun;
+  if (historyFailure?.code === 'permission-denied') {
+    return `Access denied — showing the last ${noun} loaded.`;
+  }
+  if (!view.stale && !historyFailure) return '';
   if (historyState === 'cached') return `Showing cached ${noun} — reconnect to refresh.`;
-  if (historyState === 'offline') return `You're offline — showing the last ${noun} loaded.`;
+  if (hourReadFailure(historyFailure) === 'offline' || historyState === 'offline') {
+    return `You're offline — showing the last ${noun} loaded.`;
+  }
   return `Couldn't refresh ${noun} — showing the last values loaded.`;
 }
 
@@ -586,7 +607,7 @@ function renderHistory() {
   const descriptor = currentPeriod();
   paintPeriodCopy();
   const copy = descriptor.copy(currentSpan());
-  const hasData = historyServer && sumSeries(series) > 0;
+  const hasData = (historyServer || displayOnlyMeters) && sumSeries(series) > 0;
   const view = sectionView(historyState, hasData);
   if (historyState === 'loading' && !series.length) {
     renderSummary();
@@ -594,11 +615,11 @@ function renderHistory() {
     setHistoryNote('');
     return;
   }
-  if (historyState === 'no-intraday') {
+  if (historyState === 'no-intraday' || (dayTotal != null && !sumSeries(series))) {
     // Missing hourly detail does not hide the day meter or its available cost.
     renderSummary();
     showChartEmpty(copy.noIntradayTitle, copy.noIntradayLine);
-    setHistoryNote('');
+    setHistoryNote(historyNote(view));
     return;
   }
   if (!view.showData) {
@@ -621,14 +642,16 @@ function renderHistory() {
       ? descriptor.copy(chartWindow.span).offlineLine
       : copy.offlineLine;
     const message =
-      historyState === 'offline'
-        ? { title: OFFLINE_TITLE, line: offlineLine }
-        : historyState === 'error'
-          ? {
-              title: `Couldn't load ${descriptor.noun}.`,
-              line: 'Check your connection and refresh.',
-            }
-          : NO_HISTORY_COPY;
+      historyFailure?.code === 'permission-denied'
+        ? { title: `Access denied for ${descriptor.noun}.`, line: 'Check your account access.' }
+        : historyState === 'offline'
+          ? { title: OFFLINE_TITLE, line: offlineLine }
+          : historyState === 'error'
+            ? {
+                title: `Couldn't load ${descriptor.noun}.`,
+                line: 'Check your connection and refresh.',
+              }
+            : NO_HISTORY_COPY;
     showChartEmpty(message.title, message.line);
     setHistoryNote('');
     return;
@@ -831,12 +854,18 @@ export const periodReads = {
   snapshot: fetchHistorySnapshot,
   day: (day) => fetchHistoryDay(day),
   range: (startId, endId) => fetchHistory(startId, endId),
+  cachedMeters: readHistoryMeters,
+  rememberMeters: rememberHistoryMeters,
 };
 
-function fetchDisplayMeters(descriptor, bounds) {
+function meterRead(descriptor, bounds, days, fromCache) {
   return descriptor.source === 'day'
-    ? periodReads.day(bounds.endId)
-    : periodReads.range(bounds.startId, bounds.endId);
+    ? { ...(days[0] ?? { id: bounds.endId, exists: false }), fromCache }
+    : { docs: days, fromCache };
+}
+
+function revokeSettlement() {
+  if (periodMeters?.server) periodMeters = { ...periodMeters, server: false };
 }
 
 // Apply one settled history read. A failed read and an offline cache miss set
@@ -857,20 +886,23 @@ export function applyHistory(
   status,
 ) {
   const day = descriptor.source === 'day';
+  historyFailure = failure;
+  if (failure) revokeSettlement();
   if (result) historyState = day ? hourReadState(result) : historyReadState(result);
   else historyState = hourReadFailure(failure);
-  if (historyState === 'offline') periodMeters = { ...periodMeters, server: false };
+  if (historyState === 'offline') revokeSettlement();
   if (historyState === 'offline' || historyState === 'error') return;
   // A Day read's payload is the day document itself; a range read's is its list
   // of daily documents.
   periodSessions = Array.isArray(sessions) ? sessions : [];
   periodStatus = status ? statusForPricing(status) : null;
+  displayOnlyMeters = Boolean(failure);
   series = periodSeries(descriptor, day ? result : result.docs, anchor, now);
   // The window these points were built for — the only place a series acquires the
   // window it is labelled by (see seriesSpan), and the one the span pass prices
   // (see seriesWindowMs).
   seriesSpan = periodSpan(descriptor, anchor, now);
-  const bounds = periodBounds(descriptor, anchor, now);
+  const bounds = (seriesBounds = periodBounds(descriptor, anchor, now));
   const days = day ? (result.exists !== false ? [result] : []) : result.docs;
   seriesWindowMs = meterRangeWindow(
     rangeWindow(bounds.startId, bounds.endId),
@@ -881,7 +913,7 @@ export function applyHistory(
   const kwh = Number(result.kwh);
   dayTotal = day && Number.isFinite(kwh) && kwh > 0 ? kwh : null;
   historyServer = historyState === 'fresh' || historyState === 'empty';
-  periodMeters = { days, server: result.fromCache === false && status != null };
+  periodMeters = { days, server: !failure && result.fromCache === false && status != null };
   if (!series.some((point) => point.id === selectedId)) {
     // Prefer the slot the series marks as current (today, this month, the hour
     // in progress), else the newest slot — which is what a paged window, whose
@@ -903,6 +935,9 @@ function clearPeriod() {
   periodStatus = null;
   periodMeters = null;
   historyServer = false;
+  historyFailure = null;
+  displayOnlyMeters = false;
+  seriesBounds = null;
   // The previous window's series leaves with its span and its pricing window:
   // the new read's own window names the loading copy, and a failed read falls
   // back to its panel.
@@ -912,6 +947,7 @@ function clearPeriod() {
 }
 
 async function readHistory(seq) {
+  const gen = generation;
   const descriptor = currentPeriod();
   const now = new Date();
   const { anchor, bounds } = (chartWindow = buildWindow(descriptor, now));
@@ -919,19 +955,39 @@ async function readHistory(seq) {
   let result, failure, snapshot;
   try {
     snapshot = await periodReads.snapshot(bounds);
-    result =
-      descriptor.source === 'day'
-        ? { ...(snapshot.days[0] ?? { id: bounds.endId, exists: false }), fromCache: false }
-        : { docs: snapshot.days, fromCache: false };
+    result = meterRead(descriptor, bounds, snapshot.days, false);
   } catch (error) {
-    failure = error;
-    if (seq !== historySeq) return;
-    if (hourReadFailure(error) === 'offline') {
-      // Cache can still display meter readings, but cannot supply snapshot pricing.
-      try {
-        result = await fetchDisplayMeters(descriptor, bounds);
-      } catch {
-        // An offline cache miss is an offline state, not a chart error.
+    failure = error || new Error('History snapshot failed');
+    snapshot = null;
+    const sameWindow =
+      seriesBounds?.startId === bounds.startId && seriesBounds.endId === bounds.endId;
+    if (seq !== historySeq) {
+      // The queued replacement hasn't run yet. Revoke a retained settlement
+      // for this window, but don't let an abandoned account/view repaint it.
+      if (gen === generation && sameWindow && periodMeters?.server) {
+        revokeSettlement();
+        renderKeepingFocus();
+      }
+      return;
+    }
+    const retained = sameWindow && (dayTotal != null || sumSeries(series) > 0);
+    if (!retained) {
+      const cached = periodReads.cachedMeters(bounds);
+      if (cached?.length) {
+        result = meterRead(descriptor, bounds, cached, true);
+      } else if (hourReadFailure(failure) === 'offline') {
+        // A different window may still be drawn while the SDK fallback runs.
+        revokeSettlement();
+        renderKeepingFocus();
+        try {
+          const meters =
+            descriptor.source === 'day'
+              ? await periodReads.day(bounds.endId)
+              : await periodReads.range(bounds.startId, bounds.endId);
+          result = { ...meters, fromCache: true };
+        } catch {
+          // Neither cache has meters for this window.
+        }
       }
     }
   }
@@ -940,6 +996,7 @@ async function readHistory(seq) {
     requestHistory();
     return;
   }
+  if (snapshot) periodReads.rememberMeters(bounds, snapshot.days);
   applyHistory(descriptor, result, failure, anchor, snapshot?.sessions, now, snapshot?.status);
   renderHistory();
   releaseChartFocus();
@@ -1256,9 +1313,16 @@ export function showHistoryStatus(data, { fromCache, hasPendingWrites } = {}) {
     Boolean(data.state_label) &&
     data.state_label !== 'charging' &&
     data.charger_online !== false;
-  const dateChanged = Boolean(data.local_date && previous?.local_date !== data.local_date);
+  const date = data.local_date ?? null;
+  const dateChanged = (previous?.local_date ?? null) !== date;
+  const withdrewDate =
+    date === null && (dateChanged || Boolean(periodMeters?.server && periodStatus?.local_date));
   serverStatus = data;
-  if (loaded && (stopped || dateChanged)) requestHistory();
+  if (withdrewDate) {
+    revokeSettlement();
+    renderKeepingFocus();
+  }
+  if (loaded && (stopped || dateChanged || withdrewDate)) requestHistory();
 }
 
 // A repaint that keeps chart focus: the rebuild replaces the bars, so a
@@ -1302,6 +1366,9 @@ export function resetHistory() {
   sessionsBusy = false;
   historyState = 'idle';
   historyServer = false;
+  historyFailure = null;
+  displayOnlyMeters = false;
+  seriesBounds = null;
   barEls = [];
   scrubbing = false;
   scrubPointer = null;

@@ -386,14 +386,47 @@ export async function fetchHistoryDay(dayId) {
   };
 }
 
+// REST reads don't populate the SDK cache. Keep one exact range per account
+// for offline display; don't persist close markers, status, or session pricing.
+function meterCacheKey() {
+  const uid = auth?.currentUser?.uid;
+  const project = db?.app.options.projectId;
+  return uid && project ? `chelevse:history-meters:${project}:${uid}` : null;
+}
+
+export function rememberHistoryMeters({ startId, endId }, days, key = meterCacheKey()) {
+  if (!key) return;
+  try {
+    const meters = days.map(({ id, kwh, hours }) => ({ id, kwh, hours }));
+    localStorage.setItem(key, JSON.stringify({ startId, endId, meters }));
+  } catch {
+    // Storage may be disabled or full. Online snapshots don't depend on it.
+  }
+}
+
+export function readHistoryMeters({ startId, endId }, key = meterCacheKey()) {
+  if (!key) return null;
+  try {
+    const saved = JSON.parse(localStorage.getItem(key));
+    if (saved?.startId === startId && saved.endId === endId && Array.isArray(saved.meters)) {
+      return saved.meters;
+    }
+  } catch {
+    // Unavailable storage or invalid data is a cache miss.
+  }
+  return null;
+}
+
 // The browser SDK's Transaction.get accepts only document references. Use the
 // Firestore REST read-only transaction API so both range queries can join the
 // same snapshot as status, with the same Firebase user and security rules.
-async function historyRpc() {
-  const user = auth.currentUser;
+async function historyRpc({
+  user = auth?.currentUser,
+  projectId = db?.app.options.projectId,
+} = {}) {
   if (!user) throw new Error('History requires a signed-in user');
   const token = await user.getIdToken();
-  const root = `projects/${db.app.options.projectId}/databases/(default)/documents`;
+  const root = `projects/${projectId}/databases/(default)/documents`;
   const signal = AbortSignal.timeout(20_000);
   return {
     root,
@@ -448,8 +481,8 @@ function filter(fieldPath, op, value) {
   return { fieldFilter: { field: { fieldPath }, op, value } };
 }
 
-export async function fetchHistorySnapshot({ startId, endId }, open = historyRpc) {
-  const { root, call } = await open();
+export async function fetchHistorySnapshot({ startId, endId }, connection) {
+  const { root, call } = await historyRpc(connection);
   const rows = await call('batchGet', {
     documents: [`${root}/status/current`],
     newTransaction: { readOnly: {} },

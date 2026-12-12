@@ -607,7 +607,9 @@ export function hourReadState(result) {
 // device is offline.
 export function hourReadFailure(error) {
   const code = error && error.code;
-  return code === 'unavailable' || code === 'deadline-exceeded' ? 'offline' : 'error';
+  return ['unavailable', 'deadline-exceeded', 'auth/network-request-failed'].includes(code)
+    ? 'offline'
+    : 'error';
 }
 
 // Presentation for one settled section read (`fresh`, `empty`, `cached`,

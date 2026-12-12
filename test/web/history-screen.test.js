@@ -154,6 +154,7 @@ const {
   showHistorySettings,
   showHistoryStatus,
 } = await import('../../web/js/screens/history.js');
+const { readHistoryMeters, rememberHistoryMeters } = await import('../../web/js/store.js');
 
 initHistory();
 
@@ -1688,9 +1689,9 @@ function controlPeriodReads() {
   periodReads.snapshot = (bounds) => {
     let complete;
     const promise = new Promise((resolve, reject) => {
-      complete = ({ docs = [], fromCache, sessions = [], status = {} }) =>
-        fromCache
-          ? reject(Object.assign(new Error('offline'), { code: 'unavailable' }))
+      complete = ({ docs = [], fromCache, sessions = [], status = {}, failure }) =>
+        failure || fromCache
+          ? reject(failure ?? Object.assign(new Error('offline'), { code: 'unavailable' }))
           : resolve({ days: docs, sessions, status });
     });
     reads.push({ bounds, settle: complete });
@@ -1852,6 +1853,321 @@ test('Day summary and Month day bar mark the same provisional gap', async () => 
     await flushReads();
     assert.equal(element('history-cost').textContent, 'GBP 0.60');
     assert.equal(element('history-cost-coverage').hidden, false);
+  } finally {
+    periodReads.snapshot = storePeriodRead;
+    mock.timers.reset();
+  }
+});
+
+function settledDayFixture() {
+  return {
+    docs: [closedFixtureDay({ id: '2026-10-18', kwh: 2, hours: { 10: 2 } })],
+    sessions: [{ wh: 1000, started_at: PAGED_NOW - 7200_000, ended_at: PAGED_NOW }],
+    status: statusAt(1, PAGED_NOW, 0, 0, { local_date: '2026-10-19' }),
+  };
+}
+
+function selectDay() {
+  element('period-switch').contains = () => true;
+  element('period-switch').listeners.get('click')[0]({
+    target: { closest: () => ({ dataset: { period: 'day' } }) },
+  });
+  return flushReads();
+}
+
+function assertUnsettledDay() {
+  assert.equal(element('history-total').textContent, '2.00');
+  assert.equal(element('history-cost').textContent, 'GBP 0.30 (provisional)');
+  assert.equal(element('history-cost-coverage').hidden, true);
+  assert.equal(element('history-cost-coverage').textContent, '');
+}
+
+test('every snapshot rejection revokes a previously settled Day and keeps its meters', async () => {
+  freezeClock();
+  resetHistory();
+  enterHistory();
+  const reads = controlPeriodReads();
+  try {
+    showHistorySettings(nightly());
+    await selectDay();
+    for (const failure of [
+      ...[
+        'unauthenticated',
+        'auth/network-request-failed',
+        'unavailable',
+        'deadline-exceeded',
+        'permission-denied',
+      ].map((code) => Object.assign(new Error(code), { code })),
+      new SyntaxError('incomplete reply'),
+      new Error('unknown failure'),
+    ]) {
+      reads.at(-1).settle(settledDayFixture());
+      await flushReads();
+      assert.equal(element('history-cost').textContent, 'GBP 0.60');
+      assert.equal(element('history-cost-coverage').hidden, false);
+
+      const refresh = fire('history-refresh', 'click');
+      await flushReads();
+      reads.at(-1).settle({ failure });
+      await refresh;
+      assertUnsettledDay();
+      const note = element('history-state').textContent;
+      if (failure.code === 'permission-denied') assert.match(note, /Access denied/);
+      else assert.doesNotMatch(note, /Access denied/);
+      if (failure.code === 'auth/network-request-failed') assert.match(note, /offline/i);
+      activateHistory();
+      await flushReads();
+    }
+    reads.at(-1).settle(settledDayFixture());
+    await flushReads();
+    const refresh = fire('history-refresh', 'click');
+    await flushReads();
+    const superseded = reads.at(-1);
+    showHistoryStatus({ local_date: '2026-10-20' }, { fromCache: false });
+    superseded.settle({ failure: new Error('superseded read failed') });
+    await flushReads();
+    assert.notEqual(reads.at(-1), superseded);
+    assertUnsettledDay();
+    reads.at(-1).settle(settledDayFixture());
+    await refresh;
+    assert.equal(element('history-cost').textContent, 'GBP 0.60');
+  } finally {
+    periodReads.snapshot = storePeriodRead;
+    mock.timers.reset();
+  }
+});
+
+test('an offline reload has display-only meters even when the SDK cache has nothing', async (t) => {
+  freezeClock();
+  const storage = new Map();
+  const key = 'test-history-meters';
+  const bounds = { startId: '2026-10-18', endId: '2026-10-18' };
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (key) => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, value),
+    },
+  });
+  t.mock.method(periodReads, 'cachedMeters', (bounds) => readHistoryMeters(bounds, key));
+  t.mock.method(periodReads, 'rememberMeters', (bounds, days) =>
+    rememberHistoryMeters(bounds, days, key),
+  );
+  const sdk = t.mock.method(periodReads, 'day', async () => {
+    throw new Error('uncached');
+  });
+  resetHistory();
+  enterHistory();
+  const reads = controlPeriodReads();
+  try {
+    showHistorySettings(nightly());
+    await selectDay();
+    reads[0].settle(settledDayFixture());
+    await flushReads();
+    assert.equal(element('history-cost').textContent, 'GBP 0.60');
+    assert.deepEqual(readHistoryMeters(bounds, key), [
+      { id: '2026-10-18', kwh: 2, hours: { 10: 2 } },
+    ]);
+    assert.equal(readHistoryMeters({ ...bounds, startId: '2026-10-17' }, key), null);
+    assert.equal(readHistoryMeters(bounds, 'another-account'), null);
+
+    resetHistory();
+    enterHistory();
+    showHistorySettings(nightly());
+    await selectDay();
+    reads[1].settle({ fromCache: true });
+    await flushReads();
+    assert.equal(sdk.mock.callCount(), 0);
+    assert.equal(element('history-total').textContent, '2.00');
+    assert.equal(element('chart-bars').children.length, 25);
+    assert.equal(element('history-cost-cell').hidden, true);
+    assert.equal(element('history-cost-coverage').hidden, true);
+    assert.match(element('history-state').textContent, /cached/i);
+    showHistorySettings({ rate: 0.3, currency: 'GBP' });
+    assert.equal(element('history-cost-cell').hidden, true);
+    assert.equal(element('chart-cost').hidden, true);
+  } finally {
+    if (originalStorage) Object.defineProperty(globalThis, 'localStorage', originalStorage);
+    else delete globalThis.localStorage;
+    periodReads.snapshot = storePeriodRead;
+    mock.timers.reset();
+  }
+});
+
+test('confirmed null or missing Pi dates withdraw settlement until a replacement qualifies', async () => {
+  freezeClock();
+  resetHistory();
+  enterHistory();
+  const reads = controlPeriodReads();
+  const snapshot = settledDayFixture();
+  const server = { fromCache: false };
+  const { local_date: date, ...missing } = snapshot.status;
+  try {
+    showHistorySettings(nightly());
+    activateHistory();
+    await selectDay();
+    reads.at(-1).settle(snapshot);
+    await flushReads();
+    for (const status of [{ ...missing, local_date: null }, missing]) {
+      const before = reads.length;
+      showHistoryStatus(status, { fromCache: true });
+      showHistoryStatus(status, { ...server, hasPendingWrites: true });
+      assert.equal(element('history-cost').textContent, 'GBP 0.60');
+      showHistoryStatus(status, server);
+      showHistoryStatus(status, server);
+      assertUnsettledDay();
+      await flushReads();
+      assert.equal(reads.length, before + 1);
+      reads.at(-1).settle({ failure: new Error('replacement failed') });
+      await flushReads();
+      assertUnsettledDay();
+      showHistoryStatus({ ...missing, local_date: date }, server);
+      await flushReads();
+      assert.equal(reads.length, before + 2);
+      assertUnsettledDay();
+      reads.at(-1).settle(snapshot);
+      await flushReads();
+      assert.equal(element('history-cost').textContent, 'GBP 0.60');
+      assert.equal(element('history-cost-coverage').hidden, false);
+    }
+  } finally {
+    periodReads.snapshot = storePeriodRead;
+    mock.timers.reset();
+  }
+});
+
+test('reset detaches an abandoned flight and a rejected replacement drains queued paging', async () => {
+  freezeClock();
+  resetHistory();
+  enterHistory();
+  const reads = controlPeriodReads();
+  const snapshot = settledDayFixture();
+  try {
+    showHistorySettings(nightly());
+    await selectDay();
+    reads[0].settle(snapshot);
+    await flushReads();
+    assert.equal(element('history-cost-coverage').hidden, false);
+    activateHistory();
+    await flushReads();
+    const abandoned = reads[1];
+    resetHistory();
+    assert.equal(element('history-cost-coverage').hidden, true);
+    assert.equal(element('history-cost-coverage').textContent, '');
+    enterHistory();
+    showHistorySettings(nightly());
+    await selectDay();
+    const replacement = reads[2];
+    const page = fire('chart-prev', 'click');
+    abandoned.settle(snapshot);
+    await flushReads();
+    assert.equal(reads.length, 3);
+    assert.equal(element('history-total').textContent, '—');
+    replacement.settle({ failure: new Error('new flight rejected') });
+    await flushReads();
+    assert.equal(reads.length, 4);
+    assert.equal(reads[3].bounds.endId, '2026-10-17');
+    reads[3].settle({ docs: [{ id: '2026-10-17', kwh: 3, hours: { '01': 3 } }] });
+    await page;
+    assert.equal(element('history-total').textContent, '3.00');
+    assert.equal(element('history-cost-coverage').hidden, true);
+  } finally {
+    periodReads.snapshot = storePeriodRead;
+    mock.timers.reset();
+  }
+});
+
+test('paged overnight Day checks the raw live overlap and settles once the charger is offline', async () => {
+  freezeClock();
+  resetHistory();
+  enterHistory();
+  const reads = controlPeriodReads();
+  const start = new Date(2026, 9, 17, 23).getTime();
+  const end = new Date(2026, 9, 18, 1).getTime();
+  const docs = [closedFixtureDay({ id: '2026-10-17', kwh: 2, hours: { 23: 2 } })];
+  const sessions = [{ wh: 1000, started_at: start, ended_at: end }];
+  const status = statusAt(3, end, 7200, 1000, { local_date: '2026-10-18' });
+  try {
+    showHistorySettings(nightly());
+    await selectDay();
+    reads[0].settle({});
+    await flushReads();
+    const page = fire('chart-prev', 'click');
+    await flushReads();
+    reads[1].settle({ docs, sessions, status });
+    await page;
+    assert.equal(element('history-total').textContent, '2.00');
+    assert.equal(element('history-cost').textContent, 'GBP 0.15 (provisional)');
+    assert.equal(element('history-cost-coverage').hidden, true);
+
+    const refresh = fire('history-refresh', 'click');
+    await flushReads();
+    reads[2].settle({ docs, sessions, status: { ...status, charger_online: false } });
+    await refresh;
+    assert.equal(element('history-cost').textContent, 'GBP 0.60');
+    assert.match(element('history-cost-coverage').textContent, /1\.50 kWh/);
+  } finally {
+    periodReads.snapshot = storePeriodRead;
+    mock.timers.reset();
+  }
+});
+
+test('a confirmed stop queues a snapshot without any Pi date change', async () => {
+  freezeClock();
+  resetHistory();
+  enterHistory();
+  const reads = controlPeriodReads();
+  const charging = statusAt(3, PAGED_NOW, 7200, 1000, { local_date: '2026-10-18' });
+  const stopped = statusAt(1, PAGED_NOW, 0, 0, { local_date: charging.local_date });
+  try {
+    showHistoryStatus(charging, { fromCache: false });
+    activateHistory();
+    await flushReads();
+    reads[0].settle({ status: charging });
+    await flushReads();
+    showHistoryStatus(stopped, { fromCache: true });
+    await flushReads();
+    assert.equal(reads.length, 1);
+    showHistoryStatus(stopped, { fromCache: false });
+    await flushReads();
+    assert.equal(reads.length, 2);
+    reads[1].settle({ status: stopped });
+    await flushReads();
+  } finally {
+    periodReads.snapshot = storePeriodRead;
+    mock.timers.reset();
+  }
+});
+
+test('an eligible uncovered day contributes its residual to the priced month snapshot', async () => {
+  freezeClock(new Date(2026, 10, 25, 12).getTime());
+  resetHistory();
+  enterHistory();
+  const reads = controlPeriodReads();
+  try {
+    showHistorySettings(novemberPlan());
+    activateHistory();
+    await flushReads();
+    reads[0].settle({
+      docs: [
+        closedFixtureDay({ id: '2026-11-23', kwh: 17.8 }),
+        closedFixtureDay({ id: '2026-11-24', kwh: 2.25 }),
+      ],
+      sessions: [
+        {
+          wh: 17800,
+          started_at: new Date(2026, 10, 23, 1),
+          ended_at: new Date(2026, 10, 23, 6),
+        },
+      ],
+      status: { local_date: '2026-11-25' },
+    });
+    await flushReads();
+    assert.equal(element('history-total').textContent, '20.1');
+    assert.equal(element('history-cost').textContent, 'USD 2.26');
+    assert.match(element('history-cost-coverage').textContent, /2\.25 kWh × USD 0\.1127/);
+    assert.equal(drawnBars().at(-2).getAttribute('aria-label'), 'Tue 24 Nov: 2.25 kWh');
   } finally {
     periodReads.snapshot = storePeriodRead;
     mock.timers.reset();
@@ -2778,8 +3094,8 @@ test('a failed reload keeps the schedule figures priced for the window on screen
 
       // Local midnight passes. The reload builds 12 – 18 Oct from the new clock
       // and re-anchors chartWindow to it before its read, and the read fails —
-      // so the drawn window is the only series there is, and its figures must
-      // stay the ones its own window priced.
+      // so the drawn window is the only series there is. Keep its recorded
+      // meter and session costs, but revoke settlement for its meter gap.
       mock.timers.setTime(new Date(2026, 9, 19, 0, 0, 20).getTime());
       periodReads.snapshot = () =>
         Promise.reject(Object.assign(new Error('internal'), { code: 'internal' }));
@@ -2793,14 +3109,14 @@ test('a failed reload keeps the schedule figures priced for the window on screen
       assert.equal(labelText(), 'Mon 5 – Sun 11 Oct 2026');
       assert.equal(element('history-total').textContent, '2.00');
       assert.equal(element('history-cost-cell').hidden, false);
-      assert.equal(element('history-cost').textContent, fmtMoney(0.6, 'GBP'));
+      assert.equal(element('history-cost').textContent, fmtMoney(0.45, 'GBP'));
+      assert.equal(element('history-cost-coverage').hidden, true);
       assert.equal(
-        element('history-cost-coverage').textContent,
-        'metered, not attributable to a recorded session — 0.50 kWh × GBP 0.30 = GBP 0.15',
+        bars()[0].getAttribute('aria-label'),
+        'Mon 5 Oct: 2.00 kWh, GBP 0.45 (provisional)',
       );
       assert.equal(bars().length, 7);
-      // The bar still prices the day meter.
-      // …and the state note says these are the last values loaded.
+      // The state note says these are the last values loaded.
       assert.equal(element('history-state').hidden, false);
       assert.match(element('history-state').textContent, /last (?:values|daily energy) loaded/);
 
