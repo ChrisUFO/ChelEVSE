@@ -528,10 +528,12 @@ guards are unchanged). The cadence, by field kind:
   frozen until the next status write backed by fresh data, where it
   self-clears.
 - **A changed `local_date` can bypass the gap.** The first change after a quiet
-  period can publish promptly, but date-only writes are at least ten monotonic
-  seconds apart (`DATE_WRITE_GAP_SEC`). Other full writes can carry the latest
-  date sooner. A suppressed burst that returns to the published date costs no
-  follow-up write.
+  period can publish promptly, but ordinary date-only writes are at least ten
+  monotonic seconds apart (`DATE_WRITE_GAP_SEC`). Other full writes can carry
+  the latest safe date sooner. A suppressed burst that returns to the published
+  date costs no follow-up write. A stale date-only retry merges only
+  `local_date`, without refreshing `updated_at` or advancing full status
+  cadence.
 - **No-op suppression:** a due trigger whose payload equals the last written
   payload (ignoring `updated_at`) writes nothing. A due heartbeat always
   writes.
@@ -596,13 +598,9 @@ The marker fields on `history/<date>` are `closed_at` (server timestamp),
 `closed_kwh` (persisted `kwh`), `reopened`, `day_start` and `day_end` (UTC
 timestamps for the Pi-local midnight and the next, exclusive). Marker changes
 commit atomically against the day document's read version. Bounds are
-write-once and survive reopens and re-closes. For legacy closed days with both
-bounds absent, startup catch-up backfills the pair in the same 90-day window
-and three-date check budget, logging `history bounds backfilled`. This
-assumes the Pi's zone has not changed since attribution, as is true on this
-Pi. If the zone has changed, treat affected days as provisional until the
-original attribution is verified. The bridge does not rewrite existing bounds
-or guess a repair for a partial or invalid pair.
+write-once and survive reopens and re-closes. The bridge does not fill in bounds
+for legacy closes; they stay provisional unless explicitly repaired with a
+verified historical attribution zone.
 
 At startup and each Pi-local date change in either direction, the bridge
 checks the current date first and sets `reopened: true` if it was marked,
@@ -611,10 +609,15 @@ date (not a second local-clock sample) and runs the check before publishing
 status, under the same lock. Marker I/O adds up to six seconds of configured
 RPC deadlines (three reads and three commits), not counting meter/session I/O
 or scheduling overhead. This can delay status, heartbeats and delivery of
-observations to health. The web follow-up will read status and the relevant
+observations to health. If a reopen is unresolved and the published date could
+settle the affected day, the bridge immediately withdraws `local_date` by
+merging null even during cooldown. An unacknowledged withdrawal is retried
+while needed; advancing the observation date does not cancel it or restore an
+unsafe date. The web follow-up will read status and the relevant
 History days in one transaction snapshot; neither a retained payload nor
-`local_date` alone authorizes settlement. A usable marker requires a past
-day, valid bounds, a `closed_at`, `abs(kwh - closed_kwh) < 1e-6`, and no active
+`local_date` alone authorizes settlement. Missing or null `local_date` is
+provisional. A usable marker requires a day before `local_date`, valid bounds,
+a `closed_at`, `abs(kwh - closed_kwh) < 1e-6`, and no active
 `reopened` flag.
 Reopened days and meters changed by a late flush get a fresh marker when
 eligible again; unchanged closed markers, including legacy ones, keep their
@@ -623,13 +626,31 @@ and trigger; revisions also show the old meter. This settles the **meter**,
 not the session archive; late session repair can still change covered Wh and
 the History adjustment without moving the marker.
 
-Before the web follow-up switches readers, verify historical marker coverage
-for its rollout history, including the October residual fixtures
-([validation](../docs/VALIDATION.md#history-day-close-marker-282)).
-
 The marker does not recover unflushed deltas lost to a hard kill (SIGKILL).
 Normal stops drain pending history if the writes succeed. The durable
 cursor/outbox (#267) will address the remaining hard-kill case.
+
+#### Repair legacy History day bounds
+
+Before the web follow-up switches readers, inspect historical marker coverage,
+including the October residual fixtures ([validation](../docs/VALIDATION.md#history-day-close-marker-282)).
+For missing bounds, verify the original meter attribution zone for the entire
+approved range; do not infer it from the Pi's current configuration or include
+days spanning a zone change. Example from the repository root (substitute the
+verified IANA zone and dates):
+
+```sh
+pi/.venv/bin/python pi/repair_day_bounds.py 2026-10-19..2026-10-22 --tz America/Denver
+```
+
+The default dry run lists the target project, zone assumption, and proposed
+UTC bounds for closed, non-reopened days in the inclusive past-date range
+(at most 500 days). Verify the project, zone, range, and bounds before rerunning
+the same command with `--apply`. The tool refuses the entire range if any day
+already has either bound, even a partial or invalid pair. Apply writes only
+`day_start` and `day_end` in one version-checked batch. On a conflict, start
+with a fresh dry run; use separate ranges for eligible days around existing
+bounds. Legacy days left unrepaired remain provisional after the switch.
 
 ### Write budget and counter (issue #96)
 

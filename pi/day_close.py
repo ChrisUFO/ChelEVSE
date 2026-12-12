@@ -71,9 +71,13 @@ class DayClosePublisher:
         self.historical_days = historical_days
         self._last_today = None
         self._next_day = None
-        self._backfill_window = None
         self._candidates = {}
         self._reopens = {}
+
+    @property
+    def oldest_unresolved_reopen(self):
+        """Earliest date whose reopen has not succeeded or proved unnecessary."""
+        return min(self._reopens, default=None)
 
     def check(
         self, tracker, *, observation_day=None, drained_on=None, landed_days=(),
@@ -88,7 +92,6 @@ class DayClosePublisher:
         startup = self._next_day is None
         if startup:
             self._next_day = today - timedelta(days=self.historical_days)
-            self._backfill_window = (self._next_day, today)
         if today != self._last_today:
             # A marked day can become current at startup or on either leg of a clock replay.
             self._reopens.setdefault(today, float("-inf"))
@@ -165,8 +168,6 @@ class DayClosePublisher:
         previous = doc.get("closed_kwh")
         marked = doc.get("closed_at") is not None
         reopened = doc.get("reopened") is True
-        backfill = False
-        unchanged = False
         if reopen:
             if not marked:
                 return
@@ -182,31 +183,24 @@ class DayClosePublisher:
             unchanged = (
                 marked and not reopened and _valid_meter(previous) and abs(meter - previous) < 1e-6
             )
-            # Legacy attribution is known only under the fixed-zone rollout
-            # assumption. Never replace existing (even partial) bounds here.
-            missing_bounds = "day_start" not in doc and "day_end" not in doc
-            backfill = (
-                marked and missing_bounds and self._backfill_window[0] <= day < self._backfill_window[1]
-            )
-            fields = {} if unchanged else {
+            if unchanged:
+                return
+            fields = {
                 "closed_at": firestore.SERVER_TIMESTAMP, "closed_kwh": meter, "reopened": False,
             }
-            if backfill or (not marked and missing_bounds):
+            # Legacy attribution is not known. Only a first close can add bounds.
+            if not marked and "day_start" not in doc and "day_end" not in doc:
                 fields.update(
                     day_start=_local_midnight(day), day_end=_local_midnight(day + timedelta(days=1))
                 )
-            if not fields:
-                return
         # Commit all marker fields together, only against the meter read above.
         batch = self.db.batch()
         batch.update(ref, fields, option=self._version(snapshot))
         batch.commit(retry=None, timeout=MARKER_RPC_TIMEOUT)
         self.counter.record("history")
-        if backfill:
-            log(f"history bounds backfilled {day_id} (fixed Pi zone)")
         if reopen:
             log(f"history reopened {day_id}")
-        elif marked and not unchanged:
+        elif marked:
             log(f"history re-closed {day_id}: {previous} -> {meter} kWh ({reason})")
         elif not marked:
             log(f"history closed {day_id}: {meter} kWh ({reason})")

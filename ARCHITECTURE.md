@@ -282,14 +282,11 @@ can be 23 or 25 hours; the browser's zone cannot substitute for it.
 
 The marker update is atomic on the day document, with a version precondition
 on the meter snapshot. Bounds are write-once and survive reopens, re-closes
-and restarts. Startup catch-up also fills a legacy closed day's bounds when
-both fields are absent, without moving an otherwise unchanged marker. This
-logs `history bounds backfilled` and shares the same 90-day window and
-three-date check budget. Backfill assumes the Pi's zone has never changed
-since the meter was attributed (true for this Pi). A zone change invalidates
-that assumption: treat affected days as provisional until attribution is
-verified. Partial or invalid bounds are not repaired automatically. Marker
-writes do not touch `kwh`, `hours`, or `gap_wh`.
+and restarts. The bridge never adds bounds to legacy closes: today's zone
+does not prove their attribution zone. Legacy days without bounds remain
+provisional unless an operator verifies the historical zone and uses
+[`repair_day_bounds.py`](pi/README.md#repair-legacy-history-day-bounds) before
+the reader switches. Marker writes do not touch `kwh`, `hours`, or `gap_wh`.
 
 `status/current.local_date` is the state observation's Pi-local `YYYY-MM-DD`,
 captured from the same timestamp as History attribution. Apply-time reopen
@@ -299,15 +296,20 @@ publication under the same lock. This adds up to six seconds of configured
 marker RPC deadlines (three reads and three commits), excluding existing
 meter/session I/O and scheduler overhead. Status, heartbeats and health
 observation delivery can all be delayed. An isolated date change can bypass
-the status gap; date-only writes are at least ten monotonic seconds apart.
-During flapping, the next allowed full write uses the latest observed date
-and no date-only write is needed if it already matches. Offline/liveness
-merges preserve the date, which is not a `status/health` comparison input.
+the status gap; ordinary date-only writes are at least ten monotonic seconds
+apart. If a reopen is unresolved and the published date could settle that
+day, the bridge immediately merges `local_date: null` outside the cooldown
+and does not restore a date that would settle the day while the reopen is
+unresolved. A date-only retry backed by an observation older than the active
+heartbeat period merges just the date without refreshing `updated_at` or
+advancing the full-publish cadence. Offline/liveness merges preserve the
+date, which is not a `status/health` comparison input.
 
 The web follow-up will read status and the relevant History days in one
 Firestore transaction snapshot. A retained payload or a date notification
-alone cannot authorize settlement. In the snapshot, the marker must certify a
-past day, have usable bounds and `closed_at`, match the meter within
+alone cannot authorize settlement. A missing or null `local_date` means
+provisional, not a fallback to the browser date. In the snapshot, the marker
+must certify a day before `local_date`, have usable bounds and `closed_at`, match the meter within
 `1e-6` kWh, and not be reopened.
 It settles the **meter**, not the session archive: late session repair can
 still change covered Wh and the History adjustment without changing the marker.

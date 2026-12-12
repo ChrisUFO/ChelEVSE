@@ -401,6 +401,29 @@ class StatusSink:
         if changed:
             self.policy.triggered = True
 
+    def _observation_is_recent(self, now):
+        return (
+            self._last_observed_at is not None
+            and now - self._last_observed_at <= self.policy.heartbeat_period(self.tracker.state)
+        )
+
+    def _merge_date(self, local_date):
+        payload = {"local_date": local_date}
+        self._write_status(payload)
+        self.policy.note_external(payload)
+        return True
+
+    def _write_status(self, payload):
+        try:
+            self.counter.counted("status", self.status_doc.set, payload, merge=True)
+        except Exception:
+            written = self.policy.last_written
+            if written and "local_date" in payload and payload["local_date"] != written.get("local_date"):
+                # The RPC can fail after the commit. Do not trust the previous
+                # date as a safety or no-op baseline until a write lands.
+                written.pop("local_date", None)
+            raise
+
     def _consider_publish(self, heartbeat=False):
         """Publish now when the policy owes a write (the lock is held).
 
@@ -415,19 +438,41 @@ class StatusSink:
             # not an observation: the first publish follows the first apply
             # (issue #93: the first snapshot after start publishes).
             return False
+        local_date = self._latest.get("local_date")
+        written = self.policy.last_written or {}
+        published_date = written.get("local_date")
+        unresolved = self._day_close and self._day_close.oldest_unresolved_reopen
+        if unresolved is not None:
+            first = unresolved.isoformat()
+            if published_date is None or published_date > first or (
+                local_date is not None and local_date > first
+            ):
+                # Withdraw even during cooldown. Keep the observed date in
+                # _latest, but do not restore it until the reopen is resolved.
+                local_date = None
+                if published_date is not None or "local_date" not in written:
+                    return self._merge_date(None)
+
         now = self.policy.clock()
         reason = self.policy.decision(
-            now, self.tracker.state, heartbeat=heartbeat, local_date=self._latest.get("local_date")
+            now, self.tracker.state, heartbeat=heartbeat, local_date=local_date
         )
         if reason is None:
             return False
-        if reason == "trigger" and self.policy.suppressed(self._latest):
+        if reason == "date" and not self._observation_is_recent(now):
+            # Date safety is independent of the Status screen's liveness.
+            self._merge_date(local_date)
+            self.policy.record_date_write()
+            return True
+        payload = dict(self._latest)
+        if local_date is not None or "local_date" in payload or "local_date" in written:
+            payload["local_date"] = local_date
+        if reason == "trigger" and self.policy.suppressed(payload):
             # The owed trigger's values all match the document: writing them
             # again would move nothing (a due heartbeat is never skipped).
             self.policy.triggered = False
             return False
-        payload = dict(self._latest)
-        self.counter.counted("status", self.status_doc.set, payload, merge=True)
+        self._write_status(payload)
         self._published_applies = self._applies
         self.policy.record_write(payload, now)
         if reason == "date":
@@ -518,7 +563,7 @@ class StatusSink:
                 return False
             if self._latest_fresh_apply <= max(watermark, self._published_applies):
                 return False
-            if now - self._last_observed_at > self.policy.heartbeat_period(self.tracker.state):
+            if not self._observation_is_recent(now):
                 return False
             return self._consider_publish(heartbeat=True)
 

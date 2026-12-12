@@ -217,18 +217,19 @@ in the same update. A late landed meter change of at least `1e-6` kWh also
 refreshes the pair. Check the `history closed` or `history re-closed` journal
 line for the meter and trigger.
 
-**PR-4a contract (fake-only):** Run the Pi `test_day_close` suite. Check that
+**PR-4a contract (fake-only):** Run the Pi `test_day_close` and
+`test_repair_day_bounds` suites. Check that
 month-end and ordinary days in a non-UTC Pi zone have the correct UTC
 midnights (including the 45-minute offset in Kathmandu) and that the
 spring/fall DST days span exactly 23/25 hours. A marker update is one atomic,
 version-checked commit on the History document. Reopen and re-close under
 a different local zone and verify the original bounds are not rewritten.
-Within the startup 90-day window and the shared three-date check budget,
-verify that a legacy closed day with both bounds absent gets a logged
-backfill once and keeps its otherwise unchanged close timestamp. The backfill
-assumes the Pi zone has not changed since attribution (true on this Pi).
-If the zone changed, treat affected days as provisional pending verification.
-Partial or invalid bounds are not repaired by the backfill.
+Verify that startup does not add bounds to a legacy day even after a zone
+change from UTC to Kathmandu. Dry-run the repair tool against the fake:
+confirm it logs the explicit historical zone and UTC bounds without writing.
+Apply to the fake and verify it writes only the pair on in-range closed days.
+An existing or partial pair blocks the entire range; a version conflict
+aborts the batch without overwriting any bounds.
 
 Replay a state observation on D, then step the clock back to D+1 between
 meter attribution and the day-close check. The check must still reopen D
@@ -237,8 +238,13 @@ or marker, D+1 → D can publish promptly inside the normal status write gap;
 flapping produces at most one date-only write every ten monotonic seconds.
 The next allowed full write carries the latest date, not intermediate flips.
 Verify that offline and MQTT liveness merges preserve the last observation
-date and that it does not change the health comparison. A failed reopen
-must retry the original observation date even after the clock advances.
+date and that it does not change the health comparison. During cooldown, a
+failed rollback reopen must withdraw the previously authorizing date in the
+same apply. Check that the date stays null even if the clock advances again
+before the retry and is restored only after the original reopen resolves.
+Fail a status date write, age the charging observation past its heartbeat
+period, and verify the retry merges only the date: the stored `updated_at`
+and full-publish/heartbeat watermarks must not advance.
 With slow marker RPCs, verify status and observation delivery wait under the
 apply lock, then complete with the observation intact. Allow up to six
 seconds of configured marker deadlines per check, plus existing meter/session
@@ -246,10 +252,16 @@ I/O and scheduling overhead.
 
 **Web follow-up rollout gate:** Once catch-up has had enough successful
 checks, inspect coverage for the history the new reader will price,
-including the October residual cases in #282. Verify that multiple eligible
+including the October residual cases in #282. Before switching, use the
+[operator repair tool](../pi/README.md#repair-legacy-history-day-bounds)
+for legacy ranges whose historical attribution zone can be verified.
+Dry-run each approved range and inspect the zone and output before applying.
+Without repair, legacy days lacking bounds remain provisional.
+Verify that multiple eligible
 past days can settle from one Firestore transaction snapshot of status and
 History: check `closed_at`, matching usable `kwh` and `closed_kwh` (difference
-below `1e-6` kWh), no active `reopened` flag, and valid day bounds. Do not use
+below `1e-6` kWh), no active `reopened` flag, valid day bounds, and a usable
+`local_date` later than the day. Missing or null `local_date` is provisional. Do not use
 retained payloads or standalone date notifications to authorize settlement.
 Document any cases that remain provisional before switching readers.
 
