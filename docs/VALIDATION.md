@@ -178,6 +178,13 @@ status write, and verify marker coverage with read-only Firestore reads: both
 `abs(kwh - closed_kwh) < 1e-6`, and no active `reopened` flag. If either is missing or
 inconsistent, hold the Hosting deploy until the bridge provides coverage; do not write markers manually.
 
+**History recheck replay (local fixtures only):** On a visible invalidated day, pause the stop read
+and activate History; activation must join it, and the next server stop must recover a missed session
+write. If two stop reads finish on Pi day D, a server advance to D+1 must recheck once without a
+browser-window change. Pause Refresh after its marker fetch, replay D+1 → D → D+1, and release the
+session fetch: the old marker must not clear the newer invalidation. Repeat status deliveries from
+cache; they must not trigger a recheck or clear invalidation, even on same-window activation.
+
 Costs are recomputed on read only: change the schedule and both screens re-price without a reload or
 any history rewrite. History bar kWh stays tied to the recorded meters (H.21).
 

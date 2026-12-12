@@ -426,7 +426,7 @@ function bucketWindow(id) {
 
 // Clip by real duration so span pricing and the daily meter comparison use
 // exactly the same attributed energy, including across local midnight.
-function spanShare(span, window) {
+export function spanShare(span, window) {
   const spanStart = valueMillis(span.started_at);
   const spanEnd = valueMillis(span.ended_at);
   if (spanStart == null || spanEnd == null || spanEnd <= spanStart) return undefined;

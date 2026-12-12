@@ -4,10 +4,7 @@
 // tab activation, on Refresh and on a period switch — deliberately no realtime
 // listener here — with one pushed input beside them (#126): the status snapshot
 // the app's listener fans out, which prices the in-progress session into the
-// current bucket and, on the charging→stopped edge, triggers the settle re-read
-// that takes the recorded session's pricing over — with one verification
-// re-read behind it, for a session write the bridge retried after the settle
-// read fetched.
+// current bucket and drives event-based rechecks of invalidated days.
 
 import { $, el, setText } from '../ui.js';
 import { fetchHistory, fetchHistoryDay, fetchSessions, fetchSessionsInRange } from '../store.js';
@@ -47,7 +44,9 @@ import {
   rangeWindow,
   sessionBucketCost,
   sessionCostLabel,
+  sessionCostSpans,
   seriesWindowUncovered,
+  spanShare,
   windowCostSummary,
 } from '../cost.js';
 import { planHasUnpriced } from '../settings.js';
@@ -64,7 +63,8 @@ import { BASE, BAR_RATIO, VIEW_W, buildBar, svgEl } from './history-chart.js';
 
 let active = false;
 let loaded = false;
-let loading = false;
+let historyFlight = null;
+let queuedHistory = null;
 // Full cost settings ({rate, currency, rates}), re-read on every render:
 // per-session costs, the flat aggregate and the schedule-priced aggregates
 // below all take it per call, so a saved schedule re-prices the whole screen
@@ -121,17 +121,19 @@ let periodMeters = null;
 // period payload so either input may land first: the contribution is decided
 // against the merged state at render time, never at arrival time.
 let liveStatus = null;
-// An outage hides live pricing but proves neither a stop nor a meter close.
-// Keep affected dates until a qualifying server read, across period switches.
-const invalidatedDates = new Set();
-let awaitingStop = false;
-// A confirmed stop owes a re-read so the recorded session can take over.
-let settlePending = false;
-// One verification re-read follows a settle re-read: the bridge keeps a failed
-// session write pending and retries it on its next tick, so the settle read can
-// fetch just before the record commits. A server-backed stopped status can
-// spend this on a push or on History activation, once per stop.
-let settleVerify = false;
+let serverStatus = null;
+// Trigger               | Read (one flight, coalesced)        | Clear invalidation
+// Online server stop    | Visible charged or past days      | Same revision, server marker:
+// Server Pi-day advance | Visible days passed by the Pi     | D < captured Pi date, closed_at,
+// Activation            | Eligible days, join existing read | matching closed kWh, not reopened.
+// Cache-only delivery   | None                              | Never.
+// A miss waits for another trigger; there is no verification stage. Keep
+// charge-affected days eligible until the archive supplies a pricing basis
+// for a live charge that overlapped their displayed window.
+// Legacy status has no Pi date: use observed overlap and wait for an online stop.
+const invalidatedDates = new Map();
+const pendingRecheck = new Set();
+let invalidationRevision = 0;
 // Today's daily total, kept separately because a day with no hourly buckets has
 // a real total the series cannot carry (the chart refuses to draw it as zeros).
 let dayTotal = null;
@@ -835,37 +837,69 @@ function windowStale() {
   return !chartWindow || chartWindow.anchorDay !== dayId(new Date());
 }
 
-function subsumeStopReads() {
-  // A full window reload replaces the older window's reads, but a cached
-  // status cannot confirm the stop or that a retried session is available.
-  if (!hasServerBackedStop()) return;
-  settlePending = false;
-  settleVerify = false;
+function historyVisible() {
+  return active && !$('panel-history').hidden;
 }
 
-// Reload once the local date moves past the day the window was built for.
-function recheckWindow() {
-  if (!windowStale()) return;
-  loaded = false;
-  subsumeStopReads();
-  if (!loading) loadAll();
+function requestHistory(full = false) {
+  // The latest window owns the chart. Retain any queued request to refresh
+  // the sessions list as well, even if the user pages before it starts.
+  full ||= queuedHistory?.full ?? false;
+  queuedHistory?.resolve();
+  const request = { full, seq: ++historySeq };
+  const done = new Promise((resolve, reject) => Object.assign(request, { resolve, reject }));
+  queuedHistory = request;
+  if (!full) preparePeriod();
+  drainHistory();
+  return done;
 }
 
-// Every one-shot read ends here: a read that was in flight across local midnight
-// has painted yesterday's window under today's labels, so re-enter it once with
-// today's ids instead of leaving "Today · <yesterday>" on screen. Re-entry
-// captures a fresh window, so this check can only fire again at the next local
-// midnight, never in a loop.
-function reloadIfWindowStale() {
-  if (!active) return;
-  if (!windowStale()) {
-    // A stop that arrived during a full refresh still owes a post-stop read.
-    if (!$('panel-history').hidden) readAfterStop();
-    return;
+function drainHistory() {
+  if (historyFlight) return false;
+  if (!queuedHistory) {
+    if (!historyVisible()) return false;
+    // A read crossing browser midnight still owes the new display window,
+    // independently of the bridge-date gate used for settlement.
+    if (chartWindow && windowStale()) {
+      requestHistory(true);
+      return true;
+    }
+    const bounds = buildWindow(currentPeriod(), new Date()).bounds;
+    if (
+      !canRecheck() ||
+      ![...pendingRecheck].some((id) => invalidatedDates.has(id) && inWindow(id, bounds))
+    ) {
+      return false;
+    }
+    requestHistory();
+    return true;
   }
-  loaded = false;
-  subsumeStopReads();
-  loadAll();
+  const request = queuedHistory;
+  queuedHistory = null;
+  historyFlight = request;
+  const descriptor = currentPeriod();
+  const now = new Date();
+  const readWindow = buildWindow(descriptor, now);
+  chartWindow = readWindow;
+  const observation = historyObservation();
+  if (canRecheck()) {
+    for (const id of pendingRecheck) {
+      if (inWindow(id, readWindow.bounds)) pendingRecheck.delete(id);
+    }
+  }
+  const read = request.full ? loadAll : readHistory;
+  read(request.seq, descriptor, now, readWindow, observation).then(
+    () => finishHistory(request),
+    (error) => finishHistory(request, error),
+  );
+  return true;
+}
+
+function finishHistory(request, error) {
+  if (error) request.reject(error);
+  else request.resolve();
+  historyFlight = null;
+  if (!error) drainHistory();
 }
 
 // The window the selected period is paged to. `now` is captured once per read,
@@ -904,18 +938,11 @@ function fetchPeriod(descriptor, bounds) {
 // #210): every session overlapping the range — the Day period's included,
 // because its summary prices the same session basis every period does; its
 // hour bars alone price the day document's own buckets (display). A rejected
-// range read settles empty in the callers' allSettled: the history read still
-// paints its kWh while the cost hides rather than pricing energy it has no
-// session for. The paged read's envelope ({docs, fromCache}) is unwrapped to
-// its docs at exactly this point — applyHistory expects the sessions
-// themselves, and `fromCache` has no consumer on this path. The read itself
-// arrives as a parameter (defaulting to the store's) so the executed harness
-// can drive a successful read through the real function — Node cannot bind
-// Firestore, and this unwrap is exactly the wiring a source pin could not
-// guard. `descriptor` is deliberately unread: no period branches here anymore.
-export function fetchPeriodSessions(descriptor, bounds, readRange = periodReads.sessions) {
+// range read settles empty in the callers' allSettled. Keep provenance beside
+// the docs: cached archive data can price spans but cannot confirm recovery.
+export function fetchPeriodSessions(bounds, readRange = periodReads.sessions) {
   const range = sessionsRange(bounds);
-  return range ? readRange(range).then((read) => read.docs) : Promise.resolve([]);
+  return range ? readRange(range) : Promise.resolve({ docs: [], fromCache: false });
 }
 
 // Apply one settled history read. A failed read and an offline cache miss set
@@ -926,7 +953,15 @@ export function fetchPeriodSessions(descriptor, bounds, readRange = periodReads.
 // clock it was captured at (defaulting to the anchor, the pre-paging shape): the
 // series marks a current bucket only when its window contains now, so a paged
 // window marks none. Exported for the fetch→apply test harness.
-export function applyHistory(descriptor, result, failure, anchor, sessions = [], now = anchor) {
+export function applyHistory(
+  descriptor,
+  result,
+  failure,
+  anchor,
+  sessions = [],
+  now = anchor,
+  observation = historyObservation(),
+) {
   const day = descriptor.source === 'day';
   if (result) historyState = day ? hourReadState(result) : historyReadState(result);
   else historyState = day ? hourReadFailure(failure) : 'error';
@@ -948,23 +983,7 @@ export function applyHistory(descriptor, result, failure, anchor, sessions = [],
   periodMeters = result.fromCache
     ? null
     : { days: day ? (result.exists ? [result] : []) : result.docs };
-  if (
-    invalidatedDates.size &&
-    !liveStatus?.fromCache &&
-    liveStatus?.charger_online !== false &&
-    !settlePending
-  ) {
-    const localDate = liveStatus?.local_date;
-    for (const doc of periodMeters?.days ?? []) {
-      if (
-        invalidatedDates.has(doc.id) &&
-        (localDate ? doc.id < localDate : !awaitingStop) &&
-        hasMatchingMeterClose(doc)
-      ) {
-        invalidatedDates.delete(doc.id);
-      }
-    }
-  }
+  applyMeterCloses(periodMeters?.days ?? [], observation, sessions);
   if (!series.some((point) => point.id === selectedId)) {
     // Prefer the slot the series marks as current (today, this month, the hour
     // in progress), else the newest slot — which is what a paged window, whose
@@ -977,17 +996,8 @@ export function applyHistory(descriptor, result, failure, anchor, sessions = [],
 // A period switch re-reads history only: the sessions list keeps its own read.
 // The chart is cleared before the read, so a cache miss shows that period's
 // offline copy instead of the previous range's bars.
-async function readHistory() {
-  const gen = generation;
-  const seq = ++historySeq;
-  const descriptor = currentPeriod();
-  const now = new Date();
-  // One window build owns the anchor, the range, the span wording and the
-  // midnight guard's day; the value is kept so the guard can ask what date the
-  // window on screen was anchored to.
-  const readWindow = buildWindow(descriptor, now);
-  chartWindow = readWindow;
-  const { bounds } = readWindow;
+function preparePeriod() {
+  chartWindow = buildWindow(currentPeriod(), new Date());
   // A paging keystroke arrives with the focus on a bar, and the loading paint
   // below removes it; the pager holds the focus until the settled window hands it
   // back (see releaseChartFocus).
@@ -1005,23 +1015,27 @@ async function readHistory() {
   seriesWindowMs = null;
   historyState = 'loading';
   renderHistory();
+}
+
+async function readHistory(seq, descriptor, now, readWindow, observation) {
+  const { bounds } = readWindow;
   // The session read is a sibling: a failure hides cost, not meter readings.
   const [hist, sess] = await Promise.allSettled([
     fetchPeriod(descriptor, bounds),
-    fetchPeriodSessions(descriptor, bounds),
+    fetchPeriodSessions(bounds),
   ]);
-  if (gen !== generation || seq !== historySeq) return;
+  if (seq !== historySeq) return;
   applyHistory(
     descriptor,
     hist.status === 'fulfilled' ? hist.value : null,
     hist.status === 'rejected' ? hist.reason : null,
     readWindow.anchor,
-    sess.status === 'fulfilled' ? sess.value : [],
+    sess.value?.docs,
     now,
+    { ...observation, archiveServer: sess.status === 'fulfilled' && !sess.value.fromCache },
   );
   renderHistory();
   releaseChartFocus();
-  reloadIfWindowStale();
 }
 
 async function switchPeriod(id) {
@@ -1032,7 +1046,7 @@ async function switchPeriod(id) {
   // the default view.
   periodOffset = 0;
   paintPeriodSwitch();
-  await readHistory();
+  await requestHistory();
 }
 
 // Page the window by one calendar unit: +1 goes back in time, -1 toward the
@@ -1042,7 +1056,7 @@ async function pageBy(step) {
   const next = Math.max(0, periodOffset + step);
   if (next === periodOffset) return;
   periodOffset = next;
-  await readHistory();
+  await requestHistory();
 }
 
 // Page one of the view the picker names (a month, or the recent list when it
@@ -1075,7 +1089,7 @@ async function readSessionsFirstPage() {
 // without duplicates, and a failed page keeps the list and the control for a
 // retry.
 async function loadMoreSessions() {
-  if (sessionsBusy || loading) return;
+  if (sessionsBusy || historyFlight?.full) return;
   const seq = ++sessionsSeq;
   const gen = generation;
   sessionsBusy = true;
@@ -1095,9 +1109,7 @@ async function loadMoreSessions() {
   renderSessions();
 }
 
-async function loadAll() {
-  if (loading) return;
-  loading = true;
+async function loadAll(seq, descriptor, now, readWindow, observation) {
   loaded = true;
   const gen = generation;
   // The same focus continuity a paged read keeps: this reload can land under a
@@ -1113,15 +1125,10 @@ async function loadAll() {
   }
   setRefreshBusy(true);
   setFeedback('Refreshing…');
-  const seq = ++historySeq;
   // The sessions read takes its own sequence: a month pick or a "show more"
   // during the refresh supersedes this page, and this page supersedes theirs.
   const sessSeq = ++sessionsSeq;
   sessionsBusy = true;
-  const descriptor = currentPeriod();
-  const now = new Date();
-  const readWindow = buildWindow(descriptor, now);
-  chartWindow = readWindow;
   const { bounds } = readWindow;
   // Refresh re-reads the current view's first page — the month the picker
   // names, or the recent list when none is picked — beside the period's own
@@ -1130,29 +1137,26 @@ async function loadAll() {
   const [hist, sess, periodSess] = await Promise.allSettled([
     fetchPeriod(descriptor, bounds),
     fetchSessions({ range: monthRange(month) }),
-    fetchPeriodSessions(descriptor, bounds),
+    fetchPeriodSessions(bounds),
   ]);
   // Signed out (or reset) while the reads were in flight.
   if (gen !== generation) return;
 
-  loading = false;
   setRefreshBusy(false);
-  // A period switch during the read owns the chart; this payload belongs to the
-  // superseded range and must not be painted. The settle repaint and the focus
-  // handoff belong to the newest read for the same reason: repainting here would
-  // rebuild the bars the newest read has just focused (a superseded reload landing
-  // second would drop the focus to <body>), and releasing here would consume the
-  // reservation before the window that earned it is on screen. `loading` and the
-  // refresh control are finished above either way — they belong to this reload,
-  // not to the chart.
+  // A queued period change owns the chart and its parked focus, even when
+  // this refresh still owns the sessions list and refresh control.
   if (seq === historySeq) {
     applyHistory(
       descriptor,
       hist.status === 'fulfilled' ? hist.value : null,
       hist.status === 'rejected' ? hist.reason : null,
       readWindow.anchor,
-      periodSess.status === 'fulfilled' ? periodSess.value : [],
+      periodSess.value?.docs,
       now,
+      {
+        ...observation,
+        archiveServer: periodSess.status === 'fulfilled' && !periodSess.value.fromCache,
+      },
     );
     renderHistory();
     releaseChartFocus();
@@ -1169,14 +1173,12 @@ async function loadAll() {
   }
   renderSessions();
   renderLoadFeedback();
-
-  reloadIfWindowStale();
 }
 
 // ---------- screen lifecycle ----------
 
 export function initHistory() {
-  $('history-refresh').addEventListener('click', loadAll);
+  $('history-refresh').addEventListener('click', () => requestHistory(true));
   // The sessions browse controls: a month pick swaps the read to that month's
   // first page, Recent clears it back, and "show more" pages the rendered view
   // deeper. All three keep the read path shared — only the request differs.
@@ -1315,41 +1317,93 @@ export function enterHistory() {
   active = true;
 }
 
-function hasServerBackedStop() {
-  return (
-    liveStatus?.fromCache === false &&
-    liveStatus.charger_online !== false &&
-    Boolean(liveStatus.state_label) &&
-    !liveCharging(liveStatus)
-  );
+function invalidateDate(id, charge = null) {
+  invalidatedDates.set(id, charge ?? invalidatedDates.get(id) ?? null);
+  invalidationRevision += 1;
 }
 
-function readAfterStop() {
-  if (!settlePending || loading || !hasServerBackedStop()) return false;
-  settlePending = false;
-  settleVerify = true;
-  readHistory();
-  return true;
+function canRecheck() {
+  return liveStatus?.fromCache === false && liveStatus.charger_online !== false;
 }
 
-function verifyAfterStop() {
-  if (!settleVerify || loading || !hasServerBackedStop()) return false;
-  settleVerify = false;
-  readHistory();
-  return true;
+function serverStopped() {
+  return canRecheck() && Boolean(liveStatus.state_label) && !liveCharging(liveStatus);
+}
+
+function historyObservation() {
+  return {
+    revision: invalidationRevision,
+    localDate: canRecheck() ? liveStatus.local_date : undefined,
+    legacyStopped: serverStopped() && !liveStatus.local_date,
+    archiveServer: true,
+  };
+}
+
+function applyMeterCloses(days, observation, sessions) {
+  if (canRecheck() && observation.revision === invalidationRevision) {
+    // Commit all closes from this observation as one batch against its revision.
+    let cleared = 0;
+    for (const doc of days) {
+      if (
+        !invalidatedDates.has(doc.id) ||
+        !hasMatchingMeterClose(doc) ||
+        !(observation.localDate ? doc.id < observation.localDate : observation.legacyStopped)
+      ) {
+        continue;
+      }
+      // A close certifies the meter, not that a retried session is readable.
+      const charge = invalidatedDates.get(doc.id);
+      const window = charge && rangeWindow(doc.id, doc.id);
+      if (window && spanShare(charge, window)) {
+        if (
+          !observation.archiveServer ||
+          !sessions.some((session) =>
+            sessionCostSpans(session)?.some((span) => span.wh > 0 && spanShare(span, window)),
+          )
+        ) {
+          continue;
+        }
+      }
+      invalidatedDates.delete(doc.id);
+      pendingRecheck.delete(doc.id);
+      cleared += 1;
+    }
+    invalidationRevision += cleared;
+  }
+  for (const doc of days) {
+    if (doc.reopened) invalidateDate(doc.id);
+  }
+}
+
+function inWindow(id, bounds) {
+  return id >= bounds.startId && id <= bounds.endId;
+}
+
+function queueRecheck({ stopped = false, past = false }) {
+  if (!canRecheck()) return false;
+  const bounds = buildWindow(currentPeriod(), new Date()).bounds;
+  const date = liveStatus.local_date;
+  let queued = false;
+  for (const [id, charge] of invalidatedDates) {
+    if (
+      inWindow(id, bounds) &&
+      ((past && date && id < date) || (stopped && (charge || !date || id < date)))
+    ) {
+      pendingRecheck.add(id);
+      queued = true;
+    }
+  }
+  return queued;
 }
 
 export function activateHistory() {
   if (!active) return;
-  // A tab left open across local midnight would keep yesterday's window and
-  // label it "Today"; reload once when the local date has changed.
-  recheckWindow();
-  if (!loaded && !loading) loadAll();
-  else if (!readAfterStop() && !verifyAfterStop()) {
-    // Status pushes that arrived while the tab was hidden left any live
-    // figure unpainted; the return visit renders them (#126).
-    renderKeepingFocus();
-  }
+  // Activation joins a read already underway rather than reserving a retry
+  // with the same observation. Status events can still queue a later check.
+  if (historyFlight) return;
+  queueRecheck({ stopped: serverStopped(), past: true });
+  if (!loaded || windowStale()) requestHistory(true);
+  else if (!drainHistory()) renderKeepingFocus();
 }
 
 // settings/current — costs update in place; no reload needed. The whole document
@@ -1364,12 +1418,8 @@ export function showHistorySettings(data) {
 
 // status/current — the live session's pricing input (#126). The snapshot is
 // priced per render, with the same observation anchor as the Status tab so it cannot
-// slide on a repaint. The charging→stopped edge is also the bridge's
-// session-record edge, so it queues one settle re-read through the same
-// guarded path a period switch takes; the guard inside pricingSpans covers
-// the listener that lands first. Bounded to the visible tab: a push while
-// hidden only updates the snapshot, and activateHistory renders or re-reads
-// on return.
+// slide on a repaint. A cached snapshot can withhold pricing, but it cannot
+// establish a stop or a Pi-day advance.
 export function showHistoryStatus(data, { fromCache = false } = {}) {
   const previous = liveStatus;
   // A null push is the listener's error state, not a charger observation:
@@ -1377,26 +1427,43 @@ export function showHistoryStatus(data, { fromCache = false } = {}) {
   // is anchored to that write and cannot slide while it is held.
   if (data) liveStatus = { ...statusForPricing(data), fromCache };
   const live = liveSessionSpan(liveStatus);
-  const localDate = data?.local_date;
-  // The bridge can reopen the date on a clock replay even while idle.
-  if (localDate) invalidatedDates.add(localDate);
-  if (liveCharging(data)) {
-    if (!localDate && live) {
-      // Legacy observation: remember the whole span, before archive deduplication.
-      const start = new Date(live.started_at);
-      const last = new Date(live.ended_at - 1); // The span's end is exclusive.
-      if (Number.isFinite(start.getTime()) && Number.isFinite(last.getTime())) {
-        for (const id of dayIdsInRange(dayId(start), dayId(last))) invalidatedDates.add(id);
+  if (data && !fromCache) {
+    const previousServer = serverStatus;
+    const previousDate = previousServer?.local_date;
+    const localDate = data.local_date;
+    const offline = data.charger_online === false;
+    // A cold start can see a cached day before the first confirmed status.
+    // If the server has moved past it, do not trust a marker read in between.
+    if (!serverStatus && previous?.fromCache && previous.local_date < localDate) {
+      invalidateDate(previous.local_date);
+    }
+    serverStatus = liveStatus;
+    // The bridge can reopen its current date even while idle. A charger
+    // outage is not a stop; keep invalidating the last observed charging span.
+    const currentDate = localDate ?? (offline ? previousDate : undefined);
+    const observedSpan = live ?? (offline ? liveSessionSpan(previousServer) : null);
+    if (currentDate) invalidateDate(currentDate, observedSpan);
+    else if (observedSpan) {
+      const start = dayId(new Date(observedSpan.started_at));
+      const last = dayId(new Date(observedSpan.ended_at - 1)); // Exclusive end.
+      for (const id of dayIdsInRange(start, last)) invalidateDate(id, observedSpan);
+    } else if (offline) {
+      for (const [id, charge] of invalidatedDates) {
+        if (charge) invalidateDate(id, charge);
       }
     }
-    if (localDate || live) awaitingStop = true;
-  } else if (awaitingStop && data?.charger_online !== false && data?.state_label) {
-    awaitingStop = false;
-    settlePending = true;
+    if (
+      historyVisible() &&
+      queueRecheck({
+        stopped: serverStopped(),
+        past: Boolean(localDate && localDate > (previousDate ?? '')),
+      }) &&
+      drainHistory()
+    ) {
+      return;
+    }
   }
-  if (!active) return;
-  if ($('panel-history').hidden) return;
-  if (data && (readAfterStop() || verifyAfterStop())) return;
+  if (!historyVisible()) return;
   if (
     series.length &&
     (live ||
@@ -1423,7 +1490,8 @@ export function resetHistory() {
   sessionsSeq += 1;
   active = false;
   loaded = false;
-  loading = false;
+  queuedHistory?.resolve();
+  queuedHistory = null;
   settings = null;
   periodId = DEFAULT_PERIOD;
   const planBanner = $('history-plan-banner');
@@ -1441,10 +1509,10 @@ export function resetHistory() {
   attribution = null;
   periodMeters = null;
   liveStatus = null;
+  serverStatus = null;
   invalidatedDates.clear();
-  awaitingStop = false;
-  settlePending = false;
-  settleVerify = false;
+  invalidationRevision += 1;
+  pendingRecheck.clear();
   chartFocusReserved = false;
   sessionsView = emptySessionsView();
   sessionsBusy = false;

@@ -2402,14 +2402,12 @@ test('both history read paths end with the midnight re-check', () => {
     return source.slice(start, end + 2);
   };
   for (const name of ['readHistory', 'loadAll']) {
-    // The guard is the last statement of the read, not a conditional aside.
-    assert.match(body(name), /\n\s*reloadIfWindowStale\(\);\n}$/, name);
     // The Day period is read inside these same two functions, so its read gets
     // the guard too; a forked Day read would fail this pin.
     assert.match(body(name), /fetchPeriod\(descriptor/, name);
     // #123: whichever reader paints the range also fetches its overlapping
     // sessions — dropping the pricing read from either path fails here.
-    assert.match(body(name), /fetchPeriodSessions\(descriptor, bounds\)/, name);
+    assert.match(body(name), /fetchPeriodSessions\(bounds\)/, name);
   }
   // One read chooser, branching on the descriptor's source rather than a period
   // id: the Day document read cannot acquire a tail of its own. The arguments are
@@ -2429,11 +2427,10 @@ test('both history read paths end with the midnight re-check', () => {
   // The sessions read is the $ counterpart: #210 makes it period-blind — the
   // Day period reads the archive through the same widened started_at window
   // (sessionsRange) as every range, so a reintroduced Day branch fails here —
-  // and only Firestore can reject it; the unwrap of the paged read's envelope
-  // into its docs is executed by the history-screen harness, not pinned here.
+  // The read keeps the archive's provenance for settlement.
   assert.match(body('fetchPeriodSessions'), /sessionsRange\(bounds\)/);
   assert.doesNotMatch(body('fetchPeriodSessions'), /source === 'day'/);
-  assert.match(body('fetchPeriodSessions'), /readRange\(range\)\.then\(\(read\) => read\.docs\)/);
+  assert.match(body('fetchPeriodSessions'), /readRange\(range\)/);
   // `now` is the clock the window was captured at, passed as applyHistory's 6th
   // argument: dropping it makes the series mark a past bucket current again.
   // The pure tests prove periodSeries honours `now`; only this pin proves the
@@ -2441,7 +2438,7 @@ test('both history read paths end with the midnight re-check', () => {
   for (const name of ['readHistory', 'loadAll']) {
     assert.match(
       body(name),
-      /applyHistory\(\s*descriptor,[\s\S]*?readWindow\.anchor,[\s\S]*?\bnow,?\s*\)/,
+      /applyHistory\(\s*descriptor,[\s\S]*?readWindow\.anchor,[\s\S]*?\bnow,\s*\{[\s\S]*?\.\.\.observation,/,
       name,
     );
   }
@@ -2453,7 +2450,7 @@ test('both history read paths end with the midnight re-check', () => {
   // paged read vs a paged read).
   assert.match(
     body('readHistory'),
-    /if \(gen !== generation \|\| seq !== historySeq\) return;[\s\S]*?renderHistory\(\);[\s\S]*?releaseChartFocus\(\);/,
+    /if \(seq !== historySeq\) return;[\s\S]*?renderHistory\(\);[\s\S]*?releaseChartFocus\(\);/,
   );
   assert.match(
     body('loadAll'),
@@ -2467,7 +2464,9 @@ test('both history read paths end with the midnight re-check', () => {
   // another range's sessions.
   assert.match(body('applyHistory'), /periodSessions = Array\.isArray\(sessions\)/);
   // One mechanism for both: the shared guard owns the staleness check.
-  assert.match(body('reloadIfWindowStale'), /windowStale\(\)/);
+  assert.match(body('drainHistory'), /windowStale\(\)/);
+  assert.match(body('drainHistory'), /request\.full \? loadAll : readHistory/);
+  assert.match(body('finishHistory'), /drainHistory\(\)/);
 });
 
 test('the span and its bounds default their clock alike', () => {

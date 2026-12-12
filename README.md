@@ -201,9 +201,10 @@ live session and the whole history immediately.
   `closed_at`, the meter still matches `closed_kwh`, the day is not `reopened`, and the Pi's
   server-backed `local_date` is strictly later. A cached status withholds settlement. With
   older bridges that omit the date, a live span overlapping the day blocks settlement instead.
-  Going offline removes the live estimate but cannot restore
-  a credit: affected days remain provisional until a qualifying server read. The bounded stop
-  re-read and its one verification wait for a server-backed stopped status from an online charger.
+  Going offline removes the live estimate but cannot restore a credit. An online server stop,
+  a confirmed Pi-day advance, or returning to History can recheck affected days in the view.
+  Rechecks share one in-flight History read; a miss waits for the next trigger. A cached or
+  older read cannot clear a newer invalidation.
   There is no browser-clock grace. The marker certifies the recorded meter, not charger agreement
   or complete session attribution. The difference is still priced into the period total if
   either its kWh or money label rounds to zero (such as `USD 0.00`); only the line is hidden.
