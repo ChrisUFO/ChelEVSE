@@ -130,6 +130,7 @@ from transport import (  # noqa: E402
     _override_confirms,
     _require_ok,
     apply_command,
+    auth_rejection,
     enforce_current_policy,
     mqtt_command_ready,
     validate_current_request,
@@ -1047,6 +1048,8 @@ def _observe_status(transport, host, auth, *, fresh=False):
 
 def _transient_status_failure(exc):
     if isinstance(exc, requests.HTTPError):
+        if auth_rejection(exc.response):
+            return False
         code = exc.response.status_code if exc.response is not None else None
         return code in (408, 429, 500, 502, 503, 504)
     return isinstance(

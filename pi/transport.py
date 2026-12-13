@@ -128,10 +128,17 @@ class ChargerTransport:
         return self._request("delete", url, **kwargs)
 
 
-def _http_reason(resp):
+def auth_rejection(response):
+    """True only for an HTTP response that rejected access."""
+    return response is not None and response.status_code in (401, 403)
+
+
+def _http_reason(resp, *, include_body=True):
     """Short HTTP failure reason with a bounded body snippet."""
-    body = " ".join((resp.text or "").split())[:120]
     reason = f"HTTP {resp.status_code}"
+    if not include_body or auth_rejection(resp):
+        return reason
+    body = " ".join((resp.text or "").split())[:120]
     return f"{reason}: {body}" if body else reason
 
 
