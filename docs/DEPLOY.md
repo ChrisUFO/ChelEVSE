@@ -133,7 +133,7 @@ CHARGER_HOST=192.168.0.145
 FIREBASE_SERVICE_ACCOUNT=private/service-account.json
 ```
 
-Without gateway authentication, `CHARGER_HOST` is the bootstrap address: once the app has saved an address
+With `CHARGER_USER` unset on the Pi, `CHARGER_HOST` is the bootstrap address: once the app has saved an address
 in its **Charger connection** card (`settings/current.charger_host`), that value wins at startup and
 at runtime, so a DHCP lease change or a new charger no longer needs an env edit
 or a redeploy. Clear the field in the app to fall back to `CHARGER_HOST`.
@@ -461,11 +461,10 @@ to check the installed copy of the env file instead. The unchanged service
 uses systemd's `EnvironmentFile`. For the probe and direct bridge runs, use
 simple one-line `KEY=VALUE` assignments: unquoted or single/double-quoted
 without escapes, with `#`/`;` comments on their own lines. This is not full
-systemd parsing. Backslashes, continuations, unclosed quotes or trailing text
-after a closing quote in a charger credential or host line make the probe
-refuse before sending requests, with a redacted line number. A direct bridge
-run warns once and uses a permissive strip instead. Use a hostname or canonical
-IPv4 for the probe and for the authenticated Pi. Leave
+systemd parsing. Any non-blank, non-comment line outside that grammar makes
+the probe refuse before sending requests, with a redacted line number.
+A direct bridge run warns once and keeps the permissive fallback. Use a
+hostname or canonical IPv4 for the probe and for the authenticated Pi. Leave
 `CHARGER_HOST`, `CHARGER_USER` and `CHARGER_PASS` unexported in the probe shell
 so it tests the file values.
 

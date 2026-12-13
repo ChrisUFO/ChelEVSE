@@ -6154,6 +6154,21 @@ class WatchdogLoopTests(unittest.TestCase):
                         self.assertEqual(len(self.health_writes(db)), 2)
                     self.assertNotIn(bridge.WATCHDOG_ALERT_RECOVERED, notifier.bodies)
 
+    def test_deeply_nested_status_counts_failed_rounds_without_changing_auth(self):
+        depth = max(10_000, sys.getrecursionlimit() + 1)
+        reply = requests.Response()
+        reply.status_code = 200
+        reply._content = b'{"state": 1, "other":' + b'[' * depth + b'0' + b']' * depth + b'}'
+        db, session, notifier, watchdog = self.run_loop(
+            [FakeResponse(401), reply, FakeResponse(503), reply],
+            polls=3, auth=("bridge-user", token_hex(16)),
+            config=bridge.WatchdogConfig(threshold=1, auto_restart=True),
+        )
+        self.assertEqual(watchdog.failures, 3)
+        self.assertEqual([method for method, _, _ in session.calls], ["get"] * 4)
+        self.assertEqual([write[3]["auth"] for write in self.health_writes(db)], ["rejected"])
+        self.assertNotIn(bridge.WATCHDOG_ALERT_RECOVERED, notifier.bodies)
+
     def test_alternating_timeouts_and_refusals_do_not_rewrite_health_or_push(self):
         denied = FakeResponse(401)
         db, session, notifier, watchdog = self.run_loop(

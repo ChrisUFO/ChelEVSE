@@ -33,11 +33,10 @@ password leaves the API open. For the #156 firmware, choose fields of at most
 service uses systemd's `EnvironmentFile`. The auth probe and direct bridge
 runs do not emulate systemd: use simple UTF-8 `KEY=VALUE` assignments, one per
 physical line, with unquoted or single/double-quoted values without escapes
-and `#`/`;` comments on their own lines. For a charger credential or host
-line with a backslash, continuation, unclosed quote or text after the closing
-quote, the probe refuses before sending requests and reports a redacted line
-number. Direct runs warn once and strip permissively. Use a hostname or
-canonical IPv4 for the authenticated host and probe.
+and `#`/`;` comments on their own lines. Any non-blank, non-comment line
+outside that grammar makes the probe refuse before sending requests and
+report a redacted line number. Direct runs warn once and keep the permissive
+fallback. Use a hostname or canonical IPv4 for the authenticated host and probe.
 
 The health badge shows the last conclusive evidence: `rejected` for 401/403
 or locked 429 (one push per episode, no restart), `ok` after a valid `/status`

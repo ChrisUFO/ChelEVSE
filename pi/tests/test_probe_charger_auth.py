@@ -231,13 +231,13 @@ class ChargerAuthProbeTests(unittest.TestCase):
             ("CHARGER_PASS='  single quoted '  ", "  single quoted ", "\n"),
             ('CHARGER_PASS="  double quoted "  ', "  double quoted ", "\r\n"),
             (" \tCHARGER_PASS \t= \t\u00a0\u2007token\u3000\v \t", "\u00a0\u2007token\u3000\v", "\r\n"),
-            ("CHARGER_PASS=\n # CHARGER_PASS=ignored\n;CHARGER_PASS=ignored\nbad-key=value\nnot an assignment", "", "\n"),
+            ("CHARGER_PASS=\n \t\n # CHARGER_PASS=ignored\n;CHARGER_PASS=ignored", "", "\n"),
+            ('OTHER=a=b # literal\nOTHER_QUOTED="  value  "\nCHARGER_PASS=unquoted', "unquoted", "\n"),
         ):
             with self.subTest(entries=entries), mock.patch.dict(os.environ, {}, clear=True):
                 direct, loaded = self.import_with_env(entries, newline=newline)
                 self.assertIsNone(direct.ENV_FILE_PROBLEM)
                 self.assertEqual(direct.cfg("CHARGER_PASS"), expected)
-                self.assertIsNone(direct.cfg("bad-key"))
                 with mock.patch.object(loaded, "probe") as run_probe:
                     loaded.main([])
                 _, host, auth = run_probe.call_args.args
@@ -275,7 +275,7 @@ class ChargerAuthProbeTests(unittest.TestCase):
             with self.subTest(form=value.replace(secret, "<redacted>")), mock.patch.dict(os.environ, {}, clear=True):
                 direct, loaded = self.import_with_env(f"CHARGER_PASS={value}\nCHARGER_USER='also open")
                 problem = direct.ENV_FILE_PROBLEM
-                self.assertTrue(problem.startswith("private/bridge.env:3: CHARGER_PASS"))
+                self.assertEqual(problem, "private/bridge.env:3: expected a simple one-line value without escapes")
                 self.assertEqual(direct.cfg("CHARGER_PASS"), value.strip("'\""))
                 stderr = io.StringIO()
                 with (
@@ -296,6 +296,29 @@ class ChargerAuthProbeTests(unittest.TestCase):
                 ):
                     direct.main()
                 self.assertEqual(logs.getvalue().split("  ", 1)[1], f"warning: {problem}\n")
+
+    def test_probe_refuses_unsupported_lines_even_for_unrelated_settings(self):
+        secret = token_hex(16)
+        for line in (
+            "OTHER=a\\", r"OTHER=a\b", "OTHER='unclosed", 'OTHER="value" trailing',
+            "bad-key=value", "not an assignment",
+        ):
+            with self.subTest(line=line), mock.patch.dict(os.environ, {}, clear=True):
+                direct, loaded = self.import_with_env(f"CHARGER_PASS=before\n{line}\nCHARGER_PASS={secret}")
+                self.assertTrue(direct.ENV_FILE_PROBLEM.startswith("private/bridge.env:4: "))
+                self.assertEqual(direct.cfg("CHARGER_PASS"), secret)
+                stderr = io.StringIO()
+                with (
+                    mock.patch.object(loaded, "make_charger_session") as make_session,
+                    mock.patch("sys.stderr", stderr),
+                    self.assertRaises(SystemExit) as error,
+                ):
+                    loaded.main([])
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn(f"error: {direct.ENV_FILE_PROBLEM}\n", stderr.getvalue())
+                self.assertNotIn(secret, stderr.getvalue())
+                self.assertNotIn(line, stderr.getvalue())
+                make_session.assert_not_called()
 
     def test_main_rejects_legacy_numeric_host_even_without_auth(self):
         import probe_charger_auth

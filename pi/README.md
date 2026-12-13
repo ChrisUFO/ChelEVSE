@@ -377,9 +377,10 @@ credentials (it is redacted from `status/config`).
 
 The status loop counts consecutive failed `/status` rounds. A transient
 failure gets one fresh-connection retry after 2 s, without holding the shared
-transport lock. This includes an undecodable JSON body on an otherwise
-successful reply. A recovered retry clears the streak. Authentication and
-schema failures count immediately; mutating requests never get this retry.
+transport lock. This includes a JSON syntax error on an otherwise successful
+reply. A recovered retry clears the streak. Authentication and status contract
+failures (including excessive JSON nesting) count immediately; mutating
+requests never get this retry.
 The status probe refuses redirects; other requests retain their existing
 redirect handling.
 After `WATCHDOG_FAILURES` (default 5) the watchdog writes unhealthy health and
@@ -388,13 +389,15 @@ from fault onset, depending on poll phase, or up to 50 seconds in HTTP
 fallback, plus request/retry latency. `WATCHDOG_ENABLED=false`
 still disables watchdog health and alerts.
 
-`GET /status` returning HTTP 401, 403, or a locked 429 is an authentication rejection, not
-evidence that the gateway has stalled. The watchdog logs the HTTP code and
-configured username on entering rejection, never the password or the
-rejection body, and publishes `status/health.auth: rejected` on that first
-rejection, with one immediate authentication push and no restart. A 404 or an invalid status payload is still a
-contract failure, not an authentication rejection. Credentials that cannot be
-encoded for Basic auth are marked `invalid` without sending a request.
+`GET /status` returning HTTP 401, 403, or a locked 429 is an authentication
+rejection and never triggers a restart. With `CHARGER_USER` set on the Pi, the
+watchdog logs the HTTP code and configured username on entering rejection,
+never the password or rejection body. It publishes `status/health.auth: rejected`
+on that first rejection and sends one immediate authentication push. With
+`CHARGER_USER` unset, an anonymous 401 leaves `auth: disabled` and sends no
+authentication push. A 404 or an invalid status payload is a contract failure,
+not an authentication rejection. Credentials that cannot be encoded for Basic
+auth are marked `invalid` without sending a request.
 
 1. **Opt in.** `WATCHDOG_AUTO_RESTART` defaults to `false`. If enabled and
    no guard blocks recovery, one diagnostic `GET /status` confirms HTTP is
@@ -510,16 +513,17 @@ The checkout script reads the checkout's `private/bridge.env`; after redeploy,
 the installed script at `/opt/chelevse/pi/probe_charger_auth.py` reads the installed
 copy. The installed service still uses systemd's `EnvironmentFile` as the
 authority; process environment values take precedence. The probe and direct
-bridge fallback do not emulate systemd. Keep credentials and host settings
+bridge fallback do not emulate systemd. Keep all settings
 as simple UTF-8 `KEY=VALUE` assignments without a byte order mark (BOM), one per
 physical line. Use unquoted values (only ASCII spaces, tabs, and carriage
 returns are trimmed) or a single pair of matching quotes with no escapes; put
 `#`/`;` comments on their own lines. A BOM at the start of any line makes the
 probe stop before sending requests; direct runs warn once and skip that line.
-A backslash, continuation, unclosed quote, or text after the closing quote in
-`CHARGER_HOST`, `CHARGER_USER`, or `CHARGER_PASS` makes the probe stop before
-any request with a redacted line-number error. Direct runs warn once and use
-a permissively stripped value instead. Leave the `CHARGER_*` variables unexported
+Any non-blank, non-comment line outside that grammar makes the probe stop
+before any request with a redacted line-number error. This includes invalid
+keys, backslashes in values, continuations, unclosed quotes, and text after
+a closing quote. Direct runs warn once and keep the permissive fallback.
+Leave the `CHARGER_*` variables unexported
 to test the file values. The probe uses `CHARGER_HOST`, not the app's saved
 host. Both the bridge and the probe send Basic credentials as UTF-8 and
 connect directly over the LAN, ignoring proxy environment variables and

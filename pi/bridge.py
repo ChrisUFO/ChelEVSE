@@ -312,17 +312,20 @@ def load_env_file(path):
             if problem is None:
                 problem = f"{label}:{number}: UTF-8 byte order mark is not supported"
             continue
-        if line.lstrip(whitespace).startswith(("#", ";")):
+        content = line.lstrip(whitespace)
+        if not content or content.startswith(("#", ";")):
             continue
-        key, sep, value = line.partition("=")
+        key, sep, value = content.partition("=")
         key = key.strip(whitespace)
         if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", key):
+            if problem is None:
+                problem = f"{label}:{number}: expected a simple KEY=VALUE assignment"
             continue
         value = value.strip(whitespace)
         quoted = value.startswith(("'", '"'))
         if "\\" in value or (quoted and value.find(value[0], 1) != len(value) - 1):
-            if key in ("CHARGER_USER", "CHARGER_PASS", "CHARGER_HOST") and problem is None:
-                problem = f"{label}:{number}: {key} must be a simple one-line value without escapes"
+            if problem is None:
+                problem = f"{label}:{number}: expected a simple one-line value without escapes"
             values[key] = value.strip("'\"")
         else:
             values[key] = value[1:-1] if quoted else value
@@ -1169,7 +1172,7 @@ def _observe_status(transport, host, auth, *, fresh=False):
         payload = resp.json(
             parse_constant=_reject_json_constant, parse_float=_parse_finite_float,
         )
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise _InvalidStatusResponse(
             "status response is not valid JSON",
             retryable=isinstance(exc, requests.exceptions.JSONDecodeError),
