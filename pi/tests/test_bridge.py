@@ -8,6 +8,7 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from secrets import token_hex
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -5669,7 +5670,7 @@ class WatchdogLoopTests(unittest.TestCase):
     START = datetime(2026, 10, 20, 12, tzinfo=UTC)
     OUTAGE = requests.ConnectionError("charger unreachable")
 
-    def run_loop(self, script, polls, config=None, data=None, step=10, mqtt=None, on_retry=None):
+    def run_loop(self, script, polls, config=None, data=None, step=10, mqtt=None, on_retry=None, auth=None):
         db = FakeDB(data)
         clock = _Clock(self.START)
         # OUTAGE denotes an entire failed status round in the legacy matrix.
@@ -5683,7 +5684,7 @@ class WatchdogLoopTests(unittest.TestCase):
         watchdog = bridge.Watchdog(
             db,
             _host(),
-            None,
+            auth,
             transport,
             notifier,
             config or bridge.WatchdogConfig(threshold=3, auto_restart=True),
@@ -5703,7 +5704,7 @@ class WatchdogLoopTests(unittest.TestCase):
             bridge.status_loop(
                 db,
                 _host(),
-                None,
+                auth,
                 transport,
                 10,
                 tracker,
@@ -5763,6 +5764,53 @@ class WatchdogLoopTests(unittest.TestCase):
                 self.assertEqual(len(session.calls), 1)
                 self.assertEqual(session.pool_resets, [])
                 self.assertEqual(self.health(db)["last_action"], "alert")
+
+    def test_rejected_credentials_are_reported_without_leaking_or_restarting(self):
+        auth = ("bridge-user", token_hex(16))
+        for code in (401, 403):
+            with self.subTest(code=code):
+                logs = []
+                with mock.patch.object(bridge, "log", logs.append):
+                    db, session, notifier, watchdog = self.run_loop(
+                        [FakeResponse(code, text=auth[1])] * 3, polls=3, auth=auth,
+                    )
+                self.assertEqual(watchdog.failures, 3)
+                self.assertEqual(len(session.calls), 3)
+                self.assertEqual(self.posts(session), [])
+                self.assertNotIn("restart_gateway", "\n".join(logs))
+                self.assertNotIn(auth[1], "\n".join(logs))
+                self.assertNotIn(auth[1], repr(db.data))
+                self.assertEqual(self.health(db)["auth"], "rejected")
+                self.assertIn("authentication", self.health(db)["reason"])
+                self.assertTrue(any("authentication" in body for body in notifier.bodies))
+                self.assertEqual(
+                    [line for line in logs if "authentication" in line and auth[0] in line],
+                    [f"watchdog: charger authentication rejected (HTTP {code}, user {auth[0]!r})"],
+                )
+
+    def test_accepted_credentials_allow_status_and_clear_rejection(self):
+        auth = ("bridge-user", token_hex(16))
+        logs = []
+        with mock.patch.object(bridge, "log", logs.append):
+            db, session, _, watchdog = self.run_loop(
+                [FakeResponse(401)] * 3 + [FakeResponse(200, _status_payload())],
+                polls=4, auth=auth,
+            )
+        self.assertEqual([kwargs["auth"] for _, _, kwargs in session.calls], [auth] * 4)
+        self.assertEqual(watchdog.failures, 0)
+        self.assertEqual(self.health(db)["auth"], "ok")
+        self.assertEqual(db.data["status"]["current"]["state"], 1)
+        self.assertNotIn(auth[1], "\n".join(logs))
+        self.assertNotIn(auth[1], repr(db.data))
+
+    def test_unconfigured_auth_leaves_the_status_poll_unchanged(self):
+        db, session, _, watchdog = self.run_loop(
+            [FakeResponse(200, _status_payload())], polls=1,
+        )
+        self.assertIsNone(session.calls[0][2]["auth"])
+        self.assertEqual(watchdog.failures, 0)
+        self.assertEqual(self.health(db)["state"], "healthy")
+        self.assertEqual(self.health(db)["auth"], "disabled")
 
     def test_truncated_json_retries_instead_of_reporting_a_contract_failure(self):
         reply = requests.Response()
@@ -6916,6 +6964,22 @@ class MainSeedingTests(unittest.TestCase):
         ):
             bridge.main()
         return run, logs
+
+    def test_startup_names_auth_mode_once_and_never_logs_the_password(self):
+        password = token_hex(16)
+        for env, auth, message in (
+            ({}, None, "charger authentication: disabled"),
+            (
+                {"CHARGER_USER": "bridge-user", "CHARGER_PASS": password},
+                ("bridge-user", password),
+                "charger authentication: enabled (user 'bridge-user')",
+            ),
+        ):
+            with self.subTest(enabled=auth is not None):
+                run, logs = self.run_main(env=env)
+                self.assertEqual(run.call_args.args[2], auth)
+                self.assertNotIn(password, "\n".join(logs))
+                self.assertEqual([line for line in logs if line.startswith("charger authentication:")], [message])
 
     def test_the_app_value_overrides_the_environment_at_startup(self):
         run, logs = self.run_main(
