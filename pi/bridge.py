@@ -287,6 +287,7 @@ def _localnow():
 
 _ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
 _ENV_LINE = re.compile(r"([^=\r\n]*)=")
+_ENV_NEWLINE = re.compile(r"\r\n|[\r\n]")
 _ENV_WHITESPACE = re.compile(r"[ \t]*")
 _ENV_UNQUOTED = re.compile(r"(?:\\[\s\S]|[^\\\r\n])*\\?")
 _ENV_SINGLE = re.compile(r"'([^']*)(?:'|\Z)")
@@ -294,27 +295,39 @@ _ENV_DOUBLE = re.compile(r'"((?:\\[\s\S]|[^"\\])*)(?:"|\\?\Z)')
 
 
 def load_env_file(path):
-    """Read systemd EnvironmentFile values for the probe and direct runs."""
+    """Return fallback values and a redacted probe error, if any."""
     values = {}
-    if not path.is_file():
-        return values
-    with path.open(encoding="utf-8", newline="") as stream:
-        text = stream.read()
+    problem = None
+    label = os.path.relpath(path, REPO_ROOT)
+    try:
+        with path.open(encoding="utf-8", newline="") as stream:
+            text = stream.read()
+    except FileNotFoundError:
+        return values, None
+    except (OSError, UnicodeError):
+        problem = f"{label}: cannot read as a UTF-8 env file"
+        log(f"warning: {problem}")
+        return values, problem
     pos = 0
+    continued_comment = False
     while pos < len(text):
         pos = _ENV_WHITESPACE.match(text, pos).end()
-        is_comment = text[pos:pos + 1] in ("#", ";")
+        is_comment = continued_comment or text[pos:pos + 1] in ("#", ";")
         assignment = None if is_comment else _ENV_LINE.match(text, pos)
         if assignment is None:
             while pos < len(text) and text[pos] not in "\r\n":
                 pos += 1
-            if is_comment and text[pos - 1] == "\\":
-                line = len(re.findall(r"\r\n|[\r\n]", text[:pos])) + 1
-                raise ValueError(
-                    f"{path.name}:{line}: comment ends with a backslash; "
+            # Bookworm's systemd v252 treats the next physical line as comment text.
+            continued_comment = is_comment and text[pos - 1:pos] == "\\"
+            if continued_comment and problem is None:
+                line = len(_ENV_NEWLINE.findall(text, 0, pos)) + 1
+                problem = (
+                    f"{label}:{line}: comment ends with a backslash; "
                     "systemd versions disagree — remove the backslash"
                 )
-            pos += 1
+                log(f"warning: {problem}")
+            newline = _ENV_NEWLINE.match(text, pos)
+            pos = newline.end() if newline else pos + 1
             continue
         key = assignment[1].rstrip(" \t")
         pos = assignment.end()
@@ -338,10 +351,10 @@ def load_env_file(path):
             pos = match.end()
         if _ENV_KEY.fullmatch(key):
             values[key] = "".join(parts)
-    return values
+    return values, problem
 
 
-_FILE_ENV = load_env_file(REPO_ROOT / "private" / "bridge.env")
+_FILE_ENV, ENV_FILE_PROBLEM = load_env_file(REPO_ROOT / "private" / "bridge.env")
 
 
 def cfg(name, default=None):

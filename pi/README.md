@@ -503,10 +503,12 @@ From the checkout on an installed Pi:
 
 The checkout script reads the checkout's `private/bridge.env`; after redeploy,
 the installed script at `/opt/chelevse/pi/probe_charger_auth.py` reads the installed
-copy. The installed service gets its values from systemd's `EnvironmentFile`;
-the probe uses compatible value syntax. Do not end comment lines with a
-backslash: systemd versions disagree on how to read the next line, and the
-bridge's file parser refuses them. Leave the `CHARGER_*` variables unexported
+copy. The service follows the installed systemd version's `EnvironmentFile`
+parsing. The bridge's Python fallback warns and follows Bookworm's systemd v252
+behavior: a trailing backslash extends the comment onto the next physical line.
+Do not end comment lines with a backslash: systemd versions disagree on how to
+read the next line, so the probe refuses the file before sending any requests.
+Leave the `CHARGER_*` variables unexported
 to test the file values. The probe uses `CHARGER_HOST`, not the app's saved
 host. Both the bridge and the probe send Basic credentials as UTF-8 and
 connect directly over the LAN, ignoring proxy environment variables and

@@ -29,11 +29,12 @@ For gateway HTTP Basic auth, set the web-admin `www_username`/`www_password`
 in `private/bridge.env` as `CHARGER_USER`/`CHARGER_PASS`, not the commissioning
 password. A blank firmware username means `openevseadmin`; a blank web
 password leaves the API open. For the #156 firmware, choose fields of at most
-63 UTF-8 bytes each and do not use a colon in the username. Systemd loads the installed service's
-`EnvironmentFile`; the auth probe and direct bridge runs use compatible value
-syntax without shell expansion. Use UTF-8 and put comments on their own lines.
-Do not end a comment line with a backslash: systemd versions disagree on how
-to read the next line, and the bridge's file parser refuses it.
+63 UTF-8 bytes each and do not use a colon in the username. The installed service
+follows the installed systemd version's `EnvironmentFile` parsing. The auth
+probe and direct bridge runs use compatible value syntax without shell expansion.
+Use UTF-8 and put comments on their own lines. Do not end a comment line with a
+backslash: systemd versions disagree on how to read the next line, so the probe
+refuses the file before making any requests.
 Raw, single-quoted, and double-quoted values are supported. Close quotes to
 avoid consuming subsequent settings as part of the value.
 

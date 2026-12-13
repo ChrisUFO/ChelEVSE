@@ -9,7 +9,7 @@ import argparse
 
 import requests
 
-from bridge import cfg
+from bridge import ENV_FILE_PROBLEM, cfg
 from charger_host import (
     DEFAULT_CHARGER_HOST,
     HTTP_TIMEOUT,
@@ -59,6 +59,8 @@ def probe(transport, host, auth, *, emit=print):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args(argv)
+    if ENV_FILE_PROBLEM:
+        parser.error(ENV_FILE_PROBLEM)
     user = cfg("CHARGER_USER")
     auth = None if user is None else (user, cfg("CHARGER_PASS", ""))
     try:

@@ -457,10 +457,10 @@ checkout's `private/bridge.env`:
 ```
 
 After redeploy, use `/opt/chelevse/pi/.venv/bin/python /opt/chelevse/pi/probe_charger_auth.py`
-to check the installed copy of the env file instead. The service uses
-systemd's `EnvironmentFile`; the probe reads compatible file syntax. Do not end
-a comment line with a backslash: systemd versions disagree on how to read the
-next line, and the bridge's file parser refuses it. Leave
+to check the installed copy of the env file instead. The service follows the
+installed systemd version's `EnvironmentFile` parsing. Do not end a comment
+line with a backslash: systemd versions disagree on how to read the next line,
+so the probe refuses the file before sending any requests. Leave
 `CHARGER_HOST`, `CHARGER_USER` and `CHARGER_PASS` unexported in the probe shell
 so it tests the file values.
 

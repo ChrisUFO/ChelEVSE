@@ -29,6 +29,12 @@ SYSTEMD_ENV_CASES = (
     ("CHARGER_PASS", '"abc"  # note', "abc# note"),
     ("CHARGER_PASS", '"first" tail"literal"', 'firsttail"literal"'),
     ("CHARGER_PASS", "value  \\", "value  "),
+    ("CHARGER_PASS", "'first\n# not a comment\\\nlast'", "first\n# not a comment\\\nlast"),
+)
+
+COMMENT_PROBLEM = (
+    "private/bridge.env:3: comment ends with a backslash; "
+    "systemd versions disagree — remove the backslash"
 )
 
 
@@ -121,6 +127,7 @@ class ChargerAuthProbeTests(unittest.TestCase):
             mock.patch.dict(os.environ, {
                 "CHARGER_HOST": "env-host", "CHARGER_USER": "env-user",
             }, clear=True),
+            mock.patch.object(probe_charger_auth, "ENV_FILE_PROBLEM", None),
             mock.patch.object(probe_charger_auth, "probe") as run_probe,
         ):
             probe_charger_auth.main([])
@@ -168,8 +175,10 @@ class ChargerAuthProbeTests(unittest.TestCase):
                         f"CHARGER_PASS={written}\nSTATUS_INTERVAL=10\n",
                         encoding="utf-8",
                     )
+                    values, problem = bridge.load_env_file(path)
                     with (
-                        mock.patch.object(bridge, "_FILE_ENV", bridge.load_env_file(path)),
+                        mock.patch.object(bridge, "_FILE_ENV", values),
+                        mock.patch.object(probe_charger_auth, "ENV_FILE_PROBLEM", problem),
                         mock.patch.dict(os.environ, {}, clear=True),
                         mock.patch.object(bridge, "init_firestore"),
                         mock.patch.object(bridge, "run") as run_bridge,
@@ -184,7 +193,7 @@ class ChargerAuthProbeTests(unittest.TestCase):
                         self.assertEqual(args[1].host, "charger.local")
                         self.assertEqual(args[2], ("web-user", expected))
 
-    def import_with_env(self, key, value, *, probe=False):
+    def import_with_env(self, entries, *, probe=False, newline="\n"):
         def load(name, root):
             source = Path(bridge.__file__).with_name(f"{name}.py")
             spec = importlib.util.spec_from_file_location(name, source)
@@ -198,44 +207,68 @@ class ChargerAuthProbeTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "private").mkdir()
-            (root / "private" / "bridge.env").write_text(
-                f"CHARGER_HOST=charger.local\nCHARGER_USER=web-user\n{key}={value}",
-                encoding="utf-8",
-            )
+            text = newline.join(("CHARGER_HOST=charger.local", "CHARGER_USER=web-user", entries))
+            (root / "private" / "bridge.env").write_bytes(text.encode("utf-8"))
             logs = io.StringIO()
             with mock.patch.dict(sys.modules), redirect_stdout(logs):
                 loaded_bridge = load("bridge", root)
                 entrypoint = load("probe_charger_auth", root) if probe else loaded_bridge
-        self.assertEqual(logs.getvalue(), "")
-        return entrypoint
+        return entrypoint, logs.getvalue()
 
     def test_bridge_import_matches_systemd_values_without_logging_them(self):
         for index, (key, value, expected) in enumerate(SYSTEMD_ENV_CASES):
             with self.subTest(case=index), mock.patch.dict(os.environ, {}, clear=True):
-                loaded = self.import_with_env(key, value)
+                loaded, logs = self.import_with_env(f"{key}={value}")
+                self.assertEqual(logs, "")
                 self.assertEqual(loaded.cfg(key), expected)
                 self.assertEqual(loaded.cfg("CHARGER_HOST"), "charger.local")
 
-    def test_refuses_version_dependent_comments_before_selecting_credentials(self):
-        with TemporaryDirectory() as directory:
-            path = Path(directory) / "bridge.env"
-            for marker in ("#", ";"):
-                for newline in ("\n", "\r", "\r\n"):
-                    with self.subTest(marker=marker, newline=newline):
-                        lines = ["CHARGER_PASS=before", f"  {marker} comment\\", "CHARGER_PASS=after"]
-                        path.write_bytes(newline.join(lines).encode("utf-8"))
-                        with self.assertRaises(ValueError) as error:
-                            bridge.load_env_file(path)
-                        self.assertEqual(
-                            str(error.exception),
-                            "bridge.env:2: comment ends with a backslash; "
-                            "systemd versions disagree — remove the backslash",
-                        )
+    def test_bridge_import_continues_comments_with_one_redacted_warning(self):
+        secret = token_hex(16)
+        for marker in ("#", ";"):
+            for newline in ("\n", "\r", "\r\n"):
+                with self.subTest(marker=marker, newline=newline), mock.patch.dict(os.environ, {}, clear=True):
+                    loaded, logs = self.import_with_env(
+                        newline.join((
+                            f"  {marker} note\\",
+                            f"CHARGER_PASS={secret}",
+                            f"{marker} another note\\",
+                            "STATUS_INTERVAL=999\\",
+                            "CONFIG_INTERVAL=888",
+                            "STATUS_INTERVAL=20",
+                        )),
+                        newline=newline,
+                    )
+                    self.assertEqual(loaded.cfg("CHARGER_HOST"), "charger.local")
+                    self.assertEqual(loaded.cfg("CHARGER_USER"), "web-user")
+                    self.assertIsNone(loaded.cfg("CHARGER_PASS"))
+                    self.assertIsNone(loaded.cfg("CONFIG_INTERVAL"))
+                    self.assertEqual(loaded.cfg("STATUS_INTERVAL"), "20")
+                    self.assertEqual(
+                        [line.split("  ", 1)[1] for line in logs.splitlines()],
+                        [f"warning: {COMMENT_PROBLEM}"],
+                    )
+
+    def test_probe_refuses_version_dependent_comment_without_a_request(self):
+        secret = token_hex(16)
+        loaded, logs = self.import_with_env(f"# note\\\nCHARGER_PASS={secret}", probe=True)
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(loaded, "make_charger_session") as make_session,
+            mock.patch("sys.stderr", stderr),
+            self.assertRaises(SystemExit) as error,
+        ):
+            loaded.main([])
+        self.assertEqual(error.exception.code, 2)
+        self.assertTrue(stderr.getvalue().endswith(f": error: {COMMENT_PROBLEM}\n"))
+        self.assertNotIn(secret, logs + stderr.getvalue())
+        make_session.assert_not_called()
 
     def test_probe_import_and_main_match_systemd_values(self):
         for index, (key, value, expected) in enumerate(SYSTEMD_ENV_CASES):
             with self.subTest(case=index), mock.patch.dict(os.environ, {}, clear=True):
-                loaded = self.import_with_env(key, value, probe=True)
+                loaded, logs = self.import_with_env(f"{key}={value}", probe=True)
+                self.assertEqual(logs, "")
                 self.assertEqual(loaded.cfg(key), expected)
                 with mock.patch.object(loaded, "probe") as run_probe:
                     loaded.main([])
@@ -249,6 +282,7 @@ class ChargerAuthProbeTests(unittest.TestCase):
         with (
             mock.patch.dict(bridge._FILE_ENV, {"CHARGER_HOST": "file-host"}, clear=True),
             mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(probe_charger_auth, "ENV_FILE_PROBLEM", None),
             mock.patch.object(probe_charger_auth, "probe") as run_probe,
         ):
             probe_charger_auth.main([])
