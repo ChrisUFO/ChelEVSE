@@ -51,7 +51,7 @@ real environment variables take precedence.
 | Variable                          | Default               | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | --------------------------------- | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `CHARGER_HOST`                    | `192.168.0.145`       | Bootstrap charger address; the app's Charger connection value overrides it at runtime (below)                                                                                                                                                                                                                                                                                                                             |
-| `CHARGER_USER` / `CHARGER_PASS`   | unset                 | HTTP Basic auth if set on the charger (blank username is valid)                                                                                                                                                                                                                                                                                                                                                           |
+| `CHARGER_USER` / `CHARGER_PASS`   | unset                 | Installer HTTP Basic auth on every charger HTTP call when `CHARGER_USER` is set (blank values are allowed). Put both in gitignored `private/bridge.env` (`chmod 600`); leave `CHARGER_USER` unset to send no configured credentials.                                                                                                                                                                                      |
 | `FIREBASE_SERVICE_ACCOUNT`        | —                     | Path to the service-account key (**required**; relative paths resolve from the repo root)                                                                                                                                                                                                                                                                                                                                 |
 | `STATUS_INTERVAL`                 | `10`                  | Seconds between `/status` rounds without usable MQTT                                                                                                                                                                                                                                                                                                                                                                      |
 | `CONFIG_INTERVAL`                 | `60`                  | Seconds between charger config polls                                                                                                                                                                                                                                                                                                                                                                                      |
@@ -380,6 +380,13 @@ from fault onset, depending on poll phase, or up to 50 seconds in HTTP
 fallback, plus request/retry latency. `WATCHDOG_ENABLED=false`
 still disables watchdog health and alerts.
 
+`GET /status` returning HTTP 401 or 403 is an authentication rejection, not
+evidence that the gateway has stalled. The watchdog logs the HTTP code and
+configured username once until a successful poll, never the password or the
+rejection body. At escalation it alerts on authentication without attempting
+either an HTTP or an MQTT restart. A 404 or an invalid status payload is still
+a contract failure, not an authentication rejection.
+
 1. **Opt in.** `WATCHDOG_AUTO_RESTART` defaults to `false`. If enabled and
    no guard blocks recovery, one diagnostic `GET /status` confirms HTTP is
    reachable. Fresh MQTT data, an auth/contract error, or an unreachable HTTP
@@ -419,9 +426,10 @@ is intact: `status/health.mqtt_connected` becomes `false` (with
 10 s HTTP cadence. `{"state": "connected"}` clears the flag and allows
 MQTT status to resume. No announcement is not a disconnect.
 
-Pushes are edge-only: one per unhealthy episode, one if an attempted recovery
-fails, and one on recovery. The separate `Charger offline` push still fires
-on the status outage edge.
+Pushes are edge-only: one on entering an unhealthy episode, one if it changes
+to authentication rejection or an attempted recovery fails, and one on
+recovery. The separate `Charger offline` push still fires on the status outage
+edge.
 
 The journal emits hourly `gateway totals` with cumulative seconds in each
 status mode, HTTP requests by method and endpoint, accepted MQTT publishes by
@@ -432,7 +440,7 @@ use the [idle and charging request budget procedure](../docs/VALIDATION.md#gatew
 tick, so a healthy bridge writes it once:
 
 ```text
-status/health  { state, reason, http_ok, controller_ok, last_attempt_at,
+status/health  { state, reason, auth, http_ok, controller_ok, last_attempt_at,
                  attempts_last_hour, last_action, last_transport, last_result,
                  updated_at, source, mqtt_connected, mqtt_announced,
                  mqtt_last_lwt_at }
@@ -442,6 +450,10 @@ status/health  { state, reason, http_ok, controller_ok, last_attempt_at,
 `mqtt_announced`/`mqtt_last_lwt_at` are the transport fields from the MQTT
 section above (present only when MQTT is configured, and merged so they survive
 watchdog writes — the watchdog refreshes them on each of its own writes);
+`auth` is `disabled` without a configured user, `rejected` once the watchdog
+publishes a status authentication fault, or `ok` when enabled with no known
+rejection. A successful `/status` poll clears a rejection. `ok` is not a
+guarantee that other routes accept the credentials;
 `reason` is the decision's explanation (e.g. `cooldown after the last attempt
 (1800s)`, or `automatic restart disabled`); `last_action` is `restart_gateway`,
 `restart_evse`, `alert` (alert without an attempt) or `none` (a guard blocked
@@ -460,6 +472,22 @@ before assuming a firmware problem.
 **Disabling.** `WATCHDOG_ENABLED=false` stops watchdog probes, restarts, health
 writes and pushes; the failure streak is not kept. Status polling, MQTT
 transport health and the separate offline notification are unaffected.
+
+### Gateway authentication compatibility probe
+
+With `CHARGER_USER` and `CHARGER_PASS` in `private/bridge.env`, run:
+
+```bash
+pi/.venv/bin/python pi/probe_charger_auth.py
+```
+
+This one-shot probe uses `CHARGER_HOST` (real env wins over the env file), not
+the app's saved host. Use a non-secret `CHARGER_HOST` environment override if
+necessary. It compares each read-only route with and without Basic credentials,
+reports HTTP codes without bodies, and does not follow redirects or reuse
+cookies. `401 (auth required); with credentials: HTTP 200` is evidence that
+the configured Basic login works for that route. It does not probe mutations,
+write to Firestore, or restart anything. See [deployment steps](../docs/DEPLOY.md#gateway-installer-authentication).
 
 ## What the bridge writes
 

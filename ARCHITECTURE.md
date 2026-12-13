@@ -43,8 +43,8 @@
 Trust boundaries:
 
 - **Firebase** is internet-reachable and enforces access with Auth + Firestore rules.
-- **The home LAN** is trusted. The charger's HTTP API may be unauthenticated or Basic-auth; the Mosquitto listener is LAN-only and authenticated.
-- **The Pi** holds the Admin service-account key, so it is the most privileged component. The bridge initiates Firebase and charger connections; the only inbound listener is Mosquitto on the LAN. Nothing outside the LAN can connect in.
+- **The home LAN** is trusted. The charger's HTTP API may be unauthenticated or require installer Basic auth, which is not encrypted over LAN HTTP; the Mosquitto listener is LAN-only and authenticated separately.
+- **The Pi** holds the Admin service-account key and the optional charger installer credentials, so it is the most privileged component. `CHARGER_USER`/`CHARGER_PASS` belong in gitignored `private/bridge.env` (mode `600`), never in Firestore or the PWA. The bridge applies them to its charger HTTP calls; the journal can name the user but never the password. The bridge initiates Firebase and charger connections; the only inbound listener is Mosquitto on the LAN. Nothing outside the LAN can connect in.
 
 Data flow, in one line: charger → bridge → Firestore → PWA, and PWA → Firestore → bridge → charger. The bridge is the only writer of charger state and the only component that talks to the charger.
 
@@ -343,6 +343,13 @@ cursor/outbox (#267) will address that case.
 - When HTTP is the status source (or MQTT is not ready), failed rounds (including one retry for transient failures) merge `{charger_online: false, updated_at: SERVER_TIMESTAMP}` and keep the last values. Under a ready MQTT source, offline requires two consecutive failed reconciles with no snapshot; a late snapshot cancels the outage. The app distinguishes bridge staleness from charger offline with `freshnessState`, whose bounds anticipate the bridge's write policy (#93): an online snapshot that says charging is stale after 150 s (2.5× the 60 s heartbeat) and renders a "Not updating" banner, any other online snapshot after 12 min (2× the 300 s idle heartbeat plus margin) with the bridge banner, while an offline marker takes precedence with no age test.
 
 ### Commands and watchdog
+
+`GET /status` HTTP 401/403 is a non-transient authentication fault, distinct
+from a transport outage or an invalid status contract. It counts immediately
+without retry, can only alert at watchdog escalation, and never authorizes a
+restart. Watchdog writes add `status/health.auth`: `disabled` (no user),
+`rejected` (authentication rejected), or `ok` (configured, no known rejection).
+A successful `/status` poll clears `rejected`.
 
 - MQTT commands: `override/set` for pause/resume/set-current (confirmed against the retained `override` doc, with a status fallback), `rapi/in`/`rapi/out` for RAPI (serialised; replies carry no correlation id, so a short quarantine retires timed-out replies). HTTP commands use `/override` and `/rapi`.
 - The watchdog alerts by default after five consecutive failed `/status` rounds (~8–10 minutes from fault onset at the 120 s quiet MQTT cadence, depending on poll phase, or up to ~50 seconds on HTTP fallback, plus request/retry latency). With `WATCHDOG_AUTO_RESTART=true` and no blocking guard or fresh MQTT evidence, it probes `/status` and can send `POST /restart` only if that probe answers with usable status. With `http_reachable=false` it can only alert; there is no MQTT restart. In practice `restart_evse` is the usable recovery when the gateway responds but its controller fails; `restart_gateway` requires the gateway to have already answered the probe. The transition into unhealthy sends one push and recovery sends another.

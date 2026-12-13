@@ -138,8 +138,11 @@ in its **Charger connection** card (`settings/current.charger_host`), that value
 at runtime, so a DHCP lease change or a new charger no longer needs an env edit
 or a redeploy. Clear the field in the app to fall back to `CHARGER_HOST`.
 
-Optional: `CHARGER_USER`/`CHARGER_PASS` if the charger has HTTP Basic auth set,
-and `STATUS_INTERVAL`, `CONFIG_INTERVAL`, `SCHEDULE_INTERVAL`,
+For a gateway that requires installer HTTP Basic auth, set `CHARGER_USER`
+and `CHARGER_PASS` only in the gitignored `private/bridge.env`; keep the file
+mode `600` (`chmod 600 private/bridge.env`). Do not enter the password in the
+app, on the command line, or in Firestore. Leave `CHARGER_USER` unset for an
+open gateway. Optional poll settings are `STATUS_INTERVAL`, `CONFIG_INTERVAL`, `SCHEDULE_INTERVAL`,
 `SCHEDULE_RECONCILE_INTERVAL`, `COMMAND_INTERVAL`, `SETTINGS_INTERVAL` (see
 `pi/README.md`). Relative key paths resolve from the repo root.
 
@@ -425,6 +428,35 @@ sudo journalctl -u chelevse-bridge -b --no-pager | tail -20
 ```
 
 Expect `active` and a fresh `bridge started` line with no errors.
+
+### Gateway installer authentication
+
+Deploy the bridge while the charger is idle and before the gateway upgrade.
+Check the startup journal for `charger authentication: disabled` on an open
+gateway or `charger authentication: enabled (user '<user>')` with installer
+credentials configured. The device-side password change is part of the
+[#156 firmware flash](https://github.com/ChrisUFO/ChelEVSE/issues/156), not the
+bridge deployment.
+
+After changing the gateway password, update `private/bridge.env` in the
+checkout, retain mode `600`, and run the compatibility probe from that checkout:
+
+```bash
+pi/.venv/bin/python pi/probe_charger_auth.py
+```
+
+Use the installed equivalent (`/opt/chelevse/pi/.venv/bin/python
+/opt/chelevse/pi/probe_charger_auth.py`) only if its env copy is current. Confirm
+`CHARGER_HOST` points to the intended gateway, especially if the app overrides
+it. Expect per-route HTTP codes both without and with credentials; `200`
+without credentials means the route is open, and `401` or `403` followed by
+`200` with credentials shows the Basic login works. A redirect or transport
+error does not establish whether auth is required. The probe issues only GETs,
+lists unprobed mutations, and never touches Firestore or restarts the gateway.
+
+Redeploy on the next idle window to install the new env file. Confirm the
+enabled startup line, that `status/current` advances, and that
+`status/health.auth` is `ok` with no authentication rejection in the journal.
 
 ### 10.1 MQTT status transport (optional)
 
