@@ -1,10 +1,17 @@
 """Pin the one-shot auth probe to GET-only, redacted route evidence."""
 
+import os
+import sys
 import unittest
+from pathlib import Path
 from secrets import token_hex
+from unittest import mock
 
 import requests
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import bridge
 from fakes import FakeResponse, FakeSession, _host
 from transport import ChargerTransport
 
@@ -31,6 +38,7 @@ class ChargerAuthProbeTests(unittest.TestCase):
             [("get", f"http://charger{route}", credentials) for route in routes for credentials in (None, auth)],
         )
         self.assertTrue(all(call[2]["allow_redirects"] is False for call in session.calls))
+        self.assertTrue(all(call[2]["headers"]["Cookie"] == "" for call in session.calls))
         self.assertEqual(lines, [
             "/status: HTTP 200 unauthenticated; with credentials: HTTP 200",
             "/config: HTTP 401 (auth required); with credentials: HTTP 200",
@@ -43,3 +51,26 @@ class ChargerAuthProbeTests(unittest.TestCase):
             "POST /notifications/ack, POST /restart",
         ])
         self.assertNotIn(auth[1], "\n".join(lines))
+
+    def test_main_uses_bridge_env_precedence_and_disables_implicit_netrc_auth(self):
+        import probe_charger_auth
+
+        file_password = token_hex(16)
+        with (
+            mock.patch.dict(bridge._FILE_ENV, {
+                "CHARGER_HOST": "file-host", "CHARGER_USER": "file-user",
+                "CHARGER_PASS": file_password,
+            }, clear=True),
+            mock.patch.dict(os.environ, {
+                "CHARGER_HOST": "env-host", "CHARGER_USER": "env-user",
+            }, clear=True),
+            mock.patch.object(probe_charger_auth, "make_charger_session") as make_session,
+            mock.patch.object(probe_charger_auth, "probe") as run_probe,
+        ):
+            probe_charger_auth.main([])
+
+        session = make_session.return_value.__enter__.return_value
+        self.assertIs(session.trust_env, False)
+        _, host, auth = run_probe.call_args.args
+        self.assertEqual(host.base, "http://env-host")
+        self.assertEqual(auth, ("env-user", file_password))
