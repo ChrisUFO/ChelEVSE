@@ -493,6 +493,7 @@ def recovery_decision(
     auto_restart=False,
     mqtt_fresh=False,
     restart_eligible=True,
+    auth_rejected=False,
 ):
     """Decide what the watchdog does about the current failure streak.
 
@@ -517,6 +518,12 @@ def recovery_decision(
     if consecutive_failures < threshold:
         return _decision(
             "none", f"{consecutive_failures}/{threshold} consecutive failures"
+        )
+    if auth_rejected:
+        return _decision(
+            "alert",
+            "status authentication rejected",
+            "Charger authentication rejected — check the installer credentials",
         )
     if mqtt_fresh:
         return _decision("alert", "fresh MQTT observation", WATCHDOG_ALERT_MQTT_FRESH)
@@ -627,6 +634,7 @@ class Watchdog:
         self.db = db
         self.host = host
         self.auth = auth
+        self.auth_rejected = False
         self.transport = transport
         self.notifier = notifier
         self.config = config
@@ -660,7 +668,7 @@ class Watchdog:
         return controller_healthy(previous, latest)
 
     def _probe(self):
-        """One fresh ``/status`` request: ``(http_ok, payload or None)``.
+        """One fresh ``/status`` request: ``(http_ok, payload, auth_code)``.
 
         A restart is only worth attempting when the gateway answers this request
         with a usable ``/status`` reply; a timeout, connection error, auth
@@ -673,8 +681,13 @@ class Watchdog:
             _, payload = _observe_status(self.transport, self.host, self.auth)
         except (requests.RequestException, ValueError) as exc:
             log(f"watchdog: probe failed ({_offline_reason(exc)})")
-            return False, None
-        return True, payload
+            code = (
+                exc.response.status_code
+                if isinstance(exc, requests.HTTPError) and auth_rejection(exc.response)
+                else None
+            )
+            return False, None, code
+        return True, payload, None
 
     def _mqtt_ready(self):
         """True when the link and gateway announcement allow MQTT status.
@@ -689,7 +702,7 @@ class Watchdog:
         return bool(mqtt.mqtt_ready and mqtt.announced is not False)
 
     def _decide(
-        self, now, charging, http_ok, controller_ok, mqtt_fresh, restart_eligible
+        self, now, charging, http_ok, controller_ok, mqtt_fresh, restart_eligible, auth_code
     ):
         return recovery_decision(
             now=now,
@@ -709,7 +722,16 @@ class Watchdog:
             auto_restart=self.config.auto_restart,
             mqtt_fresh=mqtt_fresh,
             restart_eligible=restart_eligible,
+            auth_rejected=auth_code is not None,
         )
+
+    def _note_auth_rejection(self, code):
+        if not self.auth_rejected:
+            user = (
+                f"user {self.auth[0]!r}" if self.auth is not None else "no configured user"
+            )
+            log(f"watchdog: charger authentication rejected (HTTP {code}, {user})")
+            self.auth_rejected = True
 
     def _restart(self, device):
         """POST /restart for one device; return a short result string."""
@@ -759,7 +781,7 @@ class Watchdog:
     def write_health(self, http_ok, controller_ok):
         """Publish status/health; a failed write is a log line, not a crash.
 
-        Called on every state transition and every attempt, not on every tick,
+        Called on watchdog transitions and attempts, not on every tick,
         so a healthy bridge writes it once. Merged so neither writer erases the
         other's fields: the transport fields (``source``, ``mqtt_connected``,
         the Last Will pair) are refreshed from the live source here, so a
@@ -769,9 +791,11 @@ class Watchdog:
         costing a write.
         """
         now = self.clock()
+        auth_state = "rejected" if self.auth_rejected else "ok"
         document = {
             "state": self.state,
             "reason": self.reason,
+            "auth": "disabled" if self.auth is None else auth_state,
             "http_ok": http_ok,
             "controller_ok": controller_ok,
             "last_attempt_at": self.last_attempt_at,
@@ -800,6 +824,7 @@ class Watchdog:
             return
         self._remember(payload)
         self.failures = 0
+        self.auth_rejected = False
         if self.state == "healthy":
             return
         previous, self.state = self.state, "healthy"
@@ -813,7 +838,7 @@ class Watchdog:
             self.notifier.enqueue(WATCHDOG_ALERT_RECOVERED)
 
     def observe_failure(
-        self, charging, *, mqtt_fresh=lambda: False, restart_eligible=True
+        self, charging, *, mqtt_fresh=lambda: False, restart_eligible=True, auth_code=None
     ):
         """Count one failed round; act once the streak reaches the threshold.
 
@@ -822,6 +847,8 @@ class Watchdog:
         """
         if not self.config.enabled:
             return
+        if auth_code is not None:
+            self._note_auth_rejection(auth_code)
         self.failures += 1
         if self.failures < self.config.threshold:
             return
@@ -832,16 +859,18 @@ class Watchdog:
         # First check whether a restart could be allowed, without spending a
         # diagnostic GET on an alert-only or guard-blocked round.
         decision = self._decide(
-            now, charging, True, controller_ok, mqtt_fresh(), restart_eligible
+            now, charging, True, controller_ok, mqtt_fresh(), restart_eligible, auth_code
         )
         if decision["action"] in WATCHDOG_RESTART_ACTIONS:
-            http_ok, payload = self._probe()
+            http_ok, payload, auth_code = self._probe()
+            if auth_code is not None:
+                self._note_auth_rejection(auth_code)
             if payload is not None:
                 self._remember(payload)
                 controller_ok = self._controller_ok()
                 charging = charging or payload["state"] == 3
             decision = self._decide(
-                now, charging, http_ok, controller_ok, mqtt_fresh(), restart_eligible
+                now, charging, http_ok, controller_ok, mqtt_fresh(), restart_eligible, auth_code
             )
         action = decision["action"]
         entered = self.state != "unhealthy"
@@ -854,18 +883,19 @@ class Watchdog:
                 f"(http_ok={http_ok} controller_ok={controller_ok} "
                 f"charging={charging} mqtt_ready={mqtt_ready})"
             )
+        auth_transition = auth_code is not None and self.reason != decision["reason"]
         self.reason = decision["reason"]
         self._log_decision(decision)
 
-        alert = decision["alert"] if entered else None
-        changed = entered
+        changed = entered or auth_transition
+        alert = decision["alert"] if changed else None
         if action in WATCHDOG_RESTART_ACTIONS:
             self._attempt(
                 action, http_ok, controller_ok, charging, decision["transport"]
             )
             changed = True
         elif action == "alert":
-            if self.episode_attempts and not self.failed_alerted:
+            if auth_code is None and self.episode_attempts and not self.failed_alerted:
                 # The probe cannot reach a gateway that a restart was meant to
                 # revive: automatic recovery has failed, which is exactly what
                 # the operator has to hear. Once per episode.
@@ -1336,6 +1366,11 @@ def status_loop(
                     tracker.state == 3,
                     mqtt_fresh=mqtt_fresh,
                     restart_eligible=_transient_status_failure(exc),
+                    auth_code=(
+                        exc.response.status_code
+                        if isinstance(exc, requests.HTTPError) and auth_rejection(exc.response)
+                        else None
+                    ),
                 )
                 _, _, mqtt_ready, _, _ = _mqtt_transport_state(mqtt, transport_state)
                 if _snapshot_arrived(mqtt, mqtt_ready, mqtt_snapshots):
@@ -3163,6 +3198,10 @@ def main():
         f"{write_policy.idle_heartbeat:g}s idle, "
         f"history flush {history.flush_sec:g}s charging"
     )
+    if auth is not None:
+        log(f"charger authentication: enabled (user {user!r})")
+    else:
+        log("charger authentication: disabled")
     log(
         f"watchdog: enabled={watchdog.enabled} failures={watchdog.threshold} "
         f"auto_restart={watchdog.auto_restart} "
