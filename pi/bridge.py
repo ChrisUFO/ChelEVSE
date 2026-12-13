@@ -308,6 +308,12 @@ def load_env_file(path):
         if assignment is None:
             while pos < len(text) and text[pos] not in "\r\n":
                 pos += 1
+            if is_comment and text[pos - 1] == "\\":
+                line = len(re.findall(r"\r\n|[\r\n]", text[:pos])) + 1
+                raise ValueError(
+                    f"{path.name}:{line}: comment ends with a backslash; "
+                    "systemd versions disagree — remove the backslash"
+                )
             pos += 1
             continue
         key = assignment[1].rstrip(" \t")
@@ -723,11 +729,9 @@ class Watchdog:
         """One fresh ``/status`` request: ``(payload, failure)``.
 
         A restart is only worth attempting when the gateway answers this request
-        with a usable ``/status`` reply; a timeout, connection error, auth
-        failure or non-2xx reply means the watchdog cannot reach it (or the
-        config is wrong) and alerts instead. A stale pooled socket can make the
-        probe fail where a later poll would succeed: treated as unreachable
-        (conservative), and the next successful poll clears the streak.
+        with a usable ``/status`` reply. A failed probe is classified as a
+        transport, auth or contract failure; only a successful regular poll
+        clears the streak.
         """
         try:
             _, payload = _observe_status(self.transport, self.host, self.auth)
@@ -950,7 +954,8 @@ class Watchdog:
                 controller_ok = self._controller_ok()
                 charging = charging or payload["state"] == 3
             decision = self._decide(
-                now, charging, http_ok, controller_ok, mqtt_fresh(), True, auth_state
+                now, charging, http_ok, controller_ok, mqtt_fresh(),
+                http_ok or _transient_status_failure(probe_failure), auth_state,
             )
             if (
                 decision["action"] in WATCHDOG_RESTART_ACTIONS
@@ -973,8 +978,6 @@ class Watchdog:
                 f"(http_ok={http_ok} controller_ok={controller_ok} "
                 f"charging={charging} mqtt_ready={mqtt_ready})"
             )
-        changed = entered or self.reason != decision["reason"]
-        self.reason = decision["reason"]
         self._log_decision(decision)
 
         auth_fault = auth_state in ("rejected", "invalid")
@@ -983,11 +986,11 @@ class Watchdog:
             self.auth_alerted = True
         else:
             alert = decision["alert"] if entered else None
-        if action in WATCHDOG_RESTART_ACTIONS:
+        attempted = action in WATCHDOG_RESTART_ACTIONS
+        if attempted:
             self._attempt(
                 action, http_ok, controller_ok, charging, decision["transport"]
             )
-            changed = True
         elif action == "alert":
             if not auth_fault and self.episode_attempts and not self.failed_alerted:
                 # The probe cannot reach a gateway that a restart was meant to
@@ -995,7 +998,6 @@ class Watchdog:
                 # the operator has to hear. Once per episode.
                 alert = WATCHDOG_ALERT_FAILED
                 self.failed_alerted = True
-                changed = True
         elif (
             self.episode_attempts and self._cap_reached(now) and not self.failed_alerted
         ):
@@ -1004,26 +1006,21 @@ class Watchdog:
             # record; only the push is added.
             alert = WATCHDOG_ALERT_FAILED
             self.failed_alerted = True
-            changed = True
 
-        if self.last_attempt_at is None:
-            # Nothing was ever attempted, so there is no attempt to report: say
-            # what the watchdog did (or why a guard stopped it) instead of
-            # claiming the last attempt's fields. It never ran on a transport
-            # either, so last_transport stays null.
-            self.last_action = "alert" if action == "alert" else "none"
-            self.last_result = (
-                f"{decision['reason']}; not restarted"
-                if action == "alert"
-                else decision["reason"]
-            )
+        publish = entered or attempted or self._auth_pending
+        if publish:
+            self.reason = decision["reason"]
+            if self.last_attempt_at is None:
+                # Without an attempt, describe the decision instead.
+                self.last_action = "alert" if action == "alert" else "none"
+                self.last_result = (
+                    f"{self.reason}; not restarted" if action == "alert" else self.reason
+                )
         if alert == WATCHDOG_ALERT_FAILED:
             # One "recovery failed" push per unhealthy episode.
             self.failed_alerted = True
-        if changed or self._health_pending:
+        if publish or self._health_pending:
             self.write_health(http_ok, controller_ok)
-        else:
-            self._flush_auth_state()
         if alert is not None:
             self.notifier.enqueue(alert)
 
@@ -1150,6 +1147,14 @@ def _poll_marks(sink, mqtt):
     return sink.mqtt_generation(), mqtt.status_arrival_generation()
 
 
+class _InvalidStatusResponse(ValueError):
+    """A 2xx status reply with an unusable body, not a transport failure."""
+
+    def __init__(self, message, *, retryable=False):
+        super().__init__(message)
+        self.retryable = retryable
+
+
 def _observe_status(transport, host, auth, *, fresh=False):
     """Fetch and parse one /status observation from the charger.
 
@@ -1164,11 +1169,17 @@ def _observe_status(transport, host, auth, *, fresh=False):
     resp.raise_for_status()
     if not 200 <= resp.status_code < 300:
         raise ValueError(f"unexpected status response HTTP {resp.status_code}")
-    payload = resp.json()
+    try:
+        payload = resp.json()
+    except ValueError as exc:
+        raise _InvalidStatusResponse(
+            "status response is not valid JSON",
+            retryable=isinstance(exc, requests.exceptions.JSONDecodeError),
+        ) from None
     if not isinstance(payload, dict):
-        raise ValueError("status response is not a JSON object")
+        raise _InvalidStatusResponse("status response is not a JSON object")
     if not _is_number(payload.get("state")):
-        raise ValueError("status response has no numeric state")
+        raise _InvalidStatusResponse("status response has no numeric state")
     return parse_status(payload), payload
 
 
@@ -1180,7 +1191,9 @@ def _status_auth_evidence(exc):
         if auth_rejection(exc.response):
             return "rejected", exc.response.status_code
         return "ok", None
-    return ("ok", None) if exc is None else (None, None)
+    if exc is None or isinstance(exc, _InvalidStatusResponse):
+        return "ok", None
+    return None, None
 
 
 def _transient_status_failure(exc):
@@ -1191,8 +1204,7 @@ def _transient_status_failure(exc):
         return code in (408, 429, 500, 502, 503, 504)
     return isinstance(
         exc,
-        (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError,
-         requests.exceptions.JSONDecodeError),
+        (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError),
     ) and not isinstance(exc, requests.exceptions.SSLError)
 
 
@@ -1453,7 +1465,10 @@ def status_loop(
                 try:
                     fields, payload = _observe_status(transport, host, auth)
                 except (requests.RequestException, ValueError) as first:
-                    if not _transient_status_failure(first):
+                    if not (
+                        _transient_status_failure(first)
+                        or isinstance(first, _InvalidStatusResponse) and first.retryable
+                    ):
                         raise
                     retry_evidence = _status_auth_evidence(first)
                     if _wait_status_retry():

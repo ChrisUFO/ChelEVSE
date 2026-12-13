@@ -216,22 +216,21 @@ class ChargerAuthProbeTests(unittest.TestCase):
                 self.assertEqual(loaded.cfg(key), expected)
                 self.assertEqual(loaded.cfg("CHARGER_HOST"), "charger.local")
 
-    def test_systemd_ends_escaped_comments_at_the_physical_newline(self):
-        assignments = {
-            "CHARGER_USER": "web-user",
-            "CHARGER_PASS": "test-value",
-            "CHARGER_HOST": "charger.local",
-        }
+    def test_refuses_version_dependent_comments_before_selecting_credentials(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "bridge.env"
             for marker in ("#", ";"):
                 for newline in ("\n", "\r", "\r\n"):
                     with self.subTest(marker=marker, newline=newline):
-                        path.write_bytes("".join(
-                            f"  {marker} comment\\{newline}{key}={value}{newline}"
-                            for key, value in assignments.items()
-                        ).encode("utf-8"))
-                        self.assertEqual(bridge.load_env_file(path), assignments)
+                        lines = ["CHARGER_PASS=before", f"  {marker} comment\\", "CHARGER_PASS=after"]
+                        path.write_bytes(newline.join(lines).encode("utf-8"))
+                        with self.assertRaises(ValueError) as error:
+                            bridge.load_env_file(path)
+                        self.assertEqual(
+                            str(error.exception),
+                            "bridge.env:2: comment ends with a backslash; "
+                            "systemd versions disagree — remove the backslash",
+                        )
 
     def test_probe_import_and_main_match_systemd_values(self):
         for index, (key, value, expected) in enumerate(SYSTEMD_ENV_CASES):

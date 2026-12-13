@@ -443,8 +443,9 @@ status mode, HTTP requests by method and endpoint, accepted MQTT publishes by
 topic, recovered retries, and watchdog decisions. For the cadence comparison,
 use the [idle and charging request budget procedure](../docs/VALIDATION.md#gateway-request-budget-277).
 
-`status/health` is written on state, reason or auth changes and on every
-restart attempt — not on steady ticks, so a healthy bridge writes it once:
+The watchdog writes `status/health` on state or auth changes and on every
+restart attempt, and retries failed writes. A reason change alone does not
+trigger a write, so a steady healthy bridge writes once:
 
 ```text
 status/health  { state, reason, auth, http_ok, controller_ok, last_attempt_at,
@@ -463,10 +464,10 @@ escalation threshold), `invalid` for unusable local credentials, or `ok` when
 configured with no known credential fault. HTTP
 401/403 and the firmware's credential throttle (`429 {"msg":"locked"}`) count
 as rejections, with at most one auth push until a successful `/status` poll
-clears the episode. A usable diagnostic `/status` reply or a non-refusal HTTP
-error clears the rejection badge, but does not reset the failure streak or the
-push latch. A diagnostic that clears rejection does not trigger a restart on
-that round. If an auth-state merge fails, a later status round retries it.
+clears the episode. A `/status` response that is not an auth refusal can clear
+the badge even if the HTTP status is an error or the 2xx body is invalid. An
+unusable reply does not reset the failure streak or the push latch. A diagnostic
+that clears rejection does not trigger a restart on that round.
 `ok` does not prove that authentication is required or accepted on other routes;
 `reason` is the decision's explanation (e.g. `cooldown after the last attempt
 (1800s)`, or `automatic restart disabled`); `last_action` is `restart_gateway`,
@@ -476,7 +477,7 @@ the attempt);
 until one exists); `last_result` is the outcome of the last attempt (`HTTP 200`
 / `failed (…)`), or the explanation when no attempt has been
 made. Once an attempt exists, the attempt's fields stay on record for the rest of
-the process — later probe results are carried by `http_ok` and `reason`.
+the process — `http_ok` and `reason` reflect the most recent watchdog write.
 
 **When a physical power cycle may be required.** A gateway that answers
 nothing over HTTP will not be restarted by the watchdog. If `http_ok` and
@@ -492,7 +493,9 @@ transport health and the separate offline notification are unaffected.
 `CHARGER_USER` and `CHARGER_PASS` are the gateway's web-admin
 `www_username`/`www_password`, not its Installer Tools/commissioning password.
 If the firmware username is blank, set `CHARGER_USER=openevseadmin`; a blank
-firmware web password leaves the API open. From the checkout on an installed Pi:
+firmware web password leaves the API open. For the #156 firmware, each Basic
+field must be at most 63 UTF-8 bytes, and the username must not contain a colon.
+From the checkout on an installed Pi:
 
 ```bash
 /opt/chelevse/pi/.venv/bin/python pi/probe_charger_auth.py
@@ -501,7 +504,9 @@ firmware web password leaves the API open. From the checkout on an installed Pi:
 The checkout script reads the checkout's `private/bridge.env`; after redeploy,
 the installed script at `/opt/chelevse/pi/probe_charger_auth.py` reads the installed
 copy. The installed service gets its values from systemd's `EnvironmentFile`;
-the probe matches its value syntax. Leave the `CHARGER_*` variables unexported
+the probe uses compatible value syntax. Do not end comment lines with a
+backslash: systemd versions disagree on how to read the next line, and the
+bridge's file parser refuses them. Leave the `CHARGER_*` variables unexported
 to test the file values. The probe uses `CHARGER_HOST`, not the app's saved
 host. Both the bridge and the probe send Basic credentials as UTF-8 and
 connect directly over the LAN, ignoring proxy environment variables and

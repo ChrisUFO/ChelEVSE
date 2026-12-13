@@ -237,7 +237,7 @@ live session and the whole history immediately.
 
 ## Security model
 
-- `CHARGER_USER`/`CHARGER_PASS` are the gateway's optional web-admin Basic credentials (`www_username`/`www_password`), not its commissioning password. A blank firmware username defaults to `openevseadmin`; a blank web password leaves the API open. Keep the credential only in gitignored `private/bridge.env` (mode `600`), not in the app or Firestore.
+- `CHARGER_USER`/`CHARGER_PASS` are the gateway's optional web-admin Basic credentials (`www_username`/`www_password`), not its commissioning password. A blank firmware username defaults to `openevseadmin`; a blank web password leaves the API open. For the #156 firmware, choose at most 63 UTF-8 bytes per field and no colon in the username. Keep the credential only in gitignored `private/bridge.env` (mode `600`), not in the app or Firestore. Do not end comment lines in that file with a backslash.
 - The repo is **public**; every deployment value (service-account key, Firebase config, charger default) lives in gitignored files. See `private.example/`. Without gateway authentication, the app's **Charger connection** card can override `CHARGER_HOST` without a restart; clearing the field restores the local default. With authentication enabled, the bridge only uses the locally configured address.
 - Access control is Google Sign-In (Firebase Auth) plus an owner-managed allowlist: `private/acl.txt` (gitignored) is synced to Firestore grant docs by `pi/acl.py`, and rules only serve data to granted users. Commands are whitelisted and validated; only the bridge's service account writes status/history.
 - Deploys are guarded: `scripts/check-firebase-project.mjs` refuses a release whose target project and service-account key disagree.

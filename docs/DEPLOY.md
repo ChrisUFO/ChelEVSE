@@ -441,6 +441,9 @@ credentials configured. Configure the gateway's web-admin credential
 [#156 firmware flash](https://github.com/ChrisUFO/ChelEVSE/issues/156), not the
 bridge deployment. Use `openevseadmin` for `CHARGER_USER` if the firmware's
 web username is blank. A blank web password leaves the HTTP API open.
+For the #156 firmware, choose a username and password of at most 63 UTF-8 bytes
+each (not 63 characters), with no colon in the username. A browser login can
+accept credentials that exceed the firmware's Basic auth limit.
 The Installer Tools/commissioning password is separate and does not protect
 the REST API.
 
@@ -455,7 +458,9 @@ checkout's `private/bridge.env`:
 
 After redeploy, use `/opt/chelevse/pi/.venv/bin/python /opt/chelevse/pi/probe_charger_auth.py`
 to check the installed copy of the env file instead. The service uses
-systemd's `EnvironmentFile`; the probe reads the matching file syntax. Leave
+systemd's `EnvironmentFile`; the probe reads compatible file syntax. Do not end
+a comment line with a backslash: systemd versions disagree on how to read the
+next line, and the bridge's file parser refuses it. Leave
 `CHARGER_HOST`, `CHARGER_USER` and `CHARGER_PASS` unexported in the probe shell
 so it tests the file values.
 
