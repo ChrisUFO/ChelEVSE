@@ -177,7 +177,8 @@ live session and the whole history immediately.
   when they add up to the session's energy total within `max(250 Wh, 2%)` — the band that allows for
   the one legitimate shortfall (the first charging tick supplies the counter baseline only). Anything
   else falls back to the whole stored span, byte-identically to a session with no intervals: a
-  mid-charge bridge restart leaves the pre-restart energy in the total and in no interval, and a
+  clean bridge stop checkpoints the measured open block for restart; an unclean stop or a failed
+  checkpoint can still leave its energy out of the intervals and sometimes out of the total. A
   counter reset or a dropped implausible reading can make the intervals disagree in either
   direction. When a usable interval list cannot be priced (a malformed timestamp or an unreadable
   rate), the figure is hidden rather than guessed. A schedule with any uncovered dates or base-less
