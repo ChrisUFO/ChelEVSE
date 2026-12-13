@@ -1,0 +1,298 @@
+"""Clean-stop projections, resume identity and ambiguous Firestore writes."""
+
+import copy
+import sys
+import unittest
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import bridge  # noqa: E402
+from fakes import FakeDB, FakeDocument, FakeQuery  # noqa: E402
+
+
+class SessionCheckpointTests(unittest.TestCase):
+    def setUp(self):
+        self.db = FakeDB()
+        self.tracker = bridge.StatusTracker(self.db)
+        self.start = self.now = datetime(2026, 1, 5, 10, tzinfo=UTC)
+        self.clock = 1000
+        for target, name, effect in (
+            (bridge, "_utcnow", lambda: self.now),
+            (bridge.time, "monotonic", lambda: self.clock),
+            (bridge.time, "clock_gettime", lambda *_: self.clock),
+        ):
+            patch = mock.patch.object(target, name, side_effect=effect)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def tick(self, state, wh, elapsed, *, seconds=900, vehicle=1, **provenance):
+        self.now += timedelta(seconds=seconds)
+        self.clock += seconds
+        data = {"state": state, "session_energy": wh, "elapsed": elapsed}
+        if vehicle is not None:
+            data["vehicle"] = vehicle
+        self.tracker.observe(data, **provenance)
+
+    def begin(self, wh=6000):
+        self.tick(3, 0, 0, seconds=0)
+        self.tick(3, wh, 3600, seconds=3600)
+
+    def checkpoint(self):
+        self.tracker.checkpoint_session("test")
+
+    def stop(self):
+        self.tracker.drain_session(write_timeout=lambda: 5)
+
+    def restart(self, *, wh=6000, state=3):
+        self.db.data["status"] = {
+            "current": {"state": state, "session_energy": wh, "elapsed": 3600}
+        }
+        self.tracker = bridge.StatusTracker(self.db)
+        self.tracker.seed()
+
+    def only(self):
+        (item,) = self.db.data.get("sessions", {}).items()
+        return item
+
+    def assert_closed(self, wh, *, intervals=1):
+        _, record = self.only()
+        self.assertEqual(record["wh"], wh)
+        self.assertEqual(len(record["intervals"]), intervals)
+        self.assertAlmostEqual(sum(iv["wh"] for iv in record["intervals"]), wh)
+        self.assertFalse({"open", "writer", "seq"} & record.keys())
+        return record
+
+    def test_projection_rewrites_one_interval_and_keeps_id(self):
+        self.begin()
+        self.checkpoint()
+        session_id, first = self.only()
+        self.tick(3, 7000, 4500)
+        self.checkpoint()
+        updated_id, second = self.only()
+        self.assertEqual(updated_id, session_id)
+        self.assertIs(second["open"], True)
+        self.assertEqual(second["writer"], first["writer"])
+        self.assertGreater(second["seq"], first["seq"])
+        self.assertEqual(len(second["intervals"]), 1)
+        self.assertGreater(second["intervals"][0]["ended_at"], first["intervals"][0]["ended_at"])
+        self.assertEqual(second["intervals"][0]["wh"], 7000)
+
+    def test_in_block_reset_projection_is_byte_identical_at_close(self):
+        results = []
+        for checkpointed in (False, True):
+            self.db = FakeDB()
+            self.tracker = bridge.StatusTracker(self.db)
+            self.now = self.start
+            self.begin()
+            if checkpointed:
+                self.checkpoint()
+            self.tick(3, 0, 0)
+            self.tick(3, 2000, 900)
+            if checkpointed:
+                self.checkpoint()
+            self.tick(1, 2000, 900)
+            results.append(copy.deepcopy(self.assert_closed(8000)))
+        self.assertEqual(results[0], results[1])
+
+    def test_clean_stop_resumes_from_checkpoint_not_newer_status_seed(self):
+        self.begin()
+        self.stop()
+        session_id, stored = self.only()
+        self.assertIs(stored["open"], True)
+        self.restart(wh=6500)
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(3, 7000, 4500)
+            self.tick(1, 7000, 4500)
+        self.assertEqual(self.only()[0], session_id)
+        self.assert_closed(7000)
+        lines = [call.args[0] for call in log.call_args_list]
+        self.assertTrue(any("counter continued from 6000 Wh" in line for line in lines))
+        self.assertFalse(any("stale seed step trimmed" in line for line in lines))
+
+    def test_between_block_reset_keeps_resumed_base(self):
+        self.begin()
+        self.stop()
+        self.restart()
+        self.tick(3, 7000, 4500)
+        self.tick(1, 0, 0)
+        self.tick(3, 0, 0)
+        self.tick(3, 2000, 900)
+        self.tick(1, 2000, 900)
+        self.assert_closed(9000, intervals=2)
+
+    def test_in_block_reset_after_resume_keeps_resumed_base(self):
+        self.begin()
+        self.stop()
+        self.restart()
+        self.tick(3, 7000, 4500)
+        self.tick(3, 0, 0)
+        self.tick(3, 2000, 900)
+        self.tick(1, 2000, 900)
+        self.assert_closed(9000)
+
+    def test_crash_before_first_checkpoint_keeps_legacy_behavior(self):
+        self.begin()
+        self.restart()
+        self.assertFalse(self.db.data.get("sessions"))
+        self.tick(3, 7000, 4500)
+        self.tick(1, 7000, 4500)
+        _, record = self.only()
+        self.assertEqual(record["wh"], 7000)
+        self.assertEqual(record["intervals"][0]["wh"], 1000)
+
+    def test_idle_restart_and_shutdown_write_nothing(self):
+        self.restart(wh=0, state=1)
+        self.tick(1, 0, 0, vehicle=0)
+        self.stop()
+        self.assertEqual(self.db.writes, [])
+
+    def test_live_absence_clears_exact_document_and_severs_identity(self):
+        self.begin()
+        self.stop()
+        session_id, original = self.only()
+        self.db.collection("sessions").document("later").set(
+            {"started_at": self.now, "ended_at": self.now + timedelta(seconds=1), "wh": 1}
+        )
+        self.restart(wh=0, state=1)
+        self.tick(1, 0, 0, vehicle=0)
+        closed = self.db.data["sessions"][session_id]
+        self.assertEqual(closed, {k: v for k, v in original.items() if k not in {"open", "writer", "seq"}})
+        self.tick(3, 0, 0)
+        self.tick(3, 2000, 900)
+        self.tick(1, 2000, 900)
+        self.assertEqual(sorted(row["wh"] for row in self.db.data["sessions"].values()), [1, 2000, 6000])
+
+    def test_live_pause_keeps_plug_in_identity(self):
+        self.begin()
+        self.stop()
+        self.restart(state=1)
+        self.tick(1, 6000, 3600)
+        self.assert_closed(6000)
+        self.tick(3, 6100, 3700)
+        self.tick(3, 7000, 4500)
+        self.tick(1, 7000, 4500)
+        self.assert_closed(7000, intervals=2)
+
+    def test_missing_boolean_and_cached_vehicle_do_not_sever_identity(self):
+        self.begin()
+        self.stop()
+        self.restart(state=1)
+        for vehicle in (None, False, "0"):
+            self.tick(1, 0, 0, vehicle=vehicle)
+        self.tick(1, 0, 0, vehicle=0, vehicle_fresh=False)
+        self.assertIs(self.only()[1]["open"], True)
+        self.tick(3, 7000, 4500)
+        self.tick(1, 7000, 4500)
+        self.assert_closed(7000)
+
+    def test_cleared_counter_after_outage_splits_and_removes_marker(self):
+        self.begin()
+        self.stop()
+        old_id, _ = self.only()
+        self.restart()
+        self.tick(3, 100, 0, seconds=20000)
+        self.tick(3, 1200, 900)
+        self.tick(1, 1200, 900)
+        self.assertEqual(sorted(row["wh"] for row in self.db.data["sessions"].values()), [1200, 6000])
+        self.assertNotIn("open", self.db.data["sessions"][old_id])
+
+    def test_repeated_boot_before_a_live_observation_is_idempotent(self):
+        self.begin()
+        self.stop()
+        _, original = self.only()
+        self.restart()
+        self.stop()
+        self.restart()
+        self.assertEqual(self.only()[1], original)
+        self.tick(3, 7000, 4500)
+        self.tick(1, 7000, 4500)
+        self.assert_closed(7000)
+
+    def test_commit_then_raise_reprojects_and_closes_without_counting_twice(self):
+        self.begin()
+        self.db.lose_next_write_ack = True
+        self.checkpoint()
+        self.assertFalse(self.tracker.pending_sessions)
+        self.assertEqual(self.only()[1]["wh"], 6000)
+        self.checkpoint()
+        self.assertEqual(self.only()[1]["wh"], 6000)
+        self.tick(3, 7000, 4500)
+        self.db.lose_next_write_ack = True
+        self.checkpoint()
+        self.tick(1, 7000, 4500)
+        self.assert_closed(7000)
+
+    def test_commit_then_raise_followed_immediately_by_restart(self):
+        self.begin()
+        self.db.lose_next_write_ack = True
+        self.stop()
+        self.restart()
+        self.tick(3, 6000, 3600, seconds=1)
+        self.tick(1, 6000, 3600)
+        self.assert_closed(6000)
+
+    def test_boot_lookup_failure_defers_close_and_replays_after_backoff(self):
+        self.begin()
+        self.stop()
+        before = len(self.db.writes)
+        with mock.patch.object(FakeQuery, "stream", side_effect=RuntimeError("offline")) as query:
+            self.restart(wh=6900)
+            self.tick(3, 7000, 4500, seconds=1)
+            self.tick(1, 7000, 4500, seconds=1)
+            self.assertEqual(query.call_count, 1)
+            self.assertEqual(len(self.db.writes), before)
+        self.tick(1, 7000, 4500)
+        self.assert_closed(7000)
+
+    def test_create_collision_does_not_overwrite_occupied_id(self):
+        self.begin()
+        self.db.collection("sessions").document(str(int(self.start.timestamp()))).set({"foreign": 1})
+        self.checkpoint()
+        self.assertEqual(self.only()[1], {"foreign": 1})
+
+    def test_cas_does_not_write_without_snapshot_version(self):
+        self.begin()
+        self.stop()
+        original = self.only()[1]
+        with mock.patch.object(self.db, "document_version", return_value=None):
+            self.tick(3, 7000, 4500)
+            self.checkpoint()
+        self.assertEqual(self.only()[1], original)
+
+    def test_mutation_between_lookup_and_update_is_not_overwritten(self):
+        self.begin()
+        self.stop()
+        self.tick(3, 7000, 4500)
+        original_update = FakeDocument.update
+        raced = False
+
+        def race(ref, *args, **kwargs):
+            nonlocal raced
+            if not raced:
+                raced = True
+                ref.set({"wh": 9999, "writer": "foreign"}, merge=True)
+            return original_update(ref, *args, **kwargs)
+
+        with mock.patch.object(FakeDocument, "update", race):
+            self.checkpoint()
+        self.assertTrue(raced)
+        self.assertEqual(self.only()[1]["wh"], 9999)
+        self.assertEqual(self.only()[1]["writer"], "foreign")
+
+    def test_stale_pending_close_cannot_overwrite_later_write(self):
+        self.begin()
+        self.stop()
+        self.db.fail_writes = True
+        self.tick(1, 6000, 3600)
+        self.assertTrue(self.tracker.pending_sessions)
+        self.db.fail_writes = False
+        session_id, _ = self.only()
+        self.db.collection("sessions").document(session_id).set(
+            {"wh": 7000, "writer": "other", "seq": 1}, merge=True
+        )
+        self.tick(1, 6000, 3600)
+        self.assertEqual(self.only()[1]["wh"], 7000)
+        self.assertFalse(self.tracker.pending_sessions)
