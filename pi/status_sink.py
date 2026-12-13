@@ -284,7 +284,8 @@ class StatusSink:
                 return False
             observed_local = _localnow()
             self._apply(
-                fields, source, complete, counter_fresh, status_fresh, observed_at, observed_local
+                fields, source, complete, counter_fresh, status_fresh, observed_at, observed_local,
+                vehicle_fresh=source != "mqtt" or vehicle_fresh,
             )
             if source == "mqtt" and status_fresh:
                 self._mqtt_applies += 1
@@ -500,7 +501,7 @@ class StatusSink:
             self._check_day_close()
 
     def drain_history(self, *, started_at=None):
-        """Try meter and session writes within the stop budget, then check markers.
+        """Flush history, checkpoint/drain sessions, then check day-close markers.
 
         The status and MQTT loops are daemon threads ``run()`` never joins,
         so an apply can still be mid-flight when the drain fires; every
@@ -618,7 +619,8 @@ class StatusSink:
             return self._consider_publish()
 
     def _apply(
-        self, fields, source, complete, counter_fresh, status_fresh, observed_at, observed_local
+        self, fields, source, complete, counter_fresh, status_fresh, observed_at, observed_local,
+        *, vehicle_fresh,
     ):
         tracker = self.tracker
         # The health-only temps and the reconciliation-only period counters
@@ -655,7 +657,10 @@ class StatusSink:
         # A pre-seed burst has no state observation to make: absent state
         # would read as "not charging" and stop a session that is still running.
         if complete:
-            tracker.observe(fields, counter_fresh=counter_fresh)
+            tracker.observe(
+                fields, counter_fresh=counter_fresh, vehicle_fresh=vehicle_fresh,
+                observed_local=observed_local,
+            )
             # The stop stamp rides the accumulated view (issue #122): the
             # tracker's charging_stopped_at is what the document should
             # carry. It merges only once one exists -- seeded from the

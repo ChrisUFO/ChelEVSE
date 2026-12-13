@@ -1692,6 +1692,27 @@ function recordedPrefix() {
   };
 }
 
+test('an open checkpoint prices its intervals and only the residual live tail', () => {
+  const settings = nightly();
+  const checkpoint = { ...recordedPrefix(), open: true, writer: 'bridge-a', seq: 1 };
+  const status = prefixSnapshot(17.5 * 3600);
+  const archived = sessionCostSpans(checkpoint);
+  assert.equal(archived.length, 2);
+  const live = liveSessionContribution(status, [checkpoint], settings);
+  assert.deepEqual(live, {
+    started_at: prefixAt(16).getTime(),
+    ended_at: prefixAt(18).getTime(),
+    wh: 1539,
+  });
+  const totals = sessionBucketCost(
+    periodCostSpans(status, [checkpoint], settings, true),
+    prefixDay,
+    12,
+    settings,
+  );
+  assert.equal(totals.coveredWh, 12000);
+});
+
 test('zero overlap with a possible prefix prices only the archive, with or without open', () => {
   const settings = nightly();
   // This snapshot could be the same plug-in after a timer reset or a replug

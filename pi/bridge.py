@@ -3327,6 +3327,8 @@ def run(
     # within the remaining stop budget before checking close.
     # The sink lock serializes all three with still-running daemon threads.
     # A failed drain is logged; whatever remains pending is lost on exit.
+    # One apply-lock hold orders the meter flush, session checkpoint/retries,
+    # and day-close check within the shared systemd stop budget.
     sink.drain_history(started_at=_stop_requested_at)
 
 

@@ -1188,6 +1188,25 @@ class MidnightCancellationTests(ArchiveBase):
 class MidChargeRestartLossTests(ArchiveBase):
     """The Nov 1 class disclosed on the live path: wh kept, intervals short."""
 
+    def test_resumed_checkpoint_prefix_reseeds_even_if_block_closes_before_prime(self):
+        self.seed_marker()
+        self.apply(_at(20, 10), 3, 0, 1000)
+        self.apply(_at(20, 11), 3, 6000, 1006)
+        self.sink.drain_history()
+        (checkpoint,) = self.db.data["sessions"].values()
+        self.assertIs(checkpoint["open"], True)
+        self.recon = archive_reconcile.ArchiveReconciler(self.db)
+        self.recon._started_at = _at(20, 11) + timedelta(seconds=1)
+        self.tracker = archive_reconcile.SessionBasisTracker(self.db, basis=self.recon.basis)
+        self.tracker.seeded = True
+        self.tracker.total_energy = 1006
+        self.sink = bridge.StatusSink(self.db, self.tracker, _QuietNotifier())
+        self.apply(_at(20, 12), 3, 12000, 1012)
+        self.apply(_at(20, 13), 1, 12000, 1012)
+        self.tick(_at(21, 12))
+        self.assertEqual(self.verdict_writes(), [])
+        self.assertEqual(self.recon.basis.basis_for_day("2026-11-20"), 12000)
+
     def test_a_mid_charge_restarts_intervals_are_disclosed_as_the_gap(self):
         # A bridge restart mid-charge keeps the record's wh whole (the
         # charger's cumulative) but its intervals carry only the

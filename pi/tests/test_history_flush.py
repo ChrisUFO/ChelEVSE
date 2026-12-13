@@ -415,7 +415,7 @@ class SinkIntervalTests(unittest.TestCase):
 class ShutdownDrainTests(unittest.TestCase):
     """run() drains the accumulator once the loops stop (the SIGTERM path)."""
 
-    def test_stop_drains_pending_history_before_exit(self):
+    def test_stop_drains_pending_history_before_checkpointing_the_open_block(self):
         db = FakeDB()
 
         def stopped_charging(
@@ -424,14 +424,15 @@ class ShutdownDrainTests(unittest.TestCase):
             # The sink the loops share: one baseline observation, then a
             # charging burst, then the stop event (SIGTERM/SIGINT) ends the
             # command loop with the energy still pending.
-            sink.apply_status(
-                bridge.parse_status(status_payload(state=3, total_energy=100)),
-                "http",
-            )
-            sink.apply_status(
-                bridge.parse_status(status_payload(state=3, total_energy=100.04)),
-                "http",
-            )
+            start = datetime(2026, 10, 21, 21, tzinfo=UTC)
+            for elapsed, wh in ((0, 0), (60, 40)):
+                with (
+                    mock.patch.object(bridge, "_utcnow", return_value=start + timedelta(seconds=elapsed)),
+                    mock.patch.object(bridge.time, "clock_gettime", return_value=100 + elapsed),
+                ):
+                    sink.apply_status(bridge.parse_status(status_payload(
+                        state=3, total_energy=100 + wh / 1000, session_energy=wh, elapsed=elapsed,
+                    )), "http")
 
         with mock.patch.object(bridge, "status_loop"), mock.patch.object(
             bridge, "config_loop"
@@ -457,6 +458,12 @@ class ShutdownDrainTests(unittest.TestCase):
         self.assertAlmostEqual(history[day]["kwh"], 0.04)
         (hour,) = history[day]["hours"]
         self.assertAlmostEqual(history[day]["hours"][hour], 0.04)
+        (checkpoint,) = db.data["sessions"].values()
+        self.assertIs(checkpoint["open"], True)
+        self.assertEqual(checkpoint["wh"], 40)
+        self.assertEqual(checkpoint["intervals"][0]["wh"], 40)
+        self.assertEqual([write[1] for write in db.writes if write[1] in ("history", "sessions")],
+                         ["history", "sessions"])
 
     def test_the_drain_waits_for_an_apply_holding_the_sink_lock(self):
         # The drain must serialize with the applies on the sink's lock, not

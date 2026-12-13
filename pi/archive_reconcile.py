@@ -199,11 +199,9 @@ class SessionBasisTracker(StatusTracker):
         super().__init__(db, history=history, counter=counter)
         self.basis = basis
 
-    def _track_interval(self, charging, previous_energy, gap, connected):
-        delta = super()._track_interval(charging, previous_energy, gap, connected)
+    def _attribute_session_delta(self, delta, observed_local):
         if self.basis is not None and delta > 0:
-            self.basis.observe(delta, _localnow())
-        return delta
+            self.basis.observe(delta, observed_local)
 
 
 def _next_local_midnight(moment, zone):
@@ -320,6 +318,9 @@ class ArchiveReconciler:
 
     def tick(self, now_local, sink):
         """One cadence pass: prime once, retry last-visit failures, verdict."""
+        with sink._lock:
+            if getattr(sink.tracker, "session_recovery_pending", False):
+                return
         if not self._primed and not self._prime(now_local, sink):
             # The prime retries next tick, but unknown marks it already
             # queued (the straddle scan ran; a verdict or marker write
@@ -602,8 +603,17 @@ class ArchiveReconciler:
         # interval straddling a local midnight marks every day it touched
         # inexact: the constant-power split is an approximation, and a
         # verdict written once must be raw, never approximate.
+        # The resumed block can close before this read, extending the very
+        # interval that held the pre-boot energy. Use its boot snapshot so
+        # the end-time filter still separates the archive from the live basis.
+        with sink._lock:
+            prefix = getattr(sink.tracker, "boot_session_prefix", None)
+        if prefix is not None:
+            session_id, record = prefix
+            if session_id in records:
+                records[session_id] = record
         archived = {}
-        for record in records:
+        for record in records.values():
             for entry in record.get("intervals") or []:
                 interval = _usable_interval(entry)
                 if interval is None:
@@ -780,4 +790,4 @@ class ArchiveReconciler:
             .where(filter=firestore.FieldFilter("ended_at", ">=", start_utc))
             .stream()
         )
-        return [snapshot.to_dict() or {} for snapshot in snapshots]
+        return {snapshot.id: snapshot.to_dict() or {} for snapshot in snapshots}

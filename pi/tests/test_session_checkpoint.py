@@ -133,6 +133,20 @@ class SessionCheckpointTests(unittest.TestCase):
         self.tick(1, 2000, 900)
         self.assert_closed(9000)
 
+    def test_resume_uses_archived_wh_and_raw_close_from_same_reset_observation(self):
+        self.begin()
+        self.tick(3, 0, 0)
+        self.tick(3, 2000, 900)
+        self.stop()
+        self.assertEqual((self.only()[1]["wh"], self.only()[1]["counter_close_wh"]), (8000, 2000))
+        self.restart(wh=2300)
+        self.tick(3, 0, 0, seconds=1)  # A single zero does not replace the boot baseline.
+        self.tick(3, 2500, 1200)
+        self.tick(3, 0, 0)
+        self.tick(3, 1000, 900)
+        self.tick(1, 1000, 900)
+        self.assert_closed(9500)
+
     def test_crash_before_first_checkpoint_keeps_legacy_behavior(self):
         self.begin()
         self.restart()
@@ -296,3 +310,19 @@ class SessionCheckpointTests(unittest.TestCase):
         self.tick(1, 6000, 3600)
         self.assertEqual(self.only()[1]["wh"], 7000)
         self.assertFalse(self.tracker.pending_sessions)
+
+    def test_pending_pause_does_not_clobber_own_checkpoint_with_lost_ack(self):
+        self.begin()
+        self.db.fail_writes = True
+        self.tick(1, 6000, 3600)
+        self.tick(3, 6100, 3700)
+        self.tick(3, 7000, 4500)
+        self.assertTrue(self.tracker.pending_sessions)
+        self.db.fail_writes = False
+        self.db.lose_next_write_ack = True
+        self.stop()
+        self.assertFalse(self.tracker.pending_sessions)
+        self.assertIs(self.only()[1]["open"], True)
+        self.assertEqual(self.only()[1]["wh"], 7000)
+        self.tick(1, 7000, 4500)
+        self.assert_closed(7000, intervals=2)
