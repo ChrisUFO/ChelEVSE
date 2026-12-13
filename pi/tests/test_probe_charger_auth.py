@@ -30,6 +30,10 @@ SYSTEMD_ENV_CASES = (
     ("CHARGER_PASS", '"first" tail"literal"', 'firsttail"literal"'),
     ("CHARGER_PASS", "value  \\", "value  "),
     ("CHARGER_PASS", "'first\n# not a comment\\\nlast'", "first\n# not a comment\\\nlast"),
+    ("CHARGER_PASS", "", ""),
+    ("CHARGER_PASS", 'first\n="unrecognized\nCHARGER_PASS=last', "last"),
+    ("CHARGER_PASS", "first\nbad-key='unrecognized\nCHARGER_PASS=last", "last"),
+    ("CHARGER_PASS", "first\n=value\nCHARGER_PASS=", ""),
 )
 
 COMMENT_PROBLEM = (
@@ -101,6 +105,39 @@ class ChargerAuthProbeTests(unittest.TestCase):
             f"{route}: HTTP 401 (auth required); with credentials: HTTP 200"
             for route in GET_ROUTES
         ])
+
+    def test_non_utf8_redirect_does_not_abort_probe_or_leak_location(self):
+        from probe_charger_auth import GET_ROUTES, probe
+
+        secret = token_hex(16)
+        lines = []
+
+        def send(request, **kwargs):
+            response = requests.Response()
+            response.url = request.url
+            response.status_code = 200
+            response._content = b""
+            if request.path_url == "/status":
+                response.status_code = 302
+                response.headers["Location"] = f"http://elsewhere/{secret}é"
+            return response
+
+        with make_charger_session() as session:
+            adapter = session.get_adapter("http://charger/")
+            with mock.patch.object(adapter, "send", side_effect=send) as wire:
+                probe(ChargerTransport(session), _host(), ("user", "test"), emit=lines.append)
+
+        self.assertEqual(
+            [call.args[0].path_url for call in wire.call_args_list],
+            [route for route in GET_ROUTES for _ in range(2)],
+        )
+        self.assertEqual(
+            lines[0],
+            "/status: invalid redirect (auth requirement unknown); "
+            "with credentials: invalid redirect (auth requirement unknown)",
+        )
+        self.assertEqual(lines[-2], "/notifications: HTTP 200 unauthenticated; with credentials: HTTP 200")
+        self.assertNotIn(secret, "\n".join(lines))
 
     def test_invalid_basic_credentials_are_reported_without_sending_them(self):
         from probe_charger_auth import GET_ROUTES, probe
@@ -223,46 +260,58 @@ class ChargerAuthProbeTests(unittest.TestCase):
                 self.assertEqual(loaded.cfg(key), expected)
                 self.assertEqual(loaded.cfg("CHARGER_HOST"), "charger.local")
 
-    def test_bridge_import_continues_comments_with_one_redacted_warning(self):
+    def test_comment_continuations_for_bridge_and_probe(self):
         secret = token_hex(16)
         for marker in ("#", ";"):
             for newline in ("\n", "\r", "\r\n"):
-                with self.subTest(marker=marker, newline=newline), mock.patch.dict(os.environ, {}, clear=True):
-                    loaded, logs = self.import_with_env(
-                        newline.join((
-                            f"  {marker} note\\",
+                for count in (1, 2, 3):
+                    with (
+                        self.subTest(marker=marker, newline=newline, backslashes=count),
+                        mock.patch.dict(os.environ, {}, clear=True),
+                    ):
+                        suffix = "\\" * count
+                        entries = newline.join((
+                            f"  {marker} note{suffix}",
                             f"CHARGER_PASS={secret}",
-                            f"{marker} another note\\",
-                            "STATUS_INTERVAL=999\\",
-                            "CONFIG_INTERVAL=888",
+                            "STATUS_INTERVAL=10",
+                            f"{marker} another note{suffix}",
                             "STATUS_INTERVAL=20",
-                        )),
-                        newline=newline,
-                    )
-                    self.assertEqual(loaded.cfg("CHARGER_HOST"), "charger.local")
-                    self.assertEqual(loaded.cfg("CHARGER_USER"), "web-user")
-                    self.assertIsNone(loaded.cfg("CHARGER_PASS"))
-                    self.assertIsNone(loaded.cfg("CONFIG_INTERVAL"))
-                    self.assertEqual(loaded.cfg("STATUS_INTERVAL"), "20")
-                    self.assertEqual(
-                        [line.split("  ", 1)[1] for line in logs.splitlines()],
-                        [f"warning: {COMMENT_PROBLEM}"],
-                    )
+                        ))
+                        loaded, logs = self.import_with_env(entries, probe=True, newline=newline)
+                        self.assertEqual(loaded.cfg("CHARGER_HOST"), "charger.local")
+                        self.assertEqual(loaded.cfg("CHARGER_USER"), "web-user")
+                        if newline == "\n" and count % 2:
+                            self.assertIsNone(loaded.cfg("CHARGER_PASS"))
+                            self.assertEqual(loaded.cfg("STATUS_INTERVAL"), "10")
+                            self.assertEqual(
+                                [line.split("  ", 1)[1] for line in logs.splitlines()],
+                                [f"warning: {COMMENT_PROBLEM}"],
+                            )
+                            stderr = io.StringIO()
+                            with (
+                                mock.patch.object(loaded, "make_charger_session") as make_session,
+                                mock.patch("sys.stderr", stderr),
+                                self.assertRaises(SystemExit) as error,
+                            ):
+                                loaded.main([])
+                            self.assertEqual(error.exception.code, 2)
+                            self.assertTrue(stderr.getvalue().endswith(f": error: {COMMENT_PROBLEM}\n"))
+                            self.assertNotIn(secret, logs + stderr.getvalue())
+                            make_session.assert_not_called()
+                        else:
+                            self.assertEqual(logs, "")
+                            self.assertEqual(loaded.cfg("STATUS_INTERVAL"), "20")
+                            with mock.patch.object(loaded, "probe") as run_probe:
+                                loaded.main([])
+                            self.assertEqual(run_probe.call_args.args[2], ("web-user", secret))
 
-    def test_probe_refuses_version_dependent_comment_without_a_request(self):
-        secret = token_hex(16)
-        loaded, logs = self.import_with_env(f"# note\\\nCHARGER_PASS={secret}", probe=True)
-        stderr = io.StringIO()
-        with (
-            mock.patch.object(loaded, "make_charger_session") as make_session,
-            mock.patch("sys.stderr", stderr),
-            self.assertRaises(SystemExit) as error,
-        ):
+    def test_trailing_comment_without_newline_is_not_ambiguous(self):
+        loaded, logs = self.import_with_env("# final comment\\", probe=True)
+        self.assertIsNone(loaded.ENV_FILE_PROBLEM)
+        self.assertEqual(logs, "")
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(loaded, "probe") as run_probe:
             loaded.main([])
-        self.assertEqual(error.exception.code, 2)
-        self.assertTrue(stderr.getvalue().endswith(f": error: {COMMENT_PROBLEM}\n"))
-        self.assertNotIn(secret, logs + stderr.getvalue())
-        make_session.assert_not_called()
+        run_probe.assert_called_once()
 
     def test_probe_import_and_main_match_systemd_values(self):
         for index, (key, value, expected) in enumerate(SYSTEMD_ENV_CASES):

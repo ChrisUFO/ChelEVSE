@@ -5964,6 +5964,38 @@ class WatchdogLoopTests(unittest.TestCase):
                         "Charger authentication rejected — check the web-admin credentials"
                     ), 1)
 
+    def test_retried_unhealthy_write_uses_the_current_decision(self):
+        attempts = []
+        set_document = FakeDocument.set
+
+        def fail_first_health_write(doc, fields, **kwargs):
+            if (doc.collection, doc.id) == ("status", "health"):
+                attempts.append(fields)
+                if len(attempts) == 1:
+                    raise RuntimeError("temporary health merge failure")
+            return set_document(doc, fields, **kwargs)
+
+        charging = FakeResponse(200, _status_payload(state=3))
+        with mock.patch.object(FakeDocument, "set", fail_first_health_write):
+            db, session, _, _ = self.run_loop(
+                [self.OUTAGE, requests.ReadTimeout(), self.OUTAGE, charging, self.OUTAGE, charging],
+                polls=3, config=bridge.WatchdogConfig(threshold=1, auto_restart=True),
+            )
+
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(len(self.health_writes(db)), 1)
+        self.assertEqual(self.posts(session), [])
+        self.assertIs(attempts[0]["http_ok"], False)
+        self.assertEqual(attempts[0]["reason"], "charger unreachable over HTTP and MQTT")
+        health = self.health(db)
+        self.assertEqual(health["state"], "unhealthy")
+        self.assertIs(health["http_ok"], True)
+        self.assertIs(health["controller_ok"], True)
+        self.assertEqual(health["reason"], "charging in progress; WATCHDOG_RESTART_WHILE_CHARGING is off")
+        self.assertEqual(health["last_action"], "none")
+        self.assertEqual(health["last_result"], health["reason"])
+        self.assertIsNone(health["last_attempt_at"])
+
     def test_auth_push_is_latched_until_a_successful_poll(self):
         auth = ("bridge-user", token_hex(16))
         denied = FakeResponse(401)
@@ -6023,6 +6055,39 @@ class WatchdogLoopTests(unittest.TestCase):
             notifier.bodies,
             ["Charger authentication rejected — check the web-admin credentials", "Charger offline"],
         )
+
+    def test_redirect_refreshes_contract_reason_without_clearing_auth_rejection(self):
+        redirect = requests.Response()
+        redirect.status_code = 302
+        redirect.headers["Location"] = "http://elsewhere/status"
+        for diagnostic in (False, True):
+            with self.subTest(diagnostic=diagnostic):
+                round_responses = [self.OUTAGE, redirect] if diagnostic else [redirect]
+                db, session, notifier, _ = self.run_loop(
+                    [FakeResponse(401)] + round_responses * 3,
+                    polls=4, auth=("bridge-user", token_hex(16)),
+                    config=bridge.WatchdogConfig(threshold=1, auto_restart=True),
+                )
+                health = self.health(db)
+                reason = "status authentication or contract failure"
+                self.assertEqual(health["state"], "unhealthy")
+                self.assertEqual(health["auth"], "rejected")
+                self.assertIs(health["http_ok"], False)
+                self.assertEqual(health["reason"], reason)
+                self.assertEqual(
+                    [write[3]["reason"] for write in self.health_writes(db)],
+                    ["status authentication rejected", reason],
+                )
+                self.assertEqual(self.posts(session), [])
+                self.assertEqual(len(session.calls), 1 + 3 * (3 if diagnostic else 1))
+                self.assertTrue(all(
+                    url == "http://charger/status" and kwargs["allow_redirects"] is False
+                    for _, url, kwargs in session.calls
+                ))
+                self.assertEqual(notifier.bodies, [
+                    "Charger authentication rejected — check the web-admin credentials",
+                    "Charger offline",
+                ])
 
     def test_non_auth_http_failures_replace_auth_reason_without_realerting(self):
         for round_responses, auto_restart, reason in (
@@ -6509,47 +6574,38 @@ class WatchdogLoopTests(unittest.TestCase):
         self.assertEqual(health["last_action"], "restart_gateway")
 
     def test_restart_then_dark_gateway_pushes_one_recovery_failed(self):
-        db, session, notifier, watchdog = self.run_loop(
-            [
-                self.OUTAGE,
-                self.OUTAGE,
-                self.OUTAGE,
-                FakeResponse(200, _status_payload()),
-                FakeResponse(200),
-                self.OUTAGE,
-                self.OUTAGE,
-                self.OUTAGE,
-                self.OUTAGE,
-                self.OUTAGE,
-                self.OUTAGE,
-                self.OUTAGE,
-                self.OUTAGE,
-                self.OUTAGE,
-                self.OUTAGE,
-            ],
-            polls=8,
-        )
-        # Restart accepted, then the gateway never answers again: five more
-        # failures must surface exactly one "recovery failed" push.
-        self.assertEqual(len(self.posts(session)), 1)
-        self.assertEqual(
-            notifier.bodies,
-            [
-                "Charger offline",
-                bridge.WATCHDOG_ALERT_RESTART,
-                bridge.WATCHDOG_ALERT_FAILED,
-            ],
-        )
-        self.assertEqual(watchdog.failures, 8)
-        health = self.health(db)
-        self.assertEqual(health["state"], "unhealthy")
-        # The later failures pushed once but did not write over the last attempt.
-        self.assertEqual(len(self.health_writes(db)), 1)
-        self.assertTrue(health["http_ok"])
-        self.assertEqual(health["last_attempt_at"], self.START + timedelta(seconds=20))
-        self.assertEqual(health["attempts_last_hour"], 1)
-        self.assertEqual(health["last_action"], "restart_gateway")
-        self.assertEqual(health["last_result"], "HTTP 200")
+        for cap, reason in (
+            (1, "hourly cap reached (1/1 attempts)"),
+            (2, "charger unreachable over HTTP and MQTT"),
+        ):
+            with self.subTest(cap=cap):
+                db, session, notifier, watchdog = self.run_loop(
+                    [self.OUTAGE] * 3
+                    + [FakeResponse(200, _status_payload()), FakeResponse(200)]
+                    + [self.OUTAGE] * 10,
+                    polls=8, config=bridge.WatchdogConfig(
+                        threshold=3, auto_restart=True, max_per_hour=cap, cooldown=0,
+                    ),
+                )
+                self.assertEqual(len(self.posts(session)), 1)
+                self.assertEqual(notifier.bodies, [
+                    "Charger offline",
+                    bridge.WATCHDOG_ALERT_RESTART,
+                    bridge.WATCHDOG_ALERT_FAILED,
+                ])
+                self.assertEqual(watchdog.failures, 8)
+                self.assertEqual(
+                    [(write[3]["http_ok"], write[3]["reason"]) for write in self.health_writes(db)],
+                    [(True, "HTTP answered but the gateway was failing"), (False, reason)],
+                )
+                health = self.health(db)
+                self.assertEqual(health["state"], "unhealthy")
+                self.assertIs(health["http_ok"], False)
+                self.assertEqual(health["reason"], reason)
+                self.assertEqual(health["last_attempt_at"], self.START + timedelta(seconds=20))
+                self.assertEqual(health["attempts_last_hour"], 1)
+                self.assertEqual(health["last_action"], "restart_gateway")
+                self.assertEqual(health["last_result"], "HTTP 200")
 
     def test_health_keeps_the_attempt_after_recovery(self):
         db, session, notifier, _ = self.run_loop(
@@ -6781,7 +6837,7 @@ class WatchdogLoopTests(unittest.TestCase):
 
 
 class ChargerHostGrammarTests(unittest.TestCase):
-    """The shared host grammar: the bridge re-validates what the app lets through."""
+    """The bridge re-validates addresses before using them as destinations."""
 
     ACCEPTED = (
         "192.168.1.50",
@@ -6796,7 +6852,6 @@ class ChargerHostGrammarTests(unittest.TestCase):
         "host",
         "a",
         "1.2.3.4.5",  # five numeric labels is not an IPv4 literal
-        "001.002.003.004",  # leading zeroes still parse as 0..255
     )
 
     REJECTED = (
@@ -6817,6 +6872,13 @@ class ChargerHostGrammarTests(unittest.TestCase):
         "192.168.1.50-",
         "999.1.1.1",
         "192.168.1.256",
+        "001.002.003.004",
+        "0172.016.0.145",
+        "192.168.00.145",
+        "0xAC.0x10.0.145",
+        "192.168.145",
+        "0x7f000001",
+        "2130706433",
         "evse_local",
         "charger..local",
     )
@@ -7340,9 +7402,10 @@ class MainSeedingTests(unittest.TestCase):
         self.assertEqual(sum("ignoring app override" in line for line in logs), 3)
 
     def test_auth_requires_a_valid_local_host(self):
-        for env in ({"CHARGER_USER": "bridge-user"}, {
-            "CHARGER_USER": "bridge-user", "CHARGER_HOST": "http://invalid-host",
-        }):
+        for host in (None, "http://invalid-host", "0172.016.0.145", "0xAC.0x10.0.145"):
+            env = {"CHARGER_USER": "bridge-user"}
+            if host is not None:
+                env["CHARGER_HOST"] = host
             with self.subTest(env=env), self.assertRaisesRegex(SystemExit, "CHARGER_HOST"):
                 self.run_main({"settings": {"current": {"charger_host": "app-host"}}}, env)
 

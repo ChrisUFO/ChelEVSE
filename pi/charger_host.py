@@ -9,6 +9,7 @@ it is the per-request bound every charger-HTTP caller shares.
 
 import re
 import threading
+from ipaddress import IPv4Address
 
 import requests
 
@@ -25,13 +26,14 @@ HTTP_TIMEOUT = (2, 8)  # connect, read (seconds)
 # Without Basic auth, the charger's address is app-managed:
 # ``settings/current.charger_host`` wins over ``CHARGER_HOST``, and
 # ``settings_loop`` applies a change without a restart. The grammar below is
-# shared with ``web/js/settings.js`` and ``firestore.rules``; the bridge
-# re-validates fully because it must survive a value written from the console.
+# based on ``web/js/settings.js`` and ``firestore.rules``; the bridge also
+# rejects legacy numeric spellings that a resolver could interpret differently.
 DEFAULT_CHARGER_HOST = "192.168.0.145"
 CHARGER_HOST_MAX_LEN = 253
 CHARGER_HOST_LABEL_MAX_LEN = 63
 _CHARGER_HOST_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?")
 _CHARGER_HOST_LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?")
+_NUMERIC_HOST_LABEL_RE = re.compile(r"(?:[0-9]+|0[xX][0-9A-Fa-f]+)")
 
 
 def _normalize_charger_host(raw):
@@ -41,10 +43,10 @@ def _normalize_charger_host(raw):
     ``[A-Za-z0-9.-]`` with an alphanumeric first and last character, so a
     scheme, port, path, userinfo, inner whitespace and a leading or trailing
     dot/hyphen are all rejected by construction. Every dot-separated label is
-    1..63 characters with no leading or trailing hyphen. A four-label
-    all-numeric value is an IPv4 literal, so each octet must be 0..255. Case is
-    preserved as typed. No logging here: the caller decides what a rejection
-    means for the journal.
+    1..63 characters with no leading or trailing hyphen. Numeric address
+    spellings must be canonical dotted-decimal IPv4. Case is preserved as
+    typed. No logging here: the caller decides what a rejection means for the
+    journal.
     """
     if not isinstance(raw, str):
         return None
@@ -60,8 +62,11 @@ def _normalize_charger_host(raw):
         for label in labels
     ):
         return None
-    if len(labels) == 4 and all(label.isdigit() for label in labels):
-        if any(int(label) > 255 for label in labels):
+    if len(labels) <= 4 and all(_NUMERIC_HOST_LABEL_RE.fullmatch(label) for label in labels):
+        try:
+            if str(IPv4Address(host)) != host:
+                return None
+        except ValueError:
             return None
     return host
 

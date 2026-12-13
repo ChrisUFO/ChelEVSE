@@ -285,8 +285,7 @@ def _localnow():
     return datetime.now().astimezone()
 
 
-_ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
-_ENV_LINE = re.compile(r"([^=\r\n]*)=")
+_ENV_LINE = re.compile(r"([A-Za-z_][A-Za-z_0-9]*)[ \t]*=")
 _ENV_NEWLINE = re.compile(r"\r\n|[\r\n]")
 _ENV_WHITESPACE = re.compile(r"[ \t]*")
 _ENV_UNQUOTED = re.compile(r"(?:\\[\s\S]|[^\\\r\n])*\\?")
@@ -315,21 +314,26 @@ def load_env_file(path):
         is_comment = continued_comment or text[pos:pos + 1] in ("#", ";")
         assignment = None if is_comment else _ENV_LINE.match(text, pos)
         if assignment is None:
-            while pos < len(text) and text[pos] not in "\r\n":
-                pos += 1
-            # Bookworm's systemd v252 treats the next physical line as comment text.
-            continued_comment = is_comment and text[pos - 1:pos] == "\\"
+            newline = _ENV_NEWLINE.search(text, pos)
+            if newline is None:
+                break
+            end = newline.start()
+            # Bookworm's systemd v252 extends comments across an escaped LF.
+            continued_comment = False
+            if is_comment and newline[0] == "\n":
+                start = end
+                while start > pos and text[start - 1] == "\\":
+                    start -= 1
+                continued_comment = (end - start) % 2 == 1
             if continued_comment and problem is None:
-                line = len(_ENV_NEWLINE.findall(text, 0, pos)) + 1
+                line = len(_ENV_NEWLINE.findall(text, 0, end)) + 1
                 problem = (
                     f"{label}:{line}: comment ends with a backslash; "
                     "systemd versions disagree — remove the backslash"
                 )
                 log(f"warning: {problem}")
-            newline = _ENV_NEWLINE.match(text, pos)
-            pos = newline.end() if newline else pos + 1
+            pos = newline.end()
             continue
-        key = assignment[1].rstrip(" \t")
         pos = assignment.end()
         parts = []
         # After each quoted fragment systemd skips whitespace and starts a new
@@ -349,8 +353,7 @@ def load_env_file(path):
                 pos = match.end() + 1
                 break
             pos = match.end()
-        if _ENV_KEY.fullmatch(key):
-            values[key] = "".join(parts)
+        values[assignment[1]] = "".join(parts)
     return values, problem
 
 
@@ -874,7 +877,7 @@ class Watchdog:
     def write_health(self, http_ok, controller_ok):
         """Publish status/health; a failed write is a log line, not a crash.
 
-        Called on transitions, restart attempts and retries of failed writes,
+        Called on transitions, restart attempts, failed recovery and write retries,
         not on every tick. Merged so neither writer erases the
         other's fields: the transport fields (``source``, ``mqtt_connected``,
         the Last Will pair) are refreshed from the live source here, so a
@@ -939,7 +942,7 @@ class Watchdog:
         if not self.config.enabled:
             return
         auth_state, auth_code = _status_auth_evidence(failure)
-        if auth_state is None and retry_evidence is not None:
+        if auth_state is None and auth_code is None and retry_evidence is not None:
             auth_state, auth_code = retry_evidence
         self.failures += 1
         if self.failures < self.config.threshold:
@@ -960,7 +963,7 @@ class Watchdog:
             payload, probe_failure = self._probe()
             http_ok = probe_failure is None
             probe_state, probe_code = _status_auth_evidence(probe_failure)
-            if probe_state is not None:
+            if probe_state is not None or probe_code is not None:
                 auth_state, auth_code = probe_state, probe_code
             if payload is not None:
                 self._remember(payload)
@@ -1010,18 +1013,26 @@ class Watchdog:
                 # revive: automatic recovery has failed, which is exactly what
                 # the operator has to hear. Once per episode.
                 alert = WATCHDOG_ALERT_FAILED
-                self.failed_alerted = True
         elif (
             self.episode_attempts and self._cap_reached(now) and not self.failed_alerted
         ):
             # This episode already spent an attempt and the hour's allowance is
             # gone while the charger is still down. The last attempt stays on
-            # record; only the push is added.
+            # record.
             alert = WATCHDOG_ALERT_FAILED
-            self.failed_alerted = True
 
-        publish = entered or attempted or self._auth_pending
-        if publish:
+        # An unexpected status (such as a redirect) changes the diagnosis
+        # without proving that the previously refused credentials now work.
+        refresh_contract = (
+            auth_state is None
+            and auth_code is not None
+            and self._auth_state() == "rejected"
+            and self.reason != decision["reason"]
+        )
+        if (
+            entered or attempted or self._auth_pending or self._health_pending
+            or alert == WATCHDOG_ALERT_FAILED or refresh_contract
+        ):
             self.reason = decision["reason"]
             if self.last_attempt_at is None:
                 # Without an attempt, describe the decision instead.
@@ -1029,11 +1040,10 @@ class Watchdog:
                 self.last_result = (
                     f"{self.reason}; not restarted" if action == "alert" else self.reason
                 )
+            self.write_health(http_ok, controller_ok)
         if alert == WATCHDOG_ALERT_FAILED:
             # One "recovery failed" push per unhealthy episode.
             self.failed_alerted = True
-        if publish or self._health_pending:
-            self.write_health(http_ok, controller_ok)
         if alert is not None:
             self.notifier.enqueue(alert)
 
@@ -1041,7 +1051,7 @@ class Watchdog:
 def _offline_reason(exc):
     """Classify a failed status poll for the journal (auth/HTTP/transport)."""
     if isinstance(exc, requests.HTTPError) and exc.response is not None:
-        return _http_reason(exc.response)
+        return _http_reason(exc.response, include_body=400 <= exc.response.status_code < 600)
     detail = str(exc).strip()[:120]
     reason = exc.__class__.__name__
     return f"{reason}: {detail}" if detail else reason
@@ -1181,7 +1191,7 @@ def _observe_status(transport, host, auth, *, fresh=False):
     )
     resp.raise_for_status()
     if not 200 <= resp.status_code < 300:
-        raise ValueError(f"unexpected status response HTTP {resp.status_code}")
+        raise requests.HTTPError(response=resp)
     try:
         payload = resp.json()
     except ValueError as exc:
@@ -1197,12 +1207,15 @@ def _observe_status(transport, host, auth, *, fresh=False):
 
 
 def _status_auth_evidence(exc):
-    """Return the credential state evidenced by a status request, if any."""
+    """Return auth state and the status code of a rejection or inconclusive reply."""
     if isinstance(exc, InvalidChargerCredentials):
         return "invalid", None
     if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        code = exc.response.status_code
+        if not 400 <= code < 600:
+            return None, code
         if auth_rejection(exc.response):
-            return "rejected", exc.response.status_code
+            return "rejected", code
         return "ok", None
     if exc is None or isinstance(exc, _InvalidStatusResponse):
         return "ok", None

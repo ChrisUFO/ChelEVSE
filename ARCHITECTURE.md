@@ -352,8 +352,11 @@ restart. Watchdog writes add `status/health.auth`: `disabled` (no user),
 before the failure streak reaches the escalation threshold), `invalid` (local
 credentials cannot be used for Basic auth), or `ok` (configured, no known
 credential fault). A usable `/status` reply, malformed 2xx reply, or non-refusal
-HTTP error clears `rejected`. Only a successful regular poll clears the failure
-streak and allows another auth push. Reason changes alone do not write health.
+4xx/5xx clears `rejected`. A redirect is not followed; it can refresh the
+watchdog diagnosis without clearing the rejection. Only a successful regular
+poll clears the failure streak and allows another auth push. Other reason
+changes alone do not write health, but the failed-recovery alert refreshes
+reachability and reason while preserving the last restart attempt.
 
 - MQTT commands: `override/set` for pause/resume/set-current (confirmed against the retained `override` doc, with a status fallback), `rapi/in`/`rapi/out` for RAPI (serialised; replies carry no correlation id, so a short quarantine retires timed-out replies). HTTP commands use `/override` and `/rapi`.
 - The watchdog alerts by default after five consecutive failed `/status` rounds (~8–10 minutes from fault onset at the 120 s quiet MQTT cadence, depending on poll phase, or up to ~50 seconds on HTTP fallback, plus request/retry latency). With `WATCHDOG_AUTO_RESTART=true` and no blocking guard or fresh MQTT evidence, it probes `/status` and can send `POST /restart` only if that probe answers with usable status. With `http_reachable=false` it can only alert; there is no MQTT restart. In practice `restart_evse` is the usable recovery when the gateway responds but its controller fails; `restart_gateway` requires the gateway to have already answered the probe. The transition into unhealthy sends one push and recovery sends another.

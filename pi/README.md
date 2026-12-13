@@ -106,7 +106,9 @@ the one holder, so a swap takes effect on the very next request.
 The value is one host and nothing else: an IPv4 literal or a hostname, e.g.
 `192.168.1.50` or `evse.local`. At most 253 characters, only `A–Z a–z 0–9 . -`,
 an alphanumeric first and last character, labels of 1–63 characters with no
-leading or trailing hyphen, and every octet 0–255 in a four-part IPv4 literal.
+leading or trailing hyphen. The Pi accepts IPv4 only in four-part decimal form
+with octets 0–255 and no leading zeros. The app may accept older numeric
+spellings that the Pi rejects.
 A scheme (`http://`), port (`:8080`), path, userinfo, inner space or a leading
 or trailing dot/hyphen is rejected. Case is preserved as typed. The base stays
 `http://<host>` — no port, no TLS, no userinfo override (credentials stay in
@@ -505,9 +507,9 @@ The checkout script reads the checkout's `private/bridge.env`; after redeploy,
 the installed script at `/opt/chelevse/pi/probe_charger_auth.py` reads the installed
 copy. The service follows the installed systemd version's `EnvironmentFile`
 parsing. The bridge's Python fallback warns and follows Bookworm's systemd v252
-behavior: a trailing backslash extends the comment onto the next physical line.
-Do not end comment lines with a backslash: systemd versions disagree on how to
-read the next line, so the probe refuses the file before sending any requests.
+behavior: an odd run of backslashes immediately before a bare LF extends
+the comment onto the next physical line. The probe refuses this ambiguous
+form before sending any requests because newer systemd versions end the comment.
 Leave the `CHARGER_*` variables unexported
 to test the file values. The probe uses `CHARGER_HOST`, not the app's saved
 host. Both the bridge and the probe send Basic credentials as UTF-8 and

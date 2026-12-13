@@ -35,6 +35,8 @@ def probe(transport, host, auth, *, emit=print):
                 url, auth=credentials, timeout=HTTP_TIMEOUT, allow_redirects=False,
                 headers={"Cookie": ""},  # Neither leg should reuse a session login.
             )
+        except UnicodeDecodeError:
+            return "invalid redirect (auth requirement unknown)", ""
         except requests.RequestException as exc:
             return type(exc).__name__, " (auth requirement unknown)"
         if 200 <= response.status_code < 300:
