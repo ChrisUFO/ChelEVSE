@@ -86,6 +86,21 @@ class GatewayCounts:
         log(f"gateway totals: mode_seconds={elapsed} counts={json.dumps(counts, sort_keys=True)}")
 
 
+class InvalidChargerCredentials(requests.RequestException):
+    """A configured credential cannot be sent as gateway Basic auth."""
+
+
+def _basic_auth_bytes(auth):
+    user, password = auth
+    if ":" in user or "\0" in user or "\0" in password:
+        raise InvalidChargerCredentials("CHARGER_USER or CHARGER_PASS cannot be used for Basic auth")
+    try:
+        # Requests defaults to Latin-1 for strings; the gateway compares UTF-8 bytes.
+        return user.encode("utf-8"), password.encode("utf-8")
+    except UnicodeEncodeError:
+        raise InvalidChargerCredentials("CHARGER_USER and CHARGER_PASS must be valid UTF-8") from None
+
+
 class ChargerTransport:
     """The process's one charger Session, serialised by a lock.
 
@@ -107,6 +122,8 @@ class ChargerTransport:
         self.counts = GatewayCounts()
 
     def _request(self, method, url, *, fresh=False, **kwargs):
+        if kwargs.get("auth") is not None:
+            kwargs["auth"] = _basic_auth_bytes(kwargs["auth"])
         with self._lock:
             if fresh:
                 # Clearing the adapter pool under the request lock guarantees
@@ -128,10 +145,26 @@ class ChargerTransport:
         return self._request("delete", url, **kwargs)
 
 
-def _http_reason(resp):
+def auth_rejection(response):
+    """Recognize access refusal and the gateway's failed-Basic throttle."""
+    if response is None:
+        return False
+    if response.status_code in (401, 403):
+        return True
+    if response.status_code != 429:
+        return False
+    try:
+        return response.json() == {"msg": "locked"}
+    except (ValueError, RecursionError):
+        return False
+
+
+def _http_reason(resp, *, include_body=True):
     """Short HTTP failure reason with a bounded body snippet."""
-    body = " ".join((resp.text or "").split())[:120]
     reason = f"HTTP {resp.status_code}"
+    if not include_body or auth_rejection(resp):
+        return reason
+    body = " ".join((resp.text or "").split())[:120]
     return f"{reason}: {body}" if body else reason
 
 
@@ -440,7 +473,7 @@ def _apply_override_mqtt(transport, host, auth, source, ctype, cmd, confirm_sec)
     except MqttPublishError as exc:
         # The client refused the message, so nothing was delivered and the HTTP
         # fallback cannot double-apply. An *accepted* publish never falls back.
-        log(f"command transport: http (mqtt publish failed: {exc})")
+        log(f"mqtt publish failed; trying HTTP fallback ({exc})")
         return _apply_command_http(transport, host, auth, cmd)
     try:
         confirmed = source.wait_for_state(
@@ -480,7 +513,7 @@ def _apply_rapi_mqtt(transport, host, auth, source, cmd, confirm_sec):
     try:
         reply = source.rapi_transaction(f"rapi/in/{head}", params, confirm_sec)
     except MqttPublishError as exc:
-        log(f"command transport: http (mqtt publish failed: {exc})")
+        log(f"mqtt publish failed; trying HTTP fallback ({exc})")
         return _apply_command_http(transport, host, auth, cmd)
     except Exception as exc:  # never re-publish because an ack wait crashed
         raise CommandError(

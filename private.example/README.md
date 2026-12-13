@@ -25,6 +25,30 @@ deploy key (Firebase Admin + Cloud Datastore Index Admin) avoids giving the Pi d
 its `project_id` with the target project and blocks a mismatch. `service-account.json.example` is a reference
 placeholder — the real key replaces `private/service-account.json`.
 
+For gateway HTTP Basic auth, set the web-admin `www_username`/`www_password`
+in `private/bridge.env` as `CHARGER_USER`/`CHARGER_PASS`, not the commissioning
+password. A blank firmware username means `openevseadmin`; a blank web
+password leaves the API open. For the #156 firmware, choose fields of at most
+63 UTF-8 bytes each and do not use a colon in the username. The installed
+service uses systemd's `EnvironmentFile`. The auth probe and direct bridge
+runs do not emulate systemd: use simple UTF-8 `KEY=VALUE` assignments, one per
+physical line, with unquoted or single/double-quoted values without escapes
+and `#`/`;` comments on their own lines. Comments must not end with a backslash.
+Unsupported assignments or comments ending in a backslash make the probe
+refuse before sending requests and report a redacted line number. Direct runs
+warn once and treat continued lines as comment text for LF-terminated
+continuations only, like Bookworm's systemd.
+Use a hostname or canonical IPv4 for the authenticated host and probe.
+
+With `WATCHDOG_ENABLED=true` (the default), the `auth` field on the Firestore
+`status/health` document shows the last conclusive evidence: `rejected` for 401/403
+or locked 429 (one push per episode, no restart), `ok` after a valid `/status`
+200, `invalid` for unusable local credentials until changed, and `disabled`
+without a user. Inconclusive replies do not change the credential state or independently
+change its diagnosis. A failed full health write may stay stale through
+sub-threshold failures until the next successful status or escalated publish
+edge; see the [watchdog contract](../pi/README.md#watchdog-charger-health).
+
 After the Pi is installed, sync the allowlist with the installer's venv:
 
 ```bash

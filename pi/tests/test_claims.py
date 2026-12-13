@@ -656,6 +656,7 @@ class ClaimsLoopTests(unittest.TestCase):
         tracker=None,
         on_wait=None,
         clock=lambda: 1000.4,
+        auth=None,
     ):
         db = db if db is not None else FakeDB()
         holder = holder if holder is not None else claims.ClaimsObservations()
@@ -677,7 +678,7 @@ class ClaimsLoopTests(unittest.TestCase):
             bridge.claims_loop(
                 db,
                 _host(),
-                None,
+                auth,
                 bridge.ChargerTransport(session),
                 holder,
                 tracker=tracker,
@@ -694,6 +695,14 @@ class ClaimsLoopTests(unittest.TestCase):
             for write in db.writes
             if write[1] == "status" and write[2] == "claims"
         ]
+
+    def test_unusable_credentials_are_not_an_http_failure(self):
+        db, session = self.run_loop([], polls=2, auth=("bad:user", ""))
+        self.assertEqual(session.calls, [])
+        (write,) = self.claims_writes(db)
+        self.assertEqual(write[3]["source"], "unusable-credentials")
+        self.assertFalse(write[3]["reachable"])
+        self.assertEqual(write[3]["reason"], "unknown")
 
     def test_the_first_poll_writes_the_reason_and_an_unchanged_poll_writes_nothing(
         self,
@@ -1370,10 +1379,24 @@ class StatusLoopTriggerTests(unittest.TestCase):
         with mock.patch.object(holder, "wake", side_effect=fetch):
             self.run_status(
                 [payload, dict(payload, vehicle=1), dict(payload, vehicle=None),
-                 dict(payload, vehicle="unknown")],
+                 dict(payload, vehicle=None)],
                 holder,
             )
         self.assertEqual(reasons, ["not_connected", None, None])
+
+    def test_malformed_vehicle_lands_offline_without_retrying_or_changing_claims_facts(self):
+        holder = claims.ClaimsObservations()
+        payload = _status_payload(state=254, vehicle=1, claims_version=7)
+        db, session, tracker = self.run_status(
+            [payload, dict(payload, vehicle="unknown", claims_version=8)],
+            holder,
+            on_wait=holder.trigger.clear,
+        )
+        self.assertEqual([method for method, _, _ in session.calls], ["get", "get"])
+        self.assertFalse(tracker.charger_online)
+        self.assertFalse(db.data["status"]["current"]["charger_online"])
+        self.assertEqual(holder.snapshot()["vehicle"], 1)
+        self.assertEqual(holder.snapshot()["claims_version"], 7)
 
     def test_a_landed_offline_transition_wakes_the_loop(self):
         # The failure direction of the applied-observation wake: an outage

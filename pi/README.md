@@ -50,8 +50,8 @@ real environment variables take precedence.
 
 | Variable                          | Default               | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | --------------------------------- | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CHARGER_HOST`                    | `192.168.0.145`       | Bootstrap charger address; the app's Charger connection value overrides it at runtime (below)                                                                                                                                                                                                                                                                                                                             |
-| `CHARGER_USER` / `CHARGER_PASS`   | unset                 | HTTP Basic auth if set on the charger (blank username is valid)                                                                                                                                                                                                                                                                                                                                                           |
+| `CHARGER_HOST`                    | `192.168.0.145`       | Required local address with auth; otherwise the app can override the bootstrap (below)                                                                                                                                                                                                                                                                                                                                    |
+| `CHARGER_USER` / `CHARGER_PASS`   | unset                 | Gateway web-admin HTTP Basic auth when `CHARGER_USER` is set. Put both in gitignored `private/bridge.env` (`chmod 600`); leave `CHARGER_USER` unset to send no configured credentials.                                                                                                                                                                                                                                    |
 | `FIREBASE_SERVICE_ACCOUNT`        | —                     | Path to the service-account key (**required**; relative paths resolve from the repo root)                                                                                                                                                                                                                                                                                                                                 |
 | `STATUS_INTERVAL`                 | `10`                  | Seconds between `/status` rounds without usable MQTT                                                                                                                                                                                                                                                                                                                                                                      |
 | `CONFIG_INTERVAL`                 | `60`                  | Seconds between charger config polls                                                                                                                                                                                                                                                                                                                                                                                      |
@@ -89,8 +89,18 @@ without `MQTT_HOST`.
 
 ### Charger address
 
-The charger's address is owned by the app, not by the env file. At startup the
-bridge reads `settings/current.charger_host` and, when it is valid, uses it
+With `CHARGER_USER` set, the bridge requires a valid local `CHARGER_HOST` and
+builds all initial charger URLs from that address. It ignores conflicting
+`settings/current.charger_host` values at startup and at runtime, logging once
+per conflict rather than once per poll. To change the charger in this mode,
+update the Pi's private config and redeploy. The auth probe, status polling,
+and watchdog diagnostics refuse redirects. Command-confirmation `/status`
+reads and other bridge endpoints retain Requests' redirect behavior, which
+can send a follow-up request to another host but strips Basic auth on a
+hostname change.
+
+Without `CHARGER_USER`, the app can override the local address. At startup
+the bridge reads `settings/current.charger_host` and, when it is valid, uses it
 instead of `CHARGER_HOST`; it then re-reads that document every
 `SETTINGS_INTERVAL` (60 s) and swaps the address live — same process, same PID,
 no restart and no edit to `private/bridge.env`. Every consumer (status, config,
@@ -100,7 +110,10 @@ the one holder, so a swap takes effect on the very next request.
 The value is one host and nothing else: an IPv4 literal or a hostname, e.g.
 `192.168.1.50` or `evse.local`. At most 253 characters, only `A–Z a–z 0–9 . -`,
 an alphanumeric first and last character, labels of 1–63 characters with no
-leading or trailing hyphen, and every octet 0–255 in a four-part IPv4 literal.
+leading or trailing hyphen. The pinned host and the probe accept IPv4 only in
+four-part decimal form with octets 0–255 and no leading zeros. Without auth,
+app-managed addresses keep the previous grammar, including legacy numeric
+spellings such as `192.168.145`.
 A scheme (`http://`), port (`:8080`), path, userinfo, inner space or a leading
 or trailing dot/hyphen is rejected. Case is preserved as typed. The base stays
 `http://<host>` — no port, no TLS, no userinfo override (credentials stay in
@@ -119,9 +132,9 @@ Journal lines:
 - `charger host: settings read failed (...); keeping http://…` — a Firestore
   read error changes nothing.
 
-Clearing the field in the app removes `charger_host` from the document (it is
-not stored as an empty string), and the bridge reverts to `CHARGER_HOST` on the
-next refresh. Nothing reverts because the charger stopped answering: a saved
+In unauthenticated mode, clearing the field in the app removes `charger_host`
+from the document, and the bridge reverts to `CHARGER_HOST` on the next refresh.
+Nothing reverts because the charger stopped answering: a saved
 address is honoured until the owner changes it, and the charger-offline banner
 in the app is the feedback path.
 
@@ -355,8 +368,7 @@ degraded case that is easy to miss — while a gateway that announced
 link drop that leaves `source` at `http`.
 
 **Rollback.** Set `MQTT_ENABLED=false` in the file the service actually reads —
-`/opt/chelevse/private/bridge.env` (`EnvironmentFile` in the unit, plus
-`bridge.py`'s env file) — and restart. Editing this checkout's
+`/opt/chelevse/private/bridge.env` — and restart. Editing this checkout's
 `private/bridge.env` alone does nothing to the running service: either edit the
 deployed file or `sudo bash pi/install.sh` and restart. No redeploy of code is
 needed, and the startup line reads `mqtt: disabled (HTTP status polling)`.
@@ -369,16 +381,27 @@ credentials (it is redacted from `status/config`).
 
 The status loop counts consecutive failed `/status` rounds. A transient
 failure gets one fresh-connection retry after 2 s, without holding the shared
-transport lock. This includes an undecodable JSON body on an otherwise
-successful reply. A recovered retry clears the streak. Authentication and
-schema failures count immediately; mutating requests never get this retry.
-The status probe refuses redirects; other requests retain their existing
-redirect handling.
+transport lock. This includes a JSON syntax error on an otherwise successful
+reply. A recovered retry clears the streak. Authentication and status contract
+failures (including excessive JSON nesting) count immediately; mutating
+requests never get this retry.
 After `WATCHDOG_FAILURES` (default 5) the watchdog writes unhealthy health and
 alerts: at the default 120 s quiet MQTT cadence, allow roughly 8–10 minutes
 from fault onset, depending on poll phase, or up to 50 seconds in HTTP
 fallback, plus request/retry latency. `WATCHDOG_ENABLED=false`
 still disables watchdog health and alerts.
+
+`GET /status` returning HTTP 401, 403, or a locked 429 is an authentication
+rejection and never triggers a restart. With `CHARGER_USER` set on the Pi, the
+watchdog logs the HTTP code and configured username on entering rejection,
+never the password or rejection body. It publishes `status/health.auth: rejected`
+on that first rejection and sends one immediate authentication push. With
+`CHARGER_USER` unset, an anonymous 401 replaces a prior credential state with `auth: disabled` and sends no
+authentication push. A 404 or an invalid status payload is a contract failure,
+not an authentication rejection. Integer values published directly to Firestore
+must fit signed 64-bit; the watchdog's raw controller counters also allow
+unsigned 64-bit values. Credentials that cannot be encoded for Basic auth are
+marked `invalid` without sending a request.
 
 1. **Opt in.** `WATCHDOG_AUTO_RESTART` defaults to `false`. If enabled and
    no guard blocks recovery, one diagnostic `GET /status` confirms HTTP is
@@ -419,20 +442,25 @@ is intact: `status/health.mqtt_connected` becomes `false` (with
 10 s HTTP cadence. `{"state": "connected"}` clears the flag and allows
 MQTT status to resume. No announcement is not a disconnect.
 
-Pushes are edge-only: one per unhealthy episode, one if an attempted recovery
-fails, and one on recovery. The separate `Charger offline` push still fires
-on the status outage edge.
+Pushes are edge-only: one on entering an unhealthy episode, one if it changes
+to authentication rejection or an attempted recovery fails, and one on
+recovery. The separate `Charger offline` push still fires on the status outage
+edge.
 
 The journal emits hourly `gateway totals` with cumulative seconds in each
 status mode, HTTP requests by method and endpoint, accepted MQTT publishes by
 topic, recovered retries, and watchdog decisions. For the cadence comparison,
 use the [idle and charging request budget procedure](../docs/VALIDATION.md#gateway-request-budget-277).
 
-`status/health` is written on every transition and every attempt — not on every
-tick, so a healthy bridge writes it once:
+The watchdog writes `status/health` on state entry, credential-state changes,
+restart attempts, and the failed-recovery or cap push. A reason change alone
+does not trigger a write. Failed writes can be retried; a failed **full**
+projection waits for the next successful `/status` or escalated publish/retry
+edge. A sub-threshold failure round can retry an auth-only merge but may leave
+the full document stale until then:
 
 ```text
-status/health  { state, reason, http_ok, controller_ok, last_attempt_at,
+status/health  { state, reason, auth, http_ok, controller_ok, last_attempt_at,
                  attempts_last_hour, last_action, last_transport, last_result,
                  updated_at, source, mqtt_connected, mqtt_announced,
                  mqtt_last_lwt_at }
@@ -442,6 +470,17 @@ status/health  { state, reason, http_ok, controller_ok, last_attempt_at,
 `mqtt_announced`/`mqtt_last_lwt_at` are the transport fields from the MQTT
 section above (present only when MQTT is configured, and merged so they survive
 watchdog writes — the watchdog refreshes them on each of its own writes);
+`auth` is `disabled` without a user. A configured process leaves the field
+untouched until it has conclusive credential evidence: `rejected` on HTTP 401/403 or
+the firmware's `429 {"msg":"locked"}`, `invalid` for locally unusable credentials
+(until changed), and `ok` only after a valid `/status` HTTP 200. A refusal
+publishes `status/health.auth: rejected` and pushes immediately without restarting; a valid 200
+clears the push latch. A valid diagnostic response can do that without clearing
+the regular poll failure streak or triggering a restart on that round.
+Redirects, 404/5xx, malformed 2xx (including invalid JSON), and timeouts count
+as failures but do not change credential evidence or independently replace the
+published watchdog diagnosis.
+`ok` does not prove that authentication is required or accepted on other routes;
 `reason` is the decision's explanation (e.g. `cooldown after the last attempt
 (1800s)`, or `automatic restart disabled`); `last_action` is `restart_gateway`,
 `restart_evse`, `alert` (alert without an attempt) or `none` (a guard blocked
@@ -450,7 +489,7 @@ the attempt);
 until one exists); `last_result` is the outcome of the last attempt (`HTTP 200`
 / `failed (…)`), or the explanation when no attempt has been
 made. Once an attempt exists, the attempt's fields stay on record for the rest of
-the process — later probe results are carried by `http_ok` and `reason`.
+the process — `http_ok` and `reason` reflect the most recent watchdog write.
 
 **When a physical power cycle may be required.** A gateway that answers
 nothing over HTTP will not be restarted by the watchdog. If `http_ok` and
@@ -460,6 +499,54 @@ before assuming a firmware problem.
 **Disabling.** `WATCHDOG_ENABLED=false` stops watchdog probes, restarts, health
 writes and pushes; the failure streak is not kept. Status polling, MQTT
 transport health and the separate offline notification are unaffected.
+
+### Gateway authentication compatibility probe
+
+`CHARGER_USER` and `CHARGER_PASS` are the gateway's web-admin
+`www_username`/`www_password`, not its Installer Tools/commissioning password.
+If the firmware username is blank, set `CHARGER_USER=openevseadmin`; a blank
+firmware web password leaves the API open. For the #156 firmware, each Basic
+field must be at most 63 UTF-8 bytes, and the username must not contain a colon.
+From the checkout on an installed Pi:
+
+```bash
+/opt/chelevse/pi/.venv/bin/python pi/probe_charger_auth.py
+```
+
+The checkout script reads the checkout's `private/bridge.env`; after redeploy,
+the installed script at `/opt/chelevse/pi/probe_charger_auth.py` reads the installed
+copy. The installed service still uses systemd's `EnvironmentFile` as the
+authority; process environment values take precedence. The probe and direct
+bridge fallback do not emulate systemd. Keep all settings
+as simple UTF-8 `KEY=VALUE` assignments without a byte order mark (BOM), one per
+physical line. Use unquoted values (only ASCII spaces, tabs, and carriage
+returns are trimmed) or a single pair of matching quotes with no escapes; put
+`#`/`;` comments on their own lines. A BOM at the start of any line makes the
+probe stop before sending requests; direct runs warn once and skip that line.
+Any non-blank, non-comment line outside that grammar makes the probe stop
+before any request with a redacted line-number error. This includes invalid
+keys, backslashes in values, continuations, unclosed quotes, and text after
+a closing quote. Comments must not end with a backslash: the probe refuses
+them with the same redacted line-number error, and direct runs warn once and
+treat continued lines as comment text for LF-terminated continuations only,
+like Bookworm's systemd.
+Leave the `CHARGER_*` variables unexported
+to test the file values. The probe uses `CHARGER_HOST`, not the app's saved
+host. Both the bridge and the probe send Basic credentials as UTF-8 and
+connect directly over the LAN, ignoring proxy environment variables and
+`.netrc` credentials for charger requests.
+The probe compares each read-only route with and without Basic credentials,
+reports HTTP codes without bodies, and does not follow redirects or reuse
+cookies. An invalid redirect is inconclusive for that request; other routes
+still run, and the redirect target is not printed.
+`401 (auth required); with credentials: HTTP 200` is evidence that
+the configured Basic login works for that route. Require anonymous refusal and
+authenticated success on each expected protected GET route before calling the
+rollout complete. With `CHARGER_USER` unset it
+still reports the anonymous leg (`200 unauthenticated`) and says the
+authenticated leg was skipped, so the currently-open surface can be recorded
+before a password exists. It does not probe mutations, write to Firestore, or
+restart anything. See [deployment steps](../docs/DEPLOY.md#gateway-web-admin-authentication).
 
 ## What the bridge writes
 
@@ -864,7 +951,8 @@ neutrally (muted), never as the amber incomplete a still-waiting gate gets
 **Failure paths.** A non-2xx or unreachable poll projects
 `{reachable: false, checked_at, source}` and writes it **only on the
 transition**; a 404 (endpoint absent, an older gateway) or a 200 that is not the
-notification contract records `source: "unsupported"`. The merge leaves the last
+notification contract records `source: "unsupported"`. Unusable local credentials
+skip the request and record `source: "unusable-credentials"`. The merge leaves the last
 known gates/counters/advisories in place under `reachable: false` — a failed
 poll never looks like an empty advisory ring.
 
@@ -945,9 +1033,11 @@ not the tracker's charger-online verdict: a charger the tracker flags offline
 whose endpoint still answers writes `reachable: true` beside
 `reason: "unknown"` (the offline fact folds into the reason), and only a
 failed fetch writes `reachable: false`. Failure transitions
-write `{reachable: false, source: "http"|"unsupported", reason: "unknown"}` once
+write `reachable: false` and `reason: "unknown"` once
 per transition and merge over the last known winners — a 404 (old firmware) or a
-200 that is not the claims contract is `source: "unsupported"`. `status/claims`
+200 that is not the claims contract is `source: "unsupported"`, and unusable local
+credentials skip the request and record `source: "unusable-credentials"` instead
+of `"http"`. `status/claims`
 is counted under its own `claims` write kind.
 
 ### Access allowlist (`pi/acl.py`)
@@ -3021,6 +3111,8 @@ sources queue a push, and only three (#158, D9):
 | Restart attempted and the charger is still down (or allowance spent)                                        | `Recovery failed — power cycle may be required`                                                                             |
 | Unhealthy but a guard blocked the restart                                                                   | `Charger unresponsive — restart blocked (…)` (names the guard; charging names `WATCHDOG_RESTART_WHILE_CHARGING`)            |
 | Charger answers again after an unhealthy episode                                                            | `Charger recovered`                                                                                                         |
+| Watchdog detects that the gateway rejected configured credentials (once per episode)                        | `Charger authentication rejected — check the web-admin credentials`                                                         |
+| Watchdog detects unusable local credentials (once per episode)                                              | `Charger credentials are unusable — check CHARGER_USER and CHARGER_PASS`                                                    |
 
 The title is always `ChelEVSE`.
 

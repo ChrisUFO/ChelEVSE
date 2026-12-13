@@ -1678,6 +1678,8 @@ class StatusLoopMqttTests(unittest.TestCase):
         claims_holder=None,
         tick_seconds=1,
         on_retry=None,
+        auth=None,
+        transport=None,
     ):
         now = 1000
 
@@ -1692,11 +1694,11 @@ class StatusLoopMqttTests(unittest.TestCase):
             mock.patch.object(bridge.time, "monotonic", lambda: now),
             mock.patch.object(bridge, "_wait_status_retry", side_effect=on_retry, return_value=False),
         ):
-            self.transport = bridge.ChargerTransport(session)
+            self.transport = transport if transport is not None else bridge.ChargerTransport(session)
             bridge.status_loop(
                 self.db,
                 bridge.ChargerHost("charger"),
-                None,
+                auth,
                 self.transport,
                 interval,
                 self.tracker,
@@ -2176,6 +2178,65 @@ class StatusLoopMqttTests(unittest.TestCase):
         self.assertTrue(all(method == "get" for method, _, _ in session.calls))
         self.assertEqual(client.published, [])
         self.assertEqual(self.notifier.bodies, [bridge.WATCHDOG_ALERT_MQTT_FRESH])
+
+    def assert_diagnostic_auth_refusal(self, reply, *, fresh_mqtt):
+        client = self.connect()
+        auth = ("bridge-user", "not-a-real-password")
+
+        def answer(_url):
+            if fresh_mqtt and len(session.calls) == 2:
+                client.deliver("chelevse/state", 1)
+                self.source.flush()
+
+        session = _HookedSession([requests.ReadTimeout(), requests.ReadTimeout(), reply], answer)
+        transport = bridge.ChargerTransport(session)
+        self.watchdog = bridge.Watchdog(
+            self.db, bridge.ChargerHost("charger"), auth, transport, self.notifier,
+            bridge.WatchdogConfig(threshold=1, auto_restart=True), mqtt=self.source,
+        )
+        self.run_loop(session, polls=1, auth=auth, transport=transport)
+        self.assertEqual([method for method, _, _ in session.calls], ["get"] * 3)
+        self.assertEqual([kwargs["auth"] for _, _, kwargs in session.calls],
+                         [tuple(value.encode("utf-8") for value in auth)] * 3)
+        self.assertEqual(client.published, [])
+        if fresh_mqtt:
+            self.assertEqual(self.source.snapshot["state"], 1)
+        health = self.db.data["status"]["health"]
+        self.assertEqual(health["auth"], "rejected")
+        self.assertEqual(health["reason"], "status authentication rejected")
+        self.assertEqual(self.notifier.bodies, [
+            "Charger authentication rejected — check the web-admin credentials",
+        ])
+        return client
+
+    def test_diagnostic_401_alerts_instead_of_restarting(self):
+        self.assert_diagnostic_auth_refusal(FakeResponse(401), fresh_mqtt=False)
+
+    def test_applied_mqtt_snapshot_does_not_change_credential_evidence(self):
+        client = self.assert_diagnostic_auth_refusal(FakeResponse(401), fresh_mqtt=False)
+        health = self.db.data["status"]["health"].copy()
+        writes_before = len(self.db.writes)
+        sink = bridge.StatusSink(self.db, self.tracker, self.notifier)
+        pending = bridge.queue.Queue()
+        self.source.on_status = lambda record: bridge.enqueue_latest(pending, record)
+
+        client.deliver("chelevse/state", 1)
+        self.source.flush()
+        with mock.patch.object(bridge, "_stop") as stop:
+            stop.is_set.side_effect = pending.empty
+            bridge.mqtt_status_loop(sink, pending)
+
+        self.assertEqual(self.db.data["status"]["current"]["state"], 1)
+        self.assertEqual(self.db.data["status"]["health"], health)
+        self.assertFalse(any(
+            write[1:3] == ("status", "health") for write in self.db.writes[writes_before:]
+        ))
+
+    def test_diagnostic_403_wins_over_fresh_mqtt(self):
+        self.assert_diagnostic_auth_refusal(FakeResponse(403), fresh_mqtt=True)
+
+    def test_diagnostic_credential_throttle_blocks_restart(self):
+        self.assert_diagnostic_auth_refusal(FakeResponse(429, {"msg": "locked"}), fresh_mqtt=True)
 
     def test_every_reconcile_applies_while_mqtt_is_quiet(self):
         # A granted subscription that publishes nothing (an idle charger)

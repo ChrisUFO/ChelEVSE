@@ -15,8 +15,8 @@ Failure-isolated loops (daemon threads; the service never crash-loops):
     "why isn't it charging?" projected into status/claims, written on change
     only (issue #159; see claims.py)
   commands every COMMAND_INTERVAL: pending commands/ docs -> charger HTTP API
-  settings every SETTINGS_INTERVAL: settings/current.charger_host -> the live
-    charger address, applied without a restart (CHARGER_HOST is the bootstrap)
+  settings every SETTINGS_INTERVAL: apply settings/current.charger_host live
+    without Basic auth; otherwise keep the locally configured CHARGER_HOST
   day reconciliation every RECONCILE_INTERVAL: history/<day> vs the charger's
     own total_day meter, and once per local day the month's documents vs
     total_month -- read-only, journal-only, zero writes (issue #161)
@@ -30,10 +30,12 @@ import json
 import math
 import os
 import queue
+import re
 import signal
 import sys
 import threading
 import time
+import unicodedata
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -90,6 +92,7 @@ from env_config import (  # noqa: E402
 )
 from parsing import (  # noqa: E402
     CommandError,
+    _InvalidStatusResponse,
     _interval_step_allowance,
     _is_number,
     parse_fault_counters,
@@ -123,6 +126,7 @@ from schedule import (  # noqa: E402
 )
 from transport import (  # noqa: E402
     ChargerTransport,
+    InvalidChargerCredentials,
     MAX_AMPS,
     MIN_AMPS,
     _apply_override_mqtt,
@@ -130,6 +134,7 @@ from transport import (  # noqa: E402
     _override_confirms,
     _require_ok,
     apply_command,
+    auth_rejection,
     enforce_current_policy,
     mqtt_command_ready,
     validate_current_request,
@@ -230,6 +235,16 @@ WATCHDOG_ALERT_RESTART = "Charger gateway unresponsive — restart attempted"
 WATCHDOG_ALERT_RESTART_EVSE = "Charger controller unresponsive — restart attempted"
 WATCHDOG_ALERT_RECOVERED = "Charger recovered"
 WATCHDOG_ALERT_FAILED = "Recovery failed — power cycle may be required"
+_WATCHDOG_AUTH_FAULTS = {
+    "rejected": (
+        "status authentication rejected",
+        "Charger authentication rejected — check the web-admin credentials",
+    ),
+    "invalid": (
+        "configured charger credentials cannot be used for Basic auth",
+        "Charger credentials are unusable — check CHARGER_USER and CHARGER_PASS",
+    ),
+}
 WATCHDOG_ALERT_BLOCKED_CHARGING = (
     "Charger unresponsive — restart blocked while charging "
     "(set WATCHDOG_RESTART_WHILE_CHARGING=true to allow)"
@@ -283,23 +298,75 @@ def _localnow():
 
 
 def load_env_file(path):
-    """Parse KEY=VALUE lines; skip blanks, comments, and lines without '='."""
+    """Return fallback values and a redacted probe error, if any."""
     values = {}
-    if path.is_file():
-        for line in path.read_text().splitlines():
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                key, _, value = line.partition("=")
-                values[key.strip()] = value.strip().strip("'\"")
-    return values
+    problem = None
+    label = os.path.relpath(path, REPO_ROOT)
+    try:
+        with path.open(encoding="utf-8", newline="\n") as stream:
+            lines = stream.readlines()
+    except FileNotFoundError:
+        return values, None
+    except (OSError, UnicodeError):
+        return values, f"{label}: cannot read as a UTF-8 env file"
+    whitespace = " \t"
+    continued_comment = False
+    for number, line in enumerate(lines, 1):
+        crlf = line.endswith("\r\n")
+        line = line[:-2] if crlf else line.removesuffix("\n")
+        content = line.lstrip(whitespace)
+        is_comment = continued_comment or content.startswith(("#", ";"))
+        escaped_comment = is_comment and line.endswith("\\")
+        # With CRLF, systemd escapes the CR, leaving LF to end the comment.
+        continued_comment = escaped_comment and not crlf
+        if "\r" in line:
+            if problem is None:
+                problem = f"{label}:{number}: bare carriage return is not supported"
+            continued_comment = False
+            continue
+        if "\0" in line:
+            if problem is None:
+                problem = f"{label}:{number}: NUL byte is not supported"
+            continue
+        if "\ufeff" in line:
+            if problem is None:
+                problem = f"{label}:{number}: UTF-8 byte order mark is not supported"
+            continue
+        if any(unicodedata.category(char) == "Cn" for char in line):
+            if problem is None:
+                problem = f"{label}:{number}: unassigned Unicode code point is not supported"
+            continue
+        if is_comment:
+            if escaped_comment and problem is None:
+                problem = f"{label}:{number}: a comment ending in a backslash is not supported"
+            continue
+        if not content:
+            continue
+        key, sep, value = content.partition("=")
+        key = key.strip(whitespace)
+        if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", key):
+            if problem is None:
+                problem = f"{label}:{number}: expected a simple KEY=VALUE assignment"
+            continue
+        value = value.strip(whitespace)
+        quoted = value.startswith(("'", '"'))
+        if "\\" in value or (quoted and value.find(value[0], 1) != len(value) - 1):
+            if problem is None:
+                problem = f"{label}:{number}: expected a simple one-line value without escapes"
+            values[key] = value.strip("'\"")
+        else:
+            values[key] = value[1:-1] if quoted else value
+    return values, problem
 
 
-_FILE_ENV = load_env_file(REPO_ROOT / "private" / "bridge.env")
+_FILE_ENV, ENV_FILE_PROBLEM = load_env_file(REPO_ROOT / "private" / "bridge.env")
 
 
 def cfg(name, default=None):
-    """Real environment wins over the env file."""
-    return os.environ[name] if name in os.environ else _FILE_ENV.get(name, default)
+    """Use the process environment alone under systemd; fall back on direct runs."""
+    if "INVOCATION_ID" in os.environ:
+        return os.environ.get(name, default)
+    return os.environ.get(name, _FILE_ENV.get(name, default))
 
 
 def service_account_file():
@@ -369,8 +436,9 @@ def redact_config(data):
 def settings_loop(db, host, bootstrap, interval, initial_delay=0):
     """Apply ``settings/current.charger_host`` to the running bridge.
 
-    Its own thread, so an address saved in the app reaches every consumer
-    within one interval with no restart and the same PID. Each tick:
+    With auth configured, app overrides are ignored and conflicts are logged.
+    Otherwise an address saved in the app reaches every consumer within one
+    interval with no restart and the same PID. Each tick:
 
     - a valid, changed value is adopted and logged as an old -> new transition;
     - an absent or cleared key reverts to the env bootstrap (same log, named
@@ -394,15 +462,16 @@ def settings_loop(db, host, bootstrap, interval, initial_delay=0):
                 f"({exc.__class__.__name__}: {exc}); keeping {host.base}"
             )
         else:
-            cleared = raw is None or (isinstance(raw, str) and not raw.strip())
-            target = fallback if cleared else _normalize_charger_host(raw)
-            if target is None:
-                log(f"charger host rejected: {raw} (keeping {host.base})")
-            elif target != host.host:
-                previous = host.base
-                host.set(target)
-                source = "environment" if cleared else "app settings"
-                log(f"charger host: {previous} -> {host.base} ({source})")
+            if not host.ignore_app_override(raw):
+                cleared = raw is None or (isinstance(raw, str) and not raw.strip())
+                target = fallback if cleared else _normalize_charger_host(raw)
+                if target is None:
+                    log(f"charger host rejected: {raw} (keeping {host.base})")
+                elif target != host.host:
+                    previous = host.base
+                    host.set(target)
+                    source = "environment" if cleared else "app settings"
+                    log(f"charger host: {previous} -> {host.base} ({source})")
         _stop.wait(interval)
 
 
@@ -492,6 +561,8 @@ def recovery_decision(
     auto_restart=False,
     mqtt_fresh=False,
     restart_eligible=True,
+    auth_rejected=False,
+    invalid_credentials=False,
 ):
     """Decide what the watchdog does about the current failure streak.
 
@@ -517,6 +588,10 @@ def recovery_decision(
         return _decision(
             "none", f"{consecutive_failures}/{threshold} consecutive failures"
         )
+    if auth_rejected:
+        return _decision("alert", *_WATCHDOG_AUTH_FAULTS["rejected"])
+    if invalid_credentials:
+        return _decision("alert", *_WATCHDOG_AUTH_FAULTS["invalid"])
     if mqtt_fresh:
         return _decision("alert", "fresh MQTT observation", WATCHDOG_ALERT_MQTT_FRESH)
     if not auto_restart:
@@ -626,6 +701,12 @@ class Watchdog:
         self.db = db
         self.host = host
         self.auth = auth
+        self._credential_state = None
+        self.auth_alerted = False
+        self._auth_pending = False
+        self._stored_auth_checked = False
+        self._anonymous_auth_checked = False
+        self._pending_health_probe = None
         self.transport = transport
         self.notifier = notifier
         self.config = config
@@ -659,21 +740,19 @@ class Watchdog:
         return controller_healthy(previous, latest)
 
     def _probe(self):
-        """One fresh ``/status`` request: ``(http_ok, payload or None)``.
+        """One fresh ``/status`` request: ``(payload, failure)``.
 
         A restart is only worth attempting when the gateway answers this request
-        with a usable ``/status`` reply; a timeout, connection error, auth
-        failure or non-2xx reply means the watchdog cannot reach it (or the
-        config is wrong) and alerts instead. A stale pooled socket can make the
-        probe fail where a later poll would succeed: treated as unreachable
-        (conservative), and the next successful poll clears the streak.
+        with a usable ``/status`` reply. A failed probe is classified as a
+        transport, auth or contract failure; only a successful regular poll
+        clears the streak.
         """
         try:
             _, payload = _observe_status(self.transport, self.host, self.auth)
         except (requests.RequestException, ValueError) as exc:
             log(f"watchdog: probe failed ({_offline_reason(exc)})")
-            return False, None
-        return True, payload
+            return None, exc
+        return payload, None
 
     def _mqtt_ready(self):
         """True when the link and gateway announcement allow MQTT status.
@@ -688,7 +767,7 @@ class Watchdog:
         return bool(mqtt.mqtt_ready and mqtt.announced is not False)
 
     def _decide(
-        self, now, charging, http_ok, controller_ok, mqtt_fresh, restart_eligible
+        self, now, charging, http_ok, controller_ok, mqtt_fresh, restart_eligible, auth_state
     ):
         return recovery_decision(
             now=now,
@@ -708,7 +787,27 @@ class Watchdog:
             auto_restart=self.config.auto_restart,
             mqtt_fresh=mqtt_fresh,
             restart_eligible=restart_eligible,
+            auth_rejected=self.auth is not None and auth_state == "rejected",
+            invalid_credentials=self.auth is not None and auth_state == "invalid",
         )
+
+    def _note_auth_state(self, state, code=None):
+        if state == "ok":
+            self.auth_alerted = False
+        if state is None or state == self._credential_state:
+            return
+        if state == "rejected":
+            user = (
+                f"user {self.auth[0]!r}" if self.auth is not None else "no configured user"
+            )
+            log(f"watchdog: charger authentication rejected (HTTP {code}, {user})")
+        self._credential_state = state
+        self._auth_pending = self.auth is not None
+
+    def _alert_auth_fault(self, state):
+        if not self.auth_alerted:
+            self.auth_alerted = True
+            self.notifier.enqueue(_WATCHDOG_AUTH_FAULTS[state][1])
 
     def _restart(self, device):
         """POST /restart for one device; return a short result string."""
@@ -755,11 +854,59 @@ class Watchdog:
             self.last_decision = key
             log(f"watchdog: {decision['action']} ({decision['reason']})")
 
+    def _auth_state(self):
+        """The published auth state; anonymous requests always show disabled."""
+        return "disabled" if self.auth is None else self._credential_state
+
+    def _restore_rejection(self):
+        """Seed the restart veto before the first inconclusive recovery decision."""
+        if self.auth is None or self._credential_state is not None or self._stored_auth_checked:
+            return True
+        try:
+            previous = self.health_doc.get().to_dict() or {}
+        except Exception as exc:
+            log(f"watchdog: health read failed ({exc.__class__.__name__})")
+            return False
+        self._stored_auth_checked = True
+        if previous.get("auth") == "rejected":
+            self._credential_state = "rejected"
+            self.auth_alerted = True
+        return True
+
+    def _flush_auth_state(self):
+        """Publish a pending auth edge without waiting for watchdog escalation."""
+        if self.auth is None and not self._anonymous_auth_checked:
+            self._anonymous_auth_checked = True
+            try:
+                previous = self.health_doc.get().to_dict() or {}
+            except Exception as exc:
+                log(f"watchdog: health read failed ({exc.__class__.__name__})")
+                self._auth_pending = True
+            else:
+                self._auth_pending = "auth" in previous and previous["auth"] != "disabled"
+        if self._auth_pending:
+            document = {"auth": self._auth_state()}
+            if self.auth is not None:
+                document["updated_at"] = firestore.SERVER_TIMESTAMP
+            self._merge_health(document)
+
+    def _merge_health(self, document):
+        try:
+            self.health_doc.set(document, merge=True)
+        except Exception as exc:
+            self.counter.note_failure(exc)
+            log(f"watchdog: health write failed ({exc.__class__.__name__}: {exc})")
+            return False
+        self._auth_pending = False
+        self._anonymous_auth_checked = True
+        self.counter.record("health")
+        return True
+
     def write_health(self, http_ok, controller_ok):
         """Publish status/health; a failed write is a log line, not a crash.
 
-        Called on every state transition and every attempt, not on every tick,
-        so a healthy bridge writes it once. Merged so neither writer erases the
+        Called on transitions, restart attempts, failed recovery and write retries,
+        not on every tick. Merged so neither writer erases the
         other's fields: the transport fields (``source``, ``mqtt_connected``,
         the Last Will pair) are refreshed from the live source here, so a
         watchdog write cannot leave a stale announcement behind. The write
@@ -782,16 +929,15 @@ class Watchdog:
             "last_result": self.last_result,
             "updated_at": firestore.SERVER_TIMESTAMP,
         }
+        auth_state = self._auth_state()
+        if auth_state is not None:
+            document["auth"] = auth_state
         if self.mqtt is not None:
             document.update(mqtt_health_fields(self.mqtt))
         document.update(self.counter.health_fields())
-        try:
-            self.health_doc.set(document, merge=True)
-        except Exception as exc:
-            self.counter.note_failure(exc)
-            log(f"watchdog: health write failed ({exc.__class__.__name__}: {exc})")
-        else:
-            self.counter.record("health")
+        self._pending_health_probe = (
+            None if self._merge_health(document) else (http_ok, controller_ok)
+        )
 
     def record_success(self, payload):
         """A successful ``/status`` poll: clear the streak and note recovery."""
@@ -799,7 +945,12 @@ class Watchdog:
             return
         self._remember(payload)
         self.failures = 0
+        self._note_auth_state("ok")
         if self.state == "healthy":
+            if self._pending_health_probe is not None:
+                self.write_health(True, self._controller_ok())
+            else:
+                self._flush_auth_state()
             return
         previous, self.state = self.state, "healthy"
         self.reason = "status polls succeeding"
@@ -811,9 +962,7 @@ class Watchdog:
             log("watchdog: charger recovered")
             self.notifier.enqueue(WATCHDOG_ALERT_RECOVERED)
 
-    def observe_failure(
-        self, charging, *, mqtt_fresh=lambda: False, restart_eligible=True
-    ):
+    def observe_failure(self, charging, failure, *, mqtt_fresh=lambda: False):
         """Count one failed round; act once the streak reaches the threshold.
 
         ``charging`` is the tracker's last known charging flag. Either this
@@ -821,8 +970,17 @@ class Watchdog:
         """
         if not self.config.enabled:
             return
+        auth_state, auth_code = _status_auth_evidence(failure)
         self.failures += 1
         if self.failures < self.config.threshold:
+            self._note_auth_state(auth_state, auth_code)
+            # Retry only an auth edge here, not a failed full health projection.
+            self._flush_auth_state()
+            if self.auth is not None and auth_state == "rejected":
+                self._alert_auth_fault(auth_state)
+            return
+        if auth_state is None and not self._restore_rejection():
+            # Do not restart or replace the diagnosis before checking for a stored veto.
             return
         now = self.clock()
         http_ok = False
@@ -831,17 +989,34 @@ class Watchdog:
         # First check whether a restart could be allowed, without spending a
         # diagnostic GET on an alert-only or guard-blocked round.
         decision = self._decide(
-            now, charging, True, controller_ok, mqtt_fresh(), restart_eligible
+            now, charging, True, controller_ok, mqtt_fresh(),
+            _transient_status_failure(failure), auth_state,
         )
         if decision["action"] in WATCHDOG_RESTART_ACTIONS:
-            http_ok, payload = self._probe()
+            payload, probe_failure = self._probe()
+            http_ok = probe_failure is None
+            auth_state, auth_code = _status_auth_evidence(probe_failure, observation=payload)
             if payload is not None:
                 self._remember(payload)
                 controller_ok = self._controller_ok()
                 charging = charging or payload["state"] == 3
             decision = self._decide(
-                now, charging, http_ok, controller_ok, mqtt_fresh(), restart_eligible
+                now, charging, http_ok, controller_ok, mqtt_fresh(),
+                http_ok or _transient_status_failure(probe_failure), auth_state,
             )
+            if (
+                decision["action"] in WATCHDOG_RESTART_ACTIONS
+                and self._credential_state == "rejected"
+                and self.auth is not None
+            ):
+                # Clearing a credential fault is not evidence a restart is needed.
+                decision = _decision(
+                    "none", "diagnostic status answered after authentication rejection"
+                )
+        self._note_auth_state(auth_state, auth_code)
+        auth_fault = self.auth is not None and self._credential_state in _WATCHDOG_AUTH_FAULTS
+        if auth_fault:
+            decision = _decision("alert", *_WATCHDOG_AUTH_FAULTS[self._credential_state])
         action = decision["action"]
         entered = self.state != "unhealthy"
         if entered:
@@ -853,50 +1028,51 @@ class Watchdog:
                 f"(http_ok={http_ok} controller_ok={controller_ok} "
                 f"charging={charging} mqtt_ready={mqtt_ready})"
             )
-        self.reason = decision["reason"]
         self._log_decision(decision)
 
-        alert = decision["alert"] if entered else None
-        changed = entered
-        if action in WATCHDOG_RESTART_ACTIONS:
+        if auth_fault:
+            self._alert_auth_fault(self._credential_state)
+            alert = None
+        else:
+            alert = decision["alert"] if entered else None
+        attempted = action in WATCHDOG_RESTART_ACTIONS
+        if attempted:
             self._attempt(
                 action, http_ok, controller_ok, charging, decision["transport"]
             )
-            changed = True
         elif action == "alert":
-            if self.episode_attempts and not self.failed_alerted:
+            if not auth_fault and self.episode_attempts and not self.failed_alerted:
                 # The probe cannot reach a gateway that a restart was meant to
                 # revive: automatic recovery has failed, which is exactly what
                 # the operator has to hear. Once per episode.
                 alert = WATCHDOG_ALERT_FAILED
-                self.failed_alerted = True
-                changed = True
         elif (
-            self.episode_attempts and self._cap_reached(now) and not self.failed_alerted
+            not auth_fault and self.episode_attempts
+            and self._cap_reached(now) and not self.failed_alerted
         ):
             # This episode already spent an attempt and the hour's allowance is
             # gone while the charger is still down. The last attempt stays on
-            # record; only the push is added.
+            # record.
             alert = WATCHDOG_ALERT_FAILED
-            self.failed_alerted = True
-            changed = True
 
-        if self.last_attempt_at is None:
-            # Nothing was ever attempted, so there is no attempt to report: say
-            # what the watchdog did (or why a guard stopped it) instead of
-            # claiming the last attempt's fields. It never ran on a transport
-            # either, so last_transport stays null.
-            self.last_action = "alert" if action == "alert" else "none"
-            self.last_result = (
-                f"{decision['reason']}; not restarted"
-                if action == "alert"
-                else decision["reason"]
-            )
+        pending = self._pending_health_probe
+        publish_edge = entered or attempted or alert == WATCHDOG_ALERT_FAILED
+        refresh = self._auth_pending if pending is None else auth_state is not None
+        if publish_edge or refresh:
+            self.reason = decision["reason"]
+            if self.last_attempt_at is None:
+                # Without an attempt, describe the decision instead.
+                self.last_action = "alert" if action == "alert" else "none"
+                self.last_result = (
+                    f"{self.reason}; not restarted" if action == "alert" else self.reason
+                )
+            self.write_health(http_ok, controller_ok)
+        elif pending is not None:
+            # An inconclusive round retries the pending diagnosis with its original probe fields.
+            self.write_health(*pending)
         if alert == WATCHDOG_ALERT_FAILED:
             # One "recovery failed" push per unhealthy episode.
             self.failed_alerted = True
-        if changed:
-            self.write_health(http_ok, controller_ok)
         if alert is not None:
             self.notifier.enqueue(alert)
 
@@ -904,7 +1080,7 @@ class Watchdog:
 def _offline_reason(exc):
     """Classify a failed status poll for the journal (auth/HTTP/transport)."""
     if isinstance(exc, requests.HTTPError) and exc.response is not None:
-        return _http_reason(exc.response)
+        return _http_reason(exc.response, include_body=400 <= exc.response.status_code < 600)
     detail = str(exc).strip()[:120]
     reason = exc.__class__.__name__
     return f"{reason}: {detail}" if detail else reason
@@ -1023,6 +1199,17 @@ def _poll_marks(sink, mqtt):
     return sink.mqtt_generation(), mqtt.status_arrival_generation()
 
 
+def _reject_json_constant(_constant):
+    raise ValueError("non-standard JSON constant")
+
+
+def _parse_finite_float(literal):
+    value = float(literal)
+    if not math.isfinite(value):
+        raise ValueError("JSON number is not finite")
+    return value
+
+
 def _observe_status(transport, host, auth, *, fresh=False):
     """Fetch and parse one /status observation from the charger.
 
@@ -1035,24 +1222,53 @@ def _observe_status(transport, host, auth, *, fresh=False):
         allow_redirects=False,
     )
     resp.raise_for_status()
-    if not 200 <= resp.status_code < 300:
-        raise ValueError(f"unexpected status response HTTP {resp.status_code}")
-    payload = resp.json()
-    if not isinstance(payload, dict):
-        raise ValueError("status response is not a JSON object")
-    if not _is_number(payload.get("state")):
-        raise ValueError("status response has no numeric state")
-    return parse_status(payload), payload
+    if resp.status_code != 200:
+        raise requests.HTTPError(response=resp)
+    try:
+        payload = resp.json(
+            parse_constant=_reject_json_constant, parse_float=_parse_finite_float,
+        )
+    except (ValueError, RecursionError) as exc:
+        raise _InvalidStatusResponse(
+            "status response is not valid JSON",
+            retryable=isinstance(exc, requests.exceptions.JSONDecodeError),
+        ) from None
+    fields = parse_status(payload)
+    # Curated status fields reach Firestore as-is. The controller counters
+    # stay in the raw sample and may use the firmware's unsigned range.
+    if any(
+        type(value) is int and not FIRESTORE_INT_MIN <= value <= FIRESTORE_INT_MAX
+        for value in fields.values()
+    ) or any(
+        type(value) is int and not FIRESTORE_INT_MIN <= value < 2**64
+        for value in (payload.get("comm_sent"), payload.get("comm_success"))
+    ):
+        raise _InvalidStatusResponse("status response contains an out-of-range number")
+    return fields, payload
+
+
+def _status_auth_evidence(exc, *, observation=None):
+    """Return only conclusive credential evidence, including a validated status."""
+    if observation is not None:
+        return "ok", None
+    if isinstance(exc, InvalidChargerCredentials):
+        return "invalid", None
+    if isinstance(exc, requests.HTTPError) and auth_rejection(exc.response):
+        return "rejected", exc.response.status_code
+    return None, None
 
 
 def _transient_status_failure(exc):
+    if isinstance(exc, _InvalidStatusResponse):
+        return exc.retryable
     if isinstance(exc, requests.HTTPError):
+        if auth_rejection(exc.response):
+            return False
         code = exc.response.status_code if exc.response is not None else None
         return code in (408, 429, 500, 502, 503, 504)
     return isinstance(
         exc,
-        (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError,
-         requests.exceptions.JSONDecodeError),
+        (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError),
     ) and not isinstance(exc, requests.exceptions.SSLError)
 
 
@@ -1331,8 +1547,8 @@ def status_loop(
 
                 watchdog.observe_failure(
                     tracker.state == 3,
+                    failure=exc,
                     mqtt_fresh=mqtt_fresh,
-                    restart_eligible=_transient_status_failure(exc),
                 )
                 _, _, mqtt_ready, _, _ = _mqtt_transport_state(mqtt, transport_state)
                 if _snapshot_arrived(mqtt, mqtt_ready, mqtt_snapshots):
@@ -1788,6 +2004,8 @@ def _fetch_policy_config(transport, host, auth):
     """
     try:
         return _fetch_config(transport, host, auth)
+    except InvalidChargerCredentials:
+        raise
     except requests.RequestException as exc:
         raise CommandError(
             f"charger config read failed ({exc.__class__.__name__})"
@@ -1845,6 +2063,8 @@ def _command_outcome(transport, host, auth, cmd, source, db=None, counter=None):
         fields = {"status": "failed", "error": str(exc)}
         if exc.transport is not None:
             fields["transport"] = exc.transport
+    except InvalidChargerCredentials:
+        fields = {"status": "failed", "error": "check CHARGER_USER and CHARGER_PASS for Basic auth"}
     except requests.RequestException as exc:
         # Only an HTTP command send reaches here now: a failed /config
         # read is raised as a CommandError above, and the MQTT
@@ -2208,6 +2428,9 @@ def notifications_loop(
                 "reachable": False,
                 "source": "unsupported" if code == 404 else "http",
             }
+        except InvalidChargerCredentials as exc:
+            log(f"notifications poll skipped ({_offline_reason(exc)})")
+            content = {"reachable": False, "source": "unusable-credentials"}
         except requests.RequestException as exc:
             log(f"notifications poll failed ({_offline_reason(exc)})")
             content = {"reachable": False, "source": "http"}
@@ -2404,6 +2627,9 @@ def claims_loop(
             code = getattr(getattr(exc, "response", None), "status_code", None)
             log(f"claims poll failed ({_offline_reason(exc)})")
             content = _unanswered_claims("unsupported" if code == 404 else "http")
+        except InvalidChargerCredentials as exc:
+            log(f"claims poll skipped ({_offline_reason(exc)})")
+            content = _unanswered_claims("unusable-credentials")
         except requests.RequestException as exc:
             log(f"claims poll failed ({_offline_reason(exc)})")
             content = _unanswered_claims("http")
@@ -3105,6 +3331,8 @@ def run(
 
 
 def main():
+    if ENV_FILE_PROBLEM and "INVOCATION_ID" not in os.environ:
+        log(f"warning: {ENV_FILE_PROBLEM}")
     user = cfg("CHARGER_USER")
     auth = (user, cfg("CHARGER_PASS", "")) if user is not None else None  # blank OK
     try:
@@ -3130,11 +3358,10 @@ def main():
     except RuntimeError as exc:
         sys.exit(str(exc))
 
-    # Seeded only once Firestore is available: an address saved in the app
-    # (settings/current.charger_host) overrides CHARGER_HOST at startup, while
-    # CHARGER_HOST stays the bootstrap a fresh Pi with no settings doc uses.
-    bootstrap = cfg("CHARGER_HOST", DEFAULT_CHARGER_HOST)
-    host = ChargerHost(seed_host(db, bootstrap))
+    bootstrap = cfg("CHARGER_HOST", DEFAULT_CHARGER_HOST if auth is None else None)
+    if auth is not None and _normalize_charger_host(bootstrap, strict=True) is None:
+        sys.exit("CHARGER_HOST must be a bare hostname or IPv4 address when CHARGER_USER is set.")
+    host = seed_host(db, bootstrap, pinned=auth is not None)
 
     watchdog = watchdog_config_or_exit()
     mqtt = mqtt_config_or_exit()
@@ -3160,6 +3387,10 @@ def main():
         f"{write_policy.idle_heartbeat:g}s idle, "
         f"history flush {history.flush_sec:g}s charging"
     )
+    if auth is not None:
+        log(f"charger authentication: enabled (user {user!r})")
+    else:
+        log("charger authentication: disabled")
     log(
         f"watchdog: enabled={watchdog.enabled} failures={watchdog.threshold} "
         f"auto_restart={watchdog.auto_restart} "

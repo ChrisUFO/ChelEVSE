@@ -560,12 +560,7 @@ def parse_args(argv):
 
 
 def load_env_file(path):
-    """KEY=VALUE lines; blanks, comments and lines without '=' skipped.
-
-    The same semantics as ``bridge.load_env_file`` and
-    ``repair_session_wh.py``, kept local so the credentials phase runs
-    before the bridge import.
-    """
+    """Read simple KEY=VALUE lines for the FIREBASE_SERVICE_ACCOUNT fallback."""
     values = {}
     if path.is_file():
         for line in path.read_text().splitlines():
