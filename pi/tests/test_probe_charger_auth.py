@@ -74,3 +74,36 @@ class ChargerAuthProbeTests(unittest.TestCase):
         _, host, auth = run_probe.call_args.args
         self.assertEqual(host.base, "http://env-host")
         self.assertEqual(auth, ("env-user", file_password))
+
+    def test_reports_the_anonymous_surface_without_configured_credentials(self):
+        from probe_charger_auth import probe
+
+        routes = ("/status", "/config", "/schedule", "/schedule/plan", "/claims/target", "/notifications")
+        session = FakeSession([FakeResponse(200)] * len(routes))
+        lines = []
+        probe(ChargerTransport(session), _host(), None, emit=lines.append)
+
+        self.assertEqual(
+            [(method, url, kwargs["auth"]) for method, url, kwargs in session.calls],
+            [("get", f"http://charger{route}", None) for route in routes],
+        )
+        self.assertEqual(
+            lines[0],
+            "/status: HTTP 200 unauthenticated; with credentials: skipped (CHARGER_USER unset)",
+        )
+
+    def test_main_runs_without_a_configured_user(self):
+        import probe_charger_auth
+
+        with (
+            mock.patch.dict(bridge._FILE_ENV, {"CHARGER_HOST": "file-host"}, clear=True),
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(probe_charger_auth, "make_charger_session") as make_session,
+            mock.patch.object(probe_charger_auth, "probe") as run_probe,
+        ):
+            probe_charger_auth.main([])
+
+        self.assertIs(make_session.return_value.__enter__.return_value.trust_env, False)
+        _, host, auth = run_probe.call_args.args
+        self.assertEqual(host.base, "http://file-host")
+        self.assertIsNone(auth)

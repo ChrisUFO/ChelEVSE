@@ -5788,6 +5788,24 @@ class WatchdogLoopTests(unittest.TestCase):
                     [f"watchdog: charger authentication rejected (HTTP {code}, user {auth[0]!r})"],
                 )
 
+    def test_default_threshold_publishes_the_auth_state_before_escalation(self):
+        auth = ("bridge-user", token_hex(16))
+        config = bridge.WatchdogConfig()  # production default: five failed rounds
+        self.assertEqual(config.threshold, 5)
+        db, session, _, watchdog = self.run_loop(
+            [FakeResponse(401)] * 3, polls=3, config=config, auth=auth,
+        )
+        self.assertEqual(watchdog.failures, 3)
+        self.assertIsNone(watchdog.state)
+        self.assertEqual(self.posts(session), [])
+        self.assertEqual(self.health(db)["auth"], "rejected")
+        db, _, _, watchdog = self.run_loop(
+            [FakeResponse(401)] * 3 + [FakeResponse(200, _status_payload())],
+            polls=4, config=config, auth=auth,
+        )
+        self.assertEqual(watchdog.failures, 0)
+        self.assertEqual(self.health(db)["auth"], "ok")
+
     def test_accepted_credentials_allow_status_and_clear_rejection(self):
         auth = ("bridge-user", token_hex(16))
         logs = []

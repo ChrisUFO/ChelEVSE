@@ -451,8 +451,11 @@ Use the installed equivalent (`/opt/chelevse/pi/.venv/bin/python
 it. Expect per-route HTTP codes both without and with credentials; `200`
 without credentials means the route is open, and `401` or `403` followed by
 `200` with credentials shows the Basic login works. A redirect or transport
-error does not establish whether auth is required. The probe issues only GETs,
-lists unprobed mutations, and never touches Firestore or restarts the gateway.
+error does not establish whether auth is required. With `CHARGER_USER` unset
+the probe reports only the anonymous leg and skips the authenticated one, so it
+can record which routes are open before a password exists. The probe issues
+only GETs, lists unprobed mutations, and never touches Firestore or restarts
+the gateway.
 
 Redeploy on the next idle window to install the new env file. Confirm the
 enabled startup line, that `status/current` advances, and that

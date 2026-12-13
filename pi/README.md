@@ -383,9 +383,10 @@ still disables watchdog health and alerts.
 `GET /status` returning HTTP 401 or 403 is an authentication rejection, not
 evidence that the gateway has stalled. The watchdog logs the HTTP code and
 configured username once until a successful poll, never the password or the
-rejection body. At escalation it alerts on authentication without attempting
-either an HTTP or an MQTT restart. A 404 or an invalid status payload is still
-a contract failure, not an authentication rejection.
+rejection body, and publishes `status/health.auth: rejected` on that first
+rejection. At escalation it alerts on authentication without attempting either
+an HTTP or an MQTT restart. A 404 or an invalid status payload is still a
+contract failure, not an authentication rejection.
 
 1. **Opt in.** `WATCHDOG_AUTO_RESTART` defaults to `false`. If enabled and
    no guard blocks recovery, one diagnostic `GET /status` confirms HTTP is
@@ -450,10 +451,11 @@ status/health  { state, reason, auth, http_ok, controller_ok, last_attempt_at,
 `mqtt_announced`/`mqtt_last_lwt_at` are the transport fields from the MQTT
 section above (present only when MQTT is configured, and merged so they survive
 watchdog writes — the watchdog refreshes them on each of its own writes);
-`auth` is `disabled` without a configured user, `rejected` once the watchdog
-publishes a status authentication fault, or `ok` when enabled with no known
-rejection. A successful `/status` poll clears a rejection. `ok` is not a
-guarantee that other routes accept the credentials;
+`auth` is `disabled` without a configured user, `rejected` from the first
+rejected `/status` poll (published before the failure streak reaches the
+escalation threshold), or `ok` when enabled with no known rejection. The next
+successful `/status` poll clears it. `ok` is not a guarantee that other routes
+accept the credentials;
 `reason` is the decision's explanation (e.g. `cooldown after the last attempt
 (1800s)`, or `automatic restart disabled`); `last_action` is `restart_gateway`,
 `restart_evse`, `alert` (alert without an attempt) or `none` (a guard blocked
@@ -486,8 +488,11 @@ the app's saved host. Use a non-secret `CHARGER_HOST` environment override if
 necessary. It compares each read-only route with and without Basic credentials,
 reports HTTP codes without bodies, and does not follow redirects or reuse
 cookies. `401 (auth required); with credentials: HTTP 200` is evidence that
-the configured Basic login works for that route. It does not probe mutations,
-write to Firestore, or restart anything. See [deployment steps](../docs/DEPLOY.md#gateway-installer-authentication).
+the configured Basic login works for that route. With `CHARGER_USER` unset it
+still reports the anonymous leg (`200 unauthenticated`) and says the
+authenticated leg was skipped, so the currently-open surface can be recorded
+before a password exists. It does not probe mutations, write to Firestore, or
+restart anything. See [deployment steps](../docs/DEPLOY.md#gateway-installer-authentication).
 
 ## What the bridge writes
 

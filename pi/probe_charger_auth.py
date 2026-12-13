@@ -1,4 +1,9 @@
-"""Compare the gateway's GET routes with and without installer HTTP Basic auth."""
+"""Compare the gateway's GET routes with and without installer HTTP Basic auth.
+
+Without ``CHARGER_USER`` the anonymous leg alone is reported (which routes answer
+200 unauthenticated), so the currently-open surface can be recorded before a
+password is configured.
+"""
 
 import argparse
 
@@ -43,7 +48,10 @@ def probe(transport, host, auth, *, emit=print):
     for route in GET_ROUTES:
         url = f"{host.base}{route}"
         anonymous, requirement = check(url, None)
-        authenticated, _ = check(url, auth)
+        if auth is None:
+            authenticated = "skipped (CHARGER_USER unset)"
+        else:
+            authenticated, _ = check(url, auth)
         emit(f"{route}: {anonymous}{requirement}; with credentials: {authenticated}")
     emit(f"Mutating routes not probed: {', '.join(MUTATING_ROUTES)}")
 
@@ -52,8 +60,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args(argv)
     user = cfg("CHARGER_USER")
-    if user is None:
-        parser.error("set CHARGER_USER in private/bridge.env before probing")
+    auth = None if user is None else (user, cfg("CHARGER_PASS", ""))
     try:
         host = ChargerHost(cfg("CHARGER_HOST", DEFAULT_CHARGER_HOST))
     except ValueError:
@@ -61,7 +68,7 @@ def main(argv=None):
     with make_charger_session() as session:
         # Ignore netrc and proxies for this direct, controlled LAN comparison.
         session.trust_env = False
-        probe(ChargerTransport(session), host, (user, cfg("CHARGER_PASS", "")))
+        probe(ChargerTransport(session), host, auth)
 
 
 if __name__ == "__main__":

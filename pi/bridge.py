@@ -732,6 +732,9 @@ class Watchdog:
             )
             log(f"watchdog: charger authentication rejected (HTTP {code}, {user})")
             self.auth_rejected = True
+            if self.auth is not None:
+                # Name the fault on the first rejection, before escalation.
+                self._write_auth_state()
 
     def _restart(self, device):
         """POST /restart for one device; return a short result string."""
@@ -778,6 +781,32 @@ class Watchdog:
             self.last_decision = key
             log(f"watchdog: {decision['action']} ({decision['reason']})")
 
+    def _auth_state(self):
+        """The published auth state, naming ``disabled`` before any rejection."""
+        if self.auth is None:
+            return "disabled"
+        return "rejected" if self.auth_rejected else "ok"
+
+    def _write_auth_state(self):
+        """Publish the auth edge on its own, independent of the failure streak.
+
+        A rejected credential is a configuration fault, not a streak: the
+        ``status/health.auth`` field must name it on the first rejection even
+        while the watchdog has not reached its escalation threshold. The write
+        is a one-field merge, so it cannot disturb the other health fields; a
+        successful poll clears it through :meth:`record_success`.
+        """
+        try:
+            self.health_doc.set(
+                {"auth": self._auth_state(), "updated_at": firestore.SERVER_TIMESTAMP},
+                merge=True,
+            )
+        except Exception as exc:
+            self.counter.note_failure(exc)
+            log(f"watchdog: health write failed ({exc.__class__.__name__}: {exc})")
+        else:
+            self.counter.record("health")
+
     def write_health(self, http_ok, controller_ok):
         """Publish status/health; a failed write is a log line, not a crash.
 
@@ -791,11 +820,10 @@ class Watchdog:
         costing a write.
         """
         now = self.clock()
-        auth_state = "rejected" if self.auth_rejected else "ok"
         document = {
             "state": self.state,
             "reason": self.reason,
-            "auth": "disabled" if self.auth is None else auth_state,
+            "auth": self._auth_state(),
             "http_ok": http_ok,
             "controller_ok": controller_ok,
             "last_attempt_at": self.last_attempt_at,
@@ -824,8 +852,13 @@ class Watchdog:
             return
         self._remember(payload)
         self.failures = 0
+        was_rejected = self.auth_rejected
         self.auth_rejected = False
         if self.state == "healthy":
+            if was_rejected and self.auth is not None:
+                # The rejection was published before escalation; clear it on
+                # recovery even though there is no unhealthy transition to write.
+                self._write_auth_state()
             return
         previous, self.state = self.state, "healthy"
         self.reason = "status polls succeeding"
