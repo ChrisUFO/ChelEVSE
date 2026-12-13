@@ -497,7 +497,9 @@ The checkout script reads the checkout's `private/bridge.env`; after redeploy,
 the installed script at `/opt/chelevse/pi/probe_charger_auth.py` reads the installed
 copy. The service reads its three `CHARGER_*` values directly from that file
 using the same parser as the probe. Leave those variables unexported to test the
-file values. The probe uses `CHARGER_HOST`, not the app's saved host.
+file values. The probe uses `CHARGER_HOST`, not the app's saved host. Both the
+bridge and the probe connect directly over the LAN, ignoring proxy environment
+variables and `.netrc` credentials for charger requests.
 The probe compares each read-only route with and without Basic credentials,
 reports HTTP codes without bodies, and does not follow redirects or reuse
 cookies. `401 (auth required); with credentials: HTTP 200` is evidence that

@@ -66,8 +66,6 @@ def main(argv=None):
     except ValueError:
         parser.error("CHARGER_HOST must be a bare hostname or IPv4 address")
     with make_charger_session() as session:
-        # Ignore netrc and proxies for this direct, controlled LAN comparison.
-        session.trust_env = False
         probe(ChargerTransport(session), host, auth)
 
 

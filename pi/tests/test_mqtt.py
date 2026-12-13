@@ -1678,6 +1678,8 @@ class StatusLoopMqttTests(unittest.TestCase):
         claims_holder=None,
         tick_seconds=1,
         on_retry=None,
+        auth=None,
+        transport=None,
     ):
         now = 1000
 
@@ -1692,11 +1694,11 @@ class StatusLoopMqttTests(unittest.TestCase):
             mock.patch.object(bridge.time, "monotonic", lambda: now),
             mock.patch.object(bridge, "_wait_status_retry", side_effect=on_retry, return_value=False),
         ):
-            self.transport = bridge.ChargerTransport(session)
+            self.transport = transport if transport is not None else bridge.ChargerTransport(session)
             bridge.status_loop(
                 self.db,
                 bridge.ChargerHost("charger"),
-                None,
+                auth,
                 self.transport,
                 interval,
                 self.tracker,
@@ -2187,14 +2189,14 @@ class StatusLoopMqttTests(unittest.TestCase):
                 self.source.flush()
 
         session = _HookedSession([requests.ReadTimeout(), requests.ReadTimeout(), reply], answer)
+        transport = bridge.ChargerTransport(session)
         self.watchdog = bridge.Watchdog(
-            self.db, bridge.ChargerHost("charger"), auth,
-            bridge.ChargerTransport(session), self.notifier,
+            self.db, bridge.ChargerHost("charger"), auth, transport, self.notifier,
             bridge.WatchdogConfig(threshold=1, auto_restart=True), mqtt=self.source,
         )
-        self.run_loop(session, polls=1)
+        self.run_loop(session, polls=1, auth=auth, transport=transport)
         self.assertEqual([method for method, _, _ in session.calls], ["get"] * 3)
-        self.assertEqual(session.calls[2][2]["auth"], auth)
+        self.assertEqual([kwargs["auth"] for _, _, kwargs in session.calls], [auth] * 3)
         self.assertEqual(client.published, [])
         if fresh_mqtt:
             self.assertEqual(self.source.snapshot["state"], 1)

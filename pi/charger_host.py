@@ -175,8 +175,9 @@ def seed_host(db, bootstrap, *, pinned=False):
 
 
 def make_charger_session():
-    """One keep-alive session for the charger, capped at two pooled sockets."""
+    """One direct keep-alive session for the charger, capped at two pooled sockets."""
     session = requests.Session()
+    session.trust_env = False
     adapter = requests.adapters.HTTPAdapter(
         pool_connections=1, pool_maxsize=2, max_retries=0
     )

@@ -1,8 +1,11 @@
 """Pin the one-shot auth probe to GET-only, redacted route evidence."""
 
+import importlib.util
+import io
 import os
 import sys
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from secrets import token_hex
 from tempfile import TemporaryDirectory
@@ -15,6 +18,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bridge
 from fakes import FakeResponse, FakeSession, _host
 from transport import ChargerTransport
+
+
+PERMISSIVE_ENV_CASES = (
+    ("STATUS_INTERVAL", '"20', "20"),
+    ("CHARGER_PASS", '"abc', "abc"),
+    ("CHARGER_PASS", "'first'\"second\"", "first'\"second"),
+    ("CHARGER_PASS", '"abc"  # note', 'abc"  # note'),
+)
 
 
 class ChargerAuthProbeTests(unittest.TestCase):
@@ -53,7 +64,7 @@ class ChargerAuthProbeTests(unittest.TestCase):
         ])
         self.assertNotIn(auth[1], "\n".join(lines))
 
-    def test_main_uses_bridge_env_precedence_and_disables_implicit_netrc_auth(self):
+    def test_main_uses_bridge_env_precedence_and_direct_session(self):
         import probe_charger_auth
 
         file_password = token_hex(16)
@@ -65,14 +76,12 @@ class ChargerAuthProbeTests(unittest.TestCase):
             mock.patch.dict(os.environ, {
                 "CHARGER_HOST": "env-host", "CHARGER_USER": "env-user",
             }, clear=True),
-            mock.patch.object(probe_charger_auth, "make_charger_session") as make_session,
             mock.patch.object(probe_charger_auth, "probe") as run_probe,
         ):
             probe_charger_auth.main([])
 
-        session = make_session.return_value.__enter__.return_value
-        self.assertIs(session.trust_env, False)
-        _, host, auth = run_probe.call_args.args
+        transport, host, auth = run_probe.call_args.args
+        self.assertIs(transport._session.trust_env, False)
         self.assertEqual(host.base, "http://env-host")
         self.assertEqual(auth, ("env-user", file_password))
 
@@ -128,18 +137,60 @@ class ChargerAuthProbeTests(unittest.TestCase):
                         self.assertEqual(args[1].host, "charger.local")
                         self.assertEqual(args[2], ("web-user", expected))
 
+    def import_with_env(self, key, value, *, probe=False):
+        def load(name, root):
+            source = Path(bridge.__file__).with_name(f"{name}.py")
+            spec = importlib.util.spec_from_file_location(name, source)
+            module = importlib.util.module_from_spec(spec)
+            # Resolve bridge.env against the temporary checkout at import time.
+            module.__file__ = str(root / "pi" / source.name)
+            sys.modules[name] = module
+            spec.loader.exec_module(module)
+            return module
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "private").mkdir()
+            (root / "private" / "bridge.env").write_text(
+                f"{key}={value}\nCHARGER_HOST=charger.local\nCHARGER_USER=web-user\n",
+                encoding="utf-8",
+            )
+            logs = io.StringIO()
+            with mock.patch.dict(sys.modules), redirect_stdout(logs):
+                loaded_bridge = load("bridge", root)
+                entrypoint = load("probe_charger_auth", root) if probe else loaded_bridge
+        messages = [line.split("  ", 1)[1] for line in logs.getvalue().splitlines()]
+        self.assertEqual(messages, [f"bridge.env:1: using permissive parsing for {key}"])
+        return entrypoint
+
+    def test_bridge_import_falls_back_per_line_without_logging_values(self):
+        for index, (key, value, expected) in enumerate(PERMISSIVE_ENV_CASES):
+            with self.subTest(case=index), mock.patch.dict(os.environ, {}, clear=True):
+                loaded = self.import_with_env(key, value)
+                self.assertEqual(loaded.cfg(key), expected)
+                self.assertEqual(loaded.cfg("CHARGER_HOST"), "charger.local")
+
+    def test_probe_import_and_main_use_the_same_permissive_values(self):
+        for index, (key, value, expected) in enumerate(PERMISSIVE_ENV_CASES):
+            with self.subTest(case=index), mock.patch.dict(os.environ, {}, clear=True):
+                loaded = self.import_with_env(key, value, probe=True)
+                self.assertEqual(loaded.cfg(key), expected)
+                with mock.patch.object(loaded, "probe") as run_probe:
+                    loaded.main([])
+                _, host, auth = run_probe.call_args.args
+                self.assertEqual(host.host, "charger.local")
+                self.assertEqual(auth, ("web-user", expected if key == "CHARGER_PASS" else ""))
+
     def test_main_runs_without_a_configured_user(self):
         import probe_charger_auth
 
         with (
             mock.patch.dict(bridge._FILE_ENV, {"CHARGER_HOST": "file-host"}, clear=True),
             mock.patch.dict(os.environ, {}, clear=True),
-            mock.patch.object(probe_charger_auth, "make_charger_session") as make_session,
             mock.patch.object(probe_charger_auth, "probe") as run_probe,
         ):
             probe_charger_auth.main([])
 
-        self.assertIs(make_session.return_value.__enter__.return_value.trust_env, False)
         _, host, auth = run_probe.call_args.args
         self.assertEqual(host.base, "http://file-host")
         self.assertIsNone(auth)

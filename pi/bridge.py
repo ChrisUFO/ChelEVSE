@@ -300,10 +300,17 @@ def load_env_file(path):
     pos = 0
     while pos < len(text):
         assignment = _ENV_LINE.match(text, pos)
+        newline = text.find("\n", pos)
+        line_end = len(text) if newline == -1 else newline
         if assignment is not None:
+            key = assignment[1]
             match = _ENV_VALUE.match(text, assignment.end())
             if match is None:
-                raise ValueError(f"invalid bridge.env value for {assignment[1]}")
+                line = text.count("\n", 0, pos) + 1
+                log(f"bridge.env:{line}: using permissive parsing for {key}")
+                values[key] = text[assignment.end():line_end].strip().strip("'\"")
+                pos = line_end + 1
+                continue
             if match["single"] is not None:
                 value = match["single"]
             elif match["double"] is not None:
@@ -318,11 +325,10 @@ def load_env_file(path):
                 while tokens and tokens[-1] in (" ", "\t"):
                     tokens.pop()
                 value = "".join(token[-1] for token in tokens)
-            values[assignment[1]] = value
+            values[key] = value
             pos = match.end() + 1
         else:
-            newline = text.find("\n", pos)
-            pos = newline + 1 if newline != -1 else len(text)
+            pos = line_end + 1
     return values
 
 
@@ -670,6 +676,7 @@ class Watchdog:
         self.auth_rejected = False
         self.auth_alerted = False
         self._auth_pending = False
+        self._health_pending = False
         self.transport = transport
         self.notifier = notifier
         self.config = config
@@ -827,21 +834,24 @@ class Watchdog:
                 {"auth": self._auth_state(), "updated_at": firestore.SERVER_TIMESTAMP}
             )
 
-    def _merge_health(self, document):
+    def _merge_health(self, document, *, full=False):
         try:
             self.health_doc.set(document, merge=True)
         except Exception as exc:
+            self._health_pending = True
             self.counter.note_failure(exc)
             log(f"watchdog: health write failed ({exc.__class__.__name__}: {exc})")
         else:
             self._auth_pending = False
+            if full:
+                self._health_pending = False
             self.counter.record("health")
 
     def write_health(self, http_ok, controller_ok):
         """Publish status/health; a failed write is a log line, not a crash.
 
-        Called on watchdog transitions and attempts, not on every tick,
-        so a healthy bridge writes it once. Merged so neither writer erases the
+        Called on transitions, restart attempts and retries of failed writes,
+        not on every tick. Merged so neither writer erases the
         other's fields: the transport fields (``source``, ``mqtt_connected``,
         the Last Will pair) are refreshed from the live source here, so a
         watchdog write cannot leave a stale announcement behind. The write
@@ -868,7 +878,7 @@ class Watchdog:
         if self.mqtt is not None:
             document.update(mqtt_health_fields(self.mqtt))
         document.update(self.counter.health_fields())
-        self._merge_health(document)
+        self._merge_health(document, full=True)
 
     def record_success(self, payload):
         """A successful ``/status`` poll: clear the streak and note recovery."""
@@ -881,7 +891,10 @@ class Watchdog:
         self.auth_rejected = False
         self.auth_alerted = False
         if self.state == "healthy":
-            self._flush_auth_state()
+            if self._health_pending:
+                self.write_health(True, self._controller_ok())
+            else:
+                self._flush_auth_state()
             return
         previous, self.state = self.state, "healthy"
         self.reason = "status polls succeeding"

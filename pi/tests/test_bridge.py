@@ -4930,6 +4930,10 @@ class SchedulePlanResponseTests(unittest.TestCase):
 
 
 class ChargerSessionTests(unittest.TestCase):
+    def test_factory_disables_ambient_proxies_and_netrc(self):
+        with bridge.make_charger_session() as session:
+            self.assertIs(session.trust_env, False)
+
     def test_factory_bounds_the_pool(self):
         session = bridge.make_charger_session()
         self.addCleanup(session.close)
@@ -5866,6 +5870,53 @@ class WatchdogLoopTests(unittest.TestCase):
                 self.assertEqual(attempts, expected)
                 self.assertEqual(self.health(db)["auth"], edge)
                 self.assertEqual(len(self.health_writes(db)), len(expected) - 1)
+
+    def assert_full_health_write_retried(self, script, *, auth, threshold, data=None):
+        attempts = []
+        set_document = FakeDocument.set
+
+        def fail_first_healthy_write(doc, fields, **kwargs):
+            if (doc.collection, doc.id) == ("status", "health"):
+                state = fields.get("state")
+                attempts.append(state)
+                if state == "healthy" and attempts.count("healthy") == 1:
+                    raise RuntimeError("temporary health merge failure")
+            return set_document(doc, fields, **kwargs)
+
+        with mock.patch.object(FakeDocument, "set", fail_first_healthy_write):
+            db, session, _, _ = self.run_loop(
+                script, polls=len(script), data=data, auth=auth,
+                config=bridge.WatchdogConfig(threshold=threshold),
+            )
+        expected_states = ["healthy", "healthy"]
+        if data is None:
+            expected_states.insert(0, "unhealthy")
+        self.assertEqual(attempts, expected_states)
+        self.assertEqual(len(session.calls), len(script))
+        self.assertEqual(len(self.health_writes(db)), len(expected_states) - 1)
+        health = self.health(db)
+        self.assertEqual(health["auth"], "disabled" if auth is None else "ok")
+        self.assertEqual(health["state"], "healthy")
+        self.assertEqual(health["reason"], "status polls succeeding")
+        self.assertIs(health["http_ok"], True)
+
+    def test_retries_first_health_write_after_restart_with_stale_auth(self):
+        stale_health = {
+            "auth": "rejected", "state": "unhealthy", "http_ok": False,
+            "reason": "status authentication rejected",
+        }
+        for auth in (("bridge-user", token_hex(16)), None):
+            with self.subTest(auth_configured=auth is not None):
+                self.assert_full_health_write_retried(
+                    [FakeResponse(200, _status_payload())] * 5,
+                    auth=auth, threshold=5, data={"status": {"health": stale_health}},
+                )
+
+    def test_retries_full_recovery_health_write_at_threshold_one(self):
+        self.assert_full_health_write_retried(
+            [FakeResponse(401)] + [FakeResponse(200, _status_payload())] * 5,
+            auth=("bridge-user", token_hex(16)), threshold=1,
+        )
 
     def test_auth_push_is_latched_until_a_successful_poll(self):
         auth = ("bridge-user", token_hex(16))
