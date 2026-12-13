@@ -870,6 +870,7 @@ class StatusTracker:
                 or self.session_wh_carried
                 or (
                     same_plug_in
+                    and not self._resumed_tail
                     and _is_number(step)
                     and step <= _interval_step_allowance(BOUNDARY_STEP_WINDOW_S)
                 )

@@ -777,10 +777,9 @@ class ArchiveReconciler:
 
         One bounded range read on ``ended_at`` (a single-field range, the
         automatic index): a record ending before the window cannot hold an
-        interval overlapping it. Records still open do not exist yet --
-        their days stay deferred -- and a mid-charge restart's lost
-        pre-restart ticks are genuinely absent from the archive, which is
-        exactly the loss the verdict discloses.
+        interval overlapping it. A clean-stop checkpoint is a closed-shaped
+        prefix and is visible to this read. An unclean stop can leave the
+        pre-restart ticks absent, which is what an exact verdict discloses.
         """
         start_utc = datetime.combine(start, time.min, tzinfo=zone).astimezone(
             timezone.utc

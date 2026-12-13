@@ -1,6 +1,6 @@
 """Clean-stop projections, resume identity and ambiguous Firestore writes."""
 
-import copy
+import json
 import sys
 import unittest
 from datetime import UTC, datetime, timedelta
@@ -94,7 +94,7 @@ class SessionCheckpointTests(unittest.TestCase):
             if checkpointed:
                 self.checkpoint()
             self.tick(1, 2000, 900)
-            results.append(copy.deepcopy(self.assert_closed(8000)))
+            results.append(json.dumps(self.assert_closed(8000), sort_keys=True, default=str).encode())
         self.assertEqual(results[0], results[1])
 
     def test_clean_stop_resumes_from_checkpoint_not_newer_status_seed(self):
