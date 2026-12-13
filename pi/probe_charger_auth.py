@@ -41,10 +41,12 @@ def probe(transport, host, auth, *, emit=print):
             return "invalid redirect (auth requirement unknown)", ""
         if 200 <= response.status_code < 300:
             requirement = " unauthenticated"
-        elif auth_rejection(response):
-            requirement = " (auth required)"
         else:
-            requirement = " (auth requirement unknown)"
+            try:
+                rejected = auth_rejection(response)
+            except RecursionError:  # An excessively nested 429 body is not evidence.
+                rejected = False
+            requirement = " (auth required)" if rejected else " (auth requirement unknown)"
         return _http_reason(response, include_body=False), requirement
 
     for route in GET_ROUTES:

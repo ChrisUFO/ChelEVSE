@@ -406,9 +406,11 @@ class FakeResponse:
         self.text = text or (json.dumps(payload) if payload is not None else "")
         self._payload = payload
 
-    def json(self):
+    def json(self, **kwargs):
         if self._payload is None:
             raise ValueError("not JSON")
+        if kwargs:
+            return json.loads(self.text, **kwargs)
         return self._payload
 
     def raise_for_status(self):

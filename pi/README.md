@@ -511,10 +511,12 @@ the installed script at `/opt/chelevse/pi/probe_charger_auth.py` reads the insta
 copy. The installed service still uses systemd's `EnvironmentFile` as the
 authority; process environment values take precedence. The probe and direct
 bridge fallback do not emulate systemd. Keep credentials and host settings
-as simple UTF-8 `KEY=VALUE` assignments, one per physical line. Use unquoted
-values (trailing whitespace is trimmed) or a single pair of matching quotes
-with no escapes; put `#`/`;` comments on their own lines. A backslash,
-continuation, unclosed quote, or text after the closing quote in
+as simple UTF-8 `KEY=VALUE` assignments without a byte order mark (BOM), one per
+physical line. Use unquoted values (only ASCII spaces, tabs, and carriage
+returns are trimmed) or a single pair of matching quotes with no escapes; put
+`#`/`;` comments on their own lines. A BOM at the start of any line makes the
+probe stop before sending requests; direct runs warn once and skip that line.
+A backslash, continuation, unclosed quote, or text after the closing quote in
 `CHARGER_HOST`, `CHARGER_USER`, or `CHARGER_PASS` makes the probe stop before
 any request with a redacted line-number error. Direct runs warn once and use
 a permissively stripped value instead. Leave the `CHARGER_*` variables unexported

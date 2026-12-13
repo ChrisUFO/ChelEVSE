@@ -306,14 +306,19 @@ def load_env_file(path):
         return values, None
     except (OSError, UnicodeError):
         return values, f"{label}: cannot read as a UTF-8 env file"
+    whitespace = " \t\r"
     for number, line in enumerate(lines, 1):
-        if line.lstrip().startswith(("#", ";")):
+        if line.startswith("\ufeff"):
+            if problem is None:
+                problem = f"{label}:{number}: UTF-8 byte order mark is not supported"
+            continue
+        if line.lstrip(whitespace).startswith(("#", ";")):
             continue
         key, sep, value = line.partition("=")
-        key = key.strip()
+        key = key.strip(whitespace)
         if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", key):
             continue
-        value = value.strip()
+        value = value.strip(whitespace)
         quoted = value.startswith(("'", '"'))
         if "\\" in value or (quoted and value.find(value[0], 1) != len(value) - 1):
             if key in ("CHARGER_USER", "CHARGER_PASS", "CHARGER_HOST") and problem is None:
@@ -1134,6 +1139,10 @@ class _InvalidStatusResponse(ValueError):
         self.retryable = retryable
 
 
+def _reject_json_constant(_constant):
+    raise ValueError("non-standard JSON constant")
+
+
 def _observe_status(transport, host, auth, *, fresh=False):
     """Fetch and parse one /status observation from the charger.
 
@@ -1149,7 +1158,7 @@ def _observe_status(transport, host, auth, *, fresh=False):
     if resp.status_code != 200:
         raise requests.HTTPError(response=resp)
     try:
-        payload = resp.json()
+        payload = resp.json(parse_constant=_reject_json_constant)
     except ValueError as exc:
         raise _InvalidStatusResponse(
             "status response is not valid JSON",
@@ -1157,8 +1166,11 @@ def _observe_status(transport, host, auth, *, fresh=False):
         ) from None
     if not isinstance(payload, dict):
         raise _InvalidStatusResponse("status response is not a JSON object")
-    if not _is_number(payload.get("state")):
+    state = payload.get("state")
+    if not _is_number(state):
         raise _InvalidStatusResponse("status response has no numeric state")
+    if isinstance(state, float) and not math.isfinite(state):
+        raise _InvalidStatusResponse("status response state must be finite")
     return parse_status(payload), payload
 
 

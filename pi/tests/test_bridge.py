@@ -6087,6 +6087,36 @@ class WatchdogLoopTests(unittest.TestCase):
                     "Charger offline",
                 ])
 
+    def test_non_finite_status_is_inconclusive_in_regular_and_diagnostic_polls(self):
+        for body in (
+            b'{"state": NaN}', b'{"state": Infinity}', b'{"state": 1e999}',
+            b'{"state": 1, "other": -Infinity}',
+        ):
+            for path in ("regular", "diagnostic", "diagnostic without prior evidence"):
+                with self.subTest(body=body, path=path):
+                    reply = requests.Response()
+                    reply.status_code = 200
+                    reply._content = body
+                    prior_rejection = path != "diagnostic without prior evidence"
+                    refusals = [FakeResponse(401)] * 5 if prior_rejection else []
+                    retry = [FakeResponse(503)] * 2 if path != "regular" else []
+                    script = [*refusals, *retry, reply]
+                    db, session, notifier, watchdog = self.run_loop(
+                        script, polls=len(refusals) + 1, auth=("bridge-user", token_hex(16)),
+                        config=bridge.WatchdogConfig(
+                            threshold=5 if prior_rejection else 1, auto_restart=True,
+                        ),
+                    )
+                    self.assertEqual(watchdog.failures, len(refusals) + 1)
+                    self.assertEqual([method for method, _, _ in session.calls], ["get"] * len(script))
+                    health = self.health(db)
+                    self.assertEqual(health["auth"], "rejected" if prior_rejection else None)
+                    self.assertFalse(health["http_ok"])
+                    if prior_rejection:
+                        self.assertEqual(health["reason"], "status authentication rejected")
+                        self.assertEqual(len(self.health_writes(db)), 2)
+                    self.assertNotIn(bridge.WATCHDOG_ALERT_RECOVERED, notifier.bodies)
+
     def test_alternating_timeouts_and_refusals_do_not_rewrite_health_or_push(self):
         denied = FakeResponse(401)
         db, session, notifier, watchdog = self.run_loop(

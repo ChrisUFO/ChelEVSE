@@ -118,6 +118,34 @@ class ChargerAuthProbeTests(unittest.TestCase):
                 self.assertEqual(lines[-2], "/notifications: HTTP 200 unauthenticated; with credentials: HTTP 200")
                 self.assertNotIn(secret, "\n".join(lines))
 
+    def test_unclassifiable_throttle_does_not_abort_probe(self):
+        from probe_charger_auth import GET_ROUTES, probe
+
+        depth = sys.getrecursionlimit() + 1
+        secret = token_hex(16)
+
+        def send(request, **kwargs):
+            response = requests.Response()
+            response.url = request.url
+            response.status_code = 200
+            response._content = b""
+            if request.path_url == "/status":
+                response.status_code = 429
+                response._content = b"[" * depth + f'"{secret}"'.encode() + b"]" * depth
+            return response
+
+        lines = []
+        with make_charger_session() as session:
+            adapter = session.get_adapter("http://charger/")
+            with mock.patch.object(adapter, "send", side_effect=send) as wire:
+                probe(ChargerTransport(session), _host(), ("user", "test"), emit=lines.append)
+        self.assertEqual(
+            [call.args[0].path_url for call in wire.call_args_list],
+            [route for route in GET_ROUTES for _ in range(2)],
+        )
+        self.assertEqual(lines[0], "/status: HTTP 429 (auth requirement unknown); with credentials: HTTP 429")
+        self.assertNotIn(secret, "\n".join(lines))
+
     def test_invalid_basic_credentials_are_reported_without_sending_them(self):
         from probe_charger_auth import GET_ROUTES, probe
 
@@ -170,7 +198,7 @@ class ChargerAuthProbeTests(unittest.TestCase):
             "/status: HTTP 200 unauthenticated; with credentials: skipped (CHARGER_USER unset)",
         )
 
-    def import_with_env(self, entries, *, newline="\n"):
+    def import_with_env(self, entries, *, newline="\n", prefix=""):
         def load(name, root):
             source = Path(bridge.__file__).with_name(f"{name}.py")
             spec = importlib.util.spec_from_file_location(name, source)
@@ -185,7 +213,7 @@ class ChargerAuthProbeTests(unittest.TestCase):
             root = Path(directory)
             (root / "private").mkdir()
             text = newline.join(("CHARGER_HOST=charger.local", "CHARGER_USER=web-user", entries))
-            (root / "private" / "bridge.env").write_bytes(text.encode("utf-8"))
+            (root / "private" / "bridge.env").write_bytes((prefix + text).encode("utf-8"))
             with mock.patch.dict(sys.modules):
                 loaded_bridge = load("bridge", root)
                 loaded_probe = load("probe_charger_auth", root)
@@ -196,6 +224,7 @@ class ChargerAuthProbeTests(unittest.TestCase):
             ("CHARGER_PASS=unquoted # literal  ", "unquoted # literal", "\n"),
             ("CHARGER_PASS='  single quoted '  ", "  single quoted ", "\n"),
             ('CHARGER_PASS="  double quoted "  ', "  double quoted ", "\r\n"),
+            (" \tCHARGER_PASS \t= \t\u00a0\u2007token\u3000\v \t", "\u00a0\u2007token\u3000\v", "\r\n"),
             ("CHARGER_PASS=\n # CHARGER_PASS=ignored\n;CHARGER_PASS=ignored\nbad-key=value\nnot an assignment", "", "\n"),
         ):
             with self.subTest(entries=entries), mock.patch.dict(os.environ, {}, clear=True):
@@ -208,6 +237,31 @@ class ChargerAuthProbeTests(unittest.TestCase):
                 _, host, auth = run_probe.call_args.args
                 self.assertEqual(host.host, "charger.local")
                 self.assertEqual(auth, ("web-user", expected))
+
+    def test_probe_refuses_bom_before_opening_a_session(self):
+        secret = token_hex(16)
+        for line in (1, 3):
+            with self.subTest(line=line), mock.patch.dict(os.environ, {}, clear=True):
+                entry = f"\ufeffCHARGER_PASS={secret}"
+                direct, loaded = (
+                    self.import_with_env("", prefix=entry + "\n") if line == 1
+                    else self.import_with_env(entry)
+                )
+                problem = f"private/bridge.env:{line}: UTF-8 byte order mark is not supported"
+                self.assertEqual(direct.ENV_FILE_PROBLEM, problem)
+                self.assertEqual(direct.cfg("CHARGER_USER"), "web-user")
+                self.assertIsNone(direct.cfg("CHARGER_PASS"))
+                stderr = io.StringIO()
+                with (
+                    mock.patch.object(loaded, "make_charger_session") as make_session,
+                    mock.patch("sys.stderr", stderr),
+                    self.assertRaises(SystemExit) as error,
+                ):
+                    loaded.main([])
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn(f"error: {problem}\n", stderr.getvalue())
+                self.assertNotIn(secret, stderr.getvalue())
+                make_session.assert_not_called()
 
     def test_probe_refuses_unsupported_values_that_direct_run_warns_about(self):
         secret = token_hex(16)
