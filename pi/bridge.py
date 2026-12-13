@@ -301,13 +301,20 @@ def load_env_file(path):
     problem = None
     label = os.path.relpath(path, REPO_ROOT)
     try:
-        lines = path.read_text(encoding="utf-8").split("\n")
+        with path.open(encoding="utf-8", newline="\n") as stream:
+            lines = stream.readlines()
     except FileNotFoundError:
         return values, None
     except (OSError, UnicodeError):
         return values, f"{label}: cannot read as a UTF-8 env file"
     whitespace = " \t\r"
+    continued_comment = False
     for number, line in enumerate(lines, 1):
+        line = line.removesuffix("\n")
+        content = line.lstrip(whitespace)
+        is_comment = continued_comment or content.startswith(("#", ";"))
+        # Bookworm's systemd v252 treats the following physical line as comment text.
+        continued_comment = is_comment and line.rstrip("\r").endswith("\\")
         if "\0" in line:
             if problem is None:
                 problem = f"{label}:{number}: NUL byte is not supported"
@@ -316,8 +323,11 @@ def load_env_file(path):
             if problem is None:
                 problem = f"{label}:{number}: UTF-8 byte order mark is not supported"
             continue
-        content = line.lstrip(whitespace)
-        if not content or content.startswith(("#", ";")):
+        if is_comment:
+            if continued_comment and problem is None:
+                problem = f"{label}:{number}: a comment ending in a backslash continues onto the next line"
+            continue
+        if not content:
             continue
         key, sep, value = content.partition("=")
         key = key.strip(whitespace)
@@ -1188,6 +1198,16 @@ def _observe_status(transport, host, auth, *, fresh=False):
         raise _InvalidStatusResponse("status response has no numeric state")
     try:
         fields = parse_status(payload)
+        # Curated status fields reach Firestore as-is. The controller counters
+        # stay in the raw sample and may use the firmware's unsigned range.
+        if any(
+            type(value) is int and not FIRESTORE_INT_MIN <= value <= FIRESTORE_INT_MAX
+            for value in fields.values()
+        ) or any(
+            type(value) is int and not FIRESTORE_INT_MIN <= value < 2**64
+            for value in (payload.get("comm_sent"), payload.get("comm_success"))
+        ):
+            raise OverflowError
     except OverflowError:
         raise _InvalidStatusResponse("status response contains an out-of-range number") from None
     return fields, payload

@@ -968,10 +968,10 @@ Do them last; each is a single observation plus evidence.
 - **Env and destination:** The installed service uses systemd's `EnvironmentFile`.
   The probe and direct runs support only simple one-line `KEY=VALUE` assignments:
   unquoted or single/double-quoted without escapes, with `#`/`;` comments on
-  their own lines. Confirm an unsupported assignment (such as an unrelated
-  setting ending in a backslash) or an embedded NUL on any line causes a
-  redacted line-number error and no probe requests; a direct run warns once
-  and continues with the fallback. This is not a systemd parity
+  their own lines. Confirm an unsupported assignment, a comment ending in a
+  backslash, or an embedded NUL on any line causes a redacted line-number error
+  and no probe requests. A direct run warns once and skips any assignment
+  swallowed by the continued comment. This is not a systemd parity
   test. Confirm the pinned host and probe reject legacy numeric spellings
   that the unauthenticated, app-managed bridge still accepts at startup and on a live save. A malformed
   redirect is inconclusive for that request, with no header printed.

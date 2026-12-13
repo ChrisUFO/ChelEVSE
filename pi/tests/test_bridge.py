@@ -1,5 +1,6 @@
 """Unit tests for pi/bridge.py (stdlib unittest; no charger or Firestore)."""
 
+import json
 import os
 import random
 import sys
@@ -5091,9 +5092,10 @@ class LoopJitterTests(unittest.TestCase):
 
 
 class LoopWiringTests(unittest.TestCase):
-    def test_run_gives_every_loop_the_same_transport(self):
+    def test_run_shares_charger_transport_and_credentials(self):
         transport = bridge.ChargerTransport(FakeSession())
         host = _host()
+        auth = ("bridge-user", token_hex(16))
         calls = {}
         threads = []
 
@@ -5138,7 +5140,7 @@ class LoopWiringTests(unittest.TestCase):
             bridge.run(
                 FakeDB(),
                 host,
-                None,
+                auth,
                 (10, 60, 60, 300, 5, 60, 300),
                 transport,
                 bridge.WatchdogConfig(),
@@ -5163,7 +5165,9 @@ class LoopWiringTests(unittest.TestCase):
             if name != "reconcile":
                 self.assertIs(args[1], host, f"{name} loop got another charger host")
             if name not in ("settings", "reconcile"):
+                self.assertIs(args[2], auth, f"{name} loop got different charger credentials")
                 self.assertIs(args[3], transport, f"{name} loop got another transport")
+        self.assertIs(calls["status"][7].auth, auth)
         # #95: the schedule loop feeds the same sink the status loop
         # schedules writes through -- one write policy, one document owner.
         self.assertIs(calls["schedule"][6], calls["status"][10])
@@ -6201,13 +6205,19 @@ class WatchdogLoopTests(unittest.TestCase):
         self.assertEqual([write[3]["auth"] for write in self.health_writes(db)], ["rejected"])
         self.assertNotIn(bridge.WATCHDOG_ALERT_RECOVERED, notifier.bodies)
 
-    def test_out_of_range_period_counters_are_counted_without_changing_auth(self):
-        for key in ("total_day", "total_month"):
+    def test_out_of_range_status_integers_are_counted_without_changing_auth(self):
+        for key, value in (
+            ("total_day", 10**400), ("total_month", 10**400),
+            ("state", 2**63), ("power", 10**400), ("voltage", -(2**63) - 1),
+            ("session_energy", 2**63), ("total_energy", 2**63),
+            ("elapsed", 2**63), ("vehicle", 2**63),
+            ("comm_sent", 10**400), ("comm_success", 2**64),
+        ):
             for where, preceding in (("poll", []), ("diagnostic", [FakeResponse(503)] * 2)):
                 with self.subTest(key=key, where=where):
                     reply = requests.Response()
                     reply.status_code = 200
-                    reply._content = f'{{"state": 1, "{key}": {10**400}}}'.encode("ascii")
+                    reply._content = json.dumps({"state": 1} | {key: value}).encode("ascii")
                     script = [FakeResponse(401), *preceding, reply]
                     db, session, notifier, watchdog = self.run_loop(
                         script, polls=2, auth=("bridge-user", token_hex(16)),
@@ -6218,6 +6228,50 @@ class WatchdogLoopTests(unittest.TestCase):
                     self.assertEqual([write[3]["auth"] for write in self.health_writes(db)], ["rejected"])
                     self.assertEqual(self.health(db)["reason"], "status authentication rejected")
                     self.assertNotIn(bridge.WATCHDOG_ALERT_RECOVERED, notifier.bodies)
+
+    def test_status_observation_keeps_signed_int64_and_raw_uint64_sentinels(self):
+        sentinel = 2**64 - 1
+        reply = requests.Response()
+        reply.status_code = 200
+        reply._content = json.dumps({
+            "state": 1, "power": 2**63 - 1, "voltage": -(2**63),
+            "temp1": sentinel, "comm_sent": sentinel, "other": sentinel,
+        }).encode("ascii")
+        fields, payload = bridge._observe_status(
+            bridge.ChargerTransport(FakeSession([reply])), _host(), None,
+        )
+        self.assertEqual(fields["power"], 2**63 - 1)
+        self.assertEqual(fields["voltage"], -(2**63))
+        self.assertEqual(fields["temp1"], round(sentinel / 10, 1))
+        self.assertEqual(payload["comm_sent"], sentinel)
+        self.assertEqual(payload["other"], sentinel)
+
+    def test_diagnostic_health_distinguishes_contract_failure_from_unreachable(self):
+        depth = max(10_000, sys.getrecursionlimit() + 1)
+        for label, body, reason in (
+            ("truncated JSON", b'{"state":', "charger unreachable over HTTP and MQTT"),
+            ("invalid schema", b'{"state":"1"}', "status authentication or contract failure"),
+            ("excessive nesting", b'{"state":1,"other":' + b'[' * depth + b'0' + b']' * depth + b'}',
+             "status authentication or contract failure"),
+            ("integer overflow", f'{{"state":1,"power":{10**400}}}'.encode("ascii"),
+             "status authentication or contract failure"),
+        ):
+            with self.subTest(body=label):
+                reply = requests.Response()
+                reply.status_code = 200
+                reply._content = body
+                db, session, _, watchdog = self.run_loop(
+                    [FakeResponse(503), FakeResponse(503), reply],
+                    polls=1, auth=("bridge-user", token_hex(16)),
+                    config=bridge.WatchdogConfig(threshold=1, auto_restart=True),
+                )
+                self.assertEqual(watchdog.failures, 1)
+                self.assertEqual([method for method, _, _ in session.calls], ["get"] * 3)
+                health = self.health(db)
+                self.assertIsNone(health["auth"])
+                self.assertFalse(health["http_ok"])
+                self.assertEqual(health["last_action"], "alert")
+                self.assertEqual(health["reason"], reason)
 
     def test_alternating_timeouts_and_refusals_do_not_rewrite_health_or_push(self):
         denied = FakeResponse(401)

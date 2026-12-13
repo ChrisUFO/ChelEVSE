@@ -93,9 +93,11 @@ With `CHARGER_USER` set, the bridge requires a valid local `CHARGER_HOST` and
 builds all initial charger URLs from that address. It ignores conflicting
 `settings/current.charger_host` values at startup and at runtime, logging once
 per conflict rather than once per poll. To change the charger in this mode,
-update the Pi's private config and redeploy. `/status` refuses redirects;
-non-status endpoints retain Requests' redirect behavior, which can send a
-follow-up request to another host but strips Basic auth on a hostname change.
+update the Pi's private config and redeploy. The auth probe, status polling,
+and watchdog diagnostics refuse redirects. Command-confirmation `/status`
+reads and other bridge endpoints retain Requests' redirect behavior, which
+can send a follow-up request to another host but strips Basic auth on a
+hostname change.
 
 Without `CHARGER_USER`, the app can override the local address. At startup
 the bridge reads `settings/current.charger_host` and, when it is valid, uses it
@@ -396,8 +398,10 @@ never the password or rejection body. It publishes `status/health.auth: rejected
 on that first rejection and sends one immediate authentication push. With
 `CHARGER_USER` unset, an anonymous 401 leaves `auth: disabled` and sends no
 authentication push. A 404 or an invalid status payload is a contract failure,
-not an authentication rejection. Credentials that cannot be encoded for Basic
-auth are marked `invalid` without sending a request.
+not an authentication rejection. Integer values published directly to Firestore
+must fit signed 64-bit; the watchdog's raw controller counters also allow
+unsigned 64-bit values. Credentials that cannot be encoded for Basic auth are
+marked `invalid` without sending a request.
 
 1. **Opt in.** `WATCHDOG_AUTO_RESTART` defaults to `false`. If enabled and
    no guard blocks recovery, one diagnostic `GET /status` confirms HTTP is
@@ -522,7 +526,9 @@ probe stop before sending requests; direct runs warn once and skip that line.
 Any non-blank, non-comment line outside that grammar makes the probe stop
 before any request with a redacted line-number error. This includes invalid
 keys, backslashes in values, continuations, unclosed quotes, and text after
-a closing quote. Direct runs warn once and keep the permissive fallback.
+a closing quote. Comments must not end with a backslash: the probe refuses
+them with the same redacted line-number error, and direct runs warn once and
+treat continued lines as comment text, like Bookworm's systemd.
 Leave the `CHARGER_*` variables unexported
 to test the file values. The probe uses `CHARGER_HOST`, not the app's saved
 host. Both the bridge and the probe send Basic credentials as UTF-8 and

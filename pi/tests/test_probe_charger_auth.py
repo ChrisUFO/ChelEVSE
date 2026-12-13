@@ -232,6 +232,7 @@ class ChargerAuthProbeTests(unittest.TestCase):
             ('CHARGER_PASS="  double quoted "  ', "  double quoted ", "\r\n"),
             (" \tCHARGER_PASS \t= \t\u00a0\u2007token\u3000\v \t", "\u00a0\u2007token\u3000\v", "\r\n"),
             ("CHARGER_PASS=\n \t\n # CHARGER_PASS=ignored\n;CHARGER_PASS=ignored", "", "\n"),
+            ("# a backslash followed by space \\ \nCHARGER_PASS=kept", "kept", "\n"),
             ('OTHER=a=b # literal\nOTHER_QUOTED="  value  "\nCHARGER_PASS=unquoted', "unquoted", "\n"),
         ):
             with self.subTest(entries=entries), mock.patch.dict(os.environ, {}, clear=True):
@@ -319,6 +320,44 @@ class ChargerAuthProbeTests(unittest.TestCase):
                 self.assertNotIn(secret, stderr.getvalue())
                 self.assertNotIn(line, stderr.getvalue())
                 make_session.assert_not_called()
+
+    def test_probe_refuses_comment_continuations_and_direct_run_skips_comment_text(self):
+        old, swallowed, note = (token_hex(16) for _ in range(3))
+        for newline in ("\n", "\r\n"):
+            for marker in ("#", ";"):
+                with self.subTest(newline=newline, marker=marker), mock.patch.dict(os.environ, {}, clear=True):
+                    direct, loaded = self.import_with_env(
+                        newline.join((
+                            f"CHARGER_PASS={old}", f" \t{marker} {note} \\",
+                            f"CHARGER_PASS={swallowed}\\", f"CHARGER_USER={swallowed}",
+                            "STATUS_INTERVAL=20",
+                        )),
+                        newline=newline,
+                    )
+                    problem = "private/bridge.env:4: a comment ending in a backslash continues onto the next line"
+                    self.assertEqual(direct.ENV_FILE_PROBLEM, problem)
+                    self.assertEqual(direct.cfg("CHARGER_PASS"), old)
+                    self.assertEqual(direct.cfg("CHARGER_USER"), "web-user")
+                    self.assertEqual(direct.cfg("STATUS_INTERVAL"), "20")
+                    stderr = io.StringIO()
+                    with (
+                        mock.patch.object(loaded, "make_charger_session") as make_session,
+                        mock.patch("sys.stderr", stderr),
+                        self.assertRaises(SystemExit) as error,
+                    ):
+                        loaded.main([])
+                    self.assertEqual(error.exception.code, 2)
+                    self.assertIn(f"error: {problem}\n", stderr.getvalue())
+                    make_session.assert_not_called()
+                    with (
+                        mock.patch.object(direct, "log") as log,
+                        mock.patch.object(direct, "init_firestore", side_effect=RuntimeError("stop before polling")),
+                        self.assertRaises(SystemExit),
+                    ):
+                        direct.main()
+                    log.assert_called_once_with(f"warning: {problem}")
+                    for secret in (old, swallowed, note):
+                        self.assertNotIn(secret, stderr.getvalue())
 
     def test_probe_refuses_nul_even_on_an_unrelated_line_or_comment(self):
         secret = token_hex(16)
