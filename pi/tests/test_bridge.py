@@ -18,6 +18,7 @@ import requests  # noqa: E402
 
 import bridge  # noqa: E402
 import status_tracker  # noqa: E402
+from transport import MqttPublishError  # noqa: E402
 from fakes import (  # noqa: E402
     FakeDB,
     FakeDocument,
@@ -113,12 +114,31 @@ class ParseStatusTests(unittest.TestCase):
         self.assertEqual(fields["vehicle"], 1)
         self.assertTrue(fields["charger_online"])
 
-    def test_empty_payload_is_unknown_not_an_error(self):
-        fields = bridge.parse_status({})
-        self.assertIsNone(fields["state"])
-        self.assertIsNone(fields["amp"])
-        self.assertEqual(fields["state_label"], "unknown")
-        self.assertNotIn("temp_c", fields)
+    def test_full_status_requires_state_but_mqtt_snapshot_does_not(self):
+        with self.assertRaises(bridge._InvalidStatusResponse):
+            bridge.parse_status({})
+        snapshot = bridge.parse_snapshot({"amp": 1500})
+        self.assertEqual(snapshot["amp"], 1.5)
+        self.assertNotIn("state", snapshot)
+
+    def test_malformed_status_fields_are_non_retryable(self):
+        for key in (
+            "power", "amp", "voltage", "pilot", "session_energy", "total_energy",
+            "elapsed", "vehicle", "temp1", "total_day", "uptime", "comm_success",
+        ):
+            for value in ({"value": 3}, [3], "3", True, float("inf")):
+                with self.subTest(key=key, value=value):
+                    with self.assertRaises(bridge._InvalidStatusResponse) as error:
+                        bridge.parse_status(_status_payload(**{key: value}))
+                    self.assertFalse(error.exception.retryable)
+
+        for key, value in (
+            ("manual_override", [1]), ("rapi_connected", "0"),
+            ("evse_connected", {}), ("status", [1]), ("max_current", {}),
+            ("gfcicount", [0]), ("claims_version", [3]),
+        ):
+            with self.subTest(key=key), self.assertRaises(bridge._InvalidStatusResponse):
+                bridge.parse_status(_status_payload(**{key: value}))
 
     def test_state_254_with_manual_override_is_stopped(self):
         # Firmware 8.2.3 realises a user Stop (pause) as 254 + manual_override 1.
@@ -135,7 +155,7 @@ class ParseStatusTests(unittest.TestCase):
 
     def test_state_254_without_override_is_sleeping(self):
         # A genuinely sleeping charger reports the same 254 with no override.
-        for override in (0, "0", None, "", "unknown", True):
+        for override in (0, "0", None, "", "unknown"):
             with self.subTest(manual_override=override):
                 fields = bridge.parse_status(
                     {"state": 254, "manual_override": override}
@@ -178,7 +198,6 @@ class ParseStatusTests(unittest.TestCase):
                 fields = bridge.parse_status({"state": state, "manual_override": 1})
                 self.assertEqual(fields["state_label"], label)
         self.assertEqual(bridge.parse_status({"state": 4})["state_label"], "unknown")
-        self.assertEqual(bridge.parse_status({})["state_label"], "unknown")
 
 
 class ApplyCommandTests(unittest.TestCase):
@@ -331,6 +350,31 @@ class ApplyCommandTests(unittest.TestCase):
         self.assertEqual(outcome["status"], "failed")
         self.assertIn("whole number", outcome["error"])
         self.assertEqual(session.calls, [])
+
+    def test_local_credentials_failure_names_no_transport(self):
+        for cmd, fallback in (
+            ({"type": "pause"}, False),
+            ({"type": "pause"}, True),
+            ({"type": "rapi", "command": "$GS"}, True),
+            ({"type": "set_current", "amps": 16}, False),
+        ):
+            with self.subTest(cmd=cmd, fallback=fallback):
+                session = FakeSession()
+                source = mock.Mock(ready=True) if fallback else None
+                if source is not None:
+                    source.publish.side_effect = MqttPublishError("publish refused")
+                    source.rapi_transaction.side_effect = MqttPublishError("publish refused")
+                outcome = bridge._command_outcome(
+                    bridge.ChargerTransport(session), _host(),
+                    ("invalid:user", token_hex(16)), cmd, source,
+                )
+                self.assertEqual(outcome, {
+                    "status": "failed", "error": "check CHARGER_USER and CHARGER_PASS for Basic auth",
+                })
+                self.assertEqual(session.calls, [])
+                if source is not None:
+                    attempt = source.publish if cmd["type"] == "pause" else source.rapi_transaction
+                    attempt.assert_called_once()
 
     def test_command_outcome_fails_a_malformed_config_reply(self):
         session = FakeSession([FakeResponse(200, ["not", "an", "object"])])
@@ -5982,7 +6026,7 @@ class WatchdogLoopTests(unittest.TestCase):
                             data={"status": {"health": stale}},
                             config=bridge.WatchdogConfig(threshold=threshold, auto_restart=True),
                         )
-                    partial = int(auth is not None and threshold > 1)
+                    partial = int(threshold > 1)
                     self.assertEqual(attempts, [None] * partial + ["unhealthy", "unhealthy"])
                     self.assertEqual(len(self.health_writes(db)), partial + 1)
                     counts = bridge.WriteCounter().health_fields()
@@ -6251,6 +6295,8 @@ class WatchdogLoopTests(unittest.TestCase):
         for label, body, reason in (
             ("truncated JSON", b'{"state":', "charger unreachable over HTTP and MQTT"),
             ("invalid schema", b'{"state":"1"}', "status authentication or contract failure"),
+            ("map power", b'{"state":1,"power":{"value":3}}', "status authentication or contract failure"),
+            ("string elapsed", b'{"state":1,"elapsed":"3"}', "status authentication or contract failure"),
             ("excessive nesting", b'{"state":1,"other":' + b'[' * depth + b'0' + b']' * depth + b'}',
              "status authentication or contract failure"),
             ("integer overflow", f'{{"state":1,"power":{10**400}}}'.encode("ascii"),
@@ -6272,6 +6318,18 @@ class WatchdogLoopTests(unittest.TestCase):
                 self.assertFalse(health["http_ok"])
                 self.assertEqual(health["last_action"], "alert")
                 self.assertEqual(health["reason"], reason)
+
+    def test_malformed_status_poll_does_not_clear_a_credential_rejection(self):
+        db, session, notifier, watchdog = self.run_loop(
+            [FakeResponse(401), FakeResponse(200, _status_payload(power={"value": 3}))],
+            polls=2, auth=("bridge-user", token_hex(16)),
+            config=bridge.WatchdogConfig(threshold=1, auto_restart=True),
+        )
+        self.assertEqual(watchdog.failures, 2)
+        self.assertEqual([method for method, _, _ in session.calls], ["get", "get"])
+        self.assertEqual([write[3]["auth"] for write in self.health_writes(db)], ["rejected"])
+        self.assertEqual(self.health(db)["reason"], "status authentication rejected")
+        self.assertNotIn(bridge.WATCHDOG_ALERT_RECOVERED, notifier.bodies)
 
     def test_alternating_timeouts_and_refusals_do_not_rewrite_health_or_push(self):
         denied = FakeResponse(401)
@@ -6322,6 +6380,18 @@ class WatchdogLoopTests(unittest.TestCase):
         self.assertEqual(watchdog.failures, 0)
         self.assertEqual(self.health(db)["state"], "healthy")
         self.assertEqual(self.health(db)["auth"], "disabled")
+
+    def test_subthreshold_anonymous_failure_clears_stale_auth_once(self):
+        previous = {"auth": "rejected", "reason": "status authentication rejected", "state": "unhealthy"}
+        db, session, notifier, watchdog = self.run_loop(
+            [FakeResponse(401)] * 2, polls=2, auth=None,
+            data={"status": {"health": previous.copy()}}, config=bridge.WatchdogConfig(),
+        )
+        self.assertEqual(watchdog.failures, 2)
+        self.assertEqual(self.posts(session), [])
+        self.assertEqual([write[3] for write in self.health_writes(db)], [{"auth": "disabled"}])
+        self.assertEqual(self.health(db), {**previous, "auth": "disabled"})
+        self.assertEqual(notifier.bodies, ["Charger offline"])
 
     def test_truncated_json_retries_instead_of_reporting_a_contract_failure(self):
         reply = requests.Response()

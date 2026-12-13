@@ -969,19 +969,20 @@ Do them last; each is a single observation plus evidence.
   The probe and direct runs support only simple one-line `KEY=VALUE` assignments:
   unquoted or single/double-quoted without escapes, with `#`/`;` comments on
   their own lines. Confirm an unsupported assignment, a comment ending in a
-  backslash, or an embedded NUL on any line causes a redacted line-number error
+  backslash, or a bare CR, BOM, or NUL on any line causes a redacted line-number error
   and no probe requests. A direct run warns once and skips any assignment
-  swallowed by the continued comment. This is not a systemd parity
+  swallowed by an LF-terminated comment continuation. This is not a systemd parity
   test. Confirm the pinned host and probe reject legacy numeric spellings
   that the unauthenticated, app-managed bridge still accepts at startup and on a live save. A malformed
   redirect is inconclusive for that request, with no header printed.
-- **Health:** With `CHARGER_USER` set, confirm 401/403 or locked 429 immediately
-  publishes `rejected` with no restart and one auth push until a valid
+- **Health:** With `WATCHDOG_ENABLED=true` (the default), inspect the `auth`
+  field on the `status/health` Firestore document. With `CHARGER_USER` set,
+  confirm 401/403 or locked 429 immediately publishes `rejected` with no restart and one auth push until a valid
   `/status` 200 publishes `ok`. An unusable local credential is `invalid`
-  until changed. With no user set, an anonymous 401 leaves `auth: disabled`
-  and sends no auth push.
+  until changed. With no user set, an anonymous 401 replaces a prior credential
+  state with `disabled` and sends no auth push.
   Redirects, 404/5xx, malformed 2xx/invalid JSON and timeouts must not change
-  the badge or independently change its diagnosis. Writes are tied to state
+  the credential state or independently change its diagnosis. Writes are tied to state
   entry, auth change, restart attempt, failed-recovery/cap push, or retry.
   Inject a failed full recovery write and a subsequent sub-threshold failure:
   the full projection may remain stale until the next successful status or

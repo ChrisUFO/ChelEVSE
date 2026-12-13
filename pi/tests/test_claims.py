@@ -1370,7 +1370,7 @@ class StatusLoopTriggerTests(unittest.TestCase):
         with mock.patch.object(holder, "wake", side_effect=fetch):
             self.run_status(
                 [payload, dict(payload, vehicle=1), dict(payload, vehicle=None),
-                 dict(payload, vehicle="unknown")],
+                 dict(payload, vehicle=None)],
                 holder,
             )
         self.assertEqual(reasons, ["not_connected", None, None])

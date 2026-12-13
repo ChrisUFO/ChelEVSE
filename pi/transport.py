@@ -473,7 +473,7 @@ def _apply_override_mqtt(transport, host, auth, source, ctype, cmd, confirm_sec)
     except MqttPublishError as exc:
         # The client refused the message, so nothing was delivered and the HTTP
         # fallback cannot double-apply. An *accepted* publish never falls back.
-        log(f"command transport: http (mqtt publish failed: {exc})")
+        log(f"mqtt publish failed; trying HTTP fallback ({exc})")
         return _apply_command_http(transport, host, auth, cmd)
     try:
         confirmed = source.wait_for_state(
@@ -513,7 +513,7 @@ def _apply_rapi_mqtt(transport, host, auth, source, cmd, confirm_sec):
     try:
         reply = source.rapi_transaction(f"rapi/in/{head}", params, confirm_sec)
     except MqttPublishError as exc:
-        log(f"command transport: http (mqtt publish failed: {exc})")
+        log(f"mqtt publish failed; trying HTTP fallback ({exc})")
         return _apply_command_http(transport, host, auth, cmd)
     except Exception as exc:  # never re-publish because an ack wait crashed
         raise CommandError(

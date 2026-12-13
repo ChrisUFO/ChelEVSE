@@ -247,9 +247,12 @@ class ChargerAuthProbeTests(unittest.TestCase):
 
     def test_probe_refuses_bom_before_opening_a_session(self):
         secret = token_hex(16)
-        for line in (1, 3):
+        for line, entry in (
+            (1, f"\ufeffCHARGER_PASS={secret}"),
+            (3, f"\ufeffCHARGER_PASS={secret}"),
+            (3, f"CHARGER_PASS={secret}\ufeffvalue"),
+        ):
             with self.subTest(line=line), mock.patch.dict(os.environ, {}, clear=True):
-                entry = f"\ufeffCHARGER_PASS={secret}"
                 direct, loaded = (
                     self.import_with_env("", prefix=entry + "\n") if line == 1
                     else self.import_with_env(entry)
@@ -269,6 +272,39 @@ class ChargerAuthProbeTests(unittest.TestCase):
                 self.assertIn(f"error: {problem}\n", stderr.getvalue())
                 self.assertNotIn(secret, stderr.getvalue())
                 make_session.assert_not_called()
+
+    def test_systemd_environment_disables_the_file_fallback(self):
+        with mock.patch.dict(
+            os.environ, {"INVOCATION_ID": "service-run", "CHARGER_HOST": "exported.local"}, clear=True,
+        ):
+            direct, _ = self.import_with_env("CHARGER_PASS=not-exported")
+            self.assertIsNone(direct.ENV_FILE_PROBLEM)
+            self.assertEqual(direct._FILE_ENV["CHARGER_USER"], "web-user")
+            self.assertIsNone(direct.cfg("CHARGER_USER"))
+            self.assertEqual(direct.cfg("CHARGER_PASS", "default"), "default")
+            self.assertEqual(direct.cfg("CHARGER_HOST"), "exported.local")
+
+    def test_probe_refuses_bare_cr_in_credential_assignment(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            direct, loaded = self.import_with_env(
+                "CHARGER_PASS=before\nCHARGER_PASS=alpha\rCHARGER_PASS=beta\nSTATUS_INTERVAL=20"
+            )
+            problem = "private/bridge.env:4: bare carriage return is not supported"
+            self.assertEqual(direct.ENV_FILE_PROBLEM, problem)
+            self.assertEqual(direct.cfg("CHARGER_PASS"), "before")
+            self.assertEqual(direct.cfg("STATUS_INTERVAL"), "20")
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(loaded, "make_charger_session") as make_session,
+                mock.patch("sys.stderr", stderr),
+                self.assertRaises(SystemExit) as error,
+            ):
+                loaded.main([])
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn(f"error: {problem}\n", stderr.getvalue())
+            self.assertNotIn("alpha", stderr.getvalue())
+            self.assertNotIn("beta", stderr.getvalue())
+            make_session.assert_not_called()
 
     def test_probe_refuses_unsupported_values_that_direct_run_warns_about(self):
         secret = token_hex(16)
@@ -321,7 +357,7 @@ class ChargerAuthProbeTests(unittest.TestCase):
                 self.assertNotIn(line, stderr.getvalue())
                 make_session.assert_not_called()
 
-    def test_probe_refuses_comment_continuations_and_direct_run_skips_comment_text(self):
+    def test_probe_refuses_backslash_ending_comments_and_only_lf_continues(self):
         old, swallowed, note = (token_hex(16) for _ in range(3))
         for newline in ("\n", "\r\n"):
             for marker in ("#", ";"):
@@ -329,14 +365,13 @@ class ChargerAuthProbeTests(unittest.TestCase):
                     direct, loaded = self.import_with_env(
                         newline.join((
                             f"CHARGER_PASS={old}", f" \t{marker} {note} \\",
-                            f"CHARGER_PASS={swallowed}\\", f"CHARGER_USER={swallowed}",
-                            "STATUS_INTERVAL=20",
+                            f"CHARGER_PASS={swallowed}", "STATUS_INTERVAL=20",
                         )),
                         newline=newline,
                     )
-                    problem = "private/bridge.env:4: a comment ending in a backslash continues onto the next line"
+                    problem = "private/bridge.env:4: a comment ending in a backslash is not supported"
                     self.assertEqual(direct.ENV_FILE_PROBLEM, problem)
-                    self.assertEqual(direct.cfg("CHARGER_PASS"), old)
+                    self.assertEqual(direct.cfg("CHARGER_PASS"), old if newline == "\n" else swallowed)
                     self.assertEqual(direct.cfg("CHARGER_USER"), "web-user")
                     self.assertEqual(direct.cfg("STATUS_INTERVAL"), "20")
                     stderr = io.StringIO()

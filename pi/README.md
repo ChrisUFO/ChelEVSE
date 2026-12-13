@@ -396,7 +396,7 @@ rejection and never triggers a restart. With `CHARGER_USER` set on the Pi, the
 watchdog logs the HTTP code and configured username on entering rejection,
 never the password or rejection body. It publishes `status/health.auth: rejected`
 on that first rejection and sends one immediate authentication push. With
-`CHARGER_USER` unset, an anonymous 401 leaves `auth: disabled` and sends no
+`CHARGER_USER` unset, an anonymous 401 replaces a prior credential state with `auth: disabled` and sends no
 authentication push. A 404 or an invalid status payload is a contract failure,
 not an authentication rejection. Integer values published directly to Firestore
 must fit signed 64-bit; the watchdog's raw controller counters also allow
@@ -474,7 +474,7 @@ watchdog writes — the watchdog refreshes them on each of its own writes);
 `null` before evidence for a configured user, `rejected` on HTTP 401/403 or
 the firmware's `429 {"msg":"locked"}`, `invalid` for locally unusable credentials
 (until changed), and `ok` only after a valid `/status` HTTP 200. A refusal
-publishes the badge and pushes immediately without restarting; a valid 200
+publishes `status/health.auth: rejected` and pushes immediately without restarting; a valid 200
 clears the push latch. A valid diagnostic response can do that without clearing
 the regular poll failure streak or triggering a restart on that round.
 Redirects, 404/5xx, malformed 2xx (including invalid JSON), and timeouts count
@@ -528,7 +528,8 @@ before any request with a redacted line-number error. This includes invalid
 keys, backslashes in values, continuations, unclosed quotes, and text after
 a closing quote. Comments must not end with a backslash: the probe refuses
 them with the same redacted line-number error, and direct runs warn once and
-treat continued lines as comment text, like Bookworm's systemd.
+treat continued lines as comment text for LF-terminated continuations only,
+like Bookworm's systemd.
 Leave the `CHARGER_*` variables unexported
 to test the file values. The probe uses `CHARGER_HOST`, not the app's saved
 host. Both the bridge and the probe send Basic credentials as UTF-8 and

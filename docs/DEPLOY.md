@@ -463,10 +463,10 @@ uses systemd's `EnvironmentFile`. For the probe and direct bridge runs, use
 simple one-line `KEY=VALUE` assignments: unquoted or single/double-quoted
 without escapes, with `#`/`;` comments on their own lines. Comments must not
 end with a backslash. This is not full systemd parsing. An unsupported
-assignment, a comment ending in a backslash, or an embedded NUL on any line
+assignment, a comment ending in a backslash, or a bare CR, BOM, or NUL on any line
 makes the probe refuse before sending requests, with a redacted line number.
 A direct bridge run warns once and treats any continuation of a comment as
-comment text, like Bookworm's systemd.
+comment text for LF-terminated continuations only, like Bookworm's systemd.
 Use `FIREBASE_SERVICE_ACCOUNT=path` with no surrounding whitespace: the
 installer's separate path check does not trim the value like the probe's
 fallback parser does. Use a hostname or canonical IPv4 for the probe and
@@ -485,13 +485,15 @@ only GETs, lists unprobed mutations, and never touches Firestore or restarts
 the gateway.
 
 Redeploy on the next idle window to install the new env file. Confirm the
-enabled startup line, that `status/current` advances, and that
-`status/health.auth` is `ok` with no authentication rejection in the journal.
-The badge reflects the last conclusive evidence: a valid `/status` 200 is `ok`
+authentication-enabled startup line and that `status/current` advances. With
+`WATCHDOG_ENABLED=true` (the default), inspect the `auth` field on the
+`status/health` Firestore document: it should be `ok`, with no authentication
+rejection in the journal. The field reflects the last conclusive evidence:
+a valid `/status` 200 is `ok`
 and clears the push latch; 401/403 or a locked 429 is `rejected`, with one push
 and no restart; an unusable local credential is `invalid` until changed; no
 user is `disabled`. Redirects, 404/5xx, malformed replies and timeouts do not
-clear the badge or independently change its published diagnosis. Health
+clear the credential state or independently change its published diagnosis. Health
 publishes on state entry, auth change, restart attempt, failed-recovery/cap push
 or retry. A failed full write can remain stale through sub-threshold failures
 until a successful `/status` or an escalated publish/retry edge.
@@ -692,7 +694,7 @@ and RSS before and during the bake-in (`ps -o rss,%cpu -p <bridge pid>` and the
 | Firestore creation asks for billing / `PERMISSION_DENIED` on writes                | Blaze not enabled, or the database is in Datastore mode                                                                            | Enable billing and create a **Native mode** database. The location is permanent.                                                                                                                                                                                                                                                                  |
 | Bridge journal: `No route to host` / `ConnectionError` to the charger              | The charger is off, on another network, or the configured address is wrong                                                         | Ping the charger from the Pi. If `CHARGER_USER` is unset, fix the saved address in **Charger connection**. If it is set or there is no saved address, fix `CHARGER_HOST` in `private/bridge.env` and rerun `sudo bash pi/install.sh`. To restore app overrides, remove the `CHARGER_USER` assignment rather than leaving it blank, then redeploy. |
 | App banner says "Bridge offline" (not "Charger offline")                           | No status write past the state-aware staleness bound (>150 s while charging, >12 min idle) — the Pi or its Firebase access is down | `systemctl is-active chelevse-bridge`; `journalctl -u chelevse-bridge -n 50`.                                                                                                                                                                                                                                                                     |
-| App banner says "Charger offline" while the Pi is healthy                          | The charger stopped answering a poll (`charger_online: false`)                                                                     | Check the charger's power/Wi-Fi. The Pi keeps retrying at the poll interval; the banner clears on the first good poll.                                                                                                                                                                                                                            |
+| App banner says "Charger offline" while the Pi is healthy                          | A status poll failed (`charger_online: false`), including when the charger refuses authentication                                  | Look for `charger authentication rejected` (HTTP 401/403 or locked 429) in the bridge journal and run the [auth probe](#gateway-web-admin-authentication). If the charger is not answering, check power/Wi-Fi. The banner clears on the first good poll.                                                                                          |
 | Deployed changes do not appear in the browser                                      | Service-worker shell cache (cache-first), or an open tab keeps old modules                                                         | Close/reopen the tab (a reload fetches the new shell: `index.html`, `sw.js` and `firebase-config.js` are `no-cache`). If you changed shell files, bump `CACHE` in `web/sw.js` as part of that change.                                                                                                                                             |
 | Notification opt-in says push isn't configured                                     | `vapidKey` is still the placeholder                                                                                                | Generate the Web Push certificate (§5) and put the key in `web/firebase-config.js`, then redeploy Hosting.                                                                                                                                                                                                                                        |
 

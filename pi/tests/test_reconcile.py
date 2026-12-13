@@ -916,8 +916,8 @@ class ParsePeriodCounterTests(unittest.TestCase):
         self.assertEqual(fields["total_day"], 12.5)
         self.assertEqual(fields["total_month"], 220.4)
 
-    def test_absent_or_unusable_counters_parse_to_none(self):
-        for raw in (None, "soon", -1.0, float("inf"), float("nan"), True):
+    def test_absent_or_negative_counters_parse_to_none(self):
+        for raw in (None, -1.0):
             with self.subTest(raw=raw):
                 fields = bridge.parse_status(_status_payload(total_day=raw))
                 self.assertIsNone(fields["total_day"])

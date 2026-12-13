@@ -91,6 +91,7 @@ from env_config import (  # noqa: E402
 )
 from parsing import (  # noqa: E402
     CommandError,
+    _InvalidStatusResponse,
     _interval_step_allowance,
     _is_number,
     parse_fault_counters,
@@ -307,25 +308,32 @@ def load_env_file(path):
         return values, None
     except (OSError, UnicodeError):
         return values, f"{label}: cannot read as a UTF-8 env file"
-    whitespace = " \t\r"
+    whitespace = " \t"
     continued_comment = False
     for number, line in enumerate(lines, 1):
-        line = line.removesuffix("\n")
+        crlf = line.endswith("\r\n")
+        line = line[:-2] if crlf else line.removesuffix("\n")
         content = line.lstrip(whitespace)
         is_comment = continued_comment or content.startswith(("#", ";"))
-        # Bookworm's systemd v252 treats the following physical line as comment text.
-        continued_comment = is_comment and line.rstrip("\r").endswith("\\")
+        escaped_comment = is_comment and line.endswith("\\")
+        # With CRLF, systemd escapes the CR, leaving LF to end the comment.
+        continued_comment = escaped_comment and not crlf
+        if "\r" in line:
+            if problem is None:
+                problem = f"{label}:{number}: bare carriage return is not supported"
+            continued_comment = False
+            continue
         if "\0" in line:
             if problem is None:
                 problem = f"{label}:{number}: NUL byte is not supported"
             continue
-        if line.startswith("\ufeff"):
+        if "\ufeff" in line:
             if problem is None:
                 problem = f"{label}:{number}: UTF-8 byte order mark is not supported"
             continue
         if is_comment:
-            if continued_comment and problem is None:
-                problem = f"{label}:{number}: a comment ending in a backslash continues onto the next line"
+            if escaped_comment and problem is None:
+                problem = f"{label}:{number}: a comment ending in a backslash is not supported"
             continue
         if not content:
             continue
@@ -350,8 +358,10 @@ _FILE_ENV, ENV_FILE_PROBLEM = load_env_file(REPO_ROOT / "private" / "bridge.env"
 
 
 def cfg(name, default=None):
-    """Real environment wins over the env file."""
-    return os.environ[name] if name in os.environ else _FILE_ENV.get(name, default)
+    """Use the process environment alone under systemd; fall back on direct runs."""
+    if "INVOCATION_ID" in os.environ:
+        return os.environ.get(name, default)
+    return os.environ.get(name, _FILE_ENV.get(name, default))
 
 
 def service_account_file():
@@ -689,6 +699,7 @@ class Watchdog:
         self._credential_state = None
         self.auth_alerted = False
         self._auth_pending = False
+        self._anonymous_auth_checked = False
         self._pending_health_probe = None
         self.transport = transport
         self.notifier = notifier
@@ -843,10 +854,20 @@ class Watchdog:
 
     def _flush_auth_state(self):
         """Publish a pending auth edge without waiting for watchdog escalation."""
+        if self.auth is None and not self._anonymous_auth_checked:
+            self._anonymous_auth_checked = True
+            try:
+                previous = self.health_doc.get().to_dict() or {}
+            except Exception as exc:
+                log(f"watchdog: health read failed ({exc.__class__.__name__})")
+                self._auth_pending = True
+            else:
+                self._auth_pending = "auth" in previous and previous["auth"] != "disabled"
         if self._auth_pending:
-            self._merge_health(
-                {"auth": self._auth_state(), "updated_at": firestore.SERVER_TIMESTAMP}
-            )
+            document = {"auth": self._auth_state()}
+            if self.auth is not None:
+                document["updated_at"] = firestore.SERVER_TIMESTAMP
+            self._merge_health(document)
 
     def _merge_health(self, document):
         try:
@@ -856,6 +877,7 @@ class Watchdog:
             log(f"watchdog: health write failed ({exc.__class__.__name__}: {exc})")
             return False
         self._auth_pending = False
+        self._anonymous_auth_checked = True
         self.counter.record("health")
         return True
 
@@ -1149,14 +1171,6 @@ def _poll_marks(sink, mqtt):
     return sink.mqtt_generation(), mqtt.status_arrival_generation()
 
 
-class _InvalidStatusResponse(ValueError):
-    """A 2xx status reply with an unusable body, not a transport failure."""
-
-    def __init__(self, message, *, retryable=False):
-        super().__init__(message)
-        self.retryable = retryable
-
-
 def _reject_json_constant(_constant):
     raise ValueError("non-standard JSON constant")
 
@@ -1191,25 +1205,17 @@ def _observe_status(transport, host, auth, *, fresh=False):
             "status response is not valid JSON",
             retryable=isinstance(exc, requests.exceptions.JSONDecodeError),
         ) from None
-    if not isinstance(payload, dict):
-        raise _InvalidStatusResponse("status response is not a JSON object")
-    state = payload.get("state")
-    if not _is_number(state):
-        raise _InvalidStatusResponse("status response has no numeric state")
-    try:
-        fields = parse_status(payload)
-        # Curated status fields reach Firestore as-is. The controller counters
-        # stay in the raw sample and may use the firmware's unsigned range.
-        if any(
-            type(value) is int and not FIRESTORE_INT_MIN <= value <= FIRESTORE_INT_MAX
-            for value in fields.values()
-        ) or any(
-            type(value) is int and not FIRESTORE_INT_MIN <= value < 2**64
-            for value in (payload.get("comm_sent"), payload.get("comm_success"))
-        ):
-            raise OverflowError
-    except OverflowError:
-        raise _InvalidStatusResponse("status response contains an out-of-range number") from None
+    fields = parse_status(payload)
+    # Curated status fields reach Firestore as-is. The controller counters
+    # stay in the raw sample and may use the firmware's unsigned range.
+    if any(
+        type(value) is int and not FIRESTORE_INT_MIN <= value <= FIRESTORE_INT_MAX
+        for value in fields.values()
+    ) or any(
+        type(value) is int and not FIRESTORE_INT_MIN <= value < 2**64
+        for value in (payload.get("comm_sent"), payload.get("comm_success"))
+    ):
+        raise _InvalidStatusResponse("status response contains an out-of-range number")
     return fields, payload
 
 
@@ -1970,6 +1976,8 @@ def _fetch_policy_config(transport, host, auth):
     """
     try:
         return _fetch_config(transport, host, auth)
+    except InvalidChargerCredentials:
+        raise
     except requests.RequestException as exc:
         raise CommandError(
             f"charger config read failed ({exc.__class__.__name__})"
@@ -2027,6 +2035,8 @@ def _command_outcome(transport, host, auth, cmd, source, db=None, counter=None):
         fields = {"status": "failed", "error": str(exc)}
         if exc.transport is not None:
             fields["transport"] = exc.transport
+    except InvalidChargerCredentials:
+        fields = {"status": "failed", "error": "check CHARGER_USER and CHARGER_PASS for Basic auth"}
     except requests.RequestException as exc:
         # Only an HTTP command send reaches here now: a failed /config
         # read is raised as a CommandError above, and the MQTT
@@ -3287,7 +3297,7 @@ def run(
 
 
 def main():
-    if ENV_FILE_PROBLEM:
+    if ENV_FILE_PROBLEM and "INVOCATION_ID" not in os.environ:
         log(f"warning: {ENV_FILE_PROBLEM}")
     user = cfg("CHARGER_USER")
     auth = (user, cfg("CHARGER_PASS", "")) if user is not None else None  # blank OK

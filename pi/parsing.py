@@ -63,8 +63,48 @@ def _state_label(state, manual_override):
     return STATE_LABELS.get(state, "unknown")
 
 
+class _InvalidStatusResponse(ValueError):
+    """A 2xx status reply with an unusable body, not a transport failure."""
+
+    def __init__(self, message, *, retryable=False):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+def _finite_status_number(value):
+    return _is_number(value) and (isinstance(value, int) or math.isfinite(value))
+
+
 def parse_status(data):
-    """OpenEVSE /status JSON -> parsed fields for one observation.
+    """Validate an HTTP /status object before using it as credential evidence."""
+    if not isinstance(data, dict):
+        raise _InvalidStatusResponse("status response is not a JSON object")
+    if not _finite_status_number(data.get("state")):
+        raise _InvalidStatusResponse("status response has no numeric state")
+    for key in _NUMERIC_STATUS_FIELDS:
+        value = data.get(key)
+        if value is None or (key in _STATUS_SENSORS and value is False):
+            continue
+        if not _finite_status_number(value):
+            raise _InvalidStatusResponse(f"status response has invalid {key}")
+    for key in ("manual_override", "max_current", "nogndcount", "gfcicount", "stuckcount", "claims_version"):
+        value = data.get(key)
+        if value is not None and not (isinstance(value, str) or _finite_status_number(value)):
+            raise _InvalidStatusResponse(f"status response has invalid {key}")
+    for key in ("rapi_connected", "evse_connected"):
+        value = data.get(key)
+        if value is not None and not isinstance(value, bool) and value not in (0, 1):
+            raise _InvalidStatusResponse(f"status response has invalid {key}")
+    if data.get("status") is not None and not isinstance(data["status"], str):
+        raise _InvalidStatusResponse("status response has invalid status")
+    try:
+        return _project_status(data)
+    except OverflowError:
+        raise _InvalidStatusResponse("status response contains an out-of-range number") from None
+
+
+def _project_status(data):
+    """Project status fields shared by the full HTTP and partial MQTT paths.
 
     The per-sensor ``temp1``-``temp3`` readings are parsed here for the health
     observations path only (``LiveObservations.note_status`` -> the
@@ -116,6 +156,10 @@ _SNAPSHOT_FIELDS = (
     "vehicle",
     "pilot",
 )
+_STATUS_SENSORS = ("temp1", "temp2", "temp3")
+_NUMERIC_STATUS_FIELDS = _SNAPSHOT_FIELDS + _STATUS_SENSORS + (
+    "total_day", "total_month", "uptime", "comm_sent", "comm_success",
+)
 
 
 def parse_snapshot(data):
@@ -134,7 +178,7 @@ def parse_snapshot(data):
     keeps no second source of the 254 disambiguation — the label is the one
     derived fact, from the firmware's own override state.
     """
-    fields = parse_status(data)
+    fields = _project_status(data)
     parsed = {
         "charger_online": fields["charger_online"],
         "updated_at": fields["updated_at"],
