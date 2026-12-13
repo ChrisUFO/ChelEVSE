@@ -387,18 +387,19 @@ controlled 60 s baseline is unavailable, report it as missing: the historical
 
 ### Watchdog health (`status/health`)
 
-Full watchdog projections contain the decision and probe fields below along
-with `auth`. They are event-driven, not written on every tick. An auth-only
-merge updates just `auth` and `updated_at`, without changing the watchdog
-decision. A first configured credential refusal publishes `rejected` and
+Full watchdog projections are event-driven, not written on every tick. They
+include `auth` only when authentication is disabled or the process has
+conclusive credential evidence. An auth-only merge with a configured user
+updates `auth` and `updated_at` without changing the watchdog decision;
+anonymous cleanup updates only `auth`. A first configured credential refusal publishes `rejected` and
 sends the auth push even below the watchdog threshold, so the document may
 not have a `state` yet. An anonymous refusal leaves `auth` at `disabled` and
 does not send the dedicated auth push.
 
 The `auth` values are `disabled` (no configured user), `ok` (usable `/status`
 200), `rejected` (401/403 or locked 429 with configured credentials), and
-`invalid` (unusable local credentials). With a user configured, `auth` may
-be null before there is any conclusive evidence. See the [gateway
+`invalid` (unusable local credentials). Until a configured process obtains
+conclusive evidence, it leaves any stored `auth` untouched. See the [gateway
 authentication contract checks](#gateway-authentication-contract-checks)
 for publication and bounded-retry validation.
 

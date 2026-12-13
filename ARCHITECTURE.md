@@ -345,7 +345,7 @@ cursor/outbox (#267) will address that case.
 ### Commands and watchdog
 
 `status/health.auth` records the last conclusive credential evidence:
-`disabled` without a user; `null` before evidence with a configured user;
+`disabled` without a user; otherwise it is left untouched until the process has evidence:
 `rejected` on `/status` 401/403 or the firmware's locked 429; `invalid` if
 the local credential is unusable (until changed); `ok` after a valid
 `/status` HTTP 200. A configured refusal publishes immediately without retry

@@ -2207,9 +2207,30 @@ class StatusLoopMqttTests(unittest.TestCase):
         self.assertEqual(self.notifier.bodies, [
             "Charger authentication rejected — check the web-admin credentials",
         ])
+        return client
 
     def test_diagnostic_401_alerts_instead_of_restarting(self):
         self.assert_diagnostic_auth_refusal(FakeResponse(401), fresh_mqtt=False)
+
+    def test_applied_mqtt_snapshot_does_not_change_credential_evidence(self):
+        client = self.assert_diagnostic_auth_refusal(FakeResponse(401), fresh_mqtt=False)
+        health = self.db.data["status"]["health"].copy()
+        writes_before = len(self.db.writes)
+        sink = bridge.StatusSink(self.db, self.tracker, self.notifier)
+        pending = bridge.queue.Queue()
+        self.source.on_status = lambda record: bridge.enqueue_latest(pending, record)
+
+        client.deliver("chelevse/state", 1)
+        self.source.flush()
+        with mock.patch.object(bridge, "_stop") as stop:
+            stop.is_set.side_effect = pending.empty
+            bridge.mqtt_status_loop(sink, pending)
+
+        self.assertEqual(self.db.data["status"]["current"]["state"], 1)
+        self.assertEqual(self.db.data["status"]["health"], health)
+        self.assertFalse(any(
+            write[1:3] == ("status", "health") for write in self.db.writes[writes_before:]
+        ))
 
     def test_diagnostic_403_wins_over_fresh_mqtt(self):
         self.assert_diagnostic_auth_refusal(FakeResponse(403), fresh_mqtt=True)

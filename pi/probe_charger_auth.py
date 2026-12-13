@@ -6,10 +6,11 @@ password is configured.
 """
 
 import argparse
+import os
 
 import requests
 
-from bridge import ENV_FILE_PROBLEM, cfg
+from bridge import ENV_FILE_PROBLEM, _FILE_ENV
 from charger_host import (
     DEFAULT_CHARGER_HOST,
     HTTP_TIMEOUT,
@@ -57,16 +58,20 @@ def probe(transport, host, auth, *, emit=print):
     emit(f"Mutating routes not probed: {', '.join(MUTATING_ROUTES)}")
 
 
+def _probe_cfg(name, default=None):
+    return os.environ.get(name, _FILE_ENV.get(name, default))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args(argv)
     if ENV_FILE_PROBLEM:
         parser.error(ENV_FILE_PROBLEM)
-    user = cfg("CHARGER_USER")
-    auth = None if user is None else (user, cfg("CHARGER_PASS", ""))
+    user = _probe_cfg("CHARGER_USER")
+    auth = None if user is None else (user, _probe_cfg("CHARGER_PASS", ""))
     try:
         host = ChargerHost(
-            cfg("CHARGER_HOST", DEFAULT_CHARGER_HOST if auth is None else None), strict=True
+            _probe_cfg("CHARGER_HOST", DEFAULT_CHARGER_HOST if auth is None else None), strict=True
         )
     except ValueError:
         parser.error("CHARGER_HOST must be a bare hostname or IPv4 address")

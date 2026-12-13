@@ -6227,11 +6227,13 @@ class WatchdogLoopTests(unittest.TestCase):
                     self.assertEqual(watchdog.failures, len(refusals) + 1)
                     self.assertEqual([method for method, _, _ in session.calls], ["get"] * len(script))
                     health = self.health(db)
-                    self.assertEqual(health["auth"], "rejected" if prior_rejection else None)
                     self.assertFalse(health["http_ok"])
                     if prior_rejection:
+                        self.assertEqual(health["auth"], "rejected")
                         self.assertEqual(health["reason"], "status authentication rejected")
                         self.assertEqual(len(self.health_writes(db)), 2)
+                    else:
+                        self.assertNotIn("auth", health)
                     self.assertNotIn(bridge.WATCHDOG_ALERT_RECOVERED, notifier.bodies)
 
     def test_deeply_nested_status_counts_failed_rounds_without_changing_auth(self):
@@ -6314,7 +6316,7 @@ class WatchdogLoopTests(unittest.TestCase):
                 self.assertEqual(watchdog.failures, 1)
                 self.assertEqual([method for method, _, _ in session.calls], ["get"] * 3)
                 health = self.health(db)
-                self.assertIsNone(health["auth"])
+                self.assertNotIn("auth", health)
                 self.assertFalse(health["http_ok"])
                 self.assertEqual(health["last_action"], "alert")
                 self.assertEqual(health["reason"], reason)
@@ -6330,6 +6332,30 @@ class WatchdogLoopTests(unittest.TestCase):
         self.assertEqual([write[3]["auth"] for write in self.health_writes(db)], ["rejected"])
         self.assertEqual(self.health(db)["reason"], "status authentication rejected")
         self.assertNotIn(bridge.WATCHDOG_ALERT_RECOVERED, notifier.bodies)
+
+    def test_fresh_watchdog_preserves_stored_auth_until_conclusive_evidence(self):
+        for auto_restart in (False, True):
+            for next_auth in (None, "ok", "rejected"):
+                with self.subTest(auto_restart=auto_restart, next_auth=next_auth):
+                    script = [requests.ReadTimeout() for _ in range(4)]
+                    if auto_restart:
+                        script.append(FakeResponse(404))
+                    if next_auth == "ok":
+                        script.append(FakeResponse(200, _status_payload()))
+                    elif next_auth == "rejected":
+                        script.append(FakeResponse(401))
+                    db, session, _, _ = self.run_loop(
+                        script, polls=2 + (next_auth is not None),
+                        auth=("bridge-user", token_hex(16)),
+                        data={"status": {"health": {"auth": "rejected"}}},
+                        config=bridge.WatchdogConfig(threshold=2, auto_restart=auto_restart),
+                    )
+                    self.assertEqual([method for method, _, _ in session.calls], ["get"] * len(script))
+                    first, *later = [write[3] for write in self.health_writes(db)]
+                    self.assertEqual(first["state"], "unhealthy")
+                    self.assertNotIn("auth", first)
+                    self.assertEqual([write["auth"] for write in later], [] if next_auth is None else [next_auth])
+                    self.assertEqual(self.health(db)["auth"], next_auth or "rejected")
 
     def test_alternating_timeouts_and_refusals_do_not_rewrite_health_or_push(self):
         denied = FakeResponse(401)

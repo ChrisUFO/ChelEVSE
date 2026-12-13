@@ -108,6 +108,7 @@ class NotificationsLoopTests(unittest.TestCase):
         on_wait=None,
         clock=lambda: 1000.4,
         notifier=None,
+        auth=None,
     ):
         db = db if db is not None else FakeDB()
         session = FakeSession(responses)
@@ -116,7 +117,7 @@ class NotificationsLoopTests(unittest.TestCase):
             bridge.notifications_loop(
                 db,
                 _host(),
-                None,
+                auth,
                 transport,
                 300,
                 live or observations(),
@@ -133,6 +134,13 @@ class NotificationsLoopTests(unittest.TestCase):
             for write in db.writes
             if write[1] == "status" and write[2] == "notifications"
         ]
+
+    def test_unusable_credentials_are_not_an_http_failure(self):
+        db, session = self.run_loop([], polls=2, auth=("bad:user", ""))
+        self.assertEqual(session.calls, [])
+        (write,) = self.health_writes(db)
+        self.assertEqual(write[3]["source"], "unusable-credentials")
+        self.assertFalse(write[3]["reachable"])
 
     def test_the_first_poll_writes_the_projection_and_an_unchanged_poll_writes_nothing(
         self,

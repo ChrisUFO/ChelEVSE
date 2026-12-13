@@ -35,6 +35,7 @@ import signal
 import sys
 import threading
 import time
+import unicodedata
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -330,6 +331,10 @@ def load_env_file(path):
         if "\ufeff" in line:
             if problem is None:
                 problem = f"{label}:{number}: UTF-8 byte order mark is not supported"
+            continue
+        if any(unicodedata.category(char) == "Cn" for char in line):
+            if problem is None:
+                problem = f"{label}:{number}: unassigned Unicode code point is not supported"
             continue
         if is_comment:
             if escaped_comment and problem is None:
@@ -897,7 +902,6 @@ class Watchdog:
         document = {
             "state": self.state,
             "reason": self.reason,
-            "auth": self._auth_state(),
             "http_ok": http_ok,
             "controller_ok": controller_ok,
             "last_attempt_at": self.last_attempt_at,
@@ -909,6 +913,9 @@ class Watchdog:
             "last_result": self.last_result,
             "updated_at": firestore.SERVER_TIMESTAMP,
         }
+        auth_state = self._auth_state()
+        if auth_state is not None:
+            document["auth"] = auth_state
         if self.mqtt is not None:
             document.update(mqtt_health_fields(self.mqtt))
         document.update(self.counter.health_fields())
@@ -2400,6 +2407,9 @@ def notifications_loop(
                 "reachable": False,
                 "source": "unsupported" if code == 404 else "http",
             }
+        except InvalidChargerCredentials as exc:
+            log(f"notifications poll skipped ({_offline_reason(exc)})")
+            content = {"reachable": False, "source": "unusable-credentials"}
         except requests.RequestException as exc:
             log(f"notifications poll failed ({_offline_reason(exc)})")
             content = {"reachable": False, "source": "http"}
@@ -2596,6 +2606,9 @@ def claims_loop(
             code = getattr(getattr(exc, "response", None), "status_code", None)
             log(f"claims poll failed ({_offline_reason(exc)})")
             content = _unanswered_claims("unsupported" if code == 404 else "http")
+        except InvalidChargerCredentials as exc:
+            log(f"claims poll skipped ({_offline_reason(exc)})")
+            content = _unanswered_claims("unusable-credentials")
         except requests.RequestException as exc:
             log(f"claims poll failed ({_offline_reason(exc)})")
             content = _unanswered_claims("http")

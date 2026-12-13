@@ -922,6 +922,13 @@ class ParsePeriodCounterTests(unittest.TestCase):
                 fields = bridge.parse_status(_status_payload(total_day=raw))
                 self.assertIsNone(fields["total_day"])
 
+    def test_malformed_counters_fail_the_observation_without_retry(self):
+        for raw in ("soon", float("inf"), float("nan"), True):
+            with self.subTest(raw=raw):
+                with self.assertRaises(bridge._InvalidStatusResponse) as error:
+                    bridge.parse_status(_status_payload(total_day=raw))
+                self.assertFalse(bridge._transient_status_failure(error.exception))
+
     def test_a_pre_422_gateway_parses_to_absent_counters(self):
         fields = bridge.parse_status(_status_payload(total_day=None, total_month=None))
         self.assertIsNone(fields["total_day"])

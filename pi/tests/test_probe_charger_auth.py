@@ -284,6 +284,48 @@ class ChargerAuthProbeTests(unittest.TestCase):
             self.assertEqual(direct.cfg("CHARGER_PASS", "default"), "default")
             self.assertEqual(direct.cfg("CHARGER_HOST"), "exported.local")
 
+    def test_probe_uses_file_credentials_with_inherited_invocation_id(self):
+        password = token_hex(16)
+        with mock.patch.dict(os.environ, {"INVOCATION_ID": "service-run"}, clear=True):
+            _, loaded = self.import_with_env(f"CHARGER_PASS={password}")
+            session = FakeSession(
+                [FakeResponse(401), FakeResponse(200)] * len(loaded.GET_ROUTES)
+            )
+            with (
+                mock.patch.object(loaded, "make_charger_session") as make_session,
+                redirect_stdout(io.StringIO()),
+            ):
+                make_session.return_value.__enter__.return_value = session
+                loaded.main([])
+        self.assertEqual(
+            [(method, url, kwargs["auth"]) for method, url, kwargs in session.calls],
+            [
+                ("get", f"http://charger.local{route}", auth)
+                for route in loaded.GET_ROUTES
+                for auth in (None, (b"web-user", password.encode("utf-8")))
+            ],
+        )
+
+    def test_probe_refuses_unassigned_unicode_before_opening_a_session(self):
+        secret = token_hex(16)
+        for char in ("\ufdd0", "\U0010ffff", "\u0378"):
+            with self.subTest(char=char), mock.patch.dict(os.environ, {}, clear=True):
+                direct, loaded = self.import_with_env(f"CHARGER_PASS={secret}{char}")
+                problem = "private/bridge.env:3: unassigned Unicode code point is not supported"
+                self.assertEqual(direct.ENV_FILE_PROBLEM, problem)
+                self.assertIsNone(direct.cfg("CHARGER_PASS"))
+                stderr = io.StringIO()
+                with (
+                    mock.patch.object(loaded, "make_charger_session") as make_session,
+                    mock.patch("sys.stderr", stderr),
+                    self.assertRaises(SystemExit) as error,
+                ):
+                    loaded.main([])
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn(f"error: {problem}\n", stderr.getvalue())
+                self.assertNotIn(secret, stderr.getvalue())
+                make_session.assert_not_called()
+
     def test_probe_refuses_bare_cr_in_credential_assignment(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             direct, loaded = self.import_with_env(

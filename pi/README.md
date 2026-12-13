@@ -470,8 +470,8 @@ status/health  { state, reason, auth, http_ok, controller_ok, last_attempt_at,
 `mqtt_announced`/`mqtt_last_lwt_at` are the transport fields from the MQTT
 section above (present only when MQTT is configured, and merged so they survive
 watchdog writes — the watchdog refreshes them on each of its own writes);
-`auth` is the last conclusive credential evidence: `disabled` without a user,
-`null` before evidence for a configured user, `rejected` on HTTP 401/403 or
+`auth` is `disabled` without a user. A configured process leaves the field
+untouched until it has conclusive credential evidence: `rejected` on HTTP 401/403 or
 the firmware's `429 {"msg":"locked"}`, `invalid` for locally unusable credentials
 (until changed), and `ok` only after a valid `/status` HTTP 200. A refusal
 publishes `status/health.auth: rejected` and pushes immediately without restarting; a valid 200
@@ -951,7 +951,8 @@ neutrally (muted), never as the amber incomplete a still-waiting gate gets
 **Failure paths.** A non-2xx or unreachable poll projects
 `{reachable: false, checked_at, source}` and writes it **only on the
 transition**; a 404 (endpoint absent, an older gateway) or a 200 that is not the
-notification contract records `source: "unsupported"`. The merge leaves the last
+notification contract records `source: "unsupported"`. Unusable local credentials
+skip the request and record `source: "unusable-credentials"`. The merge leaves the last
 known gates/counters/advisories in place under `reachable: false` — a failed
 poll never looks like an empty advisory ring.
 
@@ -1032,9 +1033,11 @@ not the tracker's charger-online verdict: a charger the tracker flags offline
 whose endpoint still answers writes `reachable: true` beside
 `reason: "unknown"` (the offline fact folds into the reason), and only a
 failed fetch writes `reachable: false`. Failure transitions
-write `{reachable: false, source: "http"|"unsupported", reason: "unknown"}` once
+write `reachable: false` and `reason: "unknown"` once
 per transition and merge over the last known winners — a 404 (old firmware) or a
-200 that is not the claims contract is `source: "unsupported"`. `status/claims`
+200 that is not the claims contract is `source: "unsupported"`, and unusable local
+credentials skip the request and record `source: "unusable-credentials"` instead
+of `"http"`. `status/claims`
 is counted under its own `claims` write kind.
 
 ### Access allowlist (`pi/acl.py`)
@@ -3108,6 +3111,8 @@ sources queue a push, and only three (#158, D9):
 | Restart attempted and the charger is still down (or allowance spent)                                        | `Recovery failed — power cycle may be required`                                                                             |
 | Unhealthy but a guard blocked the restart                                                                   | `Charger unresponsive — restart blocked (…)` (names the guard; charging names `WATCHDOG_RESTART_WHILE_CHARGING`)            |
 | Charger answers again after an unhealthy episode                                                            | `Charger recovered`                                                                                                         |
+| Watchdog detects that the gateway rejected configured credentials (once per episode)                        | `Charger authentication rejected — check the web-admin credentials`                                                         |
+| Watchdog detects unusable local credentials (once per episode)                                              | `Charger credentials are unusable — check CHARGER_USER and CHARGER_PASS`                                                    |
 
 The title is always `ChelEVSE`.
 
