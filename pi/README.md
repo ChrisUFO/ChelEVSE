@@ -90,10 +90,12 @@ without `MQTT_HOST`.
 ### Charger address
 
 With `CHARGER_USER` set, the bridge requires a valid local `CHARGER_HOST` and
-uses only that address. It ignores conflicting `settings/current.charger_host`
-values at startup and at runtime, logging once per conflict rather than once
-per poll. To change the charger in this mode, update the Pi's private config
-and redeploy.
+builds all initial charger URLs from that address. It ignores conflicting
+`settings/current.charger_host` values at startup and at runtime, logging once
+per conflict rather than once per poll. To change the charger in this mode,
+update the Pi's private config and redeploy. `/status` refuses redirects;
+non-status endpoints retain Requests' redirect behavior, which can send a
+follow-up request to another host but strips Basic auth on a hostname change.
 
 Without `CHARGER_USER`, the app can override the local address. At startup
 the bridge reads `settings/current.charger_host` and, when it is valid, uses it
@@ -381,8 +383,6 @@ transport lock. This includes a JSON syntax error on an otherwise successful
 reply. A recovered retry clears the streak. Authentication and status contract
 failures (including excessive JSON nesting) count immediately; mutating
 requests never get this retry.
-The status probe refuses redirects; other requests retain their existing
-redirect handling.
 After `WATCHDOG_FAILURES` (default 5) the watchdog writes unhealthy health and
 alerts: at the default 120 s quiet MQTT cadence, allow roughly 8–10 minutes
 from fault onset, depending on poll phase, or up to 50 seconds in HTTP

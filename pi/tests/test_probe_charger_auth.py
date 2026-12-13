@@ -320,6 +320,36 @@ class ChargerAuthProbeTests(unittest.TestCase):
                 self.assertNotIn(line, stderr.getvalue())
                 make_session.assert_not_called()
 
+    def test_probe_refuses_nul_even_on_an_unrelated_line_or_comment(self):
+        secret = token_hex(16)
+        for prefix in ("OTHER=", "# comment: "):
+            with self.subTest(prefix=prefix), mock.patch.dict(os.environ, {}, clear=True):
+                direct, loaded = self.import_with_env(f"{prefix}{secret}\0value\nCHARGER_PASS=test")
+                problem = "private/bridge.env:3: NUL byte is not supported"
+                self.assertEqual(direct.ENV_FILE_PROBLEM, problem)
+                self.assertIsNone(direct.cfg("OTHER"))
+                self.assertEqual(direct.cfg("CHARGER_PASS"), "test")
+                stderr = io.StringIO()
+                with (
+                    mock.patch.object(loaded, "make_charger_session") as make_session,
+                    mock.patch("sys.stderr", stderr),
+                    self.assertRaises(SystemExit) as error,
+                ):
+                    loaded.main([])
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn(f"error: {problem}\n", stderr.getvalue())
+                self.assertNotIn(secret, stderr.getvalue())
+                make_session.assert_not_called()
+                logs = io.StringIO()
+                with (
+                    redirect_stdout(logs),
+                    mock.patch.object(direct, "init_firestore", side_effect=RuntimeError("stop before polling")) as init_firestore,
+                    self.assertRaises(SystemExit),
+                ):
+                    direct.main()
+                init_firestore.assert_called_once()
+                self.assertEqual(logs.getvalue().split("  ", 1)[1], f"warning: {problem}\n")
+
     def test_main_rejects_legacy_numeric_host_even_without_auth(self):
         import probe_charger_auth
 

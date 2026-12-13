@@ -5950,10 +5950,13 @@ class WatchdogLoopTests(unittest.TestCase):
         )
 
     def test_retries_full_unhealthy_projection_during_identical_401_rounds(self):
-        reason = "status authentication rejected"
         for threshold in (1, 5):
             for auth in (None, ("bridge-user", token_hex(16))):
                 with self.subTest(threshold=threshold, auth_configured=auth is not None):
+                    reason = (
+                        "status authentication or contract failure" if auth is None
+                        else "status authentication rejected"
+                    )
                     attempts = []
                     set_document = FakeDocument.set
 
@@ -5992,7 +5995,36 @@ class WatchdogLoopTests(unittest.TestCase):
                     self.assertEqual([method for method, _, _ in session.calls], ["get"] * 10)
                     self.assertEqual(notifier.bodies.count(
                         "Charger authentication rejected — check the web-admin credentials"
-                    ), 1)
+                    ), int(auth is not None))
+
+    def test_escalated_refusals_only_send_credential_push_for_configured_auth(self):
+        for where, preceding in (("poll", []), ("diagnostic", [FakeResponse(503)] * 2)):
+            for auth in (None, ("bridge-user", token_hex(16))):
+                with self.subTest(where=where, auth_configured=auth is not None):
+                    script = [*preceding, FakeResponse(401)]
+                    db, session, notifier, watchdog = self.run_loop(
+                        script, polls=1, auth=auth,
+                        config=bridge.WatchdogConfig(threshold=1, auto_restart=True),
+                    )
+                    self.assertEqual(watchdog.failures, 1)
+                    self.assertEqual([method for method, _, _ in session.calls], ["get"] * len(script))
+                    health = self.health(db)
+                    self.assertEqual(health["state"], "unhealthy")
+                    self.assertFalse(health["http_ok"])
+                    if auth is None:
+                        self.assertEqual(health["auth"], "disabled")
+                        self.assertEqual(health["reason"], "status authentication or contract failure")
+                        self.assertCountEqual(notifier.bodies, [
+                            "Charger status checks rejected — check credentials or firmware compatibility",
+                            "Charger offline",
+                        ])
+                    else:
+                        self.assertEqual(health["auth"], "rejected")
+                        self.assertEqual(health["reason"], "status authentication rejected")
+                        self.assertCountEqual(notifier.bodies, [
+                            "Charger authentication rejected — check the web-admin credentials",
+                            "Charger offline",
+                        ])
 
     def test_retried_unhealthy_write_keeps_decision_and_probe_fields_together(self):
         attempts = []
@@ -6169,6 +6201,24 @@ class WatchdogLoopTests(unittest.TestCase):
         self.assertEqual([write[3]["auth"] for write in self.health_writes(db)], ["rejected"])
         self.assertNotIn(bridge.WATCHDOG_ALERT_RECOVERED, notifier.bodies)
 
+    def test_out_of_range_period_counters_are_counted_without_changing_auth(self):
+        for key in ("total_day", "total_month"):
+            for where, preceding in (("poll", []), ("diagnostic", [FakeResponse(503)] * 2)):
+                with self.subTest(key=key, where=where):
+                    reply = requests.Response()
+                    reply.status_code = 200
+                    reply._content = f'{{"state": 1, "{key}": {10**400}}}'.encode("ascii")
+                    script = [FakeResponse(401), *preceding, reply]
+                    db, session, notifier, watchdog = self.run_loop(
+                        script, polls=2, auth=("bridge-user", token_hex(16)),
+                        config=bridge.WatchdogConfig(threshold=1, auto_restart=True),
+                    )
+                    self.assertEqual(watchdog.failures, 2)
+                    self.assertEqual([method for method, _, _ in session.calls], ["get"] * len(script))
+                    self.assertEqual([write[3]["auth"] for write in self.health_writes(db)], ["rejected"])
+                    self.assertEqual(self.health(db)["reason"], "status authentication rejected")
+                    self.assertNotIn(bridge.WATCHDOG_ALERT_RECOVERED, notifier.bodies)
+
     def test_alternating_timeouts_and_refusals_do_not_rewrite_health_or_push(self):
         denied = FakeResponse(401)
         db, session, notifier, watchdog = self.run_loop(
@@ -6230,6 +6280,24 @@ class WatchdogLoopTests(unittest.TestCase):
         self.assertEqual(watchdog.failures, 0)
         self.assertEqual(self.health(db)["state"], "healthy")
         self.assertEqual(len(session.calls), 2)
+
+    def test_two_truncated_replies_run_the_threshold_diagnostic(self):
+        reply = requests.Response()
+        reply.status_code = 200
+        reply._content = b'{"state":'
+        for diagnostic_ok, diagnostic in ((True, FakeResponse(200, _status_payload())), (False, reply)):
+            with self.subTest(diagnostic_ok=diagnostic_ok):
+                db, session, _, watchdog = self.run_loop(
+                    [reply, reply, diagnostic], polls=1,
+                    config=bridge.WatchdogConfig(threshold=1, auto_restart=True),
+                )
+                self.assertEqual(watchdog.failures, 1)
+                expected_methods = ["get"] * 3 + (["post"] if diagnostic_ok else [])
+                self.assertEqual([method for method, _, _ in session.calls], expected_methods)
+                self.assertEqual(session.pool_resets, ["http://charger/status"])
+                health = self.health(db)
+                self.assertIs(health["http_ok"], diagnostic_ok)
+                self.assertEqual(health["last_action"], "restart_gateway" if diagnostic_ok else "alert")
 
     def test_no_escalation_before_the_fifth_failed_round(self):
         db, session, notifier, watchdog = self.run_loop(

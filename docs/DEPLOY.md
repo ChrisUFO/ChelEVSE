@@ -461,12 +461,14 @@ to check the installed copy of the env file instead. The unchanged service
 uses systemd's `EnvironmentFile`. For the probe and direct bridge runs, use
 simple one-line `KEY=VALUE` assignments: unquoted or single/double-quoted
 without escapes, with `#`/`;` comments on their own lines. This is not full
-systemd parsing. Any non-blank, non-comment line outside that grammar makes
-the probe refuse before sending requests, with a redacted line number.
-A direct bridge run warns once and keeps the permissive fallback. Use a
-hostname or canonical IPv4 for the probe and for the authenticated Pi. Leave
-`CHARGER_HOST`, `CHARGER_USER` and `CHARGER_PASS` unexported in the probe shell
-so it tests the file values.
+systemd parsing. Any non-blank, non-comment line outside that grammar, or
+an embedded NUL on any line, makes the probe refuse before sending requests,
+with a redacted line number. A direct bridge run warns once and continues.
+Use `FIREBASE_SERVICE_ACCOUNT=path` with no surrounding whitespace: the
+installer's separate path check does not trim the value like the probe's
+fallback parser does. Use a hostname or canonical IPv4 for the probe and
+for the authenticated Pi. Leave `CHARGER_HOST`, `CHARGER_USER` and
+`CHARGER_PASS` unexported in the probe shell so it tests the file values.
 
 The completion gate is **anonymous refusal plus authenticated success on
 protected routes**. Require `401` or `403` without credentials and `200` with

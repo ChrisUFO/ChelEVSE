@@ -308,6 +308,10 @@ def load_env_file(path):
         return values, f"{label}: cannot read as a UTF-8 env file"
     whitespace = " \t\r"
     for number, line in enumerate(lines, 1):
+        if "\0" in line:
+            if problem is None:
+                problem = f"{label}:{number}: NUL byte is not supported"
+            continue
         if line.startswith("\ufeff"):
             if problem is None:
                 problem = f"{label}:{number}: UTF-8 byte order mark is not supported"
@@ -756,8 +760,8 @@ class Watchdog:
             auto_restart=self.config.auto_restart,
             mqtt_fresh=mqtt_fresh,
             restart_eligible=restart_eligible,
-            auth_rejected=auth_state == "rejected",
-            invalid_credentials=auth_state == "invalid",
+            auth_rejected=self.auth is not None and auth_state == "rejected",
+            invalid_credentials=self.auth is not None and auth_state == "invalid",
         )
 
     def _note_auth_state(self, state, code=None):
@@ -952,7 +956,7 @@ class Watchdog:
                     "none", "diagnostic status answered after authentication rejection"
                 )
         self._note_auth_state(auth_state, auth_code)
-        auth_fault = self._credential_state in _WATCHDOG_AUTH_FAULTS
+        auth_fault = self.auth is not None and self._credential_state in _WATCHDOG_AUTH_FAULTS
         if auth_fault:
             decision = _decision("alert", *_WATCHDOG_AUTH_FAULTS[self._credential_state])
         action = decision["action"]
@@ -1182,7 +1186,11 @@ def _observe_status(transport, host, auth, *, fresh=False):
     state = payload.get("state")
     if not _is_number(state):
         raise _InvalidStatusResponse("status response has no numeric state")
-    return parse_status(payload), payload
+    try:
+        fields = parse_status(payload)
+    except OverflowError:
+        raise _InvalidStatusResponse("status response contains an out-of-range number") from None
+    return fields, payload
 
 
 def _status_auth_evidence(exc, *, observation=None):
@@ -1197,6 +1205,8 @@ def _status_auth_evidence(exc, *, observation=None):
 
 
 def _transient_status_failure(exc):
+    if isinstance(exc, _InvalidStatusResponse):
+        return exc.retryable
     if isinstance(exc, requests.HTTPError):
         if auth_rejection(exc.response):
             return False
@@ -1464,10 +1474,7 @@ def status_loop(
                 try:
                     fields, payload = _observe_status(transport, host, auth)
                 except (requests.RequestException, ValueError) as first:
-                    if not (
-                        _transient_status_failure(first)
-                        or isinstance(first, _InvalidStatusResponse) and first.retryable
-                    ):
+                    if not _transient_status_failure(first):
                         raise
                     if _wait_status_retry():
                         return
