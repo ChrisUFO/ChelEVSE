@@ -22,26 +22,6 @@ from fakes import FakeResponse, FakeSession, _host
 from transport import ChargerTransport
 
 
-SYSTEMD_ENV_CASES = (
-    ("STATUS_INTERVAL", '"20', "20"),
-    ("CHARGER_PASS", '"abc', "abc"),
-    ("CHARGER_PASS", "'first'\"second\"", "firstsecond"),
-    ("CHARGER_PASS", '"abc"  # note', "abc# note"),
-    ("CHARGER_PASS", '"first" tail"literal"', 'firsttail"literal"'),
-    ("CHARGER_PASS", "value  \\", "value  "),
-    ("CHARGER_PASS", "'first\n# not a comment\\\nlast'", "first\n# not a comment\\\nlast"),
-    ("CHARGER_PASS", "", ""),
-    ("CHARGER_PASS", 'first\n="unrecognized\nCHARGER_PASS=last', "last"),
-    ("CHARGER_PASS", "first\nbad-key='unrecognized\nCHARGER_PASS=last", "last"),
-    ("CHARGER_PASS", "first\n=value\nCHARGER_PASS=", ""),
-)
-
-COMMENT_PROBLEM = (
-    "private/bridge.env:3: comment ends with a backslash; "
-    "systemd versions disagree — remove the backslash"
-)
-
-
 class ChargerAuthProbeTests(unittest.TestCase):
     def test_reports_open_and_protected_routes_without_mutating_or_leaking(self):
         from probe_charger_auth import probe
@@ -106,12 +86,10 @@ class ChargerAuthProbeTests(unittest.TestCase):
             for route in GET_ROUTES
         ])
 
-    def test_non_utf8_redirect_does_not_abort_probe_or_leak_location(self):
+    def test_invalid_redirect_does_not_abort_probe_or_leak_location(self):
         from probe_charger_auth import GET_ROUTES, probe
 
         secret = token_hex(16)
-        lines = []
-
         def send(request, **kwargs):
             response = requests.Response()
             response.url = request.url
@@ -119,25 +97,26 @@ class ChargerAuthProbeTests(unittest.TestCase):
             response._content = b""
             if request.path_url == "/status":
                 response.status_code = 302
-                response.headers["Location"] = f"http://elsewhere/{secret}é"
+                response.headers["Location"] = location
             return response
 
-        with make_charger_session() as session:
-            adapter = session.get_adapter("http://charger/")
-            with mock.patch.object(adapter, "send", side_effect=send) as wire:
-                probe(ChargerTransport(session), _host(), ("user", "test"), emit=lines.append)
-
-        self.assertEqual(
-            [call.args[0].path_url for call in wire.call_args_list],
-            [route for route in GET_ROUTES for _ in range(2)],
-        )
-        self.assertEqual(
-            lines[0],
-            "/status: invalid redirect (auth requirement unknown); "
-            "with credentials: invalid redirect (auth requirement unknown)",
-        )
-        self.assertEqual(lines[-2], "/notifications: HTTP 200 unauthenticated; with credentials: HTTP 200")
-        self.assertNotIn(secret, "\n".join(lines))
+        for location in (f"http://elsewhere/{secret}é", f"http://[{secret}/status"):
+            with self.subTest(location=location), make_charger_session() as session:
+                lines = []
+                adapter = session.get_adapter("http://charger/")
+                with mock.patch.object(adapter, "send", side_effect=send) as wire:
+                    probe(ChargerTransport(session), _host(), ("user", "test"), emit=lines.append)
+                self.assertEqual(
+                    [call.args[0].path_url for call in wire.call_args_list],
+                    [route for route in GET_ROUTES for _ in range(2)],
+                )
+                self.assertEqual(
+                    lines[0],
+                    "/status: invalid redirect (auth requirement unknown); "
+                    "with credentials: invalid redirect (auth requirement unknown)",
+                )
+                self.assertEqual(lines[-2], "/notifications: HTTP 200 unauthenticated; with credentials: HTTP 200")
+                self.assertNotIn(secret, "\n".join(lines))
 
     def test_invalid_basic_credentials_are_reported_without_sending_them(self):
         from probe_charger_auth import GET_ROUTES, probe
@@ -191,46 +170,7 @@ class ChargerAuthProbeTests(unittest.TestCase):
             "/status: HTTP 200 unauthenticated; with credentials: skipped (CHARGER_USER unset)",
         )
 
-    def test_real_env_file_preserves_credentials_for_bridge_and_probe(self):
-        import probe_charger_auth
-
-        cases = (
-            ("'  literal trailing\"'", '  literal trailing"'),
-            (r"escaped\ space\\and\"quote", 'escaped space\\and"quote'),
-            ('"dollar\\$ and slash\\q, quote\\"" ', 'dollar$ and slash\\q, quote"'),
-            ("'line one\nline two'", "line one\nline two"),
-            ("before\\\nafter", "beforeafter"),
-            ('"one\r\ntwo"', "one\r\ntwo"),
-            ('before\\\n"literal"', 'before"literal"'),
-        )
-        with TemporaryDirectory() as directory:
-            path = Path(directory) / "bridge.env"
-            for index, (written, expected) in enumerate(cases):
-                with self.subTest(case=index):
-                    path.write_text(
-                        f"CHARGER_HOST=charger.local\nCHARGER_USER=web-user\n"
-                        f"CHARGER_PASS={written}\nSTATUS_INTERVAL=10\n",
-                        encoding="utf-8",
-                    )
-                    values, problem = bridge.load_env_file(path)
-                    with (
-                        mock.patch.object(bridge, "_FILE_ENV", values),
-                        mock.patch.object(probe_charger_auth, "ENV_FILE_PROBLEM", problem),
-                        mock.patch.dict(os.environ, {}, clear=True),
-                        mock.patch.object(bridge, "init_firestore"),
-                        mock.patch.object(bridge, "run") as run_bridge,
-                        mock.patch.object(bridge, "log"),
-                        mock.patch.object(bridge, "make_charger_session"),
-                        mock.patch.object(probe_charger_auth, "make_charger_session"),
-                        mock.patch.object(probe_charger_auth, "probe") as run_probe,
-                    ):
-                        bridge.main()
-                        probe_charger_auth.main([])
-                    for args in (run_bridge.call_args.args, run_probe.call_args.args):
-                        self.assertEqual(args[1].host, "charger.local")
-                        self.assertEqual(args[2], ("web-user", expected))
-
-    def import_with_env(self, entries, *, probe=False, newline="\n"):
+    def import_with_env(self, entries, *, newline="\n"):
         def load(name, root):
             source = Path(bridge.__file__).with_name(f"{name}.py")
             spec = importlib.util.spec_from_file_location(name, source)
@@ -246,84 +186,70 @@ class ChargerAuthProbeTests(unittest.TestCase):
             (root / "private").mkdir()
             text = newline.join(("CHARGER_HOST=charger.local", "CHARGER_USER=web-user", entries))
             (root / "private" / "bridge.env").write_bytes(text.encode("utf-8"))
-            logs = io.StringIO()
-            with mock.patch.dict(sys.modules), redirect_stdout(logs):
+            with mock.patch.dict(sys.modules):
                 loaded_bridge = load("bridge", root)
-                entrypoint = load("probe_charger_auth", root) if probe else loaded_bridge
-        return entrypoint, logs.getvalue()
+                loaded_probe = load("probe_charger_auth", root)
+        return loaded_bridge, loaded_probe
 
-    def test_bridge_import_matches_systemd_values_without_logging_them(self):
-        for index, (key, value, expected) in enumerate(SYSTEMD_ENV_CASES):
-            with self.subTest(case=index), mock.patch.dict(os.environ, {}, clear=True):
-                loaded, logs = self.import_with_env(f"{key}={value}")
-                self.assertEqual(logs, "")
-                self.assertEqual(loaded.cfg(key), expected)
-                self.assertEqual(loaded.cfg("CHARGER_HOST"), "charger.local")
-
-    def test_comment_continuations_for_bridge_and_probe(self):
-        secret = token_hex(16)
-        for marker in ("#", ";"):
-            for newline in ("\n", "\r", "\r\n"):
-                for count in (1, 2, 3):
-                    with (
-                        self.subTest(marker=marker, newline=newline, backslashes=count),
-                        mock.patch.dict(os.environ, {}, clear=True),
-                    ):
-                        suffix = "\\" * count
-                        entries = newline.join((
-                            f"  {marker} note{suffix}",
-                            f"CHARGER_PASS={secret}",
-                            "STATUS_INTERVAL=10",
-                            f"{marker} another note{suffix}",
-                            "STATUS_INTERVAL=20",
-                        ))
-                        loaded, logs = self.import_with_env(entries, probe=True, newline=newline)
-                        self.assertEqual(loaded.cfg("CHARGER_HOST"), "charger.local")
-                        self.assertEqual(loaded.cfg("CHARGER_USER"), "web-user")
-                        if newline == "\n" and count % 2:
-                            self.assertIsNone(loaded.cfg("CHARGER_PASS"))
-                            self.assertEqual(loaded.cfg("STATUS_INTERVAL"), "10")
-                            self.assertEqual(
-                                [line.split("  ", 1)[1] for line in logs.splitlines()],
-                                [f"warning: {COMMENT_PROBLEM}"],
-                            )
-                            stderr = io.StringIO()
-                            with (
-                                mock.patch.object(loaded, "make_charger_session") as make_session,
-                                mock.patch("sys.stderr", stderr),
-                                self.assertRaises(SystemExit) as error,
-                            ):
-                                loaded.main([])
-                            self.assertEqual(error.exception.code, 2)
-                            self.assertTrue(stderr.getvalue().endswith(f": error: {COMMENT_PROBLEM}\n"))
-                            self.assertNotIn(secret, logs + stderr.getvalue())
-                            make_session.assert_not_called()
-                        else:
-                            self.assertEqual(logs, "")
-                            self.assertEqual(loaded.cfg("STATUS_INTERVAL"), "20")
-                            with mock.patch.object(loaded, "probe") as run_probe:
-                                loaded.main([])
-                            self.assertEqual(run_probe.call_args.args[2], ("web-user", secret))
-
-    def test_trailing_comment_without_newline_is_not_ambiguous(self):
-        loaded, logs = self.import_with_env("# final comment\\", probe=True)
-        self.assertIsNone(loaded.ENV_FILE_PROBLEM)
-        self.assertEqual(logs, "")
-        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(loaded, "probe") as run_probe:
-            loaded.main([])
-        run_probe.assert_called_once()
-
-    def test_probe_import_and_main_match_systemd_values(self):
-        for index, (key, value, expected) in enumerate(SYSTEMD_ENV_CASES):
-            with self.subTest(case=index), mock.patch.dict(os.environ, {}, clear=True):
-                loaded, logs = self.import_with_env(f"{key}={value}", probe=True)
-                self.assertEqual(logs, "")
-                self.assertEqual(loaded.cfg(key), expected)
+    def test_probe_and_bridge_read_simple_lines(self):
+        for entries, expected, newline in (
+            ("CHARGER_PASS=unquoted # literal  ", "unquoted # literal", "\n"),
+            ("CHARGER_PASS='  single quoted '  ", "  single quoted ", "\n"),
+            ('CHARGER_PASS="  double quoted "  ', "  double quoted ", "\r\n"),
+            ("CHARGER_PASS=\n # CHARGER_PASS=ignored\n;CHARGER_PASS=ignored\nbad-key=value\nnot an assignment", "", "\n"),
+        ):
+            with self.subTest(entries=entries), mock.patch.dict(os.environ, {}, clear=True):
+                direct, loaded = self.import_with_env(entries, newline=newline)
+                self.assertIsNone(direct.ENV_FILE_PROBLEM)
+                self.assertEqual(direct.cfg("CHARGER_PASS"), expected)
+                self.assertIsNone(direct.cfg("bad-key"))
                 with mock.patch.object(loaded, "probe") as run_probe:
                     loaded.main([])
                 _, host, auth = run_probe.call_args.args
                 self.assertEqual(host.host, "charger.local")
-                self.assertEqual(auth, ("web-user", expected if key == "CHARGER_PASS" else ""))
+                self.assertEqual(auth, ("web-user", expected))
+
+    def test_probe_refuses_unsupported_values_that_direct_run_warns_about(self):
+        secret = token_hex(16)
+        for value in (f"{secret}\\", f"'{secret}", f'"{secret}" trailing'):
+            with self.subTest(form=value.replace(secret, "<redacted>")), mock.patch.dict(os.environ, {}, clear=True):
+                direct, loaded = self.import_with_env(f"CHARGER_PASS={value}\nCHARGER_USER='also open")
+                problem = direct.ENV_FILE_PROBLEM
+                self.assertTrue(problem.startswith("private/bridge.env:3: CHARGER_PASS"))
+                self.assertEqual(direct.cfg("CHARGER_PASS"), value.strip("'\""))
+                stderr = io.StringIO()
+                with (
+                    mock.patch.object(loaded, "make_charger_session") as make_session,
+                    mock.patch("sys.stderr", stderr),
+                    self.assertRaises(SystemExit) as error,
+                ):
+                    loaded.main([])
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn(f"error: {problem}\n", stderr.getvalue())
+                self.assertNotIn(secret, stderr.getvalue())
+                make_session.assert_not_called()
+                logs = io.StringIO()
+                with (
+                    redirect_stdout(logs),
+                    mock.patch.object(direct, "init_firestore", side_effect=RuntimeError("stop before polling")),
+                    self.assertRaises(SystemExit),
+                ):
+                    direct.main()
+                self.assertEqual(logs.getvalue().split("  ", 1)[1], f"warning: {problem}\n")
+
+    def test_main_rejects_legacy_numeric_host_even_without_auth(self):
+        import probe_charger_auth
+
+        with (
+            mock.patch.dict(bridge._FILE_ENV, {"CHARGER_HOST": "192.168.145"}, clear=True),
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(probe_charger_auth, "ENV_FILE_PROBLEM", None),
+            mock.patch.object(probe_charger_auth, "make_charger_session") as make_session,
+            mock.patch("sys.stderr", io.StringIO()),
+            self.assertRaises(SystemExit),
+        ):
+            probe_charger_auth.main([])
+        make_session.assert_not_called()
 
     def test_main_runs_without_a_configured_user(self):
         import probe_charger_auth

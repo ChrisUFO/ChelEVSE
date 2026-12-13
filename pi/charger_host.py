@@ -26,8 +26,8 @@ HTTP_TIMEOUT = (2, 8)  # connect, read (seconds)
 # Without Basic auth, the charger's address is app-managed:
 # ``settings/current.charger_host`` wins over ``CHARGER_HOST``, and
 # ``settings_loop`` applies a change without a restart. The grammar below is
-# based on ``web/js/settings.js`` and ``firestore.rules``; the bridge also
-# rejects legacy numeric spellings that a resolver could interpret differently.
+# based on the app validator and Firestore rules. Only pinned hosts and the
+# probe reject legacy numeric spellings.
 DEFAULT_CHARGER_HOST = "192.168.0.145"
 CHARGER_HOST_MAX_LEN = 253
 CHARGER_HOST_LABEL_MAX_LEN = 63
@@ -36,17 +36,17 @@ _CHARGER_HOST_LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?")
 _NUMERIC_HOST_LABEL_RE = re.compile(r"(?:[0-9]+|0[xX][0-9A-Fa-f]+)")
 
 
-def _normalize_charger_host(raw):
+def _normalize_charger_host(raw, *, strict=False):
     """The charger-host grammar: the host as typed, or None when invalid.
 
     Trimmed first; empty after trim means unset (None). 1..253 characters of
     ``[A-Za-z0-9.-]`` with an alphanumeric first and last character, so a
     scheme, port, path, userinfo, inner whitespace and a leading or trailing
     dot/hyphen are all rejected by construction. Every dot-separated label is
-    1..63 characters with no leading or trailing hyphen. Numeric address
-    spellings must be canonical dotted-decimal IPv4. Case is preserved as
-    typed. No logging here: the caller decides what a rejection means for the
-    journal.
+    1..63 characters with no leading or trailing hyphen. In strict mode
+    numeric address spellings must be canonical dotted-decimal IPv4. Otherwise
+    four decimal labels need only be in 0..255, as in the app validator.
+    Case is preserved as typed; the caller handles logging.
     """
     if not isinstance(raw, str):
         return None
@@ -62,11 +62,13 @@ def _normalize_charger_host(raw):
         for label in labels
     ):
         return None
-    if len(labels) <= 4 and all(_NUMERIC_HOST_LABEL_RE.fullmatch(label) for label in labels):
+    if strict and len(labels) <= 4 and all(_NUMERIC_HOST_LABEL_RE.fullmatch(label) for label in labels):
         try:
-            if str(IPv4Address(host)) != host:
-                return None
+            IPv4Address(host)
         except ValueError:
+            return None
+    elif len(labels) == 4 and all(label.isdigit() for label in labels):
+        if any(int(label) > 255 for label in labels):
             return None
     return host
 
@@ -79,8 +81,9 @@ class ChargerHost:
     request with no restart. Requests pools per host, so a swap opens a new socket.
     """
 
-    def __init__(self, host, *, pinned=False):
-        normalized = _normalize_charger_host(host)
+    def __init__(self, host, *, pinned=False, strict=False):
+        self._strict = strict or pinned
+        normalized = _normalize_charger_host(host, strict=self._strict)
         if normalized is None:
             raise ValueError(f"invalid charger host {host!r}")
         self._lock = threading.Lock()
@@ -105,8 +108,10 @@ class ChargerHost:
 
         A pinned host or an invalid candidate leaves the address unchanged.
         """
-        normalized = _normalize_charger_host(host)
-        if self._pinned or normalized is None:
+        if self._pinned:
+            return False
+        normalized = _normalize_charger_host(host, strict=self._strict)
+        if normalized is None:
             return False
         with self._lock:
             if normalized == self._host:

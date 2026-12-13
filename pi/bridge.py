@@ -233,6 +233,16 @@ WATCHDOG_ALERT_RESTART = "Charger gateway unresponsive — restart attempted"
 WATCHDOG_ALERT_RESTART_EVSE = "Charger controller unresponsive — restart attempted"
 WATCHDOG_ALERT_RECOVERED = "Charger recovered"
 WATCHDOG_ALERT_FAILED = "Recovery failed — power cycle may be required"
+_WATCHDOG_AUTH_FAULTS = {
+    "rejected": (
+        "status authentication rejected",
+        "Charger authentication rejected — check the web-admin credentials",
+    ),
+    "invalid": (
+        "configured charger credentials cannot be used for Basic auth",
+        "Charger credentials are unusable — check CHARGER_USER and CHARGER_PASS",
+    ),
+}
 WATCHDOG_ALERT_BLOCKED_CHARGING = (
     "Charger unresponsive — restart blocked while charging "
     "(set WATCHDOG_RESTART_WHILE_CHARGING=true to allow)"
@@ -285,75 +295,32 @@ def _localnow():
     return datetime.now().astimezone()
 
 
-_ENV_LINE = re.compile(r"([A-Za-z_][A-Za-z_0-9]*)[ \t]*=")
-_ENV_NEWLINE = re.compile(r"\r\n|[\r\n]")
-_ENV_WHITESPACE = re.compile(r"[ \t]*")
-_ENV_UNQUOTED = re.compile(r"(?:\\[\s\S]|[^\\\r\n])*\\?")
-_ENV_SINGLE = re.compile(r"'([^']*)(?:'|\Z)")
-_ENV_DOUBLE = re.compile(r'"((?:\\[\s\S]|[^"\\])*)(?:"|\\?\Z)')
-
-
 def load_env_file(path):
     """Return fallback values and a redacted probe error, if any."""
     values = {}
     problem = None
     label = os.path.relpath(path, REPO_ROOT)
     try:
-        with path.open(encoding="utf-8", newline="") as stream:
-            text = stream.read()
+        lines = path.read_text(encoding="utf-8").split("\n")
     except FileNotFoundError:
         return values, None
     except (OSError, UnicodeError):
-        problem = f"{label}: cannot read as a UTF-8 env file"
-        log(f"warning: {problem}")
-        return values, problem
-    pos = 0
-    continued_comment = False
-    while pos < len(text):
-        pos = _ENV_WHITESPACE.match(text, pos).end()
-        is_comment = continued_comment or text[pos:pos + 1] in ("#", ";")
-        assignment = None if is_comment else _ENV_LINE.match(text, pos)
-        if assignment is None:
-            newline = _ENV_NEWLINE.search(text, pos)
-            if newline is None:
-                break
-            end = newline.start()
-            # Bookworm's systemd v252 extends comments across an escaped LF.
-            continued_comment = False
-            if is_comment and newline[0] == "\n":
-                start = end
-                while start > pos and text[start - 1] == "\\":
-                    start -= 1
-                continued_comment = (end - start) % 2 == 1
-            if continued_comment and problem is None:
-                line = len(_ENV_NEWLINE.findall(text, 0, end)) + 1
-                problem = (
-                    f"{label}:{line}: comment ends with a backslash; "
-                    "systemd versions disagree — remove the backslash"
-                )
-                log(f"warning: {problem}")
-            pos = newline.end()
+        return values, f"{label}: cannot read as a UTF-8 env file"
+    for number, line in enumerate(lines, 1):
+        if line.lstrip().startswith(("#", ";")):
             continue
-        pos = assignment.end()
-        parts = []
-        # After each quoted fragment systemd skips whitespace and starts a new
-        # fragment. Once unquoted text starts, any quotes in it are literal.
-        while True:
-            pos = _ENV_WHITESPACE.match(text, pos).end()
-            if match := _ENV_SINGLE.match(text, pos):
-                parts.append(match[1])
-            elif match := _ENV_DOUBLE.match(text, pos):
-                parts.append(re.sub(r'\\(["\\`$\n])', lambda m: m[1].replace("\n", ""), match[1]))
-            else:
-                match = _ENV_UNQUOTED.match(text, pos)
-                tokens = re.findall(r"\\[\s\S]|[^\\]|\\\Z", match[0])
-                while tokens and tokens[-1] in (" ", "\t"):
-                    tokens.pop()
-                parts.extend(token[-1] for token in tokens if token not in ("\\", "\\\r", "\\\n"))
-                pos = match.end() + 1
-                break
-            pos = match.end()
-        values[assignment[1]] = "".join(parts)
+        key, sep, value = line.partition("=")
+        key = key.strip()
+        if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", key):
+            continue
+        value = value.strip()
+        quoted = value.startswith(("'", '"'))
+        if "\\" in value or (quoted and value.find(value[0], 1) != len(value) - 1):
+            if key in ("CHARGER_USER", "CHARGER_PASS", "CHARGER_HOST") and problem is None:
+                problem = f"{label}:{number}: {key} must be a simple one-line value without escapes"
+            values[key] = value.strip("'\"")
+        else:
+            values[key] = value[1:-1] if quoted else value
     return values, problem
 
 
@@ -585,17 +552,9 @@ def recovery_decision(
             "none", f"{consecutive_failures}/{threshold} consecutive failures"
         )
     if auth_rejected:
-        return _decision(
-            "alert",
-            "status authentication rejected",
-            "Charger authentication rejected — check the web-admin credentials",
-        )
+        return _decision("alert", *_WATCHDOG_AUTH_FAULTS["rejected"])
     if invalid_credentials:
-        return _decision(
-            "alert",
-            "configured charger credentials cannot be used for Basic auth",
-            "Charger credentials are unusable — check CHARGER_USER and CHARGER_PASS",
-        )
+        return _decision("alert", *_WATCHDOG_AUTH_FAULTS["invalid"])
     if mqtt_fresh:
         return _decision("alert", "fresh MQTT observation", WATCHDOG_ALERT_MQTT_FRESH)
     if not auto_restart:
@@ -705,7 +664,7 @@ class Watchdog:
         self.db = db
         self.host = host
         self.auth = auth
-        self._credential_state = "ok"
+        self._credential_state = None
         self.auth_alerted = False
         self._auth_pending = False
         self._health_pending = False
@@ -794,6 +753,8 @@ class Watchdog:
         )
 
     def _note_auth_state(self, state, code=None):
+        if state == "ok":
+            self.auth_alerted = False
         if state is None or state == self._credential_state:
             return
         if state == "rejected":
@@ -803,6 +764,11 @@ class Watchdog:
             log(f"watchdog: charger authentication rejected (HTTP {code}, {user})")
         self._credential_state = state
         self._auth_pending = self.auth is not None
+
+    def _alert_auth_fault(self, state):
+        if not self.auth_alerted:
+            self.auth_alerted = True
+            self.notifier.enqueue(_WATCHDOG_AUTH_FAULTS[state][1])
 
     def _restart(self, device):
         """POST /restart for one device; return a short result string."""
@@ -914,7 +880,6 @@ class Watchdog:
         self._remember(payload)
         self.failures = 0
         self._note_auth_state("ok")
-        self.auth_alerted = False
         if self.state == "healthy":
             if self._health_pending:
                 self.write_health(True, self._controller_ok())
@@ -931,9 +896,7 @@ class Watchdog:
             log("watchdog: charger recovered")
             self.notifier.enqueue(WATCHDOG_ALERT_RECOVERED)
 
-    def observe_failure(
-        self, charging, failure, *, mqtt_fresh=lambda: False, retry_evidence=None
-    ):
+    def observe_failure(self, charging, failure, *, mqtt_fresh=lambda: False):
         """Count one failed round; act once the streak reaches the threshold.
 
         ``charging`` is the tracker's last known charging flag. Either this
@@ -942,12 +905,13 @@ class Watchdog:
         if not self.config.enabled:
             return
         auth_state, auth_code = _status_auth_evidence(failure)
-        if auth_state is None and auth_code is None and retry_evidence is not None:
-            auth_state, auth_code = retry_evidence
         self.failures += 1
         if self.failures < self.config.threshold:
             self._note_auth_state(auth_state, auth_code)
+            # Retry only an auth edge here, not a failed full health projection.
             self._flush_auth_state()
+            if self.auth is not None and auth_state == "rejected":
+                self._alert_auth_fault(auth_state)
             return
         now = self.clock()
         http_ok = False
@@ -962,9 +926,7 @@ class Watchdog:
         if decision["action"] in WATCHDOG_RESTART_ACTIONS:
             payload, probe_failure = self._probe()
             http_ok = probe_failure is None
-            probe_state, probe_code = _status_auth_evidence(probe_failure)
-            if probe_state is not None or probe_code is not None:
-                auth_state, auth_code = probe_state, probe_code
+            auth_state, auth_code = _status_auth_evidence(probe_failure, observation=payload)
             if payload is not None:
                 self._remember(payload)
                 controller_ok = self._controller_ok()
@@ -983,6 +945,9 @@ class Watchdog:
                     "none", "diagnostic status answered after authentication rejection"
                 )
         self._note_auth_state(auth_state, auth_code)
+        auth_fault = self._credential_state in _WATCHDOG_AUTH_FAULTS
+        if auth_fault:
+            decision = _decision("alert", *_WATCHDOG_AUTH_FAULTS[self._credential_state])
         action = decision["action"]
         entered = self.state != "unhealthy"
         if entered:
@@ -996,10 +961,9 @@ class Watchdog:
             )
         self._log_decision(decision)
 
-        auth_fault = auth_state in ("rejected", "invalid")
         if auth_fault:
-            alert = None if self.auth_alerted else decision["alert"]
-            self.auth_alerted = True
+            self._alert_auth_fault(self._credential_state)
+            alert = None
         else:
             alert = decision["alert"] if entered else None
         attempted = action in WATCHDOG_RESTART_ACTIONS
@@ -1014,25 +978,16 @@ class Watchdog:
                 # the operator has to hear. Once per episode.
                 alert = WATCHDOG_ALERT_FAILED
         elif (
-            self.episode_attempts and self._cap_reached(now) and not self.failed_alerted
+            not auth_fault and self.episode_attempts
+            and self._cap_reached(now) and not self.failed_alerted
         ):
             # This episode already spent an attempt and the hour's allowance is
             # gone while the charger is still down. The last attempt stays on
             # record.
             alert = WATCHDOG_ALERT_FAILED
 
-        # An unexpected status (such as a redirect) changes the diagnosis
-        # without proving that the previously refused credentials now work.
-        refresh_contract = (
-            auth_state is None
-            and auth_code is not None
-            and self._auth_state() == "rejected"
-            and self.reason != decision["reason"]
-        )
-        if (
-            entered or attempted or self._auth_pending or self._health_pending
-            or alert == WATCHDOG_ALERT_FAILED or refresh_contract
-        ):
+        publish_edge = entered or attempted or self._auth_pending or alert == WATCHDOG_ALERT_FAILED
+        if publish_edge or (self._health_pending and auth_state is not None):
             self.reason = decision["reason"]
             if self.last_attempt_at is None:
                 # Without an attempt, describe the decision instead.
@@ -1040,6 +995,7 @@ class Watchdog:
                 self.last_result = (
                     f"{self.reason}; not restarted" if action == "alert" else self.reason
                 )
+        if publish_edge or self._health_pending:
             self.write_health(http_ok, controller_ok)
         if alert == WATCHDOG_ALERT_FAILED:
             # One "recovery failed" push per unhealthy episode.
@@ -1190,7 +1146,7 @@ def _observe_status(transport, host, auth, *, fresh=False):
         allow_redirects=False,
     )
     resp.raise_for_status()
-    if not 200 <= resp.status_code < 300:
+    if resp.status_code != 200:
         raise requests.HTTPError(response=resp)
     try:
         payload = resp.json()
@@ -1206,19 +1162,14 @@ def _observe_status(transport, host, auth, *, fresh=False):
     return parse_status(payload), payload
 
 
-def _status_auth_evidence(exc):
-    """Return auth state and the status code of a rejection or inconclusive reply."""
+def _status_auth_evidence(exc, *, observation=None):
+    """Return only conclusive credential evidence, including a validated status."""
+    if observation is not None:
+        return "ok", None
     if isinstance(exc, InvalidChargerCredentials):
         return "invalid", None
-    if isinstance(exc, requests.HTTPError) and exc.response is not None:
-        code = exc.response.status_code
-        if not 400 <= code < 600:
-            return None, code
-        if auth_rejection(exc.response):
-            return "rejected", code
-        return "ok", None
-    if exc is None or isinstance(exc, _InvalidStatusResponse):
-        return "ok", None
+    if isinstance(exc, requests.HTTPError) and auth_rejection(exc.response):
+        return "rejected", exc.response.status_code
     return None, None
 
 
@@ -1486,7 +1437,6 @@ def status_loop(
                 )
             sink.maybe_seed()
             marks = _poll_marks(sink, mqtt)
-            retry_evidence = None
             try:
                 try:
                     fields, payload = _observe_status(transport, host, auth)
@@ -1496,7 +1446,6 @@ def status_loop(
                         or isinstance(first, _InvalidStatusResponse) and first.retryable
                     ):
                         raise
-                    retry_evidence = _status_auth_evidence(first)
                     if _wait_status_retry():
                         return
                     marks = _poll_marks(sink, mqtt)
@@ -1516,7 +1465,6 @@ def status_loop(
                     tracker.state == 3,
                     failure=exc,
                     mqtt_fresh=mqtt_fresh,
-                    retry_evidence=retry_evidence,
                 )
                 _, _, mqtt_ready, _, _ = _mqtt_transport_state(mqtt, transport_state)
                 if _snapshot_arrived(mqtt, mqtt_ready, mqtt_snapshots):
@@ -3289,6 +3237,8 @@ def run(
 
 
 def main():
+    if ENV_FILE_PROBLEM:
+        log(f"warning: {ENV_FILE_PROBLEM}")
     user = cfg("CHARGER_USER")
     auth = (user, cfg("CHARGER_PASS", "")) if user is not None else None  # blank OK
     try:
@@ -3315,7 +3265,7 @@ def main():
         sys.exit(str(exc))
 
     bootstrap = cfg("CHARGER_HOST", DEFAULT_CHARGER_HOST if auth is None else None)
-    if auth is not None and _normalize_charger_host(bootstrap) is None:
+    if auth is not None and _normalize_charger_host(bootstrap, strict=True) is None:
         sys.exit("CHARGER_HOST must be a bare hostname or IPv4 address when CHARGER_USER is set.")
     host = seed_host(db, bootstrap, pinned=auth is not None)
 

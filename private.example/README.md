@@ -29,14 +29,23 @@ For gateway HTTP Basic auth, set the web-admin `www_username`/`www_password`
 in `private/bridge.env` as `CHARGER_USER`/`CHARGER_PASS`, not the commissioning
 password. A blank firmware username means `openevseadmin`; a blank web
 password leaves the API open. For the #156 firmware, choose fields of at most
-63 UTF-8 bytes each and do not use a colon in the username. The installed service
-follows the installed systemd version's `EnvironmentFile` parsing. The auth
-probe and direct bridge runs use compatible value syntax without shell expansion.
-Use UTF-8 and put comments on their own lines. The probe refuses the file
-before sending requests if a comment ends with an odd number of backslashes
-immediately before a bare LF, because systemd versions disagree on continuation.
-Raw, single-quoted, and double-quoted values are supported. Close quotes to
-avoid consuming subsequent settings as part of the value.
+63 UTF-8 bytes each and do not use a colon in the username. The installed
+service uses systemd's `EnvironmentFile`. The auth probe and direct bridge
+runs do not emulate systemd: use simple UTF-8 `KEY=VALUE` assignments, one per
+physical line, with unquoted or single/double-quoted values without escapes
+and `#`/`;` comments on their own lines. For a charger credential or host
+line with a backslash, continuation, unclosed quote or text after the closing
+quote, the probe refuses before sending requests and reports a redacted line
+number. Direct runs warn once and strip permissively. Use a hostname or
+canonical IPv4 for the authenticated host and probe.
+
+The health badge shows the last conclusive evidence: `rejected` for 401/403
+or locked 429 (one push per episode, no restart), `ok` after a valid `/status`
+200, `invalid` for unusable local credentials until changed, and `disabled`
+without a user. Inconclusive replies do not change the badge or independently
+change its diagnosis. A failed full health write may stay stale through
+sub-threshold failures until the next successful status or escalated publish
+edge; see the [watchdog contract](../pi/README.md#watchdog-charger-health).
 
 After the Pi is installed, sync the allowlist with the installer's venv:
 

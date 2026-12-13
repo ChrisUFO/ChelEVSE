@@ -35,10 +35,10 @@ def probe(transport, host, auth, *, emit=print):
                 url, auth=credentials, timeout=HTTP_TIMEOUT, allow_redirects=False,
                 headers={"Cookie": ""},  # Neither leg should reuse a session login.
             )
-        except UnicodeDecodeError:
-            return "invalid redirect (auth requirement unknown)", ""
         except requests.RequestException as exc:
             return type(exc).__name__, " (auth requirement unknown)"
+        except ValueError:  # Requests can parse Location even with redirects disabled.
+            return "invalid redirect (auth requirement unknown)", ""
         if 200 <= response.status_code < 300:
             requirement = " unauthenticated"
         elif auth_rejection(response):
@@ -66,7 +66,9 @@ def main(argv=None):
     user = cfg("CHARGER_USER")
     auth = None if user is None else (user, cfg("CHARGER_PASS", ""))
     try:
-        host = ChargerHost(cfg("CHARGER_HOST", DEFAULT_CHARGER_HOST if auth is None else None))
+        host = ChargerHost(
+            cfg("CHARGER_HOST", DEFAULT_CHARGER_HOST if auth is None else None), strict=True
+        )
     except ValueError:
         parser.error("CHARGER_HOST must be a bare hostname or IPv4 address")
     with make_charger_session() as session:

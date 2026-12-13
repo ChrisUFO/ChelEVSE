@@ -344,19 +344,19 @@ cursor/outbox (#267) will address that case.
 
 ### Commands and watchdog
 
-`GET /status` HTTP 401/403 is a non-transient authentication fault, distinct
-from a transport outage or an invalid status contract. It counts immediately
-without retry, can only alert at watchdog escalation, and never authorizes a
-restart. Watchdog writes add `status/health.auth`: `disabled` (no user),
-`rejected` (authentication rejected; published on the first rejected poll,
-before the failure streak reaches the escalation threshold), `invalid` (local
-credentials cannot be used for Basic auth), or `ok` (configured, no known
-credential fault). A usable `/status` reply, malformed 2xx reply, or non-refusal
-4xx/5xx clears `rejected`. A redirect is not followed; it can refresh the
-watchdog diagnosis without clearing the rejection. Only a successful regular
-poll clears the failure streak and allows another auth push. Other reason
-changes alone do not write health, but the failed-recovery alert refreshes
-reachability and reason while preserving the last restart attempt.
+`status/health.auth` records the last conclusive credential evidence:
+`disabled` without a user; `null` before evidence with a configured user;
+`rejected` on `/status` 401/403 or the firmware's locked 429; `invalid` if
+the local credential is unusable (until changed); `ok` after a valid
+`/status` HTTP 200. A configured refusal publishes immediately without retry
+or restart and pushes once per episode; a valid 200 clears the latch. Only a
+successful regular poll clears the watchdog failure streak. Redirects,
+404/5xx, malformed 2xx/invalid JSON, and timeouts count as failures without
+changing credential evidence or independently changing the published diagnosis.
+State entry, credential changes, restart attempts, failed-recovery/cap pushes
+and pending retries are publish edges. A failed full write waits for a
+successful `/status` or an escalated publish/retry edge; sub-threshold failures
+can retry an auth-only merge but leave the full projection stale until then.
 
 - MQTT commands: `override/set` for pause/resume/set-current (confirmed against the retained `override` doc, with a status fallback), `rapi/in`/`rapi/out` for RAPI (serialised; replies carry no correlation id, so a short quarantine retires timed-out replies). HTTP commands use `/override` and `/rapi`.
 - The watchdog alerts by default after five consecutive failed `/status` rounds (~8–10 minutes from fault onset at the 120 s quiet MQTT cadence, depending on poll phase, or up to ~50 seconds on HTTP fallback, plus request/retry latency). With `WATCHDOG_AUTO_RESTART=true` and no blocking guard or fresh MQTT evidence, it probes `/status` and can send `POST /restart` only if that probe answers with usable status. With `http_reachable=false` it can only alert; there is no MQTT restart. In practice `restart_evse` is the usable recovery when the gateway responds but its controller fails; `restart_gateway` requires the gateway to have already answered the probe. The transition into unhealthy sends one push and recovery sends another.
@@ -364,7 +364,7 @@ reachability and reason while preserving the last restart attempt.
 
 ### Configuration and secrets
 
-- `private/bridge.env` supplies `CHARGER_HOST`, `FIREBASE_SERVICE_ACCOUNT`, loop intervals, MQTT settings and optional charger Basic auth. Systemd supplies the installed service's environment from `EnvironmentFile`; the probe and direct bridge runs read the file with compatible value parsing when the variables are not exported. The shared charger transport encodes Basic credentials as UTF-8. Without `CHARGER_USER`, a valid `settings/current.charger_host` overrides the local bootstrap at startup and at runtime. With `CHARGER_USER` set, the bridge uses only the local `CHARGER_HOST` and journals conflicting app settings.
+- `private/bridge.env` supplies `CHARGER_HOST`, `FIREBASE_SERVICE_ACCOUNT`, loop intervals, MQTT settings and optional charger Basic auth. Systemd's `EnvironmentFile` remains authoritative for the installed service. The probe and direct-run fallback read simple one-line `KEY=VALUE` assignments (unquoted or single/double-quoted with no escapes; `#`/`;` comments on their own lines), not the full systemd grammar. Backslashes, continuations, unclosed quotes and trailing text after a quote in a charger credential or host assignment cause a redacted line-number refusal before the probe sends requests; direct runs warn once and strip permissively. The shared charger transport encodes Basic credentials as UTF-8. Without `CHARGER_USER`, a valid `settings/current.charger_host` overrides the bootstrap at startup and runtime and keeps the legacy app grammar. With a user, the bridge journals conflicting settings and pins the local `CHARGER_HOST`; the pinned host and probe require a hostname or canonical IPv4.
 - Redaction covers credential/config keys before `status/config` is written. The service account bypasses rules; it must never reach the web app or the repo.
 - OTA/firmware flashing is **not implemented** in the bridge. Firmware updates are a manual operation against the charger; `status/config` exposes the firmware version for reference. (See §11 for the documentation drift on this point.)
 

@@ -106,9 +106,10 @@ the one holder, so a swap takes effect on the very next request.
 The value is one host and nothing else: an IPv4 literal or a hostname, e.g.
 `192.168.1.50` or `evse.local`. At most 253 characters, only `A–Z a–z 0–9 . -`,
 an alphanumeric first and last character, labels of 1–63 characters with no
-leading or trailing hyphen. The Pi accepts IPv4 only in four-part decimal form
-with octets 0–255 and no leading zeros. The app may accept older numeric
-spellings that the Pi rejects.
+leading or trailing hyphen. The pinned host and the probe accept IPv4 only in
+four-part decimal form with octets 0–255 and no leading zeros. Without auth,
+app-managed addresses keep the previous grammar, including legacy numeric
+spellings such as `192.168.145`.
 A scheme (`http://`), port (`:8080`), path, userinfo, inner space or a leading
 or trailing dot/hyphen is rejected. Case is preserved as typed. The base stays
 `http://<host>` — no port, no TLS, no userinfo override (credentials stay in
@@ -387,12 +388,11 @@ from fault onset, depending on poll phase, or up to 50 seconds in HTTP
 fallback, plus request/retry latency. `WATCHDOG_ENABLED=false`
 still disables watchdog health and alerts.
 
-`GET /status` returning HTTP 401 or 403 is an authentication rejection, not
+`GET /status` returning HTTP 401, 403, or a locked 429 is an authentication rejection, not
 evidence that the gateway has stalled. The watchdog logs the HTTP code and
 configured username on entering rejection, never the password or the
 rejection body, and publishes `status/health.auth: rejected` on that first
-rejection. At escalation it alerts on authentication without attempting either
-an HTTP or an MQTT restart. A 404 or an invalid status payload is still a
+rejection, with one immediate authentication push and no restart. A 404 or an invalid status payload is still a
 contract failure, not an authentication rejection. Credentials that cannot be
 encoded for Basic auth are marked `invalid` without sending a request.
 
@@ -445,9 +445,12 @@ status mode, HTTP requests by method and endpoint, accepted MQTT publishes by
 topic, recovered retries, and watchdog decisions. For the cadence comparison,
 use the [idle and charging request budget procedure](../docs/VALIDATION.md#gateway-request-budget-277).
 
-The watchdog writes `status/health` on state or auth changes and on every
-restart attempt, and retries failed writes. A reason change alone does not
-trigger a write, so a steady healthy bridge writes once:
+The watchdog writes `status/health` on state entry, credential-state changes,
+restart attempts, and the failed-recovery or cap push. A reason change alone
+does not trigger a write. Failed writes can be retried; a failed **full**
+projection waits for the next successful `/status` or escalated publish/retry
+edge. A sub-threshold failure round can retry an auth-only merge but may leave
+the full document stale until then:
 
 ```text
 status/health  { state, reason, auth, http_ok, controller_ok, last_attempt_at,
@@ -460,16 +463,16 @@ status/health  { state, reason, auth, http_ok, controller_ok, last_attempt_at,
 `mqtt_announced`/`mqtt_last_lwt_at` are the transport fields from the MQTT
 section above (present only when MQTT is configured, and merged so they survive
 watchdog writes — the watchdog refreshes them on each of its own writes);
-`auth` is `disabled` without a configured user, `rejected` from the first
-rejected `/status` poll (published before the failure streak reaches the
-escalation threshold), `invalid` for unusable local credentials, or `ok` when
-configured with no known credential fault. HTTP
-401/403 and the firmware's credential throttle (`429 {"msg":"locked"}`) count
-as rejections, with at most one auth push until a successful `/status` poll
-clears the episode. A `/status` response that is not an auth refusal can clear
-the badge even if the HTTP status is an error or the 2xx body is invalid. An
-unusable reply does not reset the failure streak or the push latch. A diagnostic
-that clears rejection does not trigger a restart on that round.
+`auth` is the last conclusive credential evidence: `disabled` without a user,
+`null` before evidence for a configured user, `rejected` on HTTP 401/403 or
+the firmware's `429 {"msg":"locked"}`, `invalid` for locally unusable credentials
+(until changed), and `ok` only after a valid `/status` HTTP 200. A refusal
+publishes the badge and pushes immediately without restarting; a valid 200
+clears the push latch. A valid diagnostic response can do that without clearing
+the regular poll failure streak or triggering a restart on that round.
+Redirects, 404/5xx, malformed 2xx (including invalid JSON), and timeouts count
+as failures but do not change credential evidence or independently replace the
+published watchdog diagnosis.
 `ok` does not prove that authentication is required or accepted on other routes;
 `reason` is the decision's explanation (e.g. `cooldown after the last attempt
 (1800s)`, or `automatic restart disabled`); `last_action` is `restart_gateway`,
@@ -505,19 +508,25 @@ From the checkout on an installed Pi:
 
 The checkout script reads the checkout's `private/bridge.env`; after redeploy,
 the installed script at `/opt/chelevse/pi/probe_charger_auth.py` reads the installed
-copy. The service follows the installed systemd version's `EnvironmentFile`
-parsing. The bridge's Python fallback warns and follows Bookworm's systemd v252
-behavior: an odd run of backslashes immediately before a bare LF extends
-the comment onto the next physical line. The probe refuses this ambiguous
-form before sending any requests because newer systemd versions end the comment.
-Leave the `CHARGER_*` variables unexported
+copy. The installed service still uses systemd's `EnvironmentFile` as the
+authority; process environment values take precedence. The probe and direct
+bridge fallback do not emulate systemd. Keep credentials and host settings
+as simple UTF-8 `KEY=VALUE` assignments, one per physical line. Use unquoted
+values (trailing whitespace is trimmed) or a single pair of matching quotes
+with no escapes; put `#`/`;` comments on their own lines. A backslash,
+continuation, unclosed quote, or text after the closing quote in
+`CHARGER_HOST`, `CHARGER_USER`, or `CHARGER_PASS` makes the probe stop before
+any request with a redacted line-number error. Direct runs warn once and use
+a permissively stripped value instead. Leave the `CHARGER_*` variables unexported
 to test the file values. The probe uses `CHARGER_HOST`, not the app's saved
 host. Both the bridge and the probe send Basic credentials as UTF-8 and
 connect directly over the LAN, ignoring proxy environment variables and
 `.netrc` credentials for charger requests.
 The probe compares each read-only route with and without Basic credentials,
 reports HTTP codes without bodies, and does not follow redirects or reuse
-cookies. `401 (auth required); with credentials: HTTP 200` is evidence that
+cookies. An invalid redirect is inconclusive for that request; other routes
+still run, and the redirect target is not printed.
+`401 (auth required); with credentials: HTTP 200` is evidence that
 the configured Basic login works for that route. Require anonymous refusal and
 authenticated success on each expected protected GET route before calling the
 rollout complete. With `CHARGER_USER` unset it

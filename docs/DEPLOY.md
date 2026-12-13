@@ -457,11 +457,15 @@ checkout's `private/bridge.env`:
 ```
 
 After redeploy, use `/opt/chelevse/pi/.venv/bin/python /opt/chelevse/pi/probe_charger_auth.py`
-to check the installed copy of the env file instead. The service follows the
-installed systemd version's `EnvironmentFile` parsing. The probe refuses the
-file before sending any requests if a comment ends with an odd number of
-backslashes immediately before a bare LF: systemd versions disagree on how
-to read the next line. Leave
+to check the installed copy of the env file instead. The unchanged service
+uses systemd's `EnvironmentFile`. For the probe and direct bridge runs, use
+simple one-line `KEY=VALUE` assignments: unquoted or single/double-quoted
+without escapes, with `#`/`;` comments on their own lines. This is not full
+systemd parsing. Backslashes, continuations, unclosed quotes or trailing text
+after a closing quote in a charger credential or host line make the probe
+refuse before sending requests, with a redacted line number. A direct bridge
+run warns once and uses a permissive strip instead. Use a hostname or canonical
+IPv4 for the probe and for the authenticated Pi. Leave
 `CHARGER_HOST`, `CHARGER_USER` and `CHARGER_PASS` unexported in the probe shell
 so it tests the file values.
 
@@ -469,6 +473,8 @@ The completion gate is **anonymous refusal plus authenticated success on
 protected routes**. Require `401` or `403` without credentials and `200` with
 credentials on each expected protected GET route. A `200` on both legs means
 the route is open; a redirect, throttle or transport error is not a pass.
+The probe reports malformed redirects as inconclusive without printing the
+header and continues the remaining routes.
 With `CHARGER_USER` unset, the probe reports only the anonymous leg, so it
 can record which routes are open before a password exists. The probe issues
 only GETs, lists unprobed mutations, and never touches Firestore or restarts
@@ -477,6 +483,15 @@ the gateway.
 Redeploy on the next idle window to install the new env file. Confirm the
 enabled startup line, that `status/current` advances, and that
 `status/health.auth` is `ok` with no authentication rejection in the journal.
+The badge reflects the last conclusive evidence: a valid `/status` 200 is `ok`
+and clears the push latch; 401/403 or a locked 429 is `rejected`, with one push
+and no restart; an unusable local credential is `invalid` until changed; no
+user is `disabled`. Redirects, 404/5xx, malformed replies and timeouts do not
+clear the badge or independently change its published diagnosis. Health
+publishes on state entry, auth change, restart attempt, failed-recovery/cap push
+or retry. A failed full write can remain stale through sub-threshold failures
+until a successful `/status` or an escalated publish/retry edge.
+Deploy Hosting as well so installed PWAs pick up the revised address hint.
 
 ### 10.1 MQTT status transport (optional)
 
