@@ -42,10 +42,7 @@ def probe(transport, host, auth, *, emit=print):
         if 200 <= response.status_code < 300:
             requirement = " unauthenticated"
         else:
-            try:
-                rejected = auth_rejection(response)
-            except RecursionError:  # An excessively nested 429 body is not evidence.
-                rejected = False
+            rejected = auth_rejection(response)
             requirement = " (auth required)" if rejected else " (auth requirement unknown)"
         return _http_reason(response, include_body=False), requirement
 

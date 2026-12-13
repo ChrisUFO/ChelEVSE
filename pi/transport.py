@@ -155,7 +155,7 @@ def auth_rejection(response):
         return False
     try:
         return response.json() == {"msg": "locked"}
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
 
 

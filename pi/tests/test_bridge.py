@@ -5757,6 +5757,32 @@ class WatchdogLoopTests(unittest.TestCase):
         self.assertEqual(watchdog.failures, 1)
         self.assertEqual(self.health_writes(db), [])
 
+    def test_unparseable_throttle_counts_one_failed_round_without_restart(self):
+        ok = FakeResponse(200, _status_payload())
+        unavailable = FakeResponse(503)
+        throttle = FakeResponse(429)
+        for path, failures in (
+            ("regular and retry", [throttle, throttle, unavailable]),
+            ("diagnostic", [unavailable, unavailable, throttle]),
+        ):
+            with self.subTest(path=path), mock.patch.object(
+                throttle, "json", side_effect=RecursionError,
+            ) as decode:
+                db, session, notifier, watchdog = self.run_loop(
+                    [ok, *failures], polls=2, auth=("bridge-user", token_hex(16)),
+                    config=bridge.WatchdogConfig(threshold=1, auto_restart=True),
+                )
+                decode.assert_called()
+                self.assertEqual(watchdog.failures, 1)
+                self.assertEqual([method for method, _, _ in session.calls], ["get"] * 4)
+                self.assertFalse(db.data["status"]["current"]["charger_online"])
+                health = self.health(db)
+                self.assertEqual(health["state"], "unhealthy")
+                self.assertEqual(health["auth"], "ok")
+                self.assertFalse(health["http_ok"])
+                self.assertEqual(health["reason"], "charger unreachable over HTTP and MQTT")
+                self.assertNotIn(bridge.WATCHDOG_ALERT_RECOVERED, notifier.bodies)
+
     def test_auth_and_contract_failures_count_immediately_without_retry(self):
         for reply in (FakeResponse(401), FakeResponse(403), FakeResponse(404),
                       FakeResponse(200, []), FakeResponse(200, {}),
@@ -5968,7 +5994,7 @@ class WatchdogLoopTests(unittest.TestCase):
                         "Charger authentication rejected — check the web-admin credentials"
                     ), 1)
 
-    def test_retried_unhealthy_write_uses_the_current_decision(self):
+    def test_retried_unhealthy_write_keeps_decision_and_probe_fields_together(self):
         attempts = []
         set_document = FakeDocument.set
 
@@ -5980,25 +6006,34 @@ class WatchdogLoopTests(unittest.TestCase):
             return set_document(doc, fields, **kwargs)
 
         charging = FakeResponse(200, _status_payload(state=3))
-        with mock.patch.object(FakeDocument, "set", fail_first_health_write):
-            db, session, _, _ = self.run_loop(
-                [self.OUTAGE, requests.ReadTimeout(), self.OUTAGE, charging, self.OUTAGE, charging],
-                polls=3, config=bridge.WatchdogConfig(threshold=1, auto_restart=True),
-            )
+        charging_reason = "charging in progress; WATCHDOG_RESTART_WHILE_CHARGING is off"
+        for script, first_http_ok, first_reason in (
+            (
+                [self.OUTAGE, requests.ReadTimeout(), self.OUTAGE, charging],
+                False, "charger unreachable over HTTP and MQTT",
+            ),
+            ([self.OUTAGE, charging, FakeResponse(404)], True, charging_reason),
+        ):
+            with self.subTest(first_http_ok=first_http_ok):
+                attempts.clear()
+                with mock.patch.object(FakeDocument, "set", fail_first_health_write):
+                    db, session, _, _ = self.run_loop(
+                        script, polls=2, config=bridge.WatchdogConfig(threshold=1, auto_restart=True),
+                    )
 
-        self.assertEqual(len(attempts), 2)
-        self.assertEqual(len(self.health_writes(db)), 1)
-        self.assertEqual(self.posts(session), [])
-        self.assertIs(attempts[0]["http_ok"], False)
-        self.assertEqual(attempts[0]["reason"], "charger unreachable over HTTP and MQTT")
-        health = self.health(db)
-        self.assertEqual(health["state"], "unhealthy")
-        self.assertIs(health["http_ok"], True)
-        self.assertIs(health["controller_ok"], True)
-        self.assertEqual(health["reason"], "charging in progress; WATCHDOG_RESTART_WHILE_CHARGING is off")
-        self.assertEqual(health["last_action"], "none")
-        self.assertEqual(health["last_result"], health["reason"])
-        self.assertIsNone(health["last_attempt_at"])
+                self.assertEqual(len(attempts), 2)
+                self.assertEqual(len(self.health_writes(db)), 1)
+                self.assertEqual(self.posts(session), [])
+                self.assertIs(attempts[0]["http_ok"], first_http_ok)
+                self.assertEqual(attempts[0]["reason"], first_reason)
+                health = self.health(db)
+                self.assertEqual(health["state"], "unhealthy")
+                self.assertIs(health["http_ok"], True)
+                self.assertIs(health["controller_ok"], True)
+                self.assertEqual(health["reason"], charging_reason)
+                self.assertEqual(health["last_action"], "none")
+                self.assertEqual(health["last_result"], charging_reason)
+                self.assertIsNone(health["last_attempt_at"])
 
     def test_auth_push_is_latched_until_a_successful_poll(self):
         auth = ("bridge-user", token_hex(16))
@@ -6091,6 +6126,8 @@ class WatchdogLoopTests(unittest.TestCase):
         for body in (
             b'{"state": NaN}', b'{"state": Infinity}', b'{"state": 1e999}',
             b'{"state": 1, "other": -Infinity}',
+            b'{"state": 1, "power": 1e999}', b'{"state": 1, "power": -1e999}',
+            b'{"state": 1, "other": {"samples": [-1e999]}}',
         ):
             for path in ("regular", "diagnostic", "diagnostic without prior evidence"):
                 with self.subTest(body=body, path=path):

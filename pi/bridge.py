@@ -672,7 +672,7 @@ class Watchdog:
         self._credential_state = None
         self.auth_alerted = False
         self._auth_pending = False
-        self._health_pending = False
+        self._pending_health_probe = None
         self.transport = transport
         self.notifier = notifier
         self.config = config
@@ -831,19 +831,16 @@ class Watchdog:
                 {"auth": self._auth_state(), "updated_at": firestore.SERVER_TIMESTAMP}
             )
 
-    def _merge_health(self, document, *, full=False):
+    def _merge_health(self, document):
         try:
             self.health_doc.set(document, merge=True)
         except Exception as exc:
-            if full:
-                self._health_pending = True
             self.counter.note_failure(exc)
             log(f"watchdog: health write failed ({exc.__class__.__name__}: {exc})")
-        else:
-            self._auth_pending = False
-            if full:
-                self._health_pending = False
-            self.counter.record("health")
+            return False
+        self._auth_pending = False
+        self.counter.record("health")
+        return True
 
     def write_health(self, http_ok, controller_ok):
         """Publish status/health; a failed write is a log line, not a crash.
@@ -876,7 +873,9 @@ class Watchdog:
         if self.mqtt is not None:
             document.update(mqtt_health_fields(self.mqtt))
         document.update(self.counter.health_fields())
-        self._merge_health(document, full=True)
+        self._pending_health_probe = (
+            None if self._merge_health(document) else (http_ok, controller_ok)
+        )
 
     def record_success(self, payload):
         """A successful ``/status`` poll: clear the streak and note recovery."""
@@ -886,7 +885,7 @@ class Watchdog:
         self.failures = 0
         self._note_auth_state("ok")
         if self.state == "healthy":
-            if self._health_pending:
+            if self._pending_health_probe is not None:
                 self.write_health(True, self._controller_ok())
             else:
                 self._flush_auth_state()
@@ -992,7 +991,7 @@ class Watchdog:
             alert = WATCHDOG_ALERT_FAILED
 
         publish_edge = entered or attempted or self._auth_pending or alert == WATCHDOG_ALERT_FAILED
-        if publish_edge or (self._health_pending and auth_state is not None):
+        if publish_edge or (self._pending_health_probe is not None and auth_state is not None):
             self.reason = decision["reason"]
             if self.last_attempt_at is None:
                 # Without an attempt, describe the decision instead.
@@ -1000,8 +999,10 @@ class Watchdog:
                 self.last_result = (
                     f"{self.reason}; not restarted" if action == "alert" else self.reason
                 )
-        if publish_edge or self._health_pending:
             self.write_health(http_ok, controller_ok)
+        elif self._pending_health_probe is not None:
+            # An inconclusive round retries the pending diagnosis with its original probe fields.
+            self.write_health(*self._pending_health_probe)
         if alert == WATCHDOG_ALERT_FAILED:
             # One "recovery failed" push per unhealthy episode.
             self.failed_alerted = True
@@ -1143,6 +1144,13 @@ def _reject_json_constant(_constant):
     raise ValueError("non-standard JSON constant")
 
 
+def _parse_finite_float(literal):
+    value = float(literal)
+    if not math.isfinite(value):
+        raise ValueError("JSON number is not finite")
+    return value
+
+
 def _observe_status(transport, host, auth, *, fresh=False):
     """Fetch and parse one /status observation from the charger.
 
@@ -1158,7 +1166,9 @@ def _observe_status(transport, host, auth, *, fresh=False):
     if resp.status_code != 200:
         raise requests.HTTPError(response=resp)
     try:
-        payload = resp.json(parse_constant=_reject_json_constant)
+        payload = resp.json(
+            parse_constant=_reject_json_constant, parse_float=_parse_finite_float,
+        )
     except ValueError as exc:
         raise _InvalidStatusResponse(
             "status response is not valid JSON",
@@ -1169,8 +1179,6 @@ def _observe_status(transport, host, auth, *, fresh=False):
     state = payload.get("state")
     if not _is_number(state):
         raise _InvalidStatusResponse("status response has no numeric state")
-    if isinstance(state, float) and not math.isfinite(state):
-        raise _InvalidStatusResponse("status response state must be finite")
     return parse_status(payload), payload
 
 

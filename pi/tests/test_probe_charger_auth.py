@@ -121,24 +121,30 @@ class ChargerAuthProbeTests(unittest.TestCase):
     def test_unclassifiable_throttle_does_not_abort_probe(self):
         from probe_charger_auth import GET_ROUTES, probe
 
-        depth = sys.getrecursionlimit() + 1
         secret = token_hex(16)
+        throttle = requests.Response()
+        throttle.url = "http://charger/status"
+        throttle.status_code = 429
+        throttle._content = secret.encode()
 
         def send(request, **kwargs):
+            if request.path_url == "/status":
+                return throttle
             response = requests.Response()
             response.url = request.url
             response.status_code = 200
             response._content = b""
-            if request.path_url == "/status":
-                response.status_code = 429
-                response._content = b"[" * depth + f'"{secret}"'.encode() + b"]" * depth
             return response
 
         lines = []
         with make_charger_session() as session:
             adapter = session.get_adapter("http://charger/")
-            with mock.patch.object(adapter, "send", side_effect=send) as wire:
+            with (
+                mock.patch.object(adapter, "send", side_effect=send) as wire,
+                mock.patch.object(throttle, "json", side_effect=RecursionError(secret)) as decode,
+            ):
                 probe(ChargerTransport(session), _host(), ("user", "test"), emit=lines.append)
+        self.assertEqual(decode.call_count, 2)
         self.assertEqual(
             [call.args[0].path_url for call in wire.call_args_list],
             [route for route in GET_ROUTES for _ in range(2)],

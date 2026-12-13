@@ -916,8 +916,8 @@
                 <div class="block-head">
                   <h2 id="connection-heading">Charger connection</h2>
                   <p class="block-sub">
-                    The saved address applies only without gateway authentication. With
-                    authentication, change the Pi’s CHARGER_HOST and redeploy.
+                    If CHARGER_USER is set on the Pi, the bridge ignores the saved address. Change
+                    the Pi’s CHARGER_HOST and redeploy instead.
                   </p>
                 </div>
                 <div class="field">
@@ -931,7 +931,8 @@
                     aria-describedby="charger-host-hint charger-host-error"
                   />
                   <span class="field-hint" id="charger-host-hint"
-                    >IPv4 or hostname — blank uses the Pi’s default</span
+                    >IPv4 or hostname — if CHARGER_USER is unset, leave blank to use the Pi’s
+                    default</span
                   >
                   <span class="field-error" id="charger-host-error" hidden></span>
                 </div>
