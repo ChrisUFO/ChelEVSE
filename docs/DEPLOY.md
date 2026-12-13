@@ -515,7 +515,7 @@ terminal you are recording, an issue, or this repo.
 
 ```bash
 sudo apt update && sudo apt install -y mosquitto mosquitto-clients
-# Prompts once for the password: this is the only place it is typed.
+# Prompts for the broker password.
 sudo mosquitto_passwd -c /etc/mosquitto/passwd <mqtt-user>
 # mosquitto_passwd -c writes root-only 0600; the broker reads it as `mosquitto`.
 sudo chown root:mosquitto /etc/mosquitto/passwd
@@ -547,19 +547,14 @@ systemctl is-active mosquitto         # active
 Verify from the Pi: an anonymous subscribe must be refused
 (`Connection Refused: not authorised`), and an authenticated publish/subscribe
 must round-trip. Put the password in the shell once, without echoing it and
-without writing it to history — `read -rs` reads it silently, or source the
-gitignored env file once step 2 exists:
+without writing it to history. Don't source `bridge.env`; it is a configuration
+file, not a shell script. Run these commands with shell tracing off:
 
 ```bash
-# Either (before private/bridge.env exists):
-read -r -s -p 'broker password: ' MQTT_PASS; echo
-# ... or, once it does (never echo the file or assign the value literally):
-# set -a; . /opt/chelevse/private/bridge.env; set +a
-```
-
-```bash
+IFS= read -r -s -p 'broker password: ' MQTT_PASS; echo
 mosquitto_sub -h <pi-host> -u <mqtt-user> -P "$MQTT_PASS" -t 'test/#' -C 1 -W 3 &
 mosquitto_pub -h <pi-host> -u <mqtt-user> -P "$MQTT_PASS" -t 'test/hello' -m ok
+unset MQTT_PASS
 ```
 
 `mosquitto_sub`/`mosquitto_pub` have no password-file option, so `-P` does put
@@ -580,32 +575,28 @@ MQTT_TOPIC=chelevse
 MQTT_ANNOUNCE_TOPIC="openevse/announce/#"
 ```
 
-**3. Charger.** Point it at the broker over plain MQTT on the LAN. The password
-is stored on the charger in plain text (like `www_password`) and is redacted
-from `status/config` by the existing redaction list. Send the JSON on **stdin**
-(`-d @-`), so the password is expanded into curl's input rather than its
-arguments: it stays out of the shell history and out of `ps`.
+**3. Charger.** Open the gateway's web-admin UI on the trusted LAN and sign in
+with its web-admin credentials if protection is enabled. Do not disable
+authentication to provision MQTT. In the MQTT settings, enable MQTT, select
+plain `mqtt`, set the broker to `<pi-host>:1883` and the base topic to `chelevse`,
+and enter the configured broker username and password from step 1 (not the
+gateway login). If using a broker ACL, grant the charger's account the publish
+and subscribe permissions it needs under `chelevse/#` and publish permission
+for its `openevse/announce/<id>` topic; do not enable anonymous access. The
+broker password is stored on the charger in plain text and is redacted from
+`status/config`. Save, confirm the UI accepted the settings, and use the UI to
+restart the gateway.
+
+After the reboot, confirm the saved server, port, topic and username in the
+UI. `/status` reports `mqtt_connected: 1` when the gateway connects (use the
+signed-in browser session if the route is protected). From the Pi, with shell
+tracing off:
 
 ```bash
-set -a; . /opt/chelevse/private/bridge.env; set +a   # loads MQTT_PASS, no echo
-
-curl -s -X POST http://<charger-host>/config \
-  -H 'Content-Type: application/json' \
-  -d @- <<JSON
-{"mqtt_enabled":true,"mqtt_protocol":"mqtt","mqtt_server":"<pi-host>",
- "mqtt_port":1883,"mqtt_user":"<mqtt-user>","mqtt_pass":"$MQTT_PASS",
- "mqtt_topic":"chelevse"}
-JSON
-curl -s -X POST http://<charger-host>/restart \
-  -H 'Content-Type: application/json' -d '{"device":"gateway"}'
-```
-
-After the reboot `/config` reports `mqtt_enabled: true`, the server/port/topic,
-and `mqtt_user`; `/status` reports `mqtt_connected: 1`. From the Pi:
-
-```bash
+IFS= read -r -s -p 'broker password: ' MQTT_PASS; echo
 mosquitto_sub -h <pi-host> -u <mqtt-user> -P "$MQTT_PASS" \
   -t 'chelevse/#' -t 'openevse/announce/#' -v
+unset MQTT_PASS
 ```
 
 Expect retained `chelevse/config`, `chelevse/override`, `chelevse/schedule`,
@@ -652,13 +643,14 @@ config_version observed; syncing over HTTP every 600s until one arrives` and
   path: the installer rsyncs `private/` over `/opt/chelevse/private/`, so an
   edit of the deployed copy alone is undone by the next install. For an
   immediate rollback before you get to the checkout, set it in
-  `/opt/chelevse/private/bridge.env` — the file the installed `bridge.py`
-  reads — and `sudo systemctl restart chelevse-bridge`, then
+  `/opt/chelevse/private/bridge.env` — the installed unit's `EnvironmentFile` —
+  and `sudo systemctl restart chelevse-bridge`, then
   mirror the change into the checkout. Expect `mqtt: disabled (HTTP status
 polling)` and the default 10 s/60 s/60 s HTTP status/config/schedule cadence;
   nothing else is redeployed.
-- Charger: `POST /config {"mqtt_enabled": false}` + gateway restart. Publishing
-  stops; the bridge falls back to HTTP on its next tick.
+- Charger: sign in to the web-admin UI if required, disable MQTT, save and
+  restart the gateway. Publishing stops; the bridge falls back to HTTP on its
+  next tick.
 
 Mosquitto can keep running or be `disable --now`'d independently. Record Pi CPU
 and RSS before and during the bake-in (`ps -o rss,%cpu -p <bridge pid>` and the

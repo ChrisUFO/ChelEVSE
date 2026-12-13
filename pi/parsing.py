@@ -79,8 +79,8 @@ def parse_status(data):
     """Validate an HTTP /status object before using it as credential evidence."""
     if not isinstance(data, dict):
         raise _InvalidStatusResponse("status response is not a JSON object")
-    if not _finite_status_number(data.get("state")):
-        raise _InvalidStatusResponse("status response has no numeric state")
+    if type(data.get("state")) is not int:
+        raise _InvalidStatusResponse("status response has no integer state")
     for key in _NUMERIC_STATUS_FIELDS:
         value = data.get(key)
         if value is None or (key in _STATUS_SENSORS and value is False):

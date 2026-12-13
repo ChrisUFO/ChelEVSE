@@ -704,6 +704,7 @@ class Watchdog:
         self._credential_state = None
         self.auth_alerted = False
         self._auth_pending = False
+        self._stored_auth_checked = False
         self._anonymous_auth_checked = False
         self._pending_health_probe = None
         self.transport = transport
@@ -857,6 +858,21 @@ class Watchdog:
         """The published auth state; anonymous requests always show disabled."""
         return "disabled" if self.auth is None else self._credential_state
 
+    def _restore_rejection(self):
+        """Seed the restart veto before the first inconclusive recovery decision."""
+        if self.auth is None or self._credential_state is not None or self._stored_auth_checked:
+            return True
+        try:
+            previous = self.health_doc.get().to_dict() or {}
+        except Exception as exc:
+            log(f"watchdog: health read failed ({exc.__class__.__name__})")
+            return False
+        self._stored_auth_checked = True
+        if previous.get("auth") == "rejected":
+            self._credential_state = "rejected"
+            self.auth_alerted = True
+        return True
+
     def _flush_auth_state(self):
         """Publish a pending auth edge without waiting for watchdog escalation."""
         if self.auth is None and not self._anonymous_auth_checked:
@@ -963,6 +979,9 @@ class Watchdog:
             if self.auth is not None and auth_state == "rejected":
                 self._alert_auth_fault(auth_state)
             return
+        if auth_state is None and not self._restore_rejection():
+            # Do not restart or replace the diagnosis before checking for a stored veto.
+            return
         now = self.clock()
         http_ok = False
         controller_ok = self._controller_ok()
@@ -1036,8 +1055,10 @@ class Watchdog:
             # record.
             alert = WATCHDOG_ALERT_FAILED
 
-        publish_edge = entered or attempted or self._auth_pending or alert == WATCHDOG_ALERT_FAILED
-        if publish_edge or (self._pending_health_probe is not None and auth_state is not None):
+        pending = self._pending_health_probe
+        publish_edge = entered or attempted or alert == WATCHDOG_ALERT_FAILED
+        refresh = self._auth_pending if pending is None else auth_state is not None
+        if publish_edge or refresh:
             self.reason = decision["reason"]
             if self.last_attempt_at is None:
                 # Without an attempt, describe the decision instead.
@@ -1046,9 +1067,9 @@ class Watchdog:
                     f"{self.reason}; not restarted" if action == "alert" else self.reason
                 )
             self.write_health(http_ok, controller_ok)
-        elif self._pending_health_probe is not None:
+        elif pending is not None:
             # An inconclusive round retries the pending diagnosis with its original probe fields.
-            self.write_health(*self._pending_health_probe)
+            self.write_health(*pending)
         if alert == WATCHDOG_ALERT_FAILED:
             # One "recovery failed" push per unhealthy episode.
             self.failed_alerted = True

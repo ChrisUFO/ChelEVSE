@@ -121,6 +121,14 @@ class ParseStatusTests(unittest.TestCase):
         self.assertEqual(snapshot["amp"], 1.5)
         self.assertNotIn("state", snapshot)
 
+    def test_full_status_requires_an_integer_state_code(self):
+        for state in (3.5, 3.0, "3", True, None):
+            with self.subTest(state=state):
+                with self.assertRaises(bridge._InvalidStatusResponse) as error:
+                    bridge.parse_status({"state": state})
+                self.assertFalse(error.exception.retryable)
+        self.assertEqual(bridge.parse_status({"state": 99})["state_label"], "unknown")
+
     def test_malformed_status_fields_are_non_retryable(self):
         for key in (
             "power", "amp", "voltage", "pilot", "session_energy", "total_energy",
@@ -6045,6 +6053,58 @@ class WatchdogLoopTests(unittest.TestCase):
                         "Charger authentication rejected — check the web-admin credentials"
                     ), int(auth is not None))
 
+    def test_full_health_retry_preserves_the_conclusive_diagnosis(self):
+        recovery = "diagnostic status answered after authentication rejection"
+        rejection = "status authentication rejected"
+        for code in (302, 404):
+            for order in ("ok then inconclusive", "inconclusive then ok", "rejected then inconclusive"):
+                with self.subTest(code=code, order=order):
+                    denied = FakeResponse(401)
+                    diagnostic_ok = [
+                        FakeResponse(503), FakeResponse(503),
+                        FakeResponse(200, _status_payload(rapi_connected=False)),
+                    ]
+                    inconclusive = FakeResponse(code)
+                    if order == "ok then inconclusive":
+                        script = [denied, *diagnostic_ok, inconclusive]
+                        failed = retried = ("ok", True, False, recovery)
+                        fail_at = 2
+                    elif order == "inconclusive then ok":
+                        script = [denied, FakeResponse(503), FakeResponse(503), inconclusive, *diagnostic_ok]
+                        failed, retried = ("rejected", False, True, rejection), ("ok", True, False, recovery)
+                        fail_at = 2
+                    else:
+                        script = [denied, inconclusive]
+                        failed = retried = ("rejected", False, True, rejection)
+                        fail_at = 1
+                    attempts = []
+                    set_document = FakeDocument.set
+
+                    def fail_projection(doc, fields, **kwargs):
+                        if (doc.collection, doc.id) == ("status", "health"):
+                            attempts.append(fields.copy())
+                            if len(attempts) == fail_at:
+                                raise RuntimeError("temporary health merge failure")
+                        return set_document(doc, fields, **kwargs)
+
+                    with mock.patch.object(FakeDocument, "set", fail_projection):
+                        db, session, _, _ = self.run_loop(
+                            script, polls=2 if fail_at == 1 else 3, auth=("bridge-user", token_hex(16)),
+                            config=bridge.WatchdogConfig(
+                                threshold=2 if order == "inconclusive then ok" else 1,
+                                auto_restart=True,
+                            ),
+                        )
+                    self.assertEqual([method for method, _, _ in session.calls], ["get"] * len(script))
+                    self.assertEqual(len(attempts), fail_at + 1)
+                    keys = ("auth", "http_ok", "controller_ok", "reason")
+                    for projection, expected in ((attempts[-2], failed), (attempts[-1], retried),
+                                                 (self.health(db), retried)):
+                        self.assertEqual(tuple(projection[k] for k in keys), expected)
+                    if failed == retried:
+                        for key in ("state", "last_action", "last_result", "last_attempt_at"):
+                            self.assertEqual(attempts[-1][key], attempts[-2][key])
+
     def test_escalated_refusals_only_send_credential_push_for_configured_auth(self):
         for where, preceding in (("poll", []), ("diagnostic", [FakeResponse(503)] * 2)):
             for auth in (None, ("bridge-user", token_hex(16))):
@@ -6202,9 +6262,9 @@ class WatchdogLoopTests(unittest.TestCase):
                     "Charger offline",
                 ])
 
-    def test_non_finite_status_is_inconclusive_in_regular_and_diagnostic_polls(self):
+    def test_invalid_status_numbers_are_inconclusive_in_regular_and_diagnostic_polls(self):
         for body in (
-            b'{"state": NaN}', b'{"state": Infinity}', b'{"state": 1e999}',
+            b'{"state": 3.5}', b'{"state": NaN}', b'{"state": Infinity}', b'{"state": 1e999}',
             b'{"state": 1, "other": -Infinity}',
             b'{"state": 1, "power": 1e999}', b'{"state": 1, "power": -1e999}',
             b'{"state": 1, "other": {"samples": [-1e999]}}',
@@ -6297,6 +6357,7 @@ class WatchdogLoopTests(unittest.TestCase):
         for label, body, reason in (
             ("truncated JSON", b'{"state":', "charger unreachable over HTTP and MQTT"),
             ("invalid schema", b'{"state":"1"}', "status authentication or contract failure"),
+            ("fractional state", b'{"state":3.5}', "status authentication or contract failure"),
             ("map power", b'{"state":1,"power":{"value":3}}', "status authentication or contract failure"),
             ("string elapsed", b'{"state":1,"elapsed":"3"}', "status authentication or contract failure"),
             ("excessive nesting", b'{"state":1,"other":' + b'[' * depth + b'0' + b']' * depth + b'}',
@@ -6322,21 +6383,27 @@ class WatchdogLoopTests(unittest.TestCase):
                 self.assertEqual(health["reason"], reason)
 
     def test_malformed_status_poll_does_not_clear_a_credential_rejection(self):
-        db, session, notifier, watchdog = self.run_loop(
-            [FakeResponse(401), FakeResponse(200, _status_payload(power={"value": 3}))],
-            polls=2, auth=("bridge-user", token_hex(16)),
-            config=bridge.WatchdogConfig(threshold=1, auto_restart=True),
-        )
-        self.assertEqual(watchdog.failures, 2)
-        self.assertEqual([method for method, _, _ in session.calls], ["get", "get"])
-        self.assertEqual([write[3]["auth"] for write in self.health_writes(db)], ["rejected"])
-        self.assertEqual(self.health(db)["reason"], "status authentication rejected")
-        self.assertNotIn(bridge.WATCHDOG_ALERT_RECOVERED, notifier.bodies)
+        for fields in ({"power": {"value": 3}}, {"state": 3.5}):
+            with self.subTest(fields=fields):
+                db, session, notifier, watchdog = self.run_loop(
+                    [FakeResponse(401), FakeResponse(200, _status_payload(**fields))],
+                    polls=2, auth=("bridge-user", token_hex(16)),
+                    config=bridge.WatchdogConfig(threshold=1, auto_restart=True),
+                )
+                self.assertEqual(watchdog.failures, 2)
+                self.assertEqual([method for method, _, _ in session.calls], ["get", "get"])
+                self.assertEqual([write[3]["auth"] for write in self.health_writes(db)], ["rejected"])
+                self.assertEqual(self.health(db)["reason"], "status authentication rejected")
+                self.assertNotIn(bridge.WATCHDOG_ALERT_RECOVERED, notifier.bodies)
 
     def test_fresh_watchdog_preserves_stored_auth_until_conclusive_evidence(self):
         for auto_restart in (False, True):
-            for next_auth in (None, "ok", "rejected"):
+            next_observations = (None, "ok", "rejected")
+            if auto_restart:
+                next_observations += ("diagnostic ok",)
+            for next_auth in next_observations:
                 with self.subTest(auto_restart=auto_restart, next_auth=next_auth):
+                    rejection = "status authentication rejected"
                     script = [requests.ReadTimeout() for _ in range(4)]
                     if auto_restart:
                         script.append(FakeResponse(404))
@@ -6344,18 +6411,61 @@ class WatchdogLoopTests(unittest.TestCase):
                         script.append(FakeResponse(200, _status_payload()))
                     elif next_auth == "rejected":
                         script.append(FakeResponse(401))
-                    db, session, _, _ = self.run_loop(
+                    elif next_auth == "diagnostic ok":
+                        script.extend([FakeResponse(503)] * 2 + [FakeResponse(200, _status_payload())])
+                    db, session, notifier, _ = self.run_loop(
                         script, polls=2 + (next_auth is not None),
                         auth=("bridge-user", token_hex(16)),
-                        data={"status": {"health": {"auth": "rejected"}}},
+                        data={"status": {"health": {"auth": "rejected", "reason": rejection}}},
                         config=bridge.WatchdogConfig(threshold=2, auto_restart=auto_restart),
                     )
                     self.assertEqual([method for method, _, _ in session.calls], ["get"] * len(script))
                     first, *later = [write[3] for write in self.health_writes(db)]
                     self.assertEqual(first["state"], "unhealthy")
-                    self.assertNotIn("auth", first)
-                    self.assertEqual([write["auth"] for write in later], [] if next_auth is None else [next_auth])
-                    self.assertEqual(self.health(db)["auth"], next_auth or "rejected")
+                    self.assertEqual((first["auth"], first["reason"]), ("rejected", rejection))
+                    expected = "ok" if next_auth in ("ok", "diagnostic ok") else "rejected"
+                    self.assertEqual([write["auth"] for write in later], ["ok"] if expected == "ok" else [])
+                    self.assertEqual(self.health(db)["auth"], expected)
+                    if next_auth == "diagnostic ok":
+                        self.assertTrue(later[0]["http_ok"])
+                        self.assertEqual(later[0]["reason"], "diagnostic status answered after authentication rejection")
+                    self.assertNotIn("Charger authentication rejected — check the web-admin credentials", notifier.bodies)
+
+    def test_fresh_watchdog_does_not_restart_on_first_valid_diagnostic_after_stored_rejection(self):
+        db, session, notifier, _ = self.run_loop(
+            [FakeResponse(503)] * 2 + [FakeResponse(200, _status_payload())],
+            polls=1, auth=("bridge-user", token_hex(16)),
+            data={"status": {"health": {"auth": "rejected", "reason": "status authentication rejected"}}},
+            config=bridge.WatchdogConfig(threshold=1, auto_restart=True),
+        )
+        self.assertEqual([method for method, _, _ in session.calls], ["get"] * 3)
+        self.assertEqual(self.health(db)["auth"], "ok")
+        self.assertEqual(self.health(db)["reason"], "diagnostic status answered after authentication rejection")
+        self.assertNotIn("Charger authentication rejected — check the web-admin credentials", notifier.bodies)
+
+    def test_fresh_watchdog_defers_recovery_if_stored_auth_cannot_be_read(self):
+        get_document = FakeDocument.get
+        reads = []
+
+        def fail_first_read(doc, *args, **kwargs):
+            if (doc.collection, doc.id) == ("status", "health"):
+                reads.append(doc.id)
+                if len(reads) == 1:
+                    raise RuntimeError("temporary health read failure")
+            return get_document(doc, *args, **kwargs)
+
+        rejection = "status authentication rejected"
+        with mock.patch.object(FakeDocument, "get", fail_first_read):
+            db, session, _, _ = self.run_loop(
+                [FakeResponse(503)] * 4 + [FakeResponse(404)],
+                polls=2, auth=("bridge-user", token_hex(16)),
+                data={"status": {"health": {"auth": "rejected", "reason": rejection}}},
+                config=bridge.WatchdogConfig(threshold=1, auto_restart=True),
+            )
+        self.assertEqual(len(reads), 2)
+        self.assertEqual([method for method, _, _ in session.calls], ["get"] * 5)
+        self.assertEqual(len(self.health_writes(db)), 1)
+        self.assertEqual(self.health(db)["reason"], rejection)
 
     def test_alternating_timeouts_and_refusals_do_not_rewrite_health_or_push(self):
         denied = FakeResponse(401)
