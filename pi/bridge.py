@@ -284,51 +284,55 @@ def _localnow():
     return datetime.now().astimezone()
 
 
-_ENV_LINE = re.compile(r"[ \t]*([A-Za-z_][A-Za-z_0-9]*)[ \t]*=[ \t]*")
-_ENV_VALUE = re.compile(
-    r"""(?:'(?P<single>[^']*)'[ \t]*|"(?P<double>(?:\\[\s\S]|[^"\\])*)"[ \t]*"""
-    r"""|(?P<plain>(?!['"])(?:\\[\s\S]|[^\\\n])*))(?=\n|\Z)"""
-)
+_ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
+_ENV_LINE = re.compile(r"([^=\r\n]*)=")
+_ENV_WHITESPACE = re.compile(r"[ \t]*")
+_ENV_UNQUOTED = re.compile(r"(?:\\[\s\S]|[^\\\r\n])*\\?")
+_ENV_SINGLE = re.compile(r"'([^']*)(?:'|\Z)")
+_ENV_DOUBLE = re.compile(r'"((?:\\[\s\S]|[^"\\])*)(?:"|\\?\Z)')
 
 
 def load_env_file(path):
-    """Read the bridge env shared by the service and probe, without shell expansion."""
+    """Read systemd EnvironmentFile values for the probe and direct runs."""
     values = {}
     if not path.is_file():
         return values
-    text = path.read_text(encoding="utf-8")
+    with path.open(encoding="utf-8", newline="") as stream:
+        text = stream.read()
     pos = 0
     while pos < len(text):
+        pos = _ENV_WHITESPACE.match(text, pos).end()
+        if text[pos:pos + 1] in ("#", ";"):
+            pos = _ENV_UNQUOTED.match(text, pos).end() + 1
+            continue
         assignment = _ENV_LINE.match(text, pos)
-        newline = text.find("\n", pos)
-        line_end = len(text) if newline == -1 else newline
-        if assignment is not None:
-            key = assignment[1]
-            match = _ENV_VALUE.match(text, assignment.end())
-            if match is None:
-                line = text.count("\n", 0, pos) + 1
-                log(f"bridge.env:{line}: using permissive parsing for {key}")
-                values[key] = text[assignment.end():line_end].strip().strip("'\"")
-                pos = line_end + 1
-                continue
-            if match["single"] is not None:
-                value = match["single"]
-            elif match["double"] is not None:
-                value = re.sub(
-                    r'\\(["\\`$\n])', lambda m: m[1].replace("\n", ""), match["double"]
-                )
+        if assignment is None:
+            while pos < len(text) and text[pos] not in "\r\n":
+                pos += 1
+            pos += 1
+            continue
+        key = assignment[1].rstrip(" \t")
+        pos = assignment.end()
+        parts = []
+        # After each quoted fragment systemd skips whitespace and starts a new
+        # fragment. Once unquoted text starts, any quotes in it are literal.
+        while True:
+            pos = _ENV_WHITESPACE.match(text, pos).end()
+            if match := _ENV_SINGLE.match(text, pos):
+                parts.append(match[1])
+            elif match := _ENV_DOUBLE.match(text, pos):
+                parts.append(re.sub(r'\\(["\\`$\n])', lambda m: m[1].replace("\n", ""), match[1]))
             else:
-                tokens = [
-                    token for token in re.findall(r"\\[\s\S]|[^\\]", match["plain"])
-                    if token != "\\\n"
-                ]
+                match = _ENV_UNQUOTED.match(text, pos)
+                tokens = re.findall(r"\\[\s\S]|[^\\]", match[0])
                 while tokens and tokens[-1] in (" ", "\t"):
                     tokens.pop()
-                value = "".join(token[-1] for token in tokens)
-            values[key] = value
-            pos = match.end() + 1
-        else:
-            pos = line_end + 1
+                parts.extend(token[-1] for token in tokens if token not in ("\\\r", "\\\n"))
+                pos = match.end() + 1
+                break
+            pos = match.end()
+        if _ENV_KEY.fullmatch(key):
+            values[key] = "".join(parts)
     return values
 
 
@@ -838,7 +842,8 @@ class Watchdog:
         try:
             self.health_doc.set(document, merge=True)
         except Exception as exc:
-            self._health_pending = True
+            if full:
+                self._health_pending = True
             self.counter.note_failure(exc)
             log(f"watchdog: health write failed ({exc.__class__.__name__}: {exc})")
         else:
@@ -1000,7 +1005,7 @@ class Watchdog:
         if alert == WATCHDOG_ALERT_FAILED:
             # One "recovery failed" push per unhealthy episode.
             self.failed_alerted = True
-        if changed:
+        if changed or self._health_pending:
             self.write_health(http_ok, controller_ok)
         else:
             self._flush_auth_state()

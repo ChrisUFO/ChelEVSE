@@ -5,6 +5,7 @@ import io
 import os
 import sys
 import unittest
+from base64 import b64decode
 from contextlib import redirect_stdout
 from pathlib import Path
 from secrets import token_hex
@@ -16,15 +17,17 @@ import requests
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import bridge
+from charger_host import make_charger_session
 from fakes import FakeResponse, FakeSession, _host
 from transport import ChargerTransport
 
 
-PERMISSIVE_ENV_CASES = (
+SYSTEMD_ENV_CASES = (
     ("STATUS_INTERVAL", '"20', "20"),
     ("CHARGER_PASS", '"abc', "abc"),
-    ("CHARGER_PASS", "'first'\"second\"", "first'\"second"),
-    ("CHARGER_PASS", '"abc"  # note', 'abc"  # note'),
+    ("CHARGER_PASS", "'first'\"second\"", "firstsecond"),
+    ("CHARGER_PASS", '"abc"  # note', "abc# note"),
+    ("CHARGER_PASS", '"first" tail"literal"', 'firsttail"literal"'),
 )
 
 
@@ -45,9 +48,10 @@ class ChargerAuthProbeTests(unittest.TestCase):
         lines = []
         probe(ChargerTransport(session), _host(), auth, emit=lines.append)
 
+        wire_auth = tuple(value.encode("utf-8") for value in auth)
         self.assertEqual(
             [(method, url, kwargs["auth"]) for method, url, kwargs in session.calls],
-            [("get", f"http://charger{route}", credentials) for route in routes for credentials in (None, auth)],
+            [("get", f"http://charger{route}", credentials) for route in routes for credentials in (None, wire_auth)],
         )
         self.assertTrue(all(call[2]["allow_redirects"] is False for call in session.calls))
         self.assertTrue(all(call[2]["headers"]["Cookie"] == "" for call in session.calls))
@@ -63,6 +67,46 @@ class ChargerAuthProbeTests(unittest.TestCase):
             "POST /notifications/ack, POST /restart",
         ])
         self.assertNotIn(auth[1], "\n".join(lines))
+
+    def test_non_ascii_basic_credentials_reach_requests_as_utf8(self):
+        from probe_charger_auth import GET_ROUTES, probe
+
+        auth = ("usér", f"{token_hex(8)}éλ")
+        expected = ":".join(auth).encode("utf-8")
+        lines = []
+
+        def send(request, **kwargs):
+            self.assertEqual(request.method, "GET")
+            header = request.headers.get("Authorization")
+            response = requests.Response()
+            response.status_code = 401
+            if header is not None:
+                scheme, encoded = header.split(" ", 1)
+                self.assertEqual(scheme, "Basic")
+                self.assertTrue(b64decode(encoded, validate=True) == expected)
+                response.status_code = 200
+            return response
+
+        with make_charger_session() as session, mock.patch.object(session, "send", side_effect=send) as wire:
+            probe(ChargerTransport(session), _host(), auth, emit=lines.append)
+        self.assertEqual(wire.call_count, len(GET_ROUTES) * 2)
+        self.assertEqual(lines[:-1], [
+            f"{route}: HTTP 401 (auth required); with credentials: HTTP 200"
+            for route in GET_ROUTES
+        ])
+
+    def test_invalid_basic_credentials_are_reported_without_sending_them(self):
+        from probe_charger_auth import GET_ROUTES, probe
+
+        for auth in (("bad:user", token_hex(8)), ("user", f"{token_hex(8)}\udcff")):
+            lines = []
+            session = FakeSession([FakeResponse(401)] * len(GET_ROUTES))
+            probe(ChargerTransport(session), _host(), auth, emit=lines.append)
+            self.assertEqual(len(session.calls), len(GET_ROUTES))
+            self.assertEqual(lines[:-1], [
+                f"{route}: HTTP 401 (auth required); with credentials: InvalidChargerCredentials"
+                for route in GET_ROUTES
+            ])
 
     def test_main_uses_bridge_env_precedence_and_direct_session(self):
         import probe_charger_auth
@@ -111,6 +155,8 @@ class ChargerAuthProbeTests(unittest.TestCase):
             ('"dollar\\$ and slash\\q, quote\\"" ', 'dollar$ and slash\\q, quote"'),
             ("'line one\nline two'", "line one\nline two"),
             ("before\\\nafter", "beforeafter"),
+            ('"one\r\ntwo"', "one\r\ntwo"),
+            ('before\\\n"literal"', 'before"literal"'),
         )
         with TemporaryDirectory() as directory:
             path = Path(directory) / "bridge.env"
@@ -152,26 +198,25 @@ class ChargerAuthProbeTests(unittest.TestCase):
             root = Path(directory)
             (root / "private").mkdir()
             (root / "private" / "bridge.env").write_text(
-                f"{key}={value}\nCHARGER_HOST=charger.local\nCHARGER_USER=web-user\n",
+                f"CHARGER_HOST=charger.local\nCHARGER_USER=web-user\n{key}={value}",
                 encoding="utf-8",
             )
             logs = io.StringIO()
             with mock.patch.dict(sys.modules), redirect_stdout(logs):
                 loaded_bridge = load("bridge", root)
                 entrypoint = load("probe_charger_auth", root) if probe else loaded_bridge
-        messages = [line.split("  ", 1)[1] for line in logs.getvalue().splitlines()]
-        self.assertEqual(messages, [f"bridge.env:1: using permissive parsing for {key}"])
+        self.assertEqual(logs.getvalue(), "")
         return entrypoint
 
-    def test_bridge_import_falls_back_per_line_without_logging_values(self):
-        for index, (key, value, expected) in enumerate(PERMISSIVE_ENV_CASES):
+    def test_bridge_import_matches_systemd_values_without_logging_them(self):
+        for index, (key, value, expected) in enumerate(SYSTEMD_ENV_CASES):
             with self.subTest(case=index), mock.patch.dict(os.environ, {}, clear=True):
                 loaded = self.import_with_env(key, value)
                 self.assertEqual(loaded.cfg(key), expected)
                 self.assertEqual(loaded.cfg("CHARGER_HOST"), "charger.local")
 
-    def test_probe_import_and_main_use_the_same_permissive_values(self):
-        for index, (key, value, expected) in enumerate(PERMISSIVE_ENV_CASES):
+    def test_probe_import_and_main_match_systemd_values(self):
+        for index, (key, value, expected) in enumerate(SYSTEMD_ENV_CASES):
             with self.subTest(case=index), mock.patch.dict(os.environ, {}, clear=True):
                 loaded = self.import_with_env(key, value, probe=True)
                 self.assertEqual(loaded.cfg(key), expected)

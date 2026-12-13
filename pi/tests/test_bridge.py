@@ -4943,16 +4943,17 @@ class ChargerSessionTests(unittest.TestCase):
             self.assertEqual(adapter._pool_maxsize, 2)
             self.assertEqual(adapter.max_retries.total, 0)
 
-    def test_transport_forwards_to_the_given_session(self):
+    def test_transport_forwards_utf8_auth_to_the_given_session(self):
         session = FakeSession([FakeResponse(200, {"ok": True}) for _ in range(3)])
         transport = bridge.ChargerTransport(session)
         for method in ("get", "post", "delete"):
             with self.subTest(method=method):
                 url = f"http://charger/{method}"
-                kwargs = {"timeout": (2, 8), "auth": ("user", "pass")}
-                resp = getattr(transport, method)(url, **kwargs)
+                resp = getattr(transport, method)(url, timeout=(2, 8), auth=("user", "páss"))
                 self.assertEqual(resp.status_code, 200)
-                self.assertEqual(session.calls[-1], (method, url, kwargs))
+                self.assertEqual(session.calls[-1], (
+                    method, url, {"timeout": (2, 8), "auth": (b"user", b"p\xc3\xa1ss")},
+                ))
         self.assertEqual(len(session.calls), 3)
 
 
@@ -5918,6 +5919,51 @@ class WatchdogLoopTests(unittest.TestCase):
             auth=("bridge-user", token_hex(16)), threshold=1,
         )
 
+    def test_retries_full_unhealthy_projection_during_identical_401_rounds(self):
+        reason = "status authentication rejected"
+        for threshold in (1, 5):
+            for auth in (None, ("bridge-user", token_hex(16))):
+                with self.subTest(threshold=threshold, auth_configured=auth is not None):
+                    attempts = []
+                    set_document = FakeDocument.set
+
+                    def fail_first_full_write(doc, fields, **kwargs):
+                        if (doc.collection, doc.id) == ("status", "health"):
+                            state = fields.get("state")
+                            attempts.append(state)
+                            if state == "unhealthy" and attempts.count(state) == 1:
+                                raise RuntimeError("temporary health merge failure")
+                        return set_document(doc, fields, **kwargs)
+
+                    stale = {
+                        "auth": "ok", "state": "healthy", "http_ok": True,
+                        "reason": "status polls succeeding",
+                    }
+                    with mock.patch.object(FakeDocument, "set", fail_first_full_write):
+                        db, session, notifier, _ = self.run_loop(
+                            [FakeResponse(401)] * 10, polls=10, auth=auth,
+                            data={"status": {"health": stale}},
+                            config=bridge.WatchdogConfig(threshold=threshold, auto_restart=True),
+                        )
+                    partial = int(auth is not None and threshold > 1)
+                    self.assertEqual(attempts, [None] * partial + ["unhealthy", "unhealthy"])
+                    self.assertEqual(len(self.health_writes(db)), partial + 1)
+                    counts = bridge.WriteCounter().health_fields()
+                    counts["writes_24h"] = counts["writes_by_kind"]["health"] = partial
+                    self.assertEqual(self.health(db), {
+                        **counts,
+                        "auth": "disabled" if auth is None else "rejected",
+                        "state": "unhealthy", "http_ok": False, "controller_ok": True,
+                        "reason": reason, "last_attempt_at": None, "attempts_last_hour": 0,
+                        "last_action": "alert", "last_transport": None,
+                        "last_result": f"{reason}; not restarted",
+                        "updated_at": bridge.firestore.SERVER_TIMESTAMP,
+                    })
+                    self.assertEqual([method for method, _, _ in session.calls], ["get"] * 10)
+                    self.assertEqual(notifier.bodies.count(
+                        "Charger authentication rejected — check the web-admin credentials"
+                    ), 1)
+
     def test_auth_push_is_latched_until_a_successful_poll(self):
         auth = ("bridge-user", token_hex(16))
         denied = FakeResponse(401)
@@ -5943,7 +5989,8 @@ class WatchdogLoopTests(unittest.TestCase):
                 [FakeResponse(401)] * 3 + [FakeResponse(200, _status_payload())],
                 polls=4, auth=auth,
             )
-        self.assertEqual([kwargs["auth"] for _, _, kwargs in session.calls], [auth] * 4)
+        self.assertEqual([kwargs["auth"] for _, _, kwargs in session.calls],
+                         [tuple(value.encode("utf-8") for value in auth)] * 4)
         self.assertEqual(watchdog.failures, 0)
         self.assertEqual(self.health(db)["auth"], "ok")
         self.assertEqual(db.data["status"]["current"]["state"], 1)

@@ -28,11 +28,11 @@ placeholder — the real key replaces `private/service-account.json`.
 For gateway HTTP Basic auth, set the web-admin `www_username`/`www_password`
 in `private/bridge.env` as `CHARGER_USER`/`CHARGER_PASS`, not the commissioning
 password. A blank firmware username means `openevseadmin`; a blank web
-password leaves the API open. The bridge and auth probe use the same parser for
-raw, single-quoted, or double-quoted values; neither sources the file as a shell
-script. Put comments on their own lines. If a value does not match the supported
-syntax, both warn with the key and line number (not the value) and fall back to
-stripping whitespace and surrounding quote characters from that line.
+password leaves the API open. Systemd loads the installed service's
+`EnvironmentFile`; the auth probe and direct bridge runs use compatible value
+syntax without shell expansion. Use UTF-8 and put comments on their own lines.
+Raw, single-quoted, and double-quoted values are supported. Close quotes to
+avoid consuming subsequent settings as part of the value.
 
 After the Pi is installed, sync the allowlist with the installer's venv:
 

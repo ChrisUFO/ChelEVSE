@@ -454,9 +454,10 @@ checkout's `private/bridge.env`:
 ```
 
 After redeploy, use `/opt/chelevse/pi/.venv/bin/python /opt/chelevse/pi/probe_charger_auth.py`
-to check the installed copy of the env file instead. The bridge and probe
-parse the file the same way; leave `CHARGER_HOST`, `CHARGER_USER` and
-`CHARGER_PASS` unexported in the probe shell so it tests the file values.
+to check the installed copy of the env file instead. The service uses
+systemd's `EnvironmentFile`; the probe reads the matching file syntax. Leave
+`CHARGER_HOST`, `CHARGER_USER` and `CHARGER_PASS` unexported in the probe shell
+so it tests the file values.
 
 The completion gate is **anonymous refusal plus authenticated success on
 protected routes**. Require `401` or `403` without credentials and `200` with

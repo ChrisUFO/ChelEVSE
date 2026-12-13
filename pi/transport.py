@@ -86,6 +86,21 @@ class GatewayCounts:
         log(f"gateway totals: mode_seconds={elapsed} counts={json.dumps(counts, sort_keys=True)}")
 
 
+class InvalidChargerCredentials(requests.RequestException):
+    """A configured credential cannot be sent as gateway Basic auth."""
+
+
+def _basic_auth_bytes(auth):
+    user, password = auth
+    if ":" in user or "\0" in user or "\0" in password:
+        raise InvalidChargerCredentials("CHARGER_USER or CHARGER_PASS cannot be used for Basic auth")
+    try:
+        # Requests defaults to Latin-1 for strings; the gateway compares UTF-8 bytes.
+        return user.encode("utf-8"), password.encode("utf-8")
+    except UnicodeEncodeError:
+        raise InvalidChargerCredentials("CHARGER_USER and CHARGER_PASS must be valid UTF-8") from None
+
+
 class ChargerTransport:
     """The process's one charger Session, serialised by a lock.
 
@@ -107,6 +122,8 @@ class ChargerTransport:
         self.counts = GatewayCounts()
 
     def _request(self, method, url, *, fresh=False, **kwargs):
+        if kwargs.get("auth") is not None:
+            kwargs["auth"] = _basic_auth_bytes(kwargs["auth"])
         with self._lock:
             if fresh:
                 # Clearing the adapter pool under the request lock guarantees

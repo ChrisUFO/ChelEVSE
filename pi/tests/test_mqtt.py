@@ -2196,7 +2196,8 @@ class StatusLoopMqttTests(unittest.TestCase):
         )
         self.run_loop(session, polls=1, auth=auth, transport=transport)
         self.assertEqual([method for method, _, _ in session.calls], ["get"] * 3)
-        self.assertEqual([kwargs["auth"] for _, _, kwargs in session.calls], [auth] * 3)
+        self.assertEqual([kwargs["auth"] for _, _, kwargs in session.calls],
+                         [tuple(value.encode("utf-8") for value in auth)] * 3)
         self.assertEqual(client.published, [])
         if fresh_mqtt:
             self.assertEqual(self.source.snapshot["state"], 1)

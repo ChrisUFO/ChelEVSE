@@ -359,7 +359,7 @@ before the failure streak reaches the escalation threshold), or `ok`
 
 ### Configuration and secrets
 
-- `private/bridge.env` supplies `CHARGER_HOST`, `FIREBASE_SERVICE_ACCOUNT`, loop intervals, MQTT settings and optional charger Basic auth. The installed service reads the three `CHARGER_*` settings directly from the file using the same parser as the probe. Without `CHARGER_USER`, a valid `settings/current.charger_host` overrides the local bootstrap at startup and at runtime. With `CHARGER_USER` set, the bridge uses only the local `CHARGER_HOST` and journals conflicting app settings.
+- `private/bridge.env` supplies `CHARGER_HOST`, `FIREBASE_SERVICE_ACCOUNT`, loop intervals, MQTT settings and optional charger Basic auth. Systemd supplies the installed service's environment from `EnvironmentFile`; the probe and direct bridge runs read the file with compatible value parsing when the variables are not exported. The shared charger transport encodes Basic credentials as UTF-8. Without `CHARGER_USER`, a valid `settings/current.charger_host` overrides the local bootstrap at startup and at runtime. With `CHARGER_USER` set, the bridge uses only the local `CHARGER_HOST` and journals conflicting app settings.
 - Redaction covers credential/config keys before `status/config` is written. The service account bypasses rules; it must never reach the web app or the repo.
 - OTA/firmware flashing is **not implemented** in the bridge. Firmware updates are a manual operation against the charger; `status/config` exposes the firmware version for reference. (See §11 for the documentation drift on this point.)
 

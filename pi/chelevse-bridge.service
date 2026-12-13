@@ -7,8 +7,6 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/opt/chelevse
 EnvironmentFile=/opt/chelevse/private/bridge.env
-# Read charger settings through the same file parser as the checkout probe.
-UnsetEnvironment=CHARGER_HOST CHARGER_USER CHARGER_PASS
 ExecStart=/opt/chelevse/pi/.venv/bin/python /opt/chelevse/pi/bridge.py
 Restart=always
 RestartSec=5
