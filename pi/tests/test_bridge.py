@@ -19,6 +19,7 @@ import bridge  # noqa: E402
 import status_tracker  # noqa: E402
 from fakes import (  # noqa: E402
     FakeDB,
+    FakeDocument,
     FakeResponse,
     FakeSession,
     _StopAfter,
@@ -5806,6 +5807,83 @@ class WatchdogLoopTests(unittest.TestCase):
         self.assertEqual(watchdog.failures, 0)
         self.assertEqual(self.health(db)["auth"], "ok")
 
+    def test_locked_throttle_as_first_poll_is_auth_rejection(self):
+        auth = ("bridge-user", token_hex(16))
+        with mock.patch.object(bridge, "log") as log:
+            db, session, _, watchdog = self.run_loop(
+                [FakeResponse(429, {"msg": "locked"})], polls=1, auth=auth,
+            )
+        self.assertEqual(len(session.calls), 1)
+        self.assertEqual(watchdog.failures, 1)
+        self.assertEqual(self.health(db)["auth"], "rejected")
+        log.assert_any_call("watchdog: charger authentication rejected (HTTP 429, user 'bridge-user')")
+        self.assertNotIn("locked", repr(log.call_args_list))
+
+    def test_401_followed_by_throttle_escalates_as_auth_without_restart(self):
+        auth = ("bridge-user", token_hex(16))
+        db, session, notifier, _ = self.run_loop(
+            [FakeResponse(401), FakeResponse(429, {"msg": "locked"})],
+            polls=2, auth=auth,
+            config=bridge.WatchdogConfig(threshold=2, auto_restart=True),
+        )
+        self.assertEqual([method for method, _, _ in session.calls], ["get", "get"])
+        self.assertEqual(session.pool_resets, [])
+        self.assertEqual(self.health(db)["reason"], "status authentication rejected")
+        self.assertIn("Charger authentication rejected — check the web-admin credentials", notifier.bodies)
+
+    def test_unrelated_429s_remain_transient(self):
+        for reply in (FakeResponse(429, {"msg": "rate limit"}), FakeResponse(429, text="busy")):
+            with self.subTest(reply=reply.text):
+                db, session, _, _ = self.run_loop(
+                    [reply, FakeResponse(200, _status_payload())], polls=1,
+                    auth=("bridge-user", token_hex(16)),
+                )
+                self.assertEqual(session.pool_resets, ["http://charger/status"])
+                self.assertEqual(self.health(db)["auth"], "ok")
+
+    def test_failed_auth_edge_is_retried_without_steady_state_health_writes(self):
+        for edge in ("rejected", "ok"):
+            with self.subTest(edge=edge):
+                attempts = []
+                set_document = FakeDocument.set
+
+                def fail_first_edge(doc, data, **kwargs):
+                    if (doc.collection, doc.id) == ("status", "health"):
+                        attempts.append(data["auth"])
+                        if "state" not in data and data["auth"] == edge and attempts.count(edge) == (1 if edge == "rejected" else 2):
+                            raise RuntimeError("temporary health merge failure")
+                    return set_document(doc, data, **kwargs)
+
+                ok = FakeResponse(200, _status_payload())
+                denied = FakeResponse(401)
+                script = [ok, denied, denied, denied] if edge == "rejected" else [ok, denied, ok, ok, ok]
+                with mock.patch.object(FakeDocument, "set", fail_first_edge):
+                    db, _, _, _ = self.run_loop(
+                        script, polls=len(script), auth=("bridge-user", token_hex(16)),
+                        config=bridge.WatchdogConfig(),
+                    )
+                expected = ["ok", "rejected"] + (["rejected"] if edge == "rejected" else ["ok", "ok"])
+                self.assertEqual(attempts, expected)
+                self.assertEqual(self.health(db)["auth"], edge)
+                self.assertEqual(len(self.health_writes(db)), len(expected) - 1)
+
+    def test_auth_push_is_latched_until_a_successful_poll(self):
+        auth = ("bridge-user", token_hex(16))
+        denied = FakeResponse(401)
+        ok = FakeResponse(200, _status_payload())
+        _, session, notifier, _ = self.run_loop(
+            [denied, self.OUTAGE, denied, ok, denied],
+            polls=5, auth=auth,
+            config=bridge.WatchdogConfig(threshold=1, auto_restart=False),
+        )
+        rejection = "Charger authentication rejected — check the web-admin credentials"
+        recovered = bridge.WATCHDOG_ALERT_RECOVERED
+        self.assertEqual(
+            [body for body in notifier.bodies if body in (rejection, recovered)],
+            [rejection, recovered, rejection],
+        )
+        self.assertEqual(self.posts(session), [])
+
     def test_accepted_credentials_allow_status_and_clear_rejection(self):
         auth = ("bridge-user", token_hex(16))
         logs = []
@@ -6578,7 +6656,7 @@ class SeedHostTests(unittest.TestCase):
         db.fail_reads = fail_reads
         logs = []
         with mock.patch.object(bridge, "log", logs.append):
-            host = bridge.seed_host(db, bootstrap)
+            host = bridge.seed_host(db, bootstrap).host
         return host, logs
 
     def test_a_stored_value_beats_the_environment(self):
@@ -6988,7 +7066,7 @@ class MainSeedingTests(unittest.TestCase):
         for env, auth, message in (
             ({}, None, "charger authentication: disabled"),
             (
-                {"CHARGER_USER": "bridge-user", "CHARGER_PASS": password},
+                {"CHARGER_HOST": "charger.local", "CHARGER_USER": "bridge-user", "CHARGER_PASS": password},
                 ("bridge-user", password),
                 "charger authentication: enabled (user 'bridge-user')",
             ),
@@ -6998,6 +7076,35 @@ class MainSeedingTests(unittest.TestCase):
                 self.assertEqual(run.call_args.args[2], auth)
                 self.assertNotIn(password, "\n".join(logs))
                 self.assertEqual([line for line in logs if line.startswith("charger authentication:")], [message])
+
+    def test_auth_pins_local_host_at_startup_and_across_app_changes(self):
+        data = {"settings": {"current": {"charger_host": "app-host"}}}
+        run, logs = self.run_main(
+            data, {"CHARGER_HOST": "local-charger", "CHARGER_USER": "bridge-user"},
+        )
+        host = run.call_args.args[1]
+        self.assertEqual(host.base, "http://local-charger")
+        db = FakeDB(data)
+        changes = iter(["other-app-host", "other-app-host", "LOCAL-CHARGER", "app-host", None])
+
+        def change_app_host():
+            self.assertEqual(host.base, "http://local-charger")
+            db.data["settings"]["current"]["charger_host"] = next(changes)
+
+        with (
+            mock.patch.object(bridge, "log", logs.append),
+            mock.patch.object(bridge, "_stop", _StopAfter(5, change_app_host)),
+        ):
+            bridge.settings_loop(db, host, "local-charger", 60)
+        self.assertEqual(host.base, "http://local-charger")
+        self.assertEqual(sum("ignoring app override" in line for line in logs), 3)
+
+    def test_auth_requires_a_valid_local_host(self):
+        for env in ({"CHARGER_USER": "bridge-user"}, {
+            "CHARGER_USER": "bridge-user", "CHARGER_HOST": "http://invalid-host",
+        }):
+            with self.subTest(env=env), self.assertRaisesRegex(SystemExit, "CHARGER_HOST"):
+                self.run_main({"settings": {"current": {"charger_host": "app-host"}}}, env)
 
     def test_the_app_value_overrides_the_environment_at_startup(self):
         run, logs = self.run_main(

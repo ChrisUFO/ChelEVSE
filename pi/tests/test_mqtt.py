@@ -2177,6 +2177,43 @@ class StatusLoopMqttTests(unittest.TestCase):
         self.assertEqual(client.published, [])
         self.assertEqual(self.notifier.bodies, [bridge.WATCHDOG_ALERT_MQTT_FRESH])
 
+    def assert_diagnostic_auth_refusal(self, reply, *, fresh_mqtt):
+        client = self.connect()
+        auth = ("bridge-user", "not-a-real-password")
+
+        def answer(_url):
+            if fresh_mqtt and len(session.calls) == 2:
+                client.deliver("chelevse/state", 1)
+                self.source.flush()
+
+        session = _HookedSession([requests.ReadTimeout(), requests.ReadTimeout(), reply], answer)
+        self.watchdog = bridge.Watchdog(
+            self.db, bridge.ChargerHost("charger"), auth,
+            bridge.ChargerTransport(session), self.notifier,
+            bridge.WatchdogConfig(threshold=1, auto_restart=True), mqtt=self.source,
+        )
+        self.run_loop(session, polls=1)
+        self.assertEqual([method for method, _, _ in session.calls], ["get"] * 3)
+        self.assertEqual(session.calls[2][2]["auth"], auth)
+        self.assertEqual(client.published, [])
+        if fresh_mqtt:
+            self.assertEqual(self.source.snapshot["state"], 1)
+        health = self.db.data["status"]["health"]
+        self.assertEqual(health["auth"], "rejected")
+        self.assertEqual(health["reason"], "status authentication rejected")
+        self.assertEqual(self.notifier.bodies, [
+            "Charger authentication rejected — check the web-admin credentials",
+        ])
+
+    def test_diagnostic_401_alerts_instead_of_restarting(self):
+        self.assert_diagnostic_auth_refusal(FakeResponse(401), fresh_mqtt=False)
+
+    def test_diagnostic_403_wins_over_fresh_mqtt(self):
+        self.assert_diagnostic_auth_refusal(FakeResponse(403), fresh_mqtt=True)
+
+    def test_diagnostic_credential_throttle_blocks_restart(self):
+        self.assert_diagnostic_auth_refusal(FakeResponse(429, {"msg": "locked"}), fresh_mqtt=True)
+
     def test_every_reconcile_applies_while_mqtt_is_quiet(self):
         # A granted subscription that publishes nothing (an idle charger)
         # advances neither counter, so each reply's arrival equals the previous

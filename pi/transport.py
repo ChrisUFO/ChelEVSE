@@ -129,8 +129,17 @@ class ChargerTransport:
 
 
 def auth_rejection(response):
-    """True only for an HTTP response that rejected access."""
-    return response is not None and response.status_code in (401, 403)
+    """Recognize access refusal and the gateway's failed-Basic throttle."""
+    if response is None:
+        return False
+    if response.status_code in (401, 403):
+        return True
+    if response.status_code != 429:
+        return False
+    try:
+        return response.json() == {"msg": "locked"}
+    except ValueError:
+        return False
 
 
 def _http_reason(resp, *, include_body=True):

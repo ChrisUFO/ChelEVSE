@@ -5,6 +5,7 @@ import sys
 import unittest
 from pathlib import Path
 from secrets import token_hex
+from tempfile import TemporaryDirectory
 from unittest import mock
 
 import requests
@@ -91,6 +92,41 @@ class ChargerAuthProbeTests(unittest.TestCase):
             lines[0],
             "/status: HTTP 200 unauthenticated; with credentials: skipped (CHARGER_USER unset)",
         )
+
+    def test_real_env_file_preserves_credentials_for_bridge_and_probe(self):
+        import probe_charger_auth
+
+        cases = (
+            ("'  literal trailing\"'", '  literal trailing"'),
+            (r"escaped\ space\\and\"quote", 'escaped space\\and"quote'),
+            ('"dollar\\$ and slash\\q, quote\\"" ', 'dollar$ and slash\\q, quote"'),
+            ("'line one\nline two'", "line one\nline two"),
+            ("before\\\nafter", "beforeafter"),
+        )
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "bridge.env"
+            for index, (written, expected) in enumerate(cases):
+                with self.subTest(case=index):
+                    path.write_text(
+                        f"CHARGER_HOST=charger.local\nCHARGER_USER=web-user\n"
+                        f"CHARGER_PASS={written}\nSTATUS_INTERVAL=10\n",
+                        encoding="utf-8",
+                    )
+                    with (
+                        mock.patch.object(bridge, "_FILE_ENV", bridge.load_env_file(path)),
+                        mock.patch.dict(os.environ, {}, clear=True),
+                        mock.patch.object(bridge, "init_firestore"),
+                        mock.patch.object(bridge, "run") as run_bridge,
+                        mock.patch.object(bridge, "log"),
+                        mock.patch.object(bridge, "make_charger_session"),
+                        mock.patch.object(probe_charger_auth, "make_charger_session"),
+                        mock.patch.object(probe_charger_auth, "probe") as run_probe,
+                    ):
+                        bridge.main()
+                        probe_charger_auth.main([])
+                    for args in (run_bridge.call_args.args, run_probe.call_args.args):
+                        self.assertEqual(args[1].host, "charger.local")
+                        self.assertEqual(args[2], ("web-user", expected))
 
     def test_main_runs_without_a_configured_user(self):
         import probe_charger_auth

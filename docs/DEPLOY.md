@@ -133,16 +133,18 @@ CHARGER_HOST=192.168.0.145
 FIREBASE_SERVICE_ACCOUNT=private/service-account.json
 ```
 
-`CHARGER_HOST` is only the bootstrap address: once the app has saved an address
+Without gateway authentication, `CHARGER_HOST` is the bootstrap address: once the app has saved an address
 in its **Charger connection** card (`settings/current.charger_host`), that value wins at startup and
 at runtime, so a DHCP lease change or a new charger no longer needs an env edit
 or a redeploy. Clear the field in the app to fall back to `CHARGER_HOST`.
 
-For a gateway that requires installer HTTP Basic auth, set `CHARGER_USER`
+For a gateway that requires web-admin HTTP Basic auth, set `CHARGER_USER`
 and `CHARGER_PASS` only in the gitignored `private/bridge.env`; keep the file
 mode `600` (`chmod 600 private/bridge.env`). Do not enter the password in the
 app, on the command line, or in Firestore. Leave `CHARGER_USER` unset for an
-open gateway. Optional poll settings are `STATUS_INTERVAL`, `CONFIG_INTERVAL`, `SCHEDULE_INTERVAL`,
+open gateway. With `CHARGER_USER` set, the service requires a valid local
+`CHARGER_HOST` and ignores the app's charger address. Optional poll settings
+are `STATUS_INTERVAL`, `CONFIG_INTERVAL`, `SCHEDULE_INTERVAL`,
 `SCHEDULE_RECONCILE_INTERVAL`, `COMMAND_INTERVAL`, `SETTINGS_INTERVAL` (see
 `pi/README.md`). Relative key paths resolve from the repo root.
 
@@ -429,30 +431,38 @@ sudo journalctl -u chelevse-bridge -b --no-pager | tail -20
 
 Expect `active` and a fresh `bridge started` line with no errors.
 
-### Gateway installer authentication
+### Gateway web-admin authentication
 
 Deploy the bridge while the charger is idle and before the gateway upgrade.
 Check the startup journal for `charger authentication: disabled` on an open
-gateway or `charger authentication: enabled (user '<user>')` with installer
-credentials configured. The device-side password change is part of the
+gateway or `charger authentication: enabled (user '<user>')` with web-admin
+credentials configured. Configure the gateway's web-admin credential
+(`www_username`/`www_password`) as part of the
 [#156 firmware flash](https://github.com/ChrisUFO/ChelEVSE/issues/156), not the
-bridge deployment.
+bridge deployment. Use `openevseadmin` for `CHARGER_USER` if the firmware's
+web username is blank. A blank web password leaves the HTTP API open.
+The Installer Tools/commissioning password is separate and does not protect
+the REST API.
 
-After changing the gateway password, update `private/bridge.env` in the
-checkout, retain mode `600`, and run the compatibility probe from that checkout:
+Update `private/bridge.env` in the checkout and retain mode `600`. Confirm the
+file's `CHARGER_HOST` points to the intended gateway. From the checkout root,
+use the installed interpreter with the checkout script, which reads the
+checkout's `private/bridge.env`:
 
 ```bash
-pi/.venv/bin/python pi/probe_charger_auth.py
+/opt/chelevse/pi/.venv/bin/python pi/probe_charger_auth.py
 ```
 
-Use the installed equivalent (`/opt/chelevse/pi/.venv/bin/python
-/opt/chelevse/pi/probe_charger_auth.py`) only if its env copy is current. Confirm
-`CHARGER_HOST` points to the intended gateway, especially if the app overrides
-it. Expect per-route HTTP codes both without and with credentials; `200`
-without credentials means the route is open, and `401` or `403` followed by
-`200` with credentials shows the Basic login works. A redirect or transport
-error does not establish whether auth is required. With `CHARGER_USER` unset
-the probe reports only the anonymous leg and skips the authenticated one, so it
+After redeploy, use `/opt/chelevse/pi/.venv/bin/python /opt/chelevse/pi/probe_charger_auth.py`
+to check the installed copy of the env file instead. The bridge and probe
+parse the file the same way; leave `CHARGER_HOST`, `CHARGER_USER` and
+`CHARGER_PASS` unexported in the probe shell so it tests the file values.
+
+The completion gate is **anonymous refusal plus authenticated success on
+protected routes**. Require `401` or `403` without credentials and `200` with
+credentials on each expected protected GET route. A `200` on both legs means
+the route is open; a redirect, throttle or transport error is not a pass.
+With `CHARGER_USER` unset, the probe reports only the anonymous leg, so it
 can record which routes are open before a password exists. The probe issues
 only GETs, lists unprobed mutations, and never touches Firestore or restarts
 the gateway.
@@ -614,8 +624,8 @@ config_version observed; syncing over HTTP every 600s until one arrives` and
   path: the installer rsyncs `private/` over `/opt/chelevse/private/`, so an
   edit of the deployed copy alone is undone by the next install. For an
   immediate rollback before you get to the checkout, set it in
-  `/opt/chelevse/private/bridge.env` — the file the unit's `EnvironmentFile`
-  and `bridge.py` read — and `sudo systemctl restart chelevse-bridge`, then
+  `/opt/chelevse/private/bridge.env` — the file the installed `bridge.py`
+  reads — and `sudo systemctl restart chelevse-bridge`, then
   mirror the change into the checkout. Expect `mqtt: disabled (HTTP status
 polling)` and the default 10 s/60 s/60 s HTTP status/config/schedule cadence;
   nothing else is redeployed.
@@ -645,19 +655,19 @@ and RSS before and during the bake-in (`ps -o rss,%cpu -p <bridge pid>` and the
 
 ## 12. Troubleshooting
 
-| Symptom                                                                            | Likely cause                                                                                                                       | Fix                                                                                                                                                                                                                                                     |
-| ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `npm run deploy:rules` fails with a rules compile error                            | Syntax or type error in `firestore.rules` (line number is printed)                                                                 | Fix the rule. `npm run test:rules` loads the same rules into the emulator and reports the same error; retry the deploy.                                                                                                                                 |
-| Advanced says a Firestore index "is still being built" / recent commands are empty | The composite index is still building (or `deploy:indexes` has not run)                                                            | Wait for **Ready** under Firestore → Indexes, then reload the app. No redeploy is needed.                                                                                                                                                               |
-| `auth/unauthorized-domain` or a popup that closes with no error                    | The hostname is not an authorized Auth domain, or the COOP header is missing                                                       | Add the domain under Auth → Settings → Authorized domains and deploy Hosting (the header comes from `firebase.json`).                                                                                                                                   |
-| Sign-in popup blocked, or sign-in works in Chrome but not the installed PWA        | Popup blocked; the redirect fallback is unreliable in installed PWAs                                                               | Allow popups for the site and use the popup path. `Cross-Origin-Opener-Policy: same-origin-allow-popups` must be deployed.                                                                                                                              |
-| `acl.py` prints `must sign in once first`                                          | The account has never authenticated, so no uid exists                                                                              | Sign in once at the app URL, then rerun `pi/acl.py`.                                                                                                                                                                                                    |
-| Grant applied but the app still says "You're not on the list"                      | Stale access check / wrong account                                                                                                 | Reload the app (or tap retry); confirm `users/{uid}.allowed == true` and that you are signed in as the listed address.                                                                                                                                  |
-| Firestore creation asks for billing / `PERMISSION_DENIED` on writes                | Blaze not enabled, or the database is in Datastore mode                                                                            | Enable billing and create a **Native mode** database. The location is permanent.                                                                                                                                                                        |
-| Bridge journal: `No route to host` / `ConnectionError` to the charger              | The charger is off, on another network, or the configured address is wrong                                                         | Ping the charger from the Pi. If the app has saved a charger address, fix it in the app's **Charger connection** card — applied within a minute, no redeploy; otherwise fix `CHARGER_HOST` in `private/bridge.env` and rerun `sudo bash pi/install.sh`. |
-| App banner says "Bridge offline" (not "Charger offline")                           | No status write past the state-aware staleness bound (>150 s while charging, >12 min idle) — the Pi or its Firebase access is down | `systemctl is-active chelevse-bridge`; `journalctl -u chelevse-bridge -n 50`.                                                                                                                                                                           |
-| App banner says "Charger offline" while the Pi is healthy                          | The charger stopped answering a poll (`charger_online: false`)                                                                     | Check the charger's power/Wi-Fi. The Pi keeps retrying at the poll interval; the banner clears on the first good poll.                                                                                                                                  |
-| Deployed changes do not appear in the browser                                      | Service-worker shell cache (cache-first), or an open tab keeps old modules                                                         | Close/reopen the tab (a reload fetches the new shell: `index.html`, `sw.js` and `firebase-config.js` are `no-cache`). If you changed shell files, bump `CACHE` in `web/sw.js` as part of that change.                                                   |
-| Notification opt-in says push isn't configured                                     | `vapidKey` is still the placeholder                                                                                                | Generate the Web Push certificate (§5) and put the key in `web/firebase-config.js`, then redeploy Hosting.                                                                                                                                              |
+| Symptom                                                                            | Likely cause                                                                                                                       | Fix                                                                                                                                                                                                         |
+| ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `npm run deploy:rules` fails with a rules compile error                            | Syntax or type error in `firestore.rules` (line number is printed)                                                                 | Fix the rule. `npm run test:rules` loads the same rules into the emulator and reports the same error; retry the deploy.                                                                                     |
+| Advanced says a Firestore index "is still being built" / recent commands are empty | The composite index is still building (or `deploy:indexes` has not run)                                                            | Wait for **Ready** under Firestore → Indexes, then reload the app. No redeploy is needed.                                                                                                                   |
+| `auth/unauthorized-domain` or a popup that closes with no error                    | The hostname is not an authorized Auth domain, or the COOP header is missing                                                       | Add the domain under Auth → Settings → Authorized domains and deploy Hosting (the header comes from `firebase.json`).                                                                                       |
+| Sign-in popup blocked, or sign-in works in Chrome but not the installed PWA        | Popup blocked; the redirect fallback is unreliable in installed PWAs                                                               | Allow popups for the site and use the popup path. `Cross-Origin-Opener-Policy: same-origin-allow-popups` must be deployed.                                                                                  |
+| `acl.py` prints `must sign in once first`                                          | The account has never authenticated, so no uid exists                                                                              | Sign in once at the app URL, then rerun `pi/acl.py`.                                                                                                                                                        |
+| Grant applied but the app still says "You're not on the list"                      | Stale access check / wrong account                                                                                                 | Reload the app (or tap retry); confirm `users/{uid}.allowed == true` and that you are signed in as the listed address.                                                                                      |
+| Firestore creation asks for billing / `PERMISSION_DENIED` on writes                | Blaze not enabled, or the database is in Datastore mode                                                                            | Enable billing and create a **Native mode** database. The location is permanent.                                                                                                                            |
+| Bridge journal: `No route to host` / `ConnectionError` to the charger              | The charger is off, on another network, or the configured address is wrong                                                         | Ping the charger from the Pi. Without auth, fix the saved address in **Charger connection**; with auth or no saved address, fix `CHARGER_HOST` in `private/bridge.env` and rerun `sudo bash pi/install.sh`. |
+| App banner says "Bridge offline" (not "Charger offline")                           | No status write past the state-aware staleness bound (>150 s while charging, >12 min idle) — the Pi or its Firebase access is down | `systemctl is-active chelevse-bridge`; `journalctl -u chelevse-bridge -n 50`.                                                                                                                               |
+| App banner says "Charger offline" while the Pi is healthy                          | The charger stopped answering a poll (`charger_online: false`)                                                                     | Check the charger's power/Wi-Fi. The Pi keeps retrying at the poll interval; the banner clears on the first good poll.                                                                                      |
+| Deployed changes do not appear in the browser                                      | Service-worker shell cache (cache-first), or an open tab keeps old modules                                                         | Close/reopen the tab (a reload fetches the new shell: `index.html`, `sw.js` and `firebase-config.js` are `no-cache`). If you changed shell files, bump `CACHE` in `web/sw.js` as part of that change.       |
+| Notification opt-in says push isn't configured                                     | `vapidKey` is still the placeholder                                                                                                | Generate the Web Push certificate (§5) and put the key in `web/firebase-config.js`, then redeploy Hosting.                                                                                                  |
 
 Next: check the deployment against [VALIDATION.md](VALIDATION.md).

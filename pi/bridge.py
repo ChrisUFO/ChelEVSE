@@ -15,8 +15,8 @@ Failure-isolated loops (daemon threads; the service never crash-loops):
     "why isn't it charging?" projected into status/claims, written on change
     only (issue #159; see claims.py)
   commands every COMMAND_INTERVAL: pending commands/ docs -> charger HTTP API
-  settings every SETTINGS_INTERVAL: settings/current.charger_host -> the live
-    charger address, applied without a restart (CHARGER_HOST is the bootstrap)
+  settings every SETTINGS_INTERVAL: apply settings/current.charger_host live
+    without Basic auth; otherwise keep the locally configured CHARGER_HOST
   day reconciliation every RECONCILE_INTERVAL: history/<day> vs the charger's
     own total_day meter, and once per local day the month's documents vs
     total_month -- read-only, journal-only, zero writes (issue #161)
@@ -30,6 +30,7 @@ import json
 import math
 import os
 import queue
+import re
 import signal
 import sys
 import threading
@@ -283,15 +284,45 @@ def _localnow():
     return datetime.now().astimezone()
 
 
+_ENV_LINE = re.compile(r"[ \t]*([A-Za-z_][A-Za-z_0-9]*)[ \t]*=[ \t]*")
+_ENV_VALUE = re.compile(
+    r"""(?:'(?P<single>[^']*)'[ \t]*|"(?P<double>(?:\\[\s\S]|[^"\\])*)"[ \t]*"""
+    r"""|(?P<plain>(?!['"])(?:\\[\s\S]|[^\\\n])*))(?=\n|\Z)"""
+)
+
+
 def load_env_file(path):
-    """Parse KEY=VALUE lines; skip blanks, comments, and lines without '='."""
+    """Read the bridge env shared by the service and probe, without shell expansion."""
     values = {}
-    if path.is_file():
-        for line in path.read_text().splitlines():
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                key, _, value = line.partition("=")
-                values[key.strip()] = value.strip().strip("'\"")
+    if not path.is_file():
+        return values
+    text = path.read_text(encoding="utf-8")
+    pos = 0
+    while pos < len(text):
+        assignment = _ENV_LINE.match(text, pos)
+        if assignment is not None:
+            match = _ENV_VALUE.match(text, assignment.end())
+            if match is None:
+                raise ValueError(f"invalid bridge.env value for {assignment[1]}")
+            if match["single"] is not None:
+                value = match["single"]
+            elif match["double"] is not None:
+                value = re.sub(
+                    r'\\(["\\`$\n])', lambda m: m[1].replace("\n", ""), match["double"]
+                )
+            else:
+                tokens = [
+                    token for token in re.findall(r"\\[\s\S]|[^\\]", match["plain"])
+                    if token != "\\\n"
+                ]
+                while tokens and tokens[-1] in (" ", "\t"):
+                    tokens.pop()
+                value = "".join(token[-1] for token in tokens)
+            values[assignment[1]] = value
+            pos = match.end() + 1
+        else:
+            newline = text.find("\n", pos)
+            pos = newline + 1 if newline != -1 else len(text)
     return values
 
 
@@ -370,8 +401,9 @@ def redact_config(data):
 def settings_loop(db, host, bootstrap, interval, initial_delay=0):
     """Apply ``settings/current.charger_host`` to the running bridge.
 
-    Its own thread, so an address saved in the app reaches every consumer
-    within one interval with no restart and the same PID. Each tick:
+    With auth configured, app overrides are ignored and conflicts are logged.
+    Otherwise an address saved in the app reaches every consumer within one
+    interval with no restart and the same PID. Each tick:
 
     - a valid, changed value is adopted and logged as an old -> new transition;
     - an absent or cleared key reverts to the env bootstrap (same log, named
@@ -395,15 +427,16 @@ def settings_loop(db, host, bootstrap, interval, initial_delay=0):
                 f"({exc.__class__.__name__}: {exc}); keeping {host.base}"
             )
         else:
-            cleared = raw is None or (isinstance(raw, str) and not raw.strip())
-            target = fallback if cleared else _normalize_charger_host(raw)
-            if target is None:
-                log(f"charger host rejected: {raw} (keeping {host.base})")
-            elif target != host.host:
-                previous = host.base
-                host.set(target)
-                source = "environment" if cleared else "app settings"
-                log(f"charger host: {previous} -> {host.base} ({source})")
+            if not host.ignore_app_override(raw):
+                cleared = raw is None or (isinstance(raw, str) and not raw.strip())
+                target = fallback if cleared else _normalize_charger_host(raw)
+                if target is None:
+                    log(f"charger host rejected: {raw} (keeping {host.base})")
+                elif target != host.host:
+                    previous = host.base
+                    host.set(target)
+                    source = "environment" if cleared else "app settings"
+                    log(f"charger host: {previous} -> {host.base} ({source})")
         _stop.wait(interval)
 
 
@@ -523,7 +556,7 @@ def recovery_decision(
         return _decision(
             "alert",
             "status authentication rejected",
-            "Charger authentication rejected — check the installer credentials",
+            "Charger authentication rejected — check the web-admin credentials",
         )
     if mqtt_fresh:
         return _decision("alert", "fresh MQTT observation", WATCHDOG_ALERT_MQTT_FRESH)
@@ -635,6 +668,8 @@ class Watchdog:
         self.host = host
         self.auth = auth
         self.auth_rejected = False
+        self.auth_alerted = False
+        self._auth_pending = False
         self.transport = transport
         self.notifier = notifier
         self.config = config
@@ -732,9 +767,7 @@ class Watchdog:
             )
             log(f"watchdog: charger authentication rejected (HTTP {code}, {user})")
             self.auth_rejected = True
-            if self.auth is not None:
-                # Name the fault on the first rejection, before escalation.
-                self._write_auth_state()
+            self._auth_pending = self.auth is not None
 
     def _restart(self, device):
         """POST /restart for one device; return a short result string."""
@@ -787,24 +820,21 @@ class Watchdog:
             return "disabled"
         return "rejected" if self.auth_rejected else "ok"
 
-    def _write_auth_state(self):
-        """Publish the auth edge on its own, independent of the failure streak.
-
-        A rejected credential is a configuration fault, not a streak: the
-        ``status/health.auth`` field must name it on the first rejection even
-        while the watchdog has not reached its escalation threshold. The write
-        is a one-field merge, so it cannot disturb the other health fields; a
-        successful poll clears it through :meth:`record_success`.
-        """
-        try:
-            self.health_doc.set(
-                {"auth": self._auth_state(), "updated_at": firestore.SERVER_TIMESTAMP},
-                merge=True,
+    def _flush_auth_state(self):
+        """Publish a pending auth edge without waiting for watchdog escalation."""
+        if self._auth_pending:
+            self._merge_health(
+                {"auth": self._auth_state(), "updated_at": firestore.SERVER_TIMESTAMP}
             )
+
+    def _merge_health(self, document):
+        try:
+            self.health_doc.set(document, merge=True)
         except Exception as exc:
             self.counter.note_failure(exc)
             log(f"watchdog: health write failed ({exc.__class__.__name__}: {exc})")
         else:
+            self._auth_pending = False
             self.counter.record("health")
 
     def write_health(self, http_ok, controller_ok):
@@ -838,13 +868,7 @@ class Watchdog:
         if self.mqtt is not None:
             document.update(mqtt_health_fields(self.mqtt))
         document.update(self.counter.health_fields())
-        try:
-            self.health_doc.set(document, merge=True)
-        except Exception as exc:
-            self.counter.note_failure(exc)
-            log(f"watchdog: health write failed ({exc.__class__.__name__}: {exc})")
-        else:
-            self.counter.record("health")
+        self._merge_health(document)
 
     def record_success(self, payload):
         """A successful ``/status`` poll: clear the streak and note recovery."""
@@ -852,13 +876,12 @@ class Watchdog:
             return
         self._remember(payload)
         self.failures = 0
-        was_rejected = self.auth_rejected
+        if self.auth_rejected and self.auth is not None:
+            self._auth_pending = True
         self.auth_rejected = False
+        self.auth_alerted = False
         if self.state == "healthy":
-            if was_rejected and self.auth is not None:
-                # The rejection was published before escalation; clear it on
-                # recovery even though there is no unhealthy transition to write.
-                self._write_auth_state()
+            self._flush_auth_state()
             return
         previous, self.state = self.state, "healthy"
         self.reason = "status polls succeeding"
@@ -884,6 +907,7 @@ class Watchdog:
             self._note_auth_rejection(auth_code)
         self.failures += 1
         if self.failures < self.config.threshold:
+            self._flush_auth_state()
             return
         now = self.clock()
         http_ok = False
@@ -921,7 +945,11 @@ class Watchdog:
         self._log_decision(decision)
 
         changed = entered or auth_transition
-        alert = decision["alert"] if changed else None
+        if auth_code is not None:
+            alert = None if self.auth_alerted else decision["alert"]
+            self.auth_alerted = True
+        else:
+            alert = decision["alert"] if changed else None
         if action in WATCHDOG_RESTART_ACTIONS:
             self._attempt(
                 action, http_ok, controller_ok, charging, decision["transport"]
@@ -961,6 +989,8 @@ class Watchdog:
             self.failed_alerted = True
         if changed:
             self.write_health(http_ok, controller_ok)
+        else:
+            self._flush_auth_state()
         if alert is not None:
             self.notifier.enqueue(alert)
 
@@ -3201,11 +3231,10 @@ def main():
     except RuntimeError as exc:
         sys.exit(str(exc))
 
-    # Seeded only once Firestore is available: an address saved in the app
-    # (settings/current.charger_host) overrides CHARGER_HOST at startup, while
-    # CHARGER_HOST stays the bootstrap a fresh Pi with no settings doc uses.
-    bootstrap = cfg("CHARGER_HOST", DEFAULT_CHARGER_HOST)
-    host = ChargerHost(seed_host(db, bootstrap))
+    bootstrap = cfg("CHARGER_HOST", DEFAULT_CHARGER_HOST if auth is None else None)
+    if auth is not None and _normalize_charger_host(bootstrap) is None:
+        sys.exit("CHARGER_HOST must be a bare hostname or IPv4 address when CHARGER_USER is set.")
+    host = seed_host(db, bootstrap, pinned=auth is not None)
 
     watchdog = watchdog_config_or_exit()
     mqtt = mqtt_config_or_exit()

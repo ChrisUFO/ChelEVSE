@@ -25,6 +25,13 @@ deploy key (Firebase Admin + Cloud Datastore Index Admin) avoids giving the Pi d
 its `project_id` with the target project and blocks a mismatch. `service-account.json.example` is a reference
 placeholder — the real key replaces `private/service-account.json`.
 
+For gateway HTTP Basic auth, set the web-admin `www_username`/`www_password`
+in `private/bridge.env` as `CHARGER_USER`/`CHARGER_PASS`, not the commissioning
+password. A blank firmware username means `openevseadmin`; a blank web
+password leaves the API open. The bridge and auth probe use the same parser for
+raw, single-quoted, or double-quoted values; neither sources the file as a shell
+script.
+
 After the Pi is installed, sync the allowlist with the installer's venv:
 
 ```bash

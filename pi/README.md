@@ -50,8 +50,8 @@ real environment variables take precedence.
 
 | Variable                          | Default               | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | --------------------------------- | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CHARGER_HOST`                    | `192.168.0.145`       | Bootstrap charger address; the app's Charger connection value overrides it at runtime (below)                                                                                                                                                                                                                                                                                                                             |
-| `CHARGER_USER` / `CHARGER_PASS`   | unset                 | Installer HTTP Basic auth on every charger HTTP call when `CHARGER_USER` is set (blank values are allowed). Put both in gitignored `private/bridge.env` (`chmod 600`); leave `CHARGER_USER` unset to send no configured credentials.                                                                                                                                                                                      |
+| `CHARGER_HOST`                    | `192.168.0.145`       | Required local address with auth; otherwise the app can override the bootstrap (below)                                                                                                                                                                                                                                                                                                                                    |
+| `CHARGER_USER` / `CHARGER_PASS`   | unset                 | Gateway web-admin HTTP Basic auth when `CHARGER_USER` is set. Put both in gitignored `private/bridge.env` (`chmod 600`); leave `CHARGER_USER` unset to send no configured credentials.                                                                                                                                                                                                                                    |
 | `FIREBASE_SERVICE_ACCOUNT`        | —                     | Path to the service-account key (**required**; relative paths resolve from the repo root)                                                                                                                                                                                                                                                                                                                                 |
 | `STATUS_INTERVAL`                 | `10`                  | Seconds between `/status` rounds without usable MQTT                                                                                                                                                                                                                                                                                                                                                                      |
 | `CONFIG_INTERVAL`                 | `60`                  | Seconds between charger config polls                                                                                                                                                                                                                                                                                                                                                                                      |
@@ -89,8 +89,14 @@ without `MQTT_HOST`.
 
 ### Charger address
 
-The charger's address is owned by the app, not by the env file. At startup the
-bridge reads `settings/current.charger_host` and, when it is valid, uses it
+With `CHARGER_USER` set, the bridge requires a valid local `CHARGER_HOST` and
+uses only that address. It ignores conflicting `settings/current.charger_host`
+values at startup and at runtime, logging once per conflict rather than once
+per poll. To change the charger in this mode, update the Pi's private config
+and redeploy.
+
+Without `CHARGER_USER`, the app can override the local address. At startup
+the bridge reads `settings/current.charger_host` and, when it is valid, uses it
 instead of `CHARGER_HOST`; it then re-reads that document every
 `SETTINGS_INTERVAL` (60 s) and swaps the address live — same process, same PID,
 no restart and no edit to `private/bridge.env`. Every consumer (status, config,
@@ -119,9 +125,9 @@ Journal lines:
 - `charger host: settings read failed (...); keeping http://…` — a Firestore
   read error changes nothing.
 
-Clearing the field in the app removes `charger_host` from the document (it is
-not stored as an empty string), and the bridge reverts to `CHARGER_HOST` on the
-next refresh. Nothing reverts because the charger stopped answering: a saved
+In unauthenticated mode, clearing the field in the app removes `charger_host`
+from the document, and the bridge reverts to `CHARGER_HOST` on the next refresh.
+Nothing reverts because the charger stopped answering: a saved
 address is honoured until the owner changes it, and the charger-offline banner
 in the app is the feedback path.
 
@@ -355,8 +361,7 @@ degraded case that is easy to miss — while a gateway that announced
 link drop that leaves `source` at `http`.
 
 **Rollback.** Set `MQTT_ENABLED=false` in the file the service actually reads —
-`/opt/chelevse/private/bridge.env` (`EnvironmentFile` in the unit, plus
-`bridge.py`'s env file) — and restart. Editing this checkout's
+`/opt/chelevse/private/bridge.env` — and restart. Editing this checkout's
 `private/bridge.env` alone does nothing to the running service: either edit the
 deployed file or `sudo bash pi/install.sh` and restart. No redeploy of code is
 needed, and the startup line reads `mqtt: disabled (HTTP status polling)`.
@@ -453,9 +458,11 @@ section above (present only when MQTT is configured, and merged so they survive
 watchdog writes — the watchdog refreshes them on each of its own writes);
 `auth` is `disabled` without a configured user, `rejected` from the first
 rejected `/status` poll (published before the failure streak reaches the
-escalation threshold), or `ok` when enabled with no known rejection. The next
-successful `/status` poll clears it. `ok` is not a guarantee that other routes
-accept the credentials;
+escalation threshold), or `ok` when enabled with no known rejection. HTTP
+401/403 and the firmware's credential throttle (`429 {"msg":"locked"}`) count
+as rejections, with at most one auth push until a successful `/status` poll
+clears the episode. If an auth-state merge fails, a later status round retries
+it. `ok` does not prove that authentication is required or accepted on other routes;
 `reason` is the decision's explanation (e.g. `cooldown after the last attempt
 (1800s)`, or `automatic restart disabled`); `last_action` is `restart_gateway`,
 `restart_evse`, `alert` (alert without an attempt) or `none` (a guard blocked
@@ -477,22 +484,30 @@ transport health and the separate offline notification are unaffected.
 
 ### Gateway authentication compatibility probe
 
-With `CHARGER_USER` and `CHARGER_PASS` in `private/bridge.env`, run:
+`CHARGER_USER` and `CHARGER_PASS` are the gateway's web-admin
+`www_username`/`www_password`, not its Installer Tools/commissioning password.
+If the firmware username is blank, set `CHARGER_USER=openevseadmin`; a blank
+firmware web password leaves the API open. From the checkout on an installed Pi:
 
 ```bash
-pi/.venv/bin/python pi/probe_charger_auth.py
+/opt/chelevse/pi/.venv/bin/python pi/probe_charger_auth.py
 ```
 
-This one-shot probe uses `CHARGER_HOST` (real env wins over the env file), not
-the app's saved host. Use a non-secret `CHARGER_HOST` environment override if
-necessary. It compares each read-only route with and without Basic credentials,
+The checkout script reads the checkout's `private/bridge.env`; after redeploy,
+the installed script at `/opt/chelevse/pi/probe_charger_auth.py` reads the installed
+copy. The service reads its three `CHARGER_*` values directly from that file
+using the same parser as the probe. Leave those variables unexported to test the
+file values. The probe uses `CHARGER_HOST`, not the app's saved host.
+The probe compares each read-only route with and without Basic credentials,
 reports HTTP codes without bodies, and does not follow redirects or reuse
 cookies. `401 (auth required); with credentials: HTTP 200` is evidence that
-the configured Basic login works for that route. With `CHARGER_USER` unset it
+the configured Basic login works for that route. Require anonymous refusal and
+authenticated success on each expected protected GET route before calling the
+rollout complete. With `CHARGER_USER` unset it
 still reports the anonymous leg (`200 unauthenticated`) and says the
 authenticated leg was skipped, so the currently-open surface can be recorded
 before a password exists. It does not probe mutations, write to Firestore, or
-restart anything. See [deployment steps](../docs/DEPLOY.md#gateway-installer-authentication).
+restart anything. See [deployment steps](../docs/DEPLOY.md#gateway-web-admin-authentication).
 
 ## What the bridge writes
 

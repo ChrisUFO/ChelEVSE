@@ -2,8 +2,8 @@
 
 Extracted from ``bridge.py`` (behavior-preserving move): the host grammar and
 the runtime-swappable ``ChargerHost``, the startup seed that picks the address
-(app settings over the env bootstrap), and the one pooled keep-alive session
-every charger request runs on. ``HTTP_TIMEOUT`` lives here with the session:
+(local-only with auth; otherwise app settings over the env bootstrap), and the
+one pooled keep-alive session every charger request runs on. ``HTTP_TIMEOUT`` lives here with the session:
 it is the per-request bound every charger-HTTP caller shares.
 """
 
@@ -22,7 +22,7 @@ def log(message):
 
 HTTP_TIMEOUT = (2, 8)  # connect, read (seconds)
 # --- Charger address (issue #54) -------------------------------------------
-# The charger's address is app-managed once the bridge runs:
+# Without Basic auth, the charger's address is app-managed:
 # ``settings/current.charger_host`` wins over ``CHARGER_HOST``, and
 # ``settings_loop`` applies a change without a restart. The grammar below is
 # shared with ``web/js/settings.js`` and ``firestore.rules``; the bridge
@@ -69,19 +69,19 @@ def _normalize_charger_host(raw):
 class ChargerHost:
     """The charger's current address, swapped at runtime (issue #54).
 
-    One lock and nothing else. Every consumer reads ``base`` per request
-    instead of capturing the string, so a saved app setting applies to the next
-    request with no restart and no stale copy anywhere in the process. The
-    shared ``ChargerTransport`` needs no changes: ``requests`` pools per host,
-    so a swap simply opens a new socket.
+    Every consumer reads ``base`` per request instead of capturing the string.
+    Unless pinned for Basic auth, a saved app setting applies to the next
+    request with no restart. Requests pools per host, so a swap opens a new socket.
     """
 
-    def __init__(self, host):
+    def __init__(self, host, *, pinned=False):
         normalized = _normalize_charger_host(host)
         if normalized is None:
             raise ValueError(f"invalid charger host {host!r}")
         self._lock = threading.Lock()
         self._host = normalized
+        self._pinned = pinned
+        self._ignored_override = None
 
     @property
     def host(self):
@@ -98,17 +98,30 @@ class ChargerHost:
     def set(self, host):
         """Adopt ``host``; True only when it really changed the address.
 
-        ``None`` (or anything the grammar rejects) sets nothing, so a malformed
-        value can never replace a working address.
+        A pinned host or an invalid candidate leaves the address unchanged.
         """
         normalized = _normalize_charger_host(host)
-        if normalized is None:
+        if self._pinned or normalized is None:
             return False
         with self._lock:
             if normalized == self._host:
                 return False
             self._host = normalized
             return True
+
+    def ignore_app_override(self, raw):
+        """In pinned mode, report conflicts once without logging app input."""
+        if not self._pinned:
+            return False
+        value = raw.strip().lower() if isinstance(raw, str) else raw
+        conflict = None if value in (None, "", self.host.lower()) else value
+        if conflict is not None and conflict != self._ignored_override:
+            log(
+                "charger host: ignoring app override with authentication enabled "
+                f"(using {self.base})"
+            )
+        self._ignored_override = conflict
+        return True
 
 
 def _bootstrap_host(bootstrap):
@@ -130,34 +143,35 @@ def _read_charger_host(db):
     return data.get("charger_host") if isinstance(data, dict) else None
 
 
-def seed_host(db, bootstrap):
+def seed_host(db, bootstrap, *, pinned=False):
     """The charger host the bridge starts with; logs the choice and its source.
 
-    A valid ``settings/current.charger_host`` wins over the env bootstrap, so an
-    address saved in the app survives a service restart. A malformed stored
-    value is logged and ignored, and a read failure falls back to the bootstrap:
-    a fresh Pi with no settings document must still start.
+    An authenticated bridge pins the configured address. Otherwise a valid app
+    setting wins over the local bootstrap, even across restarts.
     """
-    host = _bootstrap_host(bootstrap)
+    host = ChargerHost(bootstrap if pinned else _bootstrap_host(bootstrap), pinned=pinned)
     try:
         raw = _read_charger_host(db)
     except Exception as exc:
         log(
             f"charger host: settings read failed "
-            f"({exc.__class__.__name__}: {exc}); using {host}"
+            f"({exc.__class__.__name__}: {exc}); using {host.host}"
         )
-        log(f"charger host: http://{host} (environment)")
+        log(f"charger host: {host.base} (environment)")
         return host
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
-        log(f"charger host: http://{host} (environment)")
+    if host.ignore_app_override(raw) or raw is None or (
+        isinstance(raw, str) and not raw.strip()
+    ):
+        log(f"charger host: {host.base} (environment)")
         return host
     stored = _normalize_charger_host(raw)
     if stored is None:
-        log(f"charger host rejected: {raw} (using {host})")
-        log(f"charger host: http://{host} (environment)")
+        log(f"charger host rejected: {raw} (using {host.host})")
+        log(f"charger host: {host.base} (environment)")
         return host
-    log(f"charger host: http://{stored} (app settings)")
-    return stored
+    host.set(stored)
+    log(f"charger host: {host.base} (app settings)")
+    return host
 
 
 def make_charger_session():

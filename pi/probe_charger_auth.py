@@ -1,4 +1,4 @@
-"""Compare the gateway's GET routes with and without installer HTTP Basic auth.
+"""Compare the gateway's GET routes with and without web-admin HTTP Basic auth.
 
 Without ``CHARGER_USER`` the anonymous leg alone is reported (which routes answer
 200 unauthenticated), so the currently-open surface can be recorded before a
@@ -62,7 +62,7 @@ def main(argv=None):
     user = cfg("CHARGER_USER")
     auth = None if user is None else (user, cfg("CHARGER_PASS", ""))
     try:
-        host = ChargerHost(cfg("CHARGER_HOST", DEFAULT_CHARGER_HOST))
+        host = ChargerHost(cfg("CHARGER_HOST", DEFAULT_CHARGER_HOST if auth is None else None))
     except ValueError:
         parser.error("CHARGER_HOST must be a bare hostname or IPv4 address")
     with make_charger_session() as session:
