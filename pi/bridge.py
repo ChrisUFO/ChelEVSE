@@ -124,6 +124,7 @@ from schedule import (  # noqa: E402
 )
 from transport import (  # noqa: E402
     ChargerTransport,
+    InvalidChargerCredentials,
     MAX_AMPS,
     MIN_AMPS,
     _apply_override_mqtt,
@@ -302,10 +303,8 @@ def load_env_file(path):
     pos = 0
     while pos < len(text):
         pos = _ENV_WHITESPACE.match(text, pos).end()
-        if text[pos:pos + 1] in ("#", ";"):
-            pos = _ENV_UNQUOTED.match(text, pos).end() + 1
-            continue
-        assignment = _ENV_LINE.match(text, pos)
+        is_comment = text[pos:pos + 1] in ("#", ";")
+        assignment = None if is_comment else _ENV_LINE.match(text, pos)
         if assignment is None:
             while pos < len(text) and text[pos] not in "\r\n":
                 pos += 1
@@ -324,10 +323,10 @@ def load_env_file(path):
                 parts.append(re.sub(r'\\(["\\`$\n])', lambda m: m[1].replace("\n", ""), match[1]))
             else:
                 match = _ENV_UNQUOTED.match(text, pos)
-                tokens = re.findall(r"\\[\s\S]|[^\\]", match[0])
+                tokens = re.findall(r"\\[\s\S]|[^\\]|\\\Z", match[0])
                 while tokens and tokens[-1] in (" ", "\t"):
                     tokens.pop()
-                parts.extend(token[-1] for token in tokens if token not in ("\\\r", "\\\n"))
+                parts.extend(token[-1] for token in tokens if token not in ("\\", "\\\r", "\\\n"))
                 pos = match.end() + 1
                 break
             pos = match.end()
@@ -537,6 +536,7 @@ def recovery_decision(
     mqtt_fresh=False,
     restart_eligible=True,
     auth_rejected=False,
+    invalid_credentials=False,
 ):
     """Decide what the watchdog does about the current failure streak.
 
@@ -567,6 +567,12 @@ def recovery_decision(
             "alert",
             "status authentication rejected",
             "Charger authentication rejected — check the web-admin credentials",
+        )
+    if invalid_credentials:
+        return _decision(
+            "alert",
+            "configured charger credentials cannot be used for Basic auth",
+            "Charger credentials are unusable — check CHARGER_USER and CHARGER_PASS",
         )
     if mqtt_fresh:
         return _decision("alert", "fresh MQTT observation", WATCHDOG_ALERT_MQTT_FRESH)
@@ -677,7 +683,7 @@ class Watchdog:
         self.db = db
         self.host = host
         self.auth = auth
-        self.auth_rejected = False
+        self._credential_state = "ok"
         self.auth_alerted = False
         self._auth_pending = False
         self._health_pending = False
@@ -714,7 +720,7 @@ class Watchdog:
         return controller_healthy(previous, latest)
 
     def _probe(self):
-        """One fresh ``/status`` request: ``(http_ok, payload, auth_code)``.
+        """One fresh ``/status`` request: ``(payload, failure)``.
 
         A restart is only worth attempting when the gateway answers this request
         with a usable ``/status`` reply; a timeout, connection error, auth
@@ -727,13 +733,8 @@ class Watchdog:
             _, payload = _observe_status(self.transport, self.host, self.auth)
         except (requests.RequestException, ValueError) as exc:
             log(f"watchdog: probe failed ({_offline_reason(exc)})")
-            code = (
-                exc.response.status_code
-                if isinstance(exc, requests.HTTPError) and auth_rejection(exc.response)
-                else None
-            )
-            return False, None, code
-        return True, payload, None
+            return None, exc
+        return payload, None
 
     def _mqtt_ready(self):
         """True when the link and gateway announcement allow MQTT status.
@@ -748,7 +749,7 @@ class Watchdog:
         return bool(mqtt.mqtt_ready and mqtt.announced is not False)
 
     def _decide(
-        self, now, charging, http_ok, controller_ok, mqtt_fresh, restart_eligible, auth_code
+        self, now, charging, http_ok, controller_ok, mqtt_fresh, restart_eligible, auth_state
     ):
         return recovery_decision(
             now=now,
@@ -768,17 +769,20 @@ class Watchdog:
             auto_restart=self.config.auto_restart,
             mqtt_fresh=mqtt_fresh,
             restart_eligible=restart_eligible,
-            auth_rejected=auth_code is not None,
+            auth_rejected=auth_state == "rejected",
+            invalid_credentials=auth_state == "invalid",
         )
 
-    def _note_auth_rejection(self, code):
-        if not self.auth_rejected:
+    def _note_auth_state(self, state, code=None):
+        if state is None or state == self._credential_state:
+            return
+        if state == "rejected":
             user = (
                 f"user {self.auth[0]!r}" if self.auth is not None else "no configured user"
             )
             log(f"watchdog: charger authentication rejected (HTTP {code}, {user})")
-            self.auth_rejected = True
-            self._auth_pending = self.auth is not None
+        self._credential_state = state
+        self._auth_pending = self.auth is not None
 
     def _restart(self, device):
         """POST /restart for one device; return a short result string."""
@@ -826,10 +830,8 @@ class Watchdog:
             log(f"watchdog: {decision['action']} ({decision['reason']})")
 
     def _auth_state(self):
-        """The published auth state, naming ``disabled`` before any rejection."""
-        if self.auth is None:
-            return "disabled"
-        return "rejected" if self.auth_rejected else "ok"
+        """The published auth state; anonymous requests always show disabled."""
+        return "disabled" if self.auth is None else self._credential_state
 
     def _flush_auth_state(self):
         """Publish a pending auth edge without waiting for watchdog escalation."""
@@ -891,9 +893,7 @@ class Watchdog:
             return
         self._remember(payload)
         self.failures = 0
-        if self.auth_rejected and self.auth is not None:
-            self._auth_pending = True
-        self.auth_rejected = False
+        self._note_auth_state("ok")
         self.auth_alerted = False
         if self.state == "healthy":
             if self._health_pending:
@@ -912,7 +912,7 @@ class Watchdog:
             self.notifier.enqueue(WATCHDOG_ALERT_RECOVERED)
 
     def observe_failure(
-        self, charging, *, mqtt_fresh=lambda: False, restart_eligible=True, auth_code=None
+        self, charging, failure, *, mqtt_fresh=lambda: False, retry_evidence=None
     ):
         """Count one failed round; act once the streak reaches the threshold.
 
@@ -921,10 +921,12 @@ class Watchdog:
         """
         if not self.config.enabled:
             return
-        if auth_code is not None:
-            self._note_auth_rejection(auth_code)
+        auth_state, auth_code = _status_auth_evidence(failure)
+        if auth_state is None and retry_evidence is not None:
+            auth_state, auth_code = retry_evidence
         self.failures += 1
         if self.failures < self.config.threshold:
+            self._note_auth_state(auth_state, auth_code)
             self._flush_auth_state()
             return
         now = self.clock()
@@ -934,19 +936,32 @@ class Watchdog:
         # First check whether a restart could be allowed, without spending a
         # diagnostic GET on an alert-only or guard-blocked round.
         decision = self._decide(
-            now, charging, True, controller_ok, mqtt_fresh(), restart_eligible, auth_code
+            now, charging, True, controller_ok, mqtt_fresh(),
+            _transient_status_failure(failure), auth_state,
         )
         if decision["action"] in WATCHDOG_RESTART_ACTIONS:
-            http_ok, payload, auth_code = self._probe()
-            if auth_code is not None:
-                self._note_auth_rejection(auth_code)
+            payload, probe_failure = self._probe()
+            http_ok = probe_failure is None
+            probe_state, probe_code = _status_auth_evidence(probe_failure)
+            if probe_state is not None:
+                auth_state, auth_code = probe_state, probe_code
             if payload is not None:
                 self._remember(payload)
                 controller_ok = self._controller_ok()
                 charging = charging or payload["state"] == 3
             decision = self._decide(
-                now, charging, http_ok, controller_ok, mqtt_fresh(), restart_eligible, auth_code
+                now, charging, http_ok, controller_ok, mqtt_fresh(), True, auth_state
             )
+            if (
+                decision["action"] in WATCHDOG_RESTART_ACTIONS
+                and self._credential_state == "rejected"
+                and self.auth is not None
+            ):
+                # Clearing a credential fault is not evidence a restart is needed.
+                decision = _decision(
+                    "none", "diagnostic status answered after authentication rejection"
+                )
+        self._note_auth_state(auth_state, auth_code)
         action = decision["action"]
         entered = self.state != "unhealthy"
         if entered:
@@ -958,23 +973,23 @@ class Watchdog:
                 f"(http_ok={http_ok} controller_ok={controller_ok} "
                 f"charging={charging} mqtt_ready={mqtt_ready})"
             )
-        auth_transition = auth_code is not None and self.reason != decision["reason"]
+        changed = entered or self.reason != decision["reason"]
         self.reason = decision["reason"]
         self._log_decision(decision)
 
-        changed = entered or auth_transition
-        if auth_code is not None:
+        auth_fault = auth_state in ("rejected", "invalid")
+        if auth_fault:
             alert = None if self.auth_alerted else decision["alert"]
             self.auth_alerted = True
         else:
-            alert = decision["alert"] if changed else None
+            alert = decision["alert"] if entered else None
         if action in WATCHDOG_RESTART_ACTIONS:
             self._attempt(
                 action, http_ok, controller_ok, charging, decision["transport"]
             )
             changed = True
         elif action == "alert":
-            if auth_code is None and self.episode_attempts and not self.failed_alerted:
+            if not auth_fault and self.episode_attempts and not self.failed_alerted:
                 # The probe cannot reach a gateway that a restart was meant to
                 # revive: automatic recovery has failed, which is exactly what
                 # the operator has to hear. Once per episode.
@@ -1155,6 +1170,17 @@ def _observe_status(transport, host, auth, *, fresh=False):
     if not _is_number(payload.get("state")):
         raise ValueError("status response has no numeric state")
     return parse_status(payload), payload
+
+
+def _status_auth_evidence(exc):
+    """Return the credential state evidenced by a status request, if any."""
+    if isinstance(exc, InvalidChargerCredentials):
+        return "invalid", None
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        if auth_rejection(exc.response):
+            return "rejected", exc.response.status_code
+        return "ok", None
+    return ("ok", None) if exc is None else (None, None)
 
 
 def _transient_status_failure(exc):
@@ -1422,12 +1448,14 @@ def status_loop(
                 )
             sink.maybe_seed()
             marks = _poll_marks(sink, mqtt)
+            retry_evidence = None
             try:
                 try:
                     fields, payload = _observe_status(transport, host, auth)
                 except (requests.RequestException, ValueError) as first:
                     if not _transient_status_failure(first):
                         raise
+                    retry_evidence = _status_auth_evidence(first)
                     if _wait_status_retry():
                         return
                     marks = _poll_marks(sink, mqtt)
@@ -1445,13 +1473,9 @@ def status_loop(
 
                 watchdog.observe_failure(
                     tracker.state == 3,
+                    failure=exc,
                     mqtt_fresh=mqtt_fresh,
-                    restart_eligible=_transient_status_failure(exc),
-                    auth_code=(
-                        exc.response.status_code
-                        if isinstance(exc, requests.HTTPError) and auth_rejection(exc.response)
-                        else None
-                    ),
+                    retry_evidence=retry_evidence,
                 )
                 _, _, mqtt_ready, _, _ = _mqtt_transport_state(mqtt, transport_state)
                 if _snapshot_arrived(mqtt, mqtt_ready, mqtt_snapshots):

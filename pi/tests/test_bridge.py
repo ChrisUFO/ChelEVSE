@@ -5997,6 +5997,84 @@ class WatchdogLoopTests(unittest.TestCase):
         self.assertNotIn(auth[1], "\n".join(logs))
         self.assertNotIn(auth[1], repr(db.data))
 
+    def test_diagnostic_accepts_credentials_without_restarting_or_recovering(self):
+        auth = ("bridge-user", token_hex(16))
+        db, session, notifier, watchdog = self.run_loop(
+            [FakeResponse(401), FakeResponse(503), FakeResponse(503),
+             FakeResponse(200, _status_payload())],
+            polls=2, auth=auth,
+            config=bridge.WatchdogConfig(threshold=1, auto_restart=True),
+        )
+        wire_auth = tuple(value.encode("utf-8") for value in auth)
+        self.assertEqual(
+            [(method, url, kwargs["auth"]) for method, url, kwargs in session.calls],
+            [("get", "http://charger/status", wire_auth)] * 4,
+        )
+        self.assertEqual(watchdog.failures, 2)
+        self.assertTrue(watchdog.auth_alerted)
+        health = self.health(db)
+        self.assertEqual(health["state"], "unhealthy")
+        self.assertEqual(health["auth"], "ok")
+        self.assertEqual(health["reason"], "diagnostic status answered after authentication rejection")
+        self.assertTrue(health["http_ok"])
+        self.assertIsNone(health["last_attempt_at"])
+        self.assertEqual([write[3]["auth"] for write in self.health_writes(db)], ["rejected", "ok"])
+        self.assertEqual(
+            notifier.bodies,
+            ["Charger authentication rejected — check the web-admin credentials", "Charger offline"],
+        )
+
+    def test_non_auth_http_failures_replace_auth_reason_without_realerting(self):
+        for round_responses, auto_restart, reason in (
+            ([FakeResponse(404)], False, "automatic restart disabled"),
+            ([FakeResponse(404)], True, "status authentication or contract failure"),
+            ([FakeResponse(503)] * 3, True, "charger unreachable over HTTP and MQTT"),
+            ([FakeResponse(503), requests.ReadTimeout(), requests.ReadTimeout()],
+             True, "charger unreachable over HTTP and MQTT"),
+        ):
+            with self.subTest(responses=round_responses, auto_restart=auto_restart):
+                db, session, notifier, watchdog = self.run_loop(
+                    [FakeResponse(401)] + round_responses * 3,
+                    polls=4, auth=("bridge-user", token_hex(16)),
+                    config=bridge.WatchdogConfig(threshold=1, auto_restart=auto_restart),
+                )
+                health = self.health(db)
+                self.assertEqual(health["state"], "unhealthy")
+                self.assertEqual(health["auth"], "ok")
+                self.assertEqual(health["reason"], reason)
+                self.assertEqual(watchdog.failures, 4)
+                self.assertEqual(self.posts(session), [])
+                self.assertEqual(
+                    [write[3]["reason"] for write in self.health_writes(db)],
+                    ["status authentication rejected", reason],
+                )
+                self.assertEqual(
+                    notifier.bodies,
+                    ["Charger authentication rejected — check the web-admin credentials", "Charger offline"],
+                )
+
+    def test_unusable_credentials_publish_invalid_without_sending_or_leaking(self):
+        for user, suffix in (("bad:user", ""), ("bridge-user", "\0"), ("bridge-user", "\ud800")):
+            with self.subTest(user=user, suffix=suffix):
+                secret = token_hex(16)
+                with mock.patch.object(bridge, "log") as log:
+                    db, session, notifier, _ = self.run_loop(
+                        [], polls=3, auth=(user, secret + suffix),
+                        config=bridge.WatchdogConfig(threshold=2, auto_restart=True),
+                    )
+                self.assertEqual(session.calls, [])
+                self.assertEqual(self.health(db)["auth"], "invalid")
+                self.assertEqual(
+                    self.health(db)["reason"],
+                    "configured charger credentials cannot be used for Basic auth",
+                )
+                self.assertEqual([write[3]["auth"] for write in self.health_writes(db)], ["invalid", "invalid"])
+                self.assertEqual(
+                    notifier.bodies,
+                    ["Charger offline", "Charger credentials are unusable — check CHARGER_USER and CHARGER_PASS"],
+                )
+                self.assertNotIn(secret, repr((db.data, log.call_args_list, notifier.bodies)))
+
     def test_unconfigured_auth_leaves_the_status_poll_unchanged(self):
         db, session, _, watchdog = self.run_loop(
             [FakeResponse(200, _status_payload())], polls=1,

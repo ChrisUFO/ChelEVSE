@@ -28,6 +28,7 @@ SYSTEMD_ENV_CASES = (
     ("CHARGER_PASS", "'first'\"second\"", "firstsecond"),
     ("CHARGER_PASS", '"abc"  # note', "abc# note"),
     ("CHARGER_PASS", '"first" tail"literal"', 'firsttail"literal"'),
+    ("CHARGER_PASS", "value  \\", "value  "),
 )
 
 
@@ -214,6 +215,23 @@ class ChargerAuthProbeTests(unittest.TestCase):
                 loaded = self.import_with_env(key, value)
                 self.assertEqual(loaded.cfg(key), expected)
                 self.assertEqual(loaded.cfg("CHARGER_HOST"), "charger.local")
+
+    def test_systemd_ends_escaped_comments_at_the_physical_newline(self):
+        assignments = {
+            "CHARGER_USER": "web-user",
+            "CHARGER_PASS": "test-value",
+            "CHARGER_HOST": "charger.local",
+        }
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "bridge.env"
+            for marker in ("#", ";"):
+                for newline in ("\n", "\r", "\r\n"):
+                    with self.subTest(marker=marker, newline=newline):
+                        path.write_bytes("".join(
+                            f"  {marker} comment\\{newline}{key}={value}{newline}"
+                            for key, value in assignments.items()
+                        ).encode("utf-8"))
+                        self.assertEqual(bridge.load_env_file(path), assignments)
 
     def test_probe_import_and_main_match_systemd_values(self):
         for index, (key, value, expected) in enumerate(SYSTEMD_ENV_CASES):

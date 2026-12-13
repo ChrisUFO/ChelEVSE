@@ -387,11 +387,12 @@ still disables watchdog health and alerts.
 
 `GET /status` returning HTTP 401 or 403 is an authentication rejection, not
 evidence that the gateway has stalled. The watchdog logs the HTTP code and
-configured username once until a successful poll, never the password or the
+configured username on entering rejection, never the password or the
 rejection body, and publishes `status/health.auth: rejected` on that first
 rejection. At escalation it alerts on authentication without attempting either
 an HTTP or an MQTT restart. A 404 or an invalid status payload is still a
-contract failure, not an authentication rejection.
+contract failure, not an authentication rejection. Credentials that cannot be
+encoded for Basic auth are marked `invalid` without sending a request.
 
 1. **Opt in.** `WATCHDOG_AUTO_RESTART` defaults to `false`. If enabled and
    no guard blocks recovery, one diagnostic `GET /status` confirms HTTP is
@@ -442,8 +443,8 @@ status mode, HTTP requests by method and endpoint, accepted MQTT publishes by
 topic, recovered retries, and watchdog decisions. For the cadence comparison,
 use the [idle and charging request budget procedure](../docs/VALIDATION.md#gateway-request-budget-277).
 
-`status/health` is written on every transition and every attempt — not on every
-tick, so a healthy bridge writes it once:
+`status/health` is written on state, reason or auth changes and on every
+restart attempt — not on steady ticks, so a healthy bridge writes it once:
 
 ```text
 status/health  { state, reason, auth, http_ok, controller_ok, last_attempt_at,
@@ -458,11 +459,15 @@ section above (present only when MQTT is configured, and merged so they survive
 watchdog writes — the watchdog refreshes them on each of its own writes);
 `auth` is `disabled` without a configured user, `rejected` from the first
 rejected `/status` poll (published before the failure streak reaches the
-escalation threshold), or `ok` when enabled with no known rejection. HTTP
+escalation threshold), `invalid` for unusable local credentials, or `ok` when
+configured with no known credential fault. HTTP
 401/403 and the firmware's credential throttle (`429 {"msg":"locked"}`) count
 as rejections, with at most one auth push until a successful `/status` poll
-clears the episode. If an auth-state merge fails, a later status round retries
-it. `ok` does not prove that authentication is required or accepted on other routes;
+clears the episode. A usable diagnostic `/status` reply or a non-refusal HTTP
+error clears the rejection badge, but does not reset the failure streak or the
+push latch. A diagnostic that clears rejection does not trigger a restart on
+that round. If an auth-state merge fails, a later status round retries it.
+`ok` does not prove that authentication is required or accepted on other routes;
 `reason` is the decision's explanation (e.g. `cooldown after the last attempt
 (1800s)`, or `automatic restart disabled`); `last_action` is `restart_gateway`,
 `restart_evse`, `alert` (alert without an attempt) or `none` (a guard blocked
