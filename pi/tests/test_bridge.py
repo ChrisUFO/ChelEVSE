@@ -4139,7 +4139,7 @@ class SessionProvenanceTests(unittest.TestCase):
         self._draw(rng.uniform(100, 1500))
         self._elapsed += 600
         self.tick(3, self._counter, self._elapsed, step=timedelta(seconds=600))
-        with mock.patch.object(bridge.time, "clock_gettime", return_value=self.boot):
+        with mock.patch.object(bridge.time, "monotonic", return_value=self.mono):
             self.tracker.consider_session_checkpoint()
         self._record_close()
         self._assert_world("open checkpoint")

@@ -788,7 +788,6 @@ class StatusSink:
         # (issue #94); rollover and session-close flushes fired inside the
         # record/observe calls above.
         tracker.consider_history_flush()
-        tracker.consider_session_checkpoint()
         # Run after the full tracker update: a rollover drain can happen
         # before observe() has updated the open interval in this same apply.
         valid_observation = status_fresh and complete and _is_number(fields.get("state"))
@@ -819,6 +818,7 @@ class StatusSink:
         # Finish marker attempts before status can trigger a History read. The
         # shared per-check budget bounds this to three reads and three commits.
         self._consider_publish()
+        tracker.consider_session_checkpoint()
 
 
 def mqtt_health_fields(mqtt):

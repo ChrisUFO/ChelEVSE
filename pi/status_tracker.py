@@ -1199,6 +1199,8 @@ class StatusTracker:
                 "started_boot": now,
                 "span_gap": span_gap,
                 "wh": 0.0,
+                # Cadence starts when applied, not when a queued sample was acquired.
+                "checkpoint_at": time.monotonic() + SESSION_CHECKPOINT_SEC,
             }
             baseline = f"{float(current):.0f} Wh" if _is_number(current) else "unknown"
             log(f"interval opened: baseline {baseline}")
@@ -1870,8 +1872,8 @@ class StatusTracker:
         if not force:
             if sample.interval_wh <= interval.get("checkpoint_wh", 0.0):
                 return
-            now = _interval_clock()
-            if now < interval.get("checkpoint_at", interval["started_boot"] + SESSION_CHECKPOINT_SEC):
+            now = time.monotonic()
+            if now < interval["checkpoint_at"]:
                 return
             # Failed attempts wait for the next cadence rather than spinning.
             interval["checkpoint_at"] = now + SESSION_CHECKPOINT_SEC

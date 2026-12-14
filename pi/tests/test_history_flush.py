@@ -392,7 +392,7 @@ class SinkIntervalTests(unittest.TestCase):
         self.assertFalse(self.db.data.get("sessions"))
         self.clock.advance(300)
         checkpoint = self.tracker.consider_session_checkpoint
-        with mock.patch.object(bridge.time, "clock_gettime", return_value=self.clock()):
+        with mock.patch.object(bridge.time, "monotonic", return_value=self.clock()):
             with mock.patch.object(self.tracker, "consider_session_checkpoint") as consider:
                 def locked_checkpoint():
                     self.assertTrue(self.sink._lock.locked())

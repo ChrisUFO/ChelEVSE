@@ -143,6 +143,9 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertIsNone(self.tracker._checkpoint_target)
         self.tick(3, 6200, 4200, seconds=300)
         self.tracker.consider_session_checkpoint()
+        self.assertEqual(self.only(), original)
+        self.tick(3, 6200, 4500, seconds=300)
+        self.tracker.consider_session_checkpoint()
         self.assertEqual(self.only()[0], original[0])
         self.assertEqual(self.only()[1]["wh"], 6200)
         self.assertEqual(len(self.only()[1]["intervals"]), 1)
@@ -939,7 +942,9 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assert_closed(6000)
 
         sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
-        for seconds, wh, elapsed in ((3600, 0, 0), (900, 4000, 900)):
+        # Reboot the second plug-in before cadence: this pins the uncheckpointed
+        # seed-only close rather than retirement of an already archived block.
+        for seconds, wh, elapsed in ((3600, 0, 0), (250, 1000, 250)):
             self.now += timedelta(seconds=seconds)
             self.clock += seconds
             sink.apply_status({"state": 3, "session_energy": wh, "elapsed": elapsed, "vehicle": 1}, "http")
@@ -952,7 +957,7 @@ class SessionCheckpointTests(unittest.TestCase):
 
         rows = self.db.data["sessions"]
         self.assertEqual(rows[old_id]["covered_status_updates"], [old_receipt])
-        self.assertEqual(sorted(row["wh"] for row in rows.values()), [4000, 6000])
+        self.assertEqual(sorted(row["wh"] for row in rows.values()), [1000, 6000])
         self.assertNotEqual(new_receipt, old_receipt)
         self.assertIn([new_receipt], [row["covered_status_updates"] for row in rows.values()])
 
