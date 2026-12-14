@@ -111,6 +111,12 @@ class _SessionTarget:
         return cls(snapshot.id, snapshot.to_dict(), snapshot.update_time)
 
 
+@dataclass(eq=False)
+class _CounterObservation:
+    block: object
+    revisions: tuple = ()
+
+
 @dataclass(frozen=True)
 class _PositiveSample:
     energy: float
@@ -124,6 +130,7 @@ class _PositiveSample:
     spanned_reset: bool
     live_pair_wh: float | None
     step_rejected: bool
+    counter: _CounterObservation
 
 
 @dataclass
@@ -203,7 +210,7 @@ class StatusTracker:
         self._seq = 0
         self._seed_revision = None
         self._seed_only = False
-        self._published_revisions = ()
+        self._receipt_block = object()
         self._charging_observation = None
         self._checkpoint_base = None
         self._checkpoint_target = None
@@ -824,30 +831,30 @@ class StatusTracker:
                     self.live_consecutive_wh = pair
             self.live_reading_wh = reading
         if state == 3 and self.interval_energy_fresh and _usable_opening(reading) is not None:
+            self._charging_observation = _CounterObservation(self._receipt_block)
             if _usable_reading(elapsed) is not None:
                 self._last_positive = _PositiveSample(
                     energy, elapsed, observed_at, now, self.open_interval["wh"], self.session_wh,
                     self.session_wh_reset_seen, self.session_wh_carried, self.session_wh_spanned_reset,
                     self.live_consecutive_wh, self.block_step_rejected,
+                    self._charging_observation,
                 )
             self._seed_only = False
-            if self._charging_observation is None:
-                self._charging_observation = object()
             return self._charging_observation
 
     def _clear_status_receipts(self):
         self._seed_revision = self._charging_observation = None
         self._seed_only = False
-        self._published_revisions = ()
+        self._receipt_block = object()
 
     def proves_status_counter(self, observation):
-        return observation is not None and observation is self._charging_observation
+        return isinstance(observation, _CounterObservation) and observation.block is self._receipt_block
 
     def note_status_revision(self, observation, update_time):
         if self.proves_status_counter(observation):
             revision = _status_revision(update_time)
             if revision is not None:
-                self._published_revisions = _recent_revisions((revision, *self._published_revisions))
+                observation.revisions = _recent_revisions((revision, *observation.revisions))
 
     def _attribute_session_delta(self, delta, observed_local):
         """Hook for archive reconciliation's per-observation basis."""
@@ -1405,9 +1412,8 @@ class StatusTracker:
         carried = self.session_wh_carried if sample is None else sample.carried
         spanned_reset = self.session_wh_spanned_reset if sample is None else sample.spanned_reset
         seed_revision = self._seed_revision
-        latest_revision = self._published_revisions[0] if self._published_revisions else None
-        pins = tuple(revision for revision in (seed_revision, latest_revision) if revision is not None)
-        revisions = _recent_revisions((*pins, *self._published_revisions), pins)
+        counter = self._charging_observation if sample is None else sample.counter
+        revisions = counter.revisions if counter is not None else ()
         seed_only = self._seed_only and block_seed_wh is not None and block_seed_wh > 0
         if seed_only:
             energy = block_seed_wh
@@ -1523,7 +1529,7 @@ class StatusTracker:
         )
         project = partial(
             self._project_session, record, _vehicle_connected(data), merge_facts,
-            checkpoint=checkpoint, seed_receipt=seed_revision if seed_only else None, receipt_pins=pins,
+            checkpoint=checkpoint, seed_revision=seed_revision, seed_only=seed_only,
             disconnected=self._boot_disconnect, resume_target=self._resume_target,
             resume_wh=self._resume_wh,
         )
@@ -1538,7 +1544,7 @@ class StatusTracker:
             project(write_timeout=write_timeout)
 
     def _project_session(
-        self, record, vehicle_connected, merge_facts, *, checkpoint, seed_receipt, receipt_pins,
+        self, record, vehicle_connected, merge_facts, *, checkpoint, seed_revision, seed_only,
         disconnected, resume_target, resume_wh, write_timeout,
     ):
         """Return false only when the completed facts still need a candidate read."""
@@ -1552,8 +1558,8 @@ class StatusTracker:
                     resume_target=resume_target, disconnected=disconnected, write_timeout=write_timeout,
                 )
             )
-            if seed_receipt is not None and self._closed_seed_receipt(
-                target, seed_receipt, write_timeout
+            if seed_only and seed_revision is not None and self._closed_seed_receipt(
+                target, seed_revision, write_timeout
             ):
                 return True
         except Exception as exc:
@@ -1591,12 +1597,15 @@ class StatusTracker:
         )
         session_id = destination.id
         split_resume = resumed and merged_id is None
-        if merged_id is not None:
-            coverage = _recent_revisions(
-                (*_covered_revisions(candidate), *_covered_revisions(record)), receipt_pins,
-            )
-            if coverage:
-                merged[COVERED_STATUS_UPDATES] = [_revision_value(revision) for revision in coverage]
+        publications = _covered_revisions(record)
+        # A standalone epoch beside an existing candidate does not archive the
+        # boot baseline it left behind. A seed-only legacy close still does.
+        used_seed = seed_revision if seed_only or merged_id is not None or candidate is None else None
+        pins = (() if used_seed is None else (used_seed,)) + publications[:1]
+        prefix = _covered_revisions(candidate) if merged_id is not None else ()
+        coverage = _recent_revisions((*prefix, *publications), pins)
+        if coverage:
+            merged[COVERED_STATUS_UPDATES] = [_revision_value(revision) for revision in coverage]
         if split_resume and target.stored.get(OPEN_FIELD) is True:
             # Retire the previous marker before latching/writing another one.
             cleared = self._close_open_document(target, write_timeout=write_timeout)

@@ -134,6 +134,47 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertEqual(row["started_at"], self.start)
         self.assertEqual(row["elapsed"], 3600)  # The prior checkpoint's elapsed wins the merge.
 
+    def test_checkpoint_receipt_does_not_cover_a_later_sample_without_elapsed(self):
+        self.begin()
+        self.publish_seed()
+        self.now += timedelta(minutes=15)
+        self.clock += 900
+        self.publish_seed(8000, elapsed=None)
+        self.stop()
+        old_id, checkpoint = self.only()
+        self.assertEqual(checkpoint["wh"], 6000)
+        self.reboot()
+        self.tick(1, 0, 0, vehicle=0)
+        self.reboot()
+        self.tick(1, 0, 4500, seconds=1, vehicle=0)
+        self.assertEqual(self.only()[0], old_id)
+        self.assertEqual(self.only()[1]["wh"], 8000)
+
+    def test_cleared_epoch_split_does_not_cover_the_seed_it_discarded(self):
+        self.begin()
+        self.publish_seed()
+        self.stop()
+        old_id, _ = self.only()
+        self.now += timedelta(minutes=15)
+        self.clock += 900
+        receipt = self.publish_seed(8000, elapsed=4500)
+        self.reboot()
+        self.tick(1, 0, 0, seconds=0, vehicle=0)
+        idle_at = self.now
+        self.now -= timedelta(days=3)
+        self.reboot()
+        self.tick(3, 100, 0)
+        self.tick(3, 1200, 900)
+        self.tick(1, 1200, 900)
+        new_id, new_row = next((key, row) for key, row in self.db.data["sessions"].items() if key != old_id)
+        self.assertEqual(new_row["wh"], 1200)
+        self.now = idle_at
+        self.reboot()
+        self.tick(1, 0, 4500, seconds=1, vehicle=0)
+        self.assertEqual({key: row["wh"] for key, row in self.db.data["sessions"].items()},
+                         {old_id: 8000, new_id: 1200})
+        self.assertNotIn(receipt, new_row.get("covered_status_updates", []))
+
     def test_in_block_reset_projection_is_byte_identical_at_close(self):
         results = []
         for checkpointed in (False, True):
