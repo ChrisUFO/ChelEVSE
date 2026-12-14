@@ -55,7 +55,11 @@ bridge history …` — not lost energy; the charger counter looks Wh-scaled
 
    For the separate **sessions seam** (`gap_wh`), a successful clean-stop
    checkpoint preserves the measured block across the restart and adds no
-   gap of its own. The archive uses the boot snapshot for that prefix, even if
+   gap of its own. The basis only sees allowed interval deltas, never the
+   restored-counter over-count (#267); `interval counter rebaselined:` and
+   `interval counter rolled back:` explain those observations without changing
+   the verdict contract or rewriting archived records. The archive uses the
+   boot snapshot for that prefix, even if
    a backward wall-clock step made its measured interval end appear after
    startup. Reconciliation waits for unresolved marker lookup, live
    classification, or retirement before gathering a verdict. Periodic open-block

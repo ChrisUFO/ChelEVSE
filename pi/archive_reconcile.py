@@ -175,6 +175,11 @@ class SessionBasisAccumulator:
         """Session-basis Wh attributed to one day (caller holds the apply lock)."""
         return self._by_day.get(day, 0.0)
 
+    def exclude(self, day, wh):
+        """Remove a live delta already represented in a settled prefix."""
+        if day in self._by_day:
+            self._by_day[day] -= wh
+
     def retains(self, day):
         """Whether zero basis for this day can still mean no observed energy."""
         return day >= self._trimmed_before
@@ -191,11 +196,10 @@ class SessionBasisAccumulator:
 class SessionBasisTracker(StatusTracker):
     """A :class:`StatusTracker` that mirrors every allowed session delta.
 
-    The one-line seam between the tracker and the reconciler's basis: the
-    per-tick delta ``_track_interval`` attributes to the open interval (and to
-    ``session_wh``) is observed here at the same instant, in the value the
-    tracker returns -- by construction the same observation basis the stored
-    intervals hold. Diffing ``session_wh`` across the call used to give the
+    The tracker passes its allowed per-tick delta through
+    ``_attribute_session_delta`` after applying the interval and plug-in
+    guards, so restored-counter jumps never reach the basis. Diffing
+    ``session_wh`` across the call used to give the
     same answer because the total only ever moved by ``+= delta``, but a
     plug-in boundary now restarts it at zero before the tick's own step is
     added (#229), so the diff reads negative there and would silently drop
@@ -211,6 +215,10 @@ class SessionBasisTracker(StatusTracker):
     def _attribute_session_delta(self, delta, observed_local):
         if self.basis is not None and delta > 0:
             self.basis.observe(delta, observed_local)
+
+    def _exclude_seed_overlap(self, day, wh):
+        if self.basis is not None:
+            self.basis.exclude(day, wh)
 
 
 def _next_local_midnight(moment, zone):

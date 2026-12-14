@@ -115,6 +115,8 @@ class _SessionTarget:
     stored: dict | None = None
     version: object = None
     attempted: dict | None = None
+    settles_rebase: tuple | None = None
+    seed_overlap: tuple | None = None
 
     @classmethod
     def from_snapshot(cls, snapshot):
@@ -130,6 +132,12 @@ class _CounterObservation:
 
 
 @dataclass(frozen=True)
+class _CounterRebase:
+    energy: float
+    at: datetime
+
+
+@dataclass(frozen=True)
 class _PositiveSample:
     energy: float
     elapsed: float
@@ -142,6 +150,8 @@ class _PositiveSample:
     spanned_reset: bool
     live_pair_wh: float | None
     step_rejected: bool
+    rolled_back: bool
+    counter_rebase: _CounterRebase | None
     counter: _CounterObservation
     vehicle_connected: bool
     plug_in_live_before: bool
@@ -277,6 +287,7 @@ class StatusTracker:
         self.discarded_boot_basis_days = set()
         self._resume_target = None
         self._resume_wh = None
+        self._resume_close_at = None
         self._resumed_tail = False
         self._boot_disconnect = False
         self._last_finalized_session_id = None
@@ -295,6 +306,10 @@ class StatusTracker:
         # because no tick supplied it.
         self.interval_energy_fresh = False
         self.interval_seen_at = None
+        self.interval_fresh_at = None
+        self.raw_seen_at = self.raw_reading_wh = None
+        self.deliverable_w = None
+        self._deliverable_pilot_voltage = None
         # The plug-in's energy accumulated per tick (the same allowed deltas
         # ``_track_interval`` attributes), summed across the counter's epochs.
         # While the charger's session_energy stays monotone it equals the
@@ -317,6 +332,7 @@ class StatusTracker:
         # starts its own accumulation whichever way the charger's counter went
         # (#195, #229, #240).
         self.plug_in_live = False
+        self.plug_in_counter_seen = False
         # Consecutive not-charging ticks that have reported the vehicle absent.
         # The boundary above is taken when the run reaches VEHICLE_GONE_TICKS:
         # one bad reading cannot end a plug-in the car never left (#240). Any
@@ -353,9 +369,9 @@ class StatusTracker:
         # could watch it -- so it keeps the pre-fix merge test, and a boot
         # followed by the plug-in's own unplug still writes one record.
         self.plug_in_opened_after_disconnect = False
-        # This plug-in's counter was carried across an observed replug: it
-        # still holds the previous session's energy, so the plug-in's ``wh``
-        # is its own per-tick growth and never the charger's cumulative.
+        # The counter includes energy carried from a previous plug-in (#229)
+        # or a restored counter (#267): use this plug-in's measured growth,
+        # not the charger's cumulative.
         self.session_wh_carried = False
         # The block being written up has a ``wh`` figure that covers the
         # whole plug-in -- the per-tick accumulation (a reset was seen, or
@@ -381,6 +397,7 @@ class StatusTracker:
         # that opened on a live edge has no seed, so it never trims.
         self.block_open_wh = None
         self.block_seed_wh = None
+        self._seed_step_pending = False
         self.block_first_step_wh = None
         # Whether the block's opening reading came from a usable live charging
         # tick rather than the persisted seed: the guard that rolls a
@@ -397,6 +414,10 @@ class StatusTracker:
         # continuation delta would re-admit exactly the energy the allowance
         # rejected; the merge keeps the legacy accepted basis instead.
         self.block_step_rejected = False
+        self.block_rolled_back = False
+        # Unlike block-local facts, the veto survives a pause with no write.
+        # Identity lets a delayed close acknowledge only the rebase it saw.
+        self._counter_rebase = None
         # The higher figure of the lowest *pair of consecutive* live
         # ``session_energy`` readings this process has observed since the record
         # it is compared with was finalized (#245 PR-2): the tracker's own
@@ -452,6 +473,7 @@ class StatusTracker:
             return False
         if not isinstance(data, dict):
             data = {}
+        self._note_capability(data)
         total = data.get("total_energy")
         if _is_number(total):
             self.total_energy = float(total)
@@ -501,6 +523,7 @@ class StatusTracker:
                     # close means this step already counts energy that document
                     # holds.
                     self.block_seed_wh = float(self.session_energy)
+                    self._seed_step_pending = True
                     if _usable_opening(self.session_energy) is not None:
                         self._seed_revision = _status_revision(getattr(snapshot, "update_time", None))
                         self._seed_only = True
@@ -563,6 +586,7 @@ class StatusTracker:
         self.last_charging_energy = self.last_charging_elapsed = None
         self.previous_state = None
         self.interval_energy = self.block_seed_wh = None
+        self._seed_step_pending = False
         if disconnected:
             self._clear_status_receipts()
             self.vehicle_gone_seen = True
@@ -570,14 +594,19 @@ class StatusTracker:
         elif close is not None and wh is not None:
             self._seed_revision, self._seed_only = None, False
             self.interval_energy = self.block_seed_wh = close
+            self._seed_step_pending = True
             self.plug_in_started_at = stored.get("started_at")
             self.plug_in_live = True
+            self.plug_in_counter_seen = True  # The stored close was already observed.
             self._resume_target = target
             self._resume_wh = wh
             log(f"session resumed: {target.id} left open at {wh:g} Wh (close {close:g} Wh)")
             corroborated_stop = counter_fresh and close > 0 and _usable_reading(data.get("session_energy")) == close
             if charging or not corroborated_stop:
                 self._resumed_tail = True
+                ended_at = stored.get("ended_at")
+                if isinstance(ended_at, datetime) and ended_at.utcoffset() is not None:
+                    self._resume_close_at = ended_at
                 self._checkpoint_base = (
                     {**stored, "_id": target.id}, target, (stored, _version_key(target.version), {}, {}),
                 )
@@ -754,6 +783,7 @@ class StatusTracker:
             or self._retiring_marker is not None or bool(self._closes_waiting_for_candidate)
             or self._checkpoint_move is not None
             or bool(self._pending_live_basis)
+            or any(target.seed_overlap is not None for target in self._pending_targets.values())
         )
 
     @property
@@ -785,6 +815,13 @@ class StatusTracker:
             self._flush_pending_session(write_timeout=write_timeout)
             self._retry_close_candidate(write_timeout=write_timeout)
         state = data.get("state")
+        self._note_capability(data)
+        if state == 3 and not self.plug_in_live:
+            # A new plug-in cannot deliver energy over the previous one's
+            # charging gap. Reset before stamping this tick's fresh reading.
+            self.interval_fresh_at = None
+        step_gap = None if self.interval_fresh_at is None else max(0, now - self.interval_fresh_at)
+        raw_gap = None if self.raw_seen_at is None else max(0, now - self.raw_seen_at)
         previous_energy = self.interval_energy
         # Seconds between the two charging readings a step is measured across.
         # A monotonic timebase, so a wall-clock jump cannot inflate the
@@ -792,7 +829,8 @@ class StatusTracker:
         # the gap stays the elapsed time rather than the awake time. It spans an
         # outage on purpose, because the energy drawn during one legitimately
         # lands in the recovering tick.
-        gap = None if self.interval_seen_at is None else now - self.interval_seen_at
+        previous_charging_at = self.interval_seen_at
+        gap = None if previous_charging_at is None else now - previous_charging_at
         if gap is None and self.open_interval is not None:
             # A cached opening can witness when charging started without
             # becoming the genuine counter clock used for later steps.
@@ -822,6 +860,7 @@ class StatusTracker:
                 if counter_fresh and _usable_reading(energy) is not None:
                     self._seed_only = False
                     self.interval_seen_at = now if self.interval_seen_at is None else max(self.interval_seen_at, now)
+                    self.interval_fresh_at = now if self.interval_fresh_at is None else max(self.interval_fresh_at, now)
             elapsed = data.get("elapsed")
             if _is_number(elapsed) and elapsed >= 0:
                 self.last_charging_elapsed = elapsed
@@ -829,6 +868,7 @@ class StatusTracker:
         connected = None if vehicle is None else vehicle != 0
         delta = self._track_interval(
             state == 3, previous_energy, gap, connected, observed_at, now,
+            step_gap=step_gap, raw_gap=raw_gap, previous_charging_at=previous_charging_at,
         )
         self._attribute_session_delta(delta, observed_local)
         if delta > 0:
@@ -858,6 +898,7 @@ class StatusTracker:
         ):
             self._close_open_document(self._resume_target, write_timeout=write_timeout)
             self._resumed_tail = False
+            self._resume_close_at = None
             self._checkpoint_base = self._checkpoint_target = None
         # A session reset while charging had already stopped (the vehicle
         # disconnected after a plugged-in-complete stretch): the counters
@@ -889,6 +930,8 @@ class StatusTracker:
         # baseline the continuation rule had just removed.
         reading = _usable_reading(self.session_energy) if counter_fresh else None
         if reading is not None:
+            self.raw_seen_at = now if self.raw_seen_at is None else max(self.raw_seen_at, now)
+            self.raw_reading_wh = reading
             if self.live_reading_wh is not None:
                 pair = max(self.live_reading_wh, reading)
                 if self.live_consecutive_wh is None or pair < self.live_consecutive_wh:
@@ -901,7 +944,8 @@ class StatusTracker:
                 self._last_positive = _PositiveSample(
                     energy, elapsed, observed_at, now, self.open_interval["wh"], self.session_wh,
                     self.session_wh_reset_seen, self.session_wh_carried, self.session_wh_spanned_reset,
-                    self.live_consecutive_wh, self.block_step_rejected,
+                    self.live_consecutive_wh, self.block_step_rejected, self.block_rolled_back,
+                    self._counter_rebase,
                     self._charging_observation,
                     _vehicle_connected(data), self.plug_in_live_before,
                     tuple(self.open_interval.get("basis_days", {}).items()),
@@ -927,7 +971,55 @@ class StatusTracker:
     def _attribute_session_delta(self, delta, observed_local):
         """Hook for archive reconciliation's per-observation basis."""
 
-    def _track_interval(self, charging, previous_energy, gap, connected, observed_at, now):
+    def _exclude_seed_overlap(self, day, wh):
+        """Hook for a live step already represented by a settled prefix."""
+
+    def _note_capability(self, data):
+        pilot = _usable_opening(data.get("pilot"))
+        voltage = _usable_opening(data.get("voltage"))
+        if pilot is None or voltage is None:
+            return
+        power_w = _usable_opening(pilot * voltage)
+        if power_w is not None and (self.deliverable_w is None or power_w > self.deliverable_w):
+            self.deliverable_w = power_w
+            self._deliverable_pilot_voltage = pilot, voltage
+
+    def _judged_rise(self, current, baseline, gap, *, report=True):
+        if self.deliverable_w is None or gap is None or baseline is None or current is None:
+            return False
+        allowed = _interval_step_allowance(gap, self.deliverable_w)
+        step = current - baseline
+        if step <= allowed:
+            return False
+        if report:
+            pilot, voltage = self._deliverable_pilot_voltage
+            log(
+                f"interval counter rebaselined: {step:+.0f} Wh in {_gap_seconds(gap)} "
+                f"exceeds the {allowed:.0f} Wh deliverable at {pilot:g} A x {voltage:g} V; "
+                f"a restored counter, not energy -- the block records only its own "
+                f"growth from {current:g} Wh"
+            )
+        return True
+
+    def _judge_rollback(self, current, raw_gap):
+        previous = self.raw_reading_wh
+        if (
+            self.deliverable_w is None or raw_gap is None
+            or current is None or previous is None or current >= previous
+        ):
+            return False
+        allowed = _interval_step_allowance(raw_gap, self.deliverable_w)
+        if current <= allowed:
+            return False
+        log(
+            f"interval counter rolled back: {current - previous:+.0f} Wh in {_gap_seconds(raw_gap)} "
+            f"to {current:g} Wh, more than the {allowed:.0f} Wh a cleared counter could have "
+            f"regrown; older energy, not a cleared epoch -- rebaselining"
+        )
+        return True
+
+    def _track_interval(self, charging, previous_energy, gap, connected, observed_at, now,
+                        *, step_gap=None, raw_gap=None, previous_charging_at=None):
         """Open a charging interval on the edge and attribute this tick to it.
 
         An interval starts when the bridge first sees state 3 (the charger's
@@ -942,17 +1034,18 @@ class StatusTracker:
         restart, a counter reset or a dropped impossible step intervened.
 
         A step is only attributed when the charger could have delivered it in
-        ``gap`` seconds (``MAX_INTERVAL_POWER_W`` plus a small floor), so an
-        outage's legitimate energy is kept while a corrupt jump is not. A step
+        the measured gap (capability with headroom, or ``MAX_INTERVAL_POWER_W``
+        when unknown, plus a small floor). A judged restore starts a new
+        baseline and excludes the jump from both interval and plug-in Wh. A step
         with no measurable gap — the first reading after a seed, where the
         baseline predates the tracker — is attributed, because it is real
         counter growth and there is nothing to judge it against. A non-positive
         step is never negative energy: it is dropped and the tick's reading
         becomes the next baseline. Inside an open interval a negative step is a
         mid-session counter reset (a firmware restart) and is logged with its
-        size and gap; the first reading of a fresh interval is only a baseline —
-        a new plug-in legitimately starts its counter at zero — so it stays
-        silent and the opening is logged instead. Every dropped step is logged
+        size and gap; a fresh cleared opening just sets the baseline. A
+        corroborated carried replug can include growth since its last raw
+        reading. Every dropped step is logged
         once with its size, gap and reason — a session priced from a short list
         is otherwise undiagnosable.
 
@@ -970,12 +1063,11 @@ class StatusTracker:
         vehicle absent, so one bad reading keeps the plug-in alive (#240). The
         total restarts at *every* plug-in boundary — a boot, or a disconnect
         observed since boot — whether or not the counter went backwards, so it
-        never spans two plug-ins (#195, #229). A plug-in that opens on a
-        counter the charger carried across the disconnect is then carried
-        itself: ``session_wh_carried`` says its ``wh`` is its own growth (the
-        carried fact is the previous tick's raw reading — 0 means the charger
-        cleared its counter while the vehicle was away, a figure means it did
-        not — and a boundary step the allowance drops withdraws it), and
+        never spans two plug-ins (#195, #229). ``session_wh_carried`` selects
+        per-tick growth when the counter includes older energy: a counter
+        carried across a replug, a judged rise, or a rollback opening a new
+        plug-in. The legacy generic bound can withdraw the replug inference,
+        not a timed restore judgment. Separately,
         ``block_carried`` says the block being written covers the plug-in, the
         fact the merge leans on when the charger restarted its timer (Half B).
         That block's boundary step may carry the charger's own creep but no more
@@ -1014,6 +1106,8 @@ class StatusTracker:
                     )
                 self.plug_in_live = False
                 self.vehicle_gone_seen = True
+                self._counter_rebase = None
+                self._seed_step_pending = False
                 self._clear_status_receipts()
             return 0.0
         # Charging means the car is plugged in: a charging tick breaks any run
@@ -1023,12 +1117,38 @@ class StatusTracker:
         # disconnect has been observed since its first charging tick; a boot
         # or a replug starts one here.
         same_plug_in = self.plug_in_live
+        earlier_charging_sample = same_plug_in and self.plug_in_counter_seen
+        timed_charging_baseline = step_gap is not None or (
+            self.deliverable_w is None and previous_charging_at is not None
+        )
         current = self.interval_energy
+        reading = None
+        judged = False
+        rolled = False
+        if self.interval_energy_fresh:
+            reading = _usable_reading(current)
+            rolled = self._judge_rollback(reading, raw_gap)
+            self.block_rolled_back |= rolled
+            baseline = _usable_reading(previous_energy)
+            if self._resume_close_at is not None:
+                wall_gap = (observed_at - self._resume_close_at).total_seconds()
+                step_gap = wall_gap if wall_gap >= 0 else None
+                self._resume_close_at = None
+            elif step_gap is None:
+                # A cached or missing opening may start the interval clock
+                # without delivering a charging baseline. Use the timed raw
+                # reading until the first usable charging delivery.
+                baseline, step_gap = self.raw_reading_wh, raw_gap
+            # The last raw reading and the last charging reading can be on
+            # opposite sides of this landing. Keep the rollback line, but
+            # still enforce the bound on the charging-to-charging step.
+            judged = self._judged_rise(reading, baseline, step_gap, report=not rolled)
         if not same_plug_in:
             if self.vehicle_gone_seen:
                 self._clear_status_receipts()
             self._resume_target = self._resume_wh = None
             self.plug_in_live = True
+            self.plug_in_counter_seen = False
             self.plug_in_started_at = observed_at
             self.session_wh_spanned_reset = False
             # The disconnect a carried (un-cleared) counter can follow, and the
@@ -1044,34 +1164,20 @@ class StatusTracker:
             # plug-in's energy is never inherited.
             self.session_wh = 0.0
             self.session_wh_reset_seen = False
-            # The baseline the carried test reads: the previous tick's *raw*
-            # reading, whatever state it reported, falling back to the last
-            # charging reading only when that tick had no reading at all. The
-            # raw one is what tells a cleared counter from a carried one: the
-            # charger that cleared it while the vehicle was away reports 0 on
-            # the unplug ticks, and one that did not keeps the figure -- the
-            # last *charging* reading cannot see that difference, because it
-            # predates the unplug (#229).
+        first_fresh = reading is not None and not earlier_charging_sample
+        timed_opening = first_fresh and raw_gap is not None
+        if first_fresh or not same_plug_in:
+            # The same #229 carry test applies whether charging opened on this
+            # delivery or on a cache/missing tick. Only a fresh raw observation
+            # establishes a timed pre-opening level; keep the legacy fallback
+            # when no such reading is available.
             baseline = (
-                self.session_energy
-                if _is_number(self.session_energy)
-                else previous_energy
+                self.raw_reading_wh if timed_opening
+                else self.session_energy if _is_number(self.session_energy) else previous_energy
             )
-            # The counter was carried across an observed replug (#229): the
-            # firmware does not always clear session_energy at unplug, so this
-            # plug-in's first reading can still hold the previous session's
-            # energy. Its figure is then its own growth, never the charger's
-            # cumulative.
-            #
-            # A baseline of zero (or none) carries nothing -- a cleared counter
-            # is a fresh start, and comparing against 0 would be vacuous and
-            # would hide a first reading no tick ever stepped from, the one
-            # figure the cumulative exists to carry. The first reading must
-            # also be at or above that baseline: a counter that dropped is not
-            # the previous one. No step allowance is applied here: a boundary
-            # step the step rule later drops as undeliverable clears the
-            # carried reading instead (below), so a jump too large to be this
-            # plug-in's own growth never leaves it vouched either.
+            # Zero carries nothing. A lower reading that could have regrown
+            # stays cumulative; judged rollbacks and impossible rises have
+            # their own accounting paths below.
             self.session_wh_carried = bool(
                 self.plug_in_opened_after_disconnect
                 and _is_number(current)
@@ -1080,16 +1186,48 @@ class StatusTracker:
                 and float(baseline) > 0
                 and float(current) >= float(baseline)
             )
-            if self.session_wh_carried:
+            if first_fresh and self.session_wh_carried and not (judged or rolled):
                 log(
                     f"session opened on a carried counter: "
                     f"{float(current):.0f} Wh at or above the previous "
                     f"session's {float(baseline):.0f} Wh after an observed "
                     f"disconnect; this plug-in records only its own growth"
                 )
+        if reading is not None:
+            self.plug_in_counter_seen = True
+        # With a timed raw reading but no fresh charging baseline in this
+        # plug-in, the first delivery uses only the raw evidence. Unknown
+        # capability keeps the legacy step from the last measured charge.
+        opening_baseline = (timed_opening and not timed_charging_baseline) or (
+            rolled and not earlier_charging_sample
+        )
+        if rolled:
+            # Keep the accepted plug-in sum, but let the rebase token (not
+            # the legacy sticky reset flag) veto raw arithmetic. A settled
+            # rollback is a usable continuation baseline for the next block.
+            self.session_wh_carried = True
+        if judged or rolled:
+            self._counter_rebase = _CounterRebase(reading, observed_at)
         step = None
         delta = 0.0
-        if _is_number(current) and _is_number(previous_energy):
+        opening_growth_gap = None
+        if judged:
+            self.session_wh_carried = self.block_carried = True
+            self.block_step_rejected = True
+        elif opening_baseline:
+            if (
+                timed_opening and not rolled and self.session_wh_carried
+                and previous_charging_at is not None and self.raw_seen_at > previous_charging_at
+                and self.raw_reading_wh == previous_energy
+            ):
+                # The later raw reading confirmed the carried closing level.
+                # Credit only growth since that reading, never the previous
+                # plug-in's charging gap or a cached opening value.
+                step = reading - self.raw_reading_wh
+                if 0 < step <= _interval_step_allowance(raw_gap, self.deliverable_w):
+                    delta = step
+                    opening_growth_gap = raw_gap
+        elif _is_number(current) and _is_number(previous_energy):
             step = float(current) - float(previous_energy)
             if step <= 0:
                 # A reset is a counter that went backwards *inside* an interval.
@@ -1102,12 +1240,13 @@ class StatusTracker:
                     # accumulated total keeps what came before and the
                     # charger's cumulative is from here on only the last
                     # epoch's (#195).
-                    self.session_wh_reset_seen = True
-                    log(
-                        f"interval step skipped: counter reset inside the open "
-                        f"interval ({step:.0f} Wh, {_gap_seconds(gap)}); "
-                        f"rebaselining"
-                    )
+                    if not rolled:
+                        self.session_wh_reset_seen = True
+                        log(
+                            f"interval step skipped: counter reset inside the open "
+                            f"interval ({step:.0f} Wh, {_gap_seconds(gap)}); "
+                            f"rebaselining"
+                        )
                 elif step < 0 and same_plug_in and not self._resumed_tail:
                     # Between blocks with the plug-in still connected, the
                     # same drop is a reset the plug-in survived, not a new
@@ -1115,13 +1254,14 @@ class StatusTracker:
                     # charger's cumulative restarts, and the record will span
                     # back to the plug-in's observed start so it merges with
                     # the pre-reset block's record (#212).
-                    self.session_wh_reset_seen = True
                     self.session_wh_spanned_reset = True
-                    log(
-                        f"interval step skipped: counter reset between "
-                        f"charging blocks while still plugged in "
-                        f"({step:.0f} Wh, {_gap_seconds(gap)}); rebaselining"
-                    )
+                    if not rolled:
+                        self.session_wh_reset_seen = True
+                        log(
+                            f"interval step skipped: counter reset between "
+                            f"charging blocks while still plugged in "
+                            f"({step:.0f} Wh, {_gap_seconds(gap)}); rebaselining"
+                        )
                 # A drop on a new plug-in's first reading needs no restart of
                 # its own: the plug-in boundary above always starts the
                 # accumulation fresh, cleared counter or not (#229).
@@ -1137,7 +1277,7 @@ class StatusTracker:
                     # though the counter stays at the elevated figure through
                     # the close (#245 PR-2).
                     self.block_step_rejected = True
-                    if not same_plug_in:
+                    if not same_plug_in or first_fresh:
                         # This tick opened the plug-in, so the dropped jump is
                         # the boundary step: too large to be one window's
                         # growth, it is no evidence that the counter is still
@@ -1158,6 +1298,8 @@ class StatusTracker:
                         f"cumulative, and a reset-seen or carried plug-in "
                         f"drops it from wh too, keeping the interval basis"
                     )
+        if first_fresh and self.session_wh_carried:
+            self.block_carried = True
         if self.open_interval is None:
             # A plug-in boundary the step < 0 test cannot see (#195): a reset
             # that landed exactly on 0 as the plug-in's last charging reading
@@ -1253,6 +1395,9 @@ class StatusTracker:
             # restart-mid-charge case (no state change, but no open interval
             # either) clears too.
             self.charging_stopped_at = None
+        if opening_growth_gap is not None:
+            # A checkpoint on the opening tick needs the measured raw span.
+            self.open_interval["span_gap"] = opening_growth_gap
         if not self.block_open_live and self.interval_energy_fresh:
             # The block opened without a positive freshly delivered counter --
             # on the seed, a cached replay, a zero, or nothing -- and this tick
@@ -1277,15 +1422,14 @@ class StatusTracker:
         # a finalized `wh` and the interval list share one observation basis
         # (#195).
         self.session_wh += delta
-        if (
-            self.block_seed_wh is not None and previous_energy == self.block_seed_wh
-            and self.block_first_step_wh is None
-            and delta > 0
-        ):
-            # The seeded baseline's first attributed step (#245 PR-2): the one
-            # this block measured from a persisted reading, so it can contain
-            # energy the previous document already holds.
-            self.block_first_step_wh = delta
+        if self._seed_step_pending and reading is not None:
+            # An equal delivery leaves the seed eligible. Once a fresh
+            # reading supplants it, revisiting its value does not make a
+            # later live step seed-derived.
+            measured_from_seed = previous_energy == self.block_seed_wh and self._counter_rebase is None
+            if measured_from_seed and delta > 0:
+                self.block_first_step_wh = delta
+            self._seed_step_pending = measured_from_seed and reading == self.block_seed_wh
         return delta
 
     def _note_stop_stamp(self, data, observed_at):
@@ -1422,13 +1566,12 @@ class StatusTracker:
         tick's disconnect is not a boundary the record before it lies across.
 
         The just-closed charging interval is written beside the aggregates. The
-        aggregates keep their meaning exactly: ``wh`` is the charger's
-        cumulative session_energy — unless a counter reset was observed while
-        the plug-in persisted, inside an open interval (#195) or between
-        blocks (#212), or the plug-in opened on a counter the charger carried
-        across an observed replug (#229), when that cumulative covers more than
-        this plug-in and ``wh`` becomes the tracker's per-tick accumulation,
-        the same deltas the interval list holds — ``elapsed`` its own timer,
+        default ``wh`` is the charger's cumulative session_energy. A reset
+        inside or between blocks (#195/#212), a carried replug (#229), or a
+        judged restore (#267) instead uses the per-tick accumulation. When a
+        rebased block merges with an existing row, it adds only its accepted
+        live growth to the archived prefix, not the raw jump or already
+        represented plug-in energy. ``elapsed`` remains the charger's timer,
         and ``started_at``/``ended_at`` the plug-in span — so an older reader,
         or a session with no interval (a restart that never saw growth), still
         works. A between-blocks reset also restarts the charger's timer, so a
@@ -1441,7 +1584,8 @@ class StatusTracker:
         reading — the same figure ``wh`` falls back to, ``energy`` here: the
         last charging observation when it reported a positive figure,
         otherwise the close tick's own positive figure. A checkpoint uses
-        the last trustworthy positive charging observation and its basis.
+        the last trustworthy positive charging sample for energy and receipts;
+        a newer judged reading may separately update its raw resume baseline.
         It is otherwise written on every
         session write (a new document, a merged one, a pending retry) and
         omitted when this write's own record has no usable raw figure, which
@@ -1466,10 +1610,13 @@ class StatusTracker:
         block_first_step_wh = self.block_first_step_wh
         block_open_live = self.block_open_live
         block_step_rejected = self.block_step_rejected
+        rolled_back = self.block_rolled_back
         energy = self.last_charging_energy
         elapsed = self.last_charging_elapsed
         resume_tail = self._resumed_tail
         sample = self._last_positive if checkpoint else None
+        counter_rebase = self._counter_rebase if sample is None else sample.counter_rebase
+        baseline_override = self._counter_rebase if checkpoint and self._counter_rebase is not counter_rebase else None
         if checkpoint:
             if sample is None:
                 return
@@ -1486,7 +1633,9 @@ class StatusTracker:
         if (
             counter is not None and acknowledged is not None and acknowledged.block is counter.block
             and acknowledged.ordinal < counter.ordinal
-            and (acknowledged.energy <= counter.energy or (reset_seen and acknowledged.energy <= session_wh))
+            and (acknowledged.energy <= counter.energy or (
+                (reset_seen or rolled_back) and acknowledged.energy <= session_wh
+            ))
         ):
             revisions = _recent_revisions((*revisions, *acknowledged.revisions), acknowledged.revisions[:1])
         seed_only = self._seed_only and block_seed_wh is not None and block_seed_wh > 0
@@ -1496,9 +1645,11 @@ class StatusTracker:
             self._clear_status_receipts()
             self.block_open_wh = None
             self.block_seed_wh = None
+            self._seed_step_pending = False
             self.block_first_step_wh = None
             self.block_open_live = False
             self.block_step_rejected = False
+            self.block_rolled_back = False
             self.last_charging_energy = None
             self.last_charging_elapsed = None
             self._last_positive = None
@@ -1532,11 +1683,10 @@ class StatusTracker:
             )
         # A reset seen while the plug-in persisted — inside an open interval
         # (#195) or between blocks (#212) — makes the charger's cumulative the
-        # last epoch's alone (the record that read 15.96 kWh beside intervals
-        # summing 48); a plug-in opened on a carried counter (#229) holds the
-        # previous session's energy in it outright. In both cases the
-        # accumulated per-tick total is this plug-in's observed energy. With
-        # neither, the charger's own cumulative is written exactly as before.
+        # last epoch's alone; a carried or restored counter may contain older
+        # energy (#229/#267). Use the per-tick total for this plug-in in either
+        # case; otherwise use the charger's cumulative. The merge handles any
+        # archived prefix.
         accumulated = (
             session_wh
             if (reset_seen or carried)
@@ -1544,7 +1694,7 @@ class StatusTracker:
         )
         if not (_is_number(accumulated) and accumulated > 0):
             accumulated = None
-        if resume_tail and reset_seen and self._resume_target is not None and accumulated is None:
+        if resume_tail and (reset_seen or carried) and self._resume_target is not None and accumulated is None:
             accumulated = 0.0
         if carried and accumulated is None and not resume_tail:
             # A carried plug-in nothing was ever observed growing in: the
@@ -1597,6 +1747,8 @@ class StatusTracker:
             block_first_step_wh=block_first_step_wh,
             block_open_live=block_open_live,
             block_step_rejected=block_step_rejected if sample is None else sample.step_rejected,
+            rolled_back=rolled_back if sample is None else sample.rolled_back,
+            counter_rebased=counter_rebase is not None,
             carried_accumulation=carried,
             reset_seen=reset_seen,
             live_pair_wh=self.live_consecutive_wh if sample is None else sample.live_pair_wh,
@@ -1607,6 +1759,7 @@ class StatusTracker:
             self._project_session, record,
             _vehicle_connected(data) if sample is None else sample.vehicle_connected, merge_facts,
             checkpoint=checkpoint, force=force, seed_revision=seed_revision, seed_only=seed_only,
+            counter_rebase=counter_rebase, baseline_override=baseline_override,
             basis_days=basis_days,
             disconnected=self._boot_disconnect, resume_target=self._resume_target,
             resume_wh=self._resume_wh,
@@ -1623,7 +1776,7 @@ class StatusTracker:
 
     def _project_session(
         self, record, vehicle_connected, merge_facts, *, checkpoint, force, seed_revision, seed_only, basis_days,
-        disconnected, resume_target, resume_wh, write_timeout,
+        counter_rebase, baseline_override, disconnected, resume_target, resume_wh, write_timeout,
     ):
         """Return false if the projection still needs a read or an atomic move."""
         marker = self._retiring_marker
@@ -1682,6 +1835,11 @@ class StatusTracker:
             trim_wh = 0.0
         if merged is None:
             return not checkpoint
+        if baseline_override is not None:
+            # The rejected tick need not have a timer. Keep the older
+            # sample's interval, energy and receipts, but resume from the raw
+            # counter and acquisition time of the judgment.
+            merged.update(counter_close_wh=baseline_override.energy, ended_at=baseline_override.at)
         merged_id = merged.pop("_id", None)
         if merged_id in self._foreign_open_after_move and target.stored.get(OPEN_FIELD) is True:
             log(f"session {merged_id} is open under foreign ownership; discarded overlapping close")
@@ -1718,6 +1876,19 @@ class StatusTracker:
                 first_day = next(iter(basis_days))
                 excluded[first_day] = excluded.get(first_day, 0.0) + trim_wh
             local_basis = (base, version, live_days, excluded)
+        if not checkpoint:
+            close = record.get("counter_close_wh")
+            destination.settles_rebase = (
+                (counter_rebase, close) if counter_rebase is not None and close is not None
+                and close == merged.get("counter_close_wh") else None
+            )
+            # The boot-prefix projection already carries its exclusion into
+            # archive priming. Ordinary closed prefixes need the live debit.
+            boot_row = self.boot_session_prefix is not None and session_id == self.boot_session_prefix[0]
+            destination.seed_overlap = (
+                (next(iter(basis_days)), trim_wh)
+                if trim_wh and basis_days and not boot_row else None
+            )
         if reverse or split:
             if checkpoint:
                 self._seq += 1
@@ -1735,11 +1906,14 @@ class StatusTracker:
             attempted_before = destination.attempted
             if attempted_before is not None and (
                 self.open_interval.get("checkpoint_attempt_wh") == merge_facts["live_wh"]
+                and attempted_before.get("counter_close_wh") == merged.get("counter_close_wh")
+                and (baseline_override is None or attempted_before.get("ended_at") == baseline_override.at)
             ):
-                # Resolve the exact payload on a plateau, not a new seq with
-                # the same energy. If it did not land, retry that payload.
+                # On an unchanged plateau, resolve or retry the exact payload.
                 merged = attempted_before
             else:
+                # A rebase changes the resume baseline without adding Wh.
+                # _commit_session resolves the earlier payload before CAS.
                 self._seq += 1
                 merged.update({OPEN_FIELD: True, "writer": self.writer, "seq": self._seq})
         else:
@@ -2038,6 +2212,14 @@ class StatusTracker:
         self._pending_live_basis.pop(target.id, None)
         if local_basis is not None:
             self.boot_local_projection_bases[_version_key(target.version)] = local_basis
+        if not checkpoint and target.settles_rebase is not None:
+            rebase, close = target.settles_rebase
+            target.settles_rebase = None
+            if self._counter_rebase is rebase and (target.stored or {}).get("counter_close_wh") == close:
+                self._counter_rebase = None
+        if not checkpoint and target.seed_overlap is not None:
+            self._exclude_seed_overlap(*target.seed_overlap)
+            target.seed_overlap = None
         marker = self._retiring_marker
         if not checkpoint and marker is not None and marker.target is target:
             self._retiring_marker = None
@@ -2079,13 +2261,20 @@ class StatusTracker:
     def checkpoint_session(self, reason, force=False, *, write_timeout=None):
         """Persist the last charging observation without consuming block facts."""
         interval, sample = self.open_interval, self._last_positive
-        if interval is None or sample is None or self._last_observation is None:
+        if interval is None or self._last_observation is None:
+            return
+        target = self._checkpoint_target or (self._resume_target if self._resumed_tail else None)
+        rebase = self._counter_rebase
+        correction_due = (
+            target is not None and rebase is not None and interval.get("checkpoint_rebase") is not rebase
+        )
+        if sample is None and not correction_due:
             return
         data, observed_at, observed_boot = self._last_observation
         if data.get("state") != 3:
             return
         if not force:
-            if sample.interval_wh <= interval.get("checkpoint_wh", 0.0):
+            if not correction_due and sample.interval_wh <= interval.get("checkpoint_wh", 0.0):
                 return
             now = time.monotonic()
             if now < interval["checkpoint_at"]:
@@ -2113,10 +2302,37 @@ class StatusTracker:
             except Exception as exc:
                 log(f"session checkpoint ownership lookup failed ({exc}); will retry")
                 return
-        if self._finalize_session(data, checkpoint=True, force=force, observed_at=observed_at,
-                                  observed_boot=observed_boot, write_timeout=write_timeout):
+        if sample is None:
+            # A timer-less first tick after resuming can correct the inherited
+            # baseline without producing a new measured sample.
+            confirmed = self._checkpoint_baseline(target, rebase, write_timeout=write_timeout)
+        else:
+            confirmed = self._finalize_session(
+                data, checkpoint=True, force=force, observed_at=observed_at,
+                observed_boot=observed_boot, write_timeout=write_timeout,
+            )
+        if confirmed:
             # Only a write or an exact CAS readback confirms saved growth.
-            interval["checkpoint_wh"] = sample.interval_wh
+            if sample is not None:
+                interval["checkpoint_wh"] = sample.interval_wh
+            interval["checkpoint_rebase"] = rebase
+
+    def _checkpoint_baseline(self, target, rebase, *, write_timeout):
+        if self._checkpoint_move is not None:
+            return False  # Only the regular projection can resolve a pending row move.
+        stored = target.attempted or target.stored or {}
+        if stored.get(OPEN_FIELD) is not True:
+            return False
+        if (stored.get("counter_close_wh"), stored.get("ended_at")) == (rebase.energy, rebase.at):
+            payload = stored  # Confirm an ambiguous write without another generation.
+        else:
+            self._seq += 1
+            payload = {**stored, "counter_close_wh": rebase.energy, "ended_at": rebase.at,
+                       "writer": self.writer, "seq": self._seq}
+        if self._write_session(target.id, payload, target=target, checkpoint=True, write_timeout=write_timeout):
+            self._checkpoint_target = target
+            return True
+        return False
 
     def drain_session(self, *, write_timeout):
         """Clear checkpoint prerequisites before spending budget on unrelated closes."""
@@ -2344,6 +2560,8 @@ def _merge_session_projection(
     block_first_step_wh=None,
     block_open_live=False,
     block_step_rejected=False,
+    rolled_back=False,
+    counter_rebased=False,
     carried_accumulation=False,
     reset_seen=False,
     live_pair_wh=None,
@@ -2485,10 +2703,12 @@ def _merge_session_projection(
     ``block_step_rejected`` accumulation (``carried_accumulation``) is the
     second: its ``wh`` deliberately excludes a jump the allowance called
     physically impossible, so the raw delta would re-admit exactly that energy.
-    Both fall back to the legacy accepted basis.
+    A judged restore additionally vetoes raw provenance across an empty
+    pause. If the existing identity rules select a merge, only the new
+    block's accepted delta is added to the settled prefix.
     """
     seed_represented = (
-        _usable_opening(block_seed_wh) is not None
+        not (rolled_back or counter_rebased) and _usable_opening(block_seed_wh) is not None
         and record["wh"] >= block_seed_wh
         and not (block_open_live and _cleared_boundary(
             block_seed_wh, _usable_opening(block_open_wh), _usable_counter_close(record.get("counter_close_wh")),
@@ -2557,7 +2777,9 @@ def _merge_session_projection(
     opening_text = "unknown" if block_open is None else f"{block_open:g} Wh"
     delta = None
     cleared_boundary = False
-    if not reset_seen and not (block_step_rejected and carried_accumulation):
+    # A judged rollback proves neither continuation nor regrowth from zero:
+    # the landing level is old energy, even if it is below the stored close.
+    if not (reset_seen or rolled_back or counter_rebased or (block_step_rejected and carried_accumulation)):
         # ``reset_seen`` is the first exclusion: a reset inside this block made
         # its wh the per-tick accumulation, and the raw delta can sit below
         # that accumulation, which no merge may write. A carried or vouched
@@ -2679,6 +2901,20 @@ def _merge_session_projection(
             f"closed {block_close:g} Wh; fused into the previous document "
             f"(wh {existing_wh:g} -> {merged['wh']:g} Wh)"
         )
+    elif delta is None and counter_rebased and not resumed and live_wh is not None:
+        # Identity was decided above. The candidate is the settled prefix (or
+        # the latched pre-checkpoint base), so only this block's accepted
+        # growth is new. Neither the process-wide plug-in sum nor the raw
+        # counter can tell how much of that prefix this process observed.
+        # Compare the accepted seed step to the selected prefix, not the
+        # latched opening or the rebased close. Even a step that ends below
+        # the prior close can be entirely represented by that prefix.
+        overlap = _stale_seed_trim(block_seed_wh, block_first_step_wh, previous_close)
+        if overlap is not None:
+            trim_wh = min(overlap, block_first_step_wh, live_wh)
+            new_intervals = _trim_first_interval(new_intervals, trim_wh)
+            log(f"rebased merge: stale seed step trimmed by {trim_wh:g} Wh")
+        merged["wh"] = existing_wh + live_wh - (trim_wh or 0.0)
     elif delta is None:
         # max, not sum: wh on either side already covers the whole plug-in --
         # the charger's cumulative when no reset was seen, or the per-tick
@@ -2911,7 +3147,7 @@ def _stale_seed_trim(seed_wh, first_step_wh, previous_close):
     when the continuation rule has misclassified that epoch (its own accepted
     limit) this removes genuinely measured energy as well.
     """
-    if first_step_wh is None:
+    if first_step_wh is None or previous_close is None:
         return None
     if not (_is_number(seed_wh) and math.isfinite(float(seed_wh))):
         return None

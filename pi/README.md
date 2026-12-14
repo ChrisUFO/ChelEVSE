@@ -1400,9 +1400,12 @@ readback, and writes, with SDK retries disabled. This limits how long a
 stalled periodic RPC holds the apply lock when systemd starts its 90 s stop
 window. Shutdown uses a separate deadline: 82 s from stop for history and
 session RPCs (up to 5 s each), with the final 8 s reserved for day-close
-markers and overhead. Idle and already-saved stationary energy add no writes. Clean shutdown
-still forces a checkpoint without waiting for the deadline. The projected
-`ended_at` is the last trustworthy positive charging observation.
+markers and overhead. Idle and unchanged plateaus add no periodic writes. A
+judged rebase can require a checkpoint correction at unchanged Wh: it saves
+the new raw close and its acquisition time without advancing the measured
+interval or status receipts when the sample has no usable timer. Clean
+shutdown still forces a checkpoint without waiting for the deadline. Otherwise
+the projected `ended_at` is the last trustworthy positive charging observation.
 The projection adds `open: true`, an ephemeral process `writer` token and a
 monotonically increasing `seq` within that writer. An in-progress document is
 readable exactly like a closed session: History can price its archived prefix
@@ -1414,7 +1417,9 @@ On boot the bridge looks up the explicit `open` marker. It measures subsequent
 growth from that document's `counter_close_wh`, not the status seed, and keeps
 its archived `wh` separately for the accumulated path. The stored tail is
 the same charging block and is extended once, even if the charger timer moves
-its aggregate start. A connected pause without a corroborating positive close
+its aggregate start or the first reading is judged a restored counter. The
+single interval is priced over its full extended span, as for any resume.
+A connected pause without a corroborating positive close
 keeps the checkpoint resumable; only a freshly observed numeric `vehicle: 0`
 confirms that the car left during downtime. A missing or cached vehicle reading
 does not prove it. A zero or missing reading at shutdown does not replace the
@@ -1455,9 +1460,11 @@ it, the same observation basis as `intervals`. That happens when the bridge saw
 the counter reset while the plug-in persisted — inside a charging block (#195)
 or between blocks (#212) — so the cumulative is only the last epoch's, and when
 the plug-in opened after an observed disconnect on a counter the charger did not
-clear (#229 — _carried_: the previous tick's raw reading was a figure, since a
-cleared counter reports `0`, and this plug-in's first reading is at or above
-it), so the cumulative still holds the previous session's energy. A
+clear (#229 — _carried_: the last fresh raw reading was positive, since a
+cleared counter reports `0`, and this plug-in's first fresh reading is at or above
+it), so the cumulative still holds the previous session's energy. A judged
+restore rise or a rollback opening a new plug-in also uses this accumulated
+basis (#267): the older counter level is not energy this plug-in drew. A
 carried plug-in that never grew writes no record at all, rather than a phantom
 holding the previous session's figure. `elapsed` is seconds — the charger's own
 timer, which a mid-plug-in restart resets, so read it as the charger's view
@@ -1513,9 +1520,14 @@ equality is _not_ universal:
   and bridges between #195 and #212 shed a between-blocks reset's pre-reset
   epochs from `wh` — the resume-band shape whose list exceeds `wh` and is
   priced as a bounded undercount by the aggregate;
-- a **dropped implausible step** stays in the charger's cumulative: `wh` keeps
-  it in a plain plug-in while the list goes short, and in a reset-seen plug-in
-  `wh` drops it too — keeping the interval basis;
+- a **judged restored-counter rise** adds nothing to `wh` or the interval.
+  Subsequent growth is measured from the new baseline, and the raw jump
+  cannot come back through the merge. A **rollback** that opens a new plug-in
+  similarly keeps only its measured growth; one inside the same plug-in
+  preserves its accumulated epochs;
+- a **dropped implausible step** with no known charger capability stays in the
+  charger's cumulative: `wh` keeps it in a plain plug-in while the list goes
+  short, and in a reset-seen plug-in `wh` drops it too — keeping the interval basis;
 - a **wall-clock step** with no measured span (below) leaves that interval's
   energy in `wh` and in no interval.
 
@@ -1536,22 +1548,39 @@ too-coarse reading), there is no duration to anchor the pair to: nothing is
 written, and the energy stays in `wh` like any other unmeasured part of the
 session. The stored shape stays `{started_at, ended_at, wh}` either way.
 
-A step is attributed only when the charger could have delivered it: at most
-`MAX_INTERVAL_POWER_W` (25 kW, more than twice the 48 A ceiling) × the measured
-seconds between the two readings, plus a small floor — so a legitimate step
-after a long outage is kept and an impossible jump is not. The gap is measured
-with `CLOCK_BOOTTIME`, which keeps counting across suspend (falling back to
-`time.monotonic()` where the platform lacks it), so a Pi that suspends
-mid-charge is judged on the time that actually elapsed rather than the awake
-time. Every other timer in the bridge stays on `time.monotonic()`.
+The session writer judges counter steps against the highest positive
+`pilot` (A) × `voltage` (V) it has seen this process, including the status
+seed. This is advertised capability, not instantaneous `power` or `amp`;
+a later lower pilot does not shrink it. The allowance in Wh is
+`min(25,000 W, 1.25 × capability in W) × gap in hours + 50 Wh`.
+Without a capability reading, the legacy 25 kW bound still applies.
+A rise above the allowance is a restored counter, not energy. A drop is a
+rollback only if its landing level exceeds what the charger could have
+regrown from zero in the gap.
+
+The bridge measures from the previous fresh usable charging reading in
+the same plug-in. On a new plug-in it discards the prior charging gap and
+measures from the last fresh raw reading (even if a cached or missing
+counter already opened the interval). If an unplugged reading confirms the
+previous charging close on a carried counter, the new plug-in receives
+positive opening growth that fits this raw gap. Rollbacks compare with
+the last fresh raw reading in any state. A rollback can still be a rise
+relative to the previous charging reading; that step must fit the rise
+allowance, and the tick still logs only the rollback. Cached MQTT replays
+do not advance either timestamp. The clock is
+`CLOCK_BOOTTIME`, including suspend (`time.monotonic()` on platforms that
+lack it). A checkpoint resume judges its first step using the wall-clock gap
+from the stored `ended_at`; a negative wall gap is unknown. A status seed
+alone has no counter observation time.
 
 A non-positive step is never negative energy: it is dropped and the tick's
 reading becomes the next baseline. What it means depends on where it happens,
 and each case has its own journal line:
 
 - `interval opened: baseline <n> Wh` — a fresh interval starts here (a new
-  plug-in, or the resume half of a pause). Its first reading is only a baseline;
-  a new plug-in's cleared counter is routine, not an anomaly.
+  plug-in, or the resume half of a pause). A first reading can establish the
+  baseline without adding energy; a new plug-in's cleared counter is routine,
+  not an anomaly.
 - `interval step skipped: counter reset inside the open interval (<Δ> Wh, <gap>)`
   — the counter went backwards while an interval was already open (a firmware
   restart mid-session). The step is dropped and the reading becomes the new
@@ -1566,8 +1595,13 @@ plugged in (<Δ> Wh, <gap>)` — the same reset observed at a block boundary
   boundary drop _after_ an observed disconnect stays silent: it is a new
   plug-in's cleared counter, and the accumulation simply restarts there — it
   must never span two plug-ins (#195).
+- `interval counter rebaselined: +<Δ> Wh in <gap> exceeds the <n> Wh deliverable …`
+  — a restored rise becomes the baseline; neither the interval nor `wh` gets the jump.
+- `interval counter rolled back: <Δ> Wh in <gap> to <reading> Wh …`
+  — the landing level could not have regrown from zero. This replaces the
+  reset line on that tick and rules out both cleared-epoch tests for the block.
 - `interval step dropped: <Δ> Wh in <gap> exceeds the <n> Wh the charger could
-deliver` — the step is physically impossible. The energy stays in the
+deliver` — the legacy generic bound dropped the step. The energy stays in the
   charger's cumulative and the interval stays short; in a reset-seen or
   carried plug-in `wh` drops it too, keeping the interval basis.
 - `interval span derived: wall clock moved back <step>s; <duration>s measured on
@@ -1595,14 +1629,14 @@ plug-in's accounting` — the plug-in's own boundary, logged once per plug-in on
 - `session opened on a carried counter: <n> Wh at or above the previous
 session's <m> Wh after an observed disconnect; this plug-in records only its own
 growth` — a plug-in opened on a counter the charger did not clear (#229). The
-  baseline it is read against is the previous tick's **raw** reading, whatever
-  state that tick reported: `0` there means the charger cleared its counter
-  while the vehicle was gone (nothing is carried), and a figure means it did
-  not. The first reading must be non-zero and at or above that figure. No step
-  allowance is applied to this test on its own: a boundary step the step rule
-  below drops as undeliverable — a jump larger than the elapsed gap allows —
-  withdraws the carried reading and leaves the plug-in on the cumulative path it
-  had before the fix, so a phantom's lack of growth cannot swallow its record.
+  first fresh charging reading is compared with the last fresh **raw** reading
+  whether charging opened directly or on a cached or missing counter.
+  A non-zero first reading at or above a positive raw baseline can be carried;
+  a lower, deliverable landing stays on the cumulative path. If no timed raw
+  reading is available, the bridge keeps the legacy baseline comparison.
+  The generic step bound can withdraw a carried reading when it drops the
+  boundary step. A judged restore or rollback instead follows the rebase rules
+  above.
 
 A stored interval carries no boottime sample (the document shape has no room for
 one), so a reversed pair read back from Firestore cannot be re-anchored: the
@@ -1646,8 +1680,8 @@ intervals for energy it did not observe.
 On a `state 3 → non-3` edge without a latched checkpoint candidate, the bridge
 looks up the most recent session. It **merges** the new record into it (keeping
 the earlier `started_at`, the later
-`ended_at`, and `max(elapsed)`, with `wh` decided by the rules below: `max`, or
-a continuation's raw difference) when the previous interval still
+`ended_at`, and `max(elapsed)`, with `wh` decided by the energy rules below)
+when the previous interval still
 touches the new one, the start is within 120 s, or the counters kept growing
 while the plug-in continued (with the previous record less than 48 hours old).
 That third test has two readings. Normally it needs the vehicle still plugged in
@@ -1747,10 +1781,21 @@ and lose the continuation, or, where `wh` sits below the close, keep the
 smaller. That applies to a carried or vouched block as much as to a plain one:
 the record's `wh` stops at its own close, so counting from that close counts
 each Wh once, and `max` is right only where the block's close equals the stored
-one (a pause that added nothing). One carried case is the exception: a block
-whose accumulation dropped a step the allowance called undeliverable keeps the
-legacy accepted basis (`max`), because its `wh` deliberately excludes that jump
-and the raw delta would re-admit exactly the energy the tracker rejected. A zero-growth pause therefore still logs
+one (a pause that added nothing). A carried accumulation that drops a step
+under the generic bound keeps the legacy accepted basis (`max`), because the
+raw delta would re-admit the rejected jump.
+A judged restore vetoes raw continuation and cleared-epoch arithmetic until
+the new baseline is settled or the plug-in ends, even across a pause with no
+growth or session write. If the existing identity rules select a merge, the
+settled prefix gains only the new block's accepted growth. When its first
+accepted seed-derived step before the restore overlaps the counter range
+already covered by that prefix, the overlap is removed from the aggregate,
+interval and live archive basis. An equal first poll can still leave the seed
+as the baseline; revisiting its value after a clear cannot. Once a rollback
+settles, a later clean block can continue from the
+confirmed raw close. The continuation rule gains no magnitude test because
+only the observations have a measured counter gap. An ordinary zero-growth
+pause can still log
 `counter continued … (0 Wh since that close)` — the line says the counter
 continued, not that energy was added. The document id, `started_at` and
 `elapsed` follow the merge rules above. The direction test alone cannot see a
@@ -1781,7 +1826,8 @@ interval — never from the earlier document's — so the merged list stays
 truthful without a flag and without trusting the per-tick accumulation. A step
 that is entirely pre-close energy is dropped rather than written as zero; the
 part of an outage the bridge never observed still stays in `wh` and in no
-interval, exactly like a mid-charge restart.
+interval, exactly like a mid-charge restart. The same overlap is excluded
+from the archive's session basis when the close is confirmed.
 
 The inference is arithmetic, so it has one wrong case. A **fresh** seed — a
 restart inside a cleared plug-in whose `status/current` already reports the new
@@ -1869,11 +1915,23 @@ intervals are concatenated in start order (one corrupt entry is dropped without
 discarding the rest, and the drop is logged), and the aggregates still cover the
 whole session even when the cap has folded the oldest blocks.
 
-**Accepted limits (#229, #263).** The pre-fix behaviour still covers what nothing the
+**Accepted limits (#229, #263, #267).** The pre-fix behaviour still covers what nothing the
 bridge persists can tell apart from a new session, the continuation path adds
 two under-counts of its own, and the debounced boundary adds one blind spot
 (#240):
 
+- a restored level already in the status seed, or delivered on the first
+  charging tick after boot with no observed counter baseline, remains
+  unjudged unless there is a timed open checkpoint. `status/current.updated_at`
+  measures writes (including liveness), not when the counter was observed;
+- missing capability leaves the generic bound. A long gap without fresh
+  observations can still hide a phantom rise or rollback landing that fits
+  what the charger could have delivered or regrown. Time since the previous
+  plug-in charged does not widen the opening allowance if the bridge has a
+  fresher raw reading from the unplugged period.
+  A rollback the bridge did not witness is also not identified. If a
+  rollback and replug overlap the previous record with no observed disconnect,
+  the identity rules can still merge them into one document;
 - with healthy observations and successful scheduled checkpoints during growing
   charge, an unclean stop can lose measured energy from a
   window of 300 s (cadence) plus the saved sample's age at checkpoint start

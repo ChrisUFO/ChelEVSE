@@ -29,6 +29,7 @@ STATE_LABELS = {
 # clock resolution so two ticks that land together cannot reject a real step.
 MAX_INTERVAL_POWER_W = 25000.0
 INTERVAL_STEP_FLOOR_WH = 50.0
+DELIVERABLE_HEADROOM = 1.25
 
 
 class CommandError(ValueError):
@@ -335,18 +336,19 @@ def _interval_clock():
     return time.monotonic()
 
 
-def _interval_step_allowance(gap):
-    """Energy one attribution step may carry, given seconds since the last one.
+def _interval_step_allowance(gap, power_w=None):
+    """Energy deliverable in ``gap`` seconds at the optional capability.
 
-    A step is measured between two charging readings, so the charger could have
-    delivered ``MAX_INTERVAL_POWER_W × gap`` in between; the floor covers clock
-    resolution and sub-second gaps, so two ticks that land together cannot
-    reject a real step. Callers pass only a measured gap: an unknown one has
-    nothing to judge (see ``_track_interval``).
+    Capability gets supply/current headroom, capped by the generic limit
+    used when it is unknown. The floor covers sampling jitter and rounding.
+    Callers pass only a measured gap: an unknown one has nothing to judge.
     """
     if not _is_number(gap) or gap <= 0:
         return INTERVAL_STEP_FLOOR_WH
-    return MAX_INTERVAL_POWER_W * float(gap) / 3600.0 + INTERVAL_STEP_FLOOR_WH
+    ceiling = MAX_INTERVAL_POWER_W if power_w is None else min(
+        MAX_INTERVAL_POWER_W, DELIVERABLE_HEADROOM * power_w
+    )
+    return ceiling * float(gap) / 3600.0 + INTERVAL_STEP_FLOOR_WH
 
 
 def _gap_seconds(gap):
