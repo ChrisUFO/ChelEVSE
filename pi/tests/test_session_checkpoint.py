@@ -412,6 +412,60 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertEqual(len(self.db.commits), 1)
         self.assertEqual(len(self.db.commits[0]), 2)
 
+    def test_foreign_version_during_split_retires_only_marker_and_unblocks_next_block(self):
+        old_id, _ = self.provisional_merge_then_reset()
+        doc = self.db.collection("sessions").document(old_id)
+        doc.update({"foreign": True})
+        self.tick(1, 100, 300, seconds=10)
+        self.assertEqual(doc.get().to_dict()["wh"], 6100)
+        self.assertTrue(doc.get().to_dict()["foreign"])
+        self.assertNotIn("open", doc.get().to_dict())
+        self.assertFalse(self.tracker.session_recovery_pending)
+        self.tick(1, 0, 0, vehicle=0)
+        self.tick(1, 0, 0, vehicle=0)
+        self.tick(3, 0, 0)
+        self.tick(3, 300, 300, seconds=300)
+        self.tracker.consider_session_checkpoint()
+        self.tick(1, 300, 300, seconds=10)
+        self.assertEqual(sorted(row["wh"] for row in self.db.data["sessions"].values()), [300, 6100])
+        self.assertFalse(self.tracker.session_recovery_pending)
+
+    def test_move_conflict_cannot_retire_a_foreign_open_generation(self):
+        old_id, _ = self.provisional_merge_then_reset()
+        doc = self.db.collection("sessions").document(old_id)
+        doc.update({"writer": "foreign", "seq": 1})
+        foreign = doc.get().to_dict()
+        self.tick(1, 100, 300, seconds=10)
+        self.assertFalse(self.tracker.session_recovery_pending)
+        self.tick(1, 0, 0, vehicle=0)
+        self.tick(1, 0, 0, vehicle=0)
+        self.tick(3, 0, 0)
+        self.tick(3, 300, 300, seconds=300)
+        self.tracker.consider_session_checkpoint()
+        self.assertEqual(self.only(), (old_id, foreign))
+        self.tick(1, 300, 300, seconds=10)
+        self.assertEqual(doc.get().to_dict(), foreign)
+        self.assertEqual(sorted(row["wh"] for row in self.db.data["sessions"].values()), [300, 6100])
+        self.assertFalse(self.tracker.session_recovery_pending)
+
+    def test_move_ack_readback_requires_exact_source_and_destination(self):
+        old_id, original = self.provisional_merge_then_reset()
+        self.db.lose_next_write_ack = True
+        get = FakeDocument.get
+
+        def change_source_after_commit(ref, **kwargs):
+            if ref.id == old_id:
+                ref.update({"foreign": True})
+            return get(ref, **kwargs)
+
+        with mock.patch.object(FakeDocument, "get", change_source_after_commit):
+            self.tick(1, 100, 300, seconds=10)
+        self.assert_split_reset_rows(old_id, {**original, "foreign": True})
+        self.assertFalse(self.tracker.session_recovery_pending)
+        self.assertNotEqual(self.tracker._last_finalized_session_id, next(
+            row_id for row_id in self.db.data["sessions"] if row_id != old_id
+        ))
+
     def test_repeated_periodic_ack_loss_does_not_duplicate_writes_or_rebase(self):
         self.begin()
         self.tick(1, 6000, 3600)
