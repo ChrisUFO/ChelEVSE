@@ -147,6 +147,25 @@ class SessionCheckpointTests(unittest.TestCase):
         self.tick(1, 1000, 900)
         self.assert_closed(9500)
 
+    def test_stop_at_in_block_zero_resumes_from_zero_without_splitting(self):
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                self.db = FakeDB()
+                self.tracker = bridge.StatusTracker(self.db)
+                self.now = self.start
+                self.begin()
+                self.tick(3, 0, 3601, seconds=1)
+                if restart:
+                    self.stop()
+                    session_id, checkpoint = self.only()
+                    self.assertEqual(checkpoint["wh"], 6000)
+                    self.restart()
+                self.tick(3, 2000, 4501)
+                self.tick(1, 2000, 4501)
+                if restart:
+                    self.assertEqual(self.only()[0], session_id)
+                self.assert_closed(8000)
+
     def test_crash_before_first_checkpoint_keeps_legacy_behavior(self):
         self.begin()
         self.restart()
@@ -213,6 +232,30 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertEqual(sorted(row["wh"] for row in self.db.data["sessions"].values()), [1200, 6000])
         self.assertNotIn("open", self.db.data["sessions"][old_id])
 
+    def test_two_fresh_boot_zeros_witness_a_distant_clear_before_regrowth(self):
+        for fresh in (True, False):
+            with self.subTest(second_zero_fresh=fresh):
+                self.db = FakeDB()
+                self.tracker = bridge.StatusTracker(self.db)
+                self.now = self.start
+                self.begin(100)
+                self.stop()
+                old_id, _ = self.only()
+                self.restart(wh=100)
+                self.tick(3, 0, 0, seconds=20000)
+                self.assertTrue(self.only()[1]["open"])
+                self.tick(3, 0, 1, seconds=1, counter_fresh=fresh)
+                self.tick(3, 300, 901)
+                self.tick(3, 400, 1801)
+                self.tick(1, 400, 1801)
+                rows = self.db.data["sessions"]
+                self.assertEqual(sorted(row["wh"] for row in rows.values()),
+                                 [100, 400] if fresh else [400])
+                self.assertEqual(rows[old_id]["wh"], 100 if fresh else 400)
+                for row in rows.values():
+                    self.assertNotIn("open", row)
+                    self.assertEqual(sum(iv["wh"] for iv in row["intervals"]), row["wh"])
+
     def test_repeated_boot_before_a_live_observation_is_idempotent(self):
         self.begin()
         self.stop()
@@ -245,6 +288,92 @@ class SessionCheckpointTests(unittest.TestCase):
         self.stop()
         self.restart()
         self.tick(3, 6000, 3600, seconds=1)
+        self.tick(1, 6000, 3600)
+        self.assert_closed(6000)
+
+    def test_restart_with_stale_charging_status_after_marker_removal(self):
+        for removal in ("normal close", "lost final close ack", "vehicle left"):
+            for restart in (False, True):
+                with self.subTest(removal=removal, restart=restart):
+                    self.db = FakeDB()
+                    self.tracker = bridge.StatusTracker(self.db)
+                    self.now = self.start
+                    self.begin()
+                    self.stop()
+                    session_id, _ = self.only()
+                    self.restart()
+                    if removal == "vehicle left":
+                        self.tick(1, 0, 0, vehicle=0)
+                    else:
+                        self.tick(3, 6000, 3600, seconds=1)
+                        self.db.lose_next_write_ack = removal == "lost final close ack"
+                        self.tick(1, 6000, 3600)
+                        self.assertEqual(bool(self.tracker.pending_sessions),
+                                         removal == "lost final close ack")
+                    expected = self.assert_closed(6000)
+                    if restart:
+                        self.restart()
+                    self.tick(1, 0, 0, seconds=3 * 86400, vehicle=0)
+                    rows = self.db.data["sessions"]
+                    self.assertEqual(sum(row["wh"] for row in rows.values()), 6000)
+                    self.assertEqual(self.only()[0], session_id)
+                    self.assertEqual(self.assert_closed(6000), expected)
+
+    def test_first_idle_seed_above_archived_close_still_writes(self):
+        self.begin()
+        self.tick(1, 6000, 3600)
+        self.restart(wh=7000)
+        self.tick(1, 0, 0, seconds=3 * 86400, vehicle=0)
+        self.assertEqual(sorted(row["wh"] for row in self.db.data["sessions"].values()), [6000, 7000])
+
+    def test_retirement_conflict_retries_exact_id_before_next_checkpoint_and_boot(self):
+        self.begin()
+        self.stop()
+        old_id, _ = self.only()
+        self.restart()
+        update = FakeDocument.update
+        get = FakeDocument.get
+        refreshes = 0
+
+        def race(ref, *args, **kwargs):
+            update(ref, {"foreign": "preserve"})
+            return update(ref, *args, **kwargs)
+
+        def offline(ref, *args, **kwargs):
+            nonlocal refreshes
+            if ref.id == old_id:
+                refreshes += 1
+                if refreshes > 1:
+                    raise RuntimeError("retirement refresh offline")
+            return get(ref, *args, **kwargs)
+
+        with (
+            mock.patch.object(FakeDocument, "update", race),
+            mock.patch.object(FakeDocument, "get", offline),
+        ):
+            self.tick(1, 0, 0, vehicle=0)
+            self.tick(3, 0, 0)
+            self.tick(3, 2000, 900)
+            self.checkpoint()
+            self.assertEqual([key for key, row in self.db.data["sessions"].items() if row.get("open")],
+                             [old_id])
+        self.tick(3, 2000, 901, seconds=1)
+        self.checkpoint()
+        rows = self.db.data["sessions"]
+        self.assertEqual(rows[old_id]["foreign"], "preserve")
+        self.assertNotIn("open", rows[old_id])
+        (next_id,) = [key for key, row in rows.items() if row.get("open")]
+        self.restart(wh=2000)
+        self.tick(3, 2500, 1800)
+        self.tick(1, 2500, 1800)
+        self.assertEqual(rows[next_id]["wh"], 2500)
+        self.assertNotIn("open", rows[next_id])
+
+    def test_ordinary_close_retains_interval_when_candidate_read_fails(self):
+        self.begin()
+        with mock.patch.object(FakeQuery, "stream", side_effect=RuntimeError("offline")):
+            self.tick(1, 6000, 3600)
+        self.assertFalse(self.db.data.get("sessions"))
         self.tick(1, 6000, 3600)
         self.assert_closed(6000)
 

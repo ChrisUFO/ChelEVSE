@@ -1207,6 +1207,45 @@ class MidChargeRestartLossTests(ArchiveBase):
         self.assertEqual(self.verdict_writes(), [])
         self.assertEqual(self.recon.basis.basis_for_day("2026-11-20"), 12000)
 
+    def test_clock_step_keeps_boot_prefix_whose_derived_end_is_after_startup(self):
+        self.seed_marker()
+        self.apply(_at(20, 10), 3, 0, 1000)
+        self.apply(_at(20, 11), 3, 6000, 1006)
+        self.apply(_at(20, 9), 3, 6000, 1006)
+        self.sink.drain_history()
+        (checkpoint,) = self.db.data["sessions"].values()
+        self.assertEqual(checkpoint["intervals"][0]["ended_at"], _at(20, 11))
+        self.recon = archive_reconcile.ArchiveReconciler(self.db)
+        self.recon._started_at = _at(20, 9) + timedelta(seconds=1)
+        self.tracker = archive_reconcile.SessionBasisTracker(self.db, basis=self.recon.basis)
+        self.tracker.seeded = True
+        self.tracker.total_energy = 1006
+        self.sink = bridge.StatusSink(self.db, self.tracker, _QuietNotifier())
+        self.apply(_at(20, 12), 1, 6000, 1006)
+        self.tick(_at(21, 12))
+        self.tick(_at(21, 13))
+        self.assertEqual(self.verdict_writes(), [])
+        self.assertEqual(self.recon.basis.basis_for_day("2026-11-20"), 6000)
+
+    def test_archive_waits_for_lookup_and_unclassified_marker_without_a_queue(self):
+        self.seed_marker()
+        self.apply(_at(20, 10), 3, 0, 1000)
+        self.apply(_at(20, 11), 3, 6000, 1006)
+        self.sink.drain_history()
+        self.recon = archive_reconcile.ArchiveReconciler(self.db)
+        self.recon._started_at = _at(20, 12)
+        self.tracker = archive_reconcile.SessionBasisTracker(self.db, basis=self.recon.basis)
+        self.sink = bridge.StatusSink(self.db, self.tracker, _QuietNotifier())
+        self.tick(_at(21, 12))
+        self.assertFalse(self.recon._primed)
+        self.tracker.seed()
+        self.tick(_at(21, 12))
+        self.assertFalse(self.recon._primed)
+        self.apply(_at(21, 12), 1, 6000)
+        self.tick(_at(21, 12))
+        self.assertTrue(self.recon._primed)
+        self.assertEqual(self.verdict_writes(), [])
+
     def test_a_mid_charge_restarts_intervals_are_disclosed_as_the_gap(self):
         # A bridge restart mid-charge keeps the record's wh whole (the
         # charger's cumulative) but its intervals carry only the

@@ -15,7 +15,7 @@ import bridge  # noqa: E402
 import status_sink  # noqa: E402
 import status_tracker  # noqa: E402
 from day_close import DayClosePublisher, closable  # noqa: E402
-from fakes import FakeBatch, FakeDB, FakeDocument  # noqa: E402
+from fakes import FakeBatch, FakeDB, FakeDocument, FakeQuery  # noqa: E402
 from write_policy import WritePolicy  # noqa: E402
 from write_counter import WriteCounter  # noqa: E402
 
@@ -470,6 +470,31 @@ class PublisherTests(unittest.TestCase):
         self.assertIn("status observation", self.close_logs()[0])
         self.assertEqual(self.db.commits, [[self.db.writes[-2]]])
         self.assertEqual(set(self.db.data["status"]), {"current"})
+
+    def test_midnight_settlement_waits_for_failed_open_lookup_and_live_classification(self):
+        self.now = datetime(2026, 11, 1, tzinfo=UTC)
+        started = self.now - timedelta(hours=1)
+        self.db.collection("sessions").document("overnight").set({
+            "started_at": started, "ended_at": self.now - timedelta(seconds=1),
+            "wh": 6000, "counter_close_wh": 6000, "elapsed": 3599,
+            "intervals": [{"started_at": started, "ended_at": self.now - timedelta(seconds=1),
+                           "wh": 6000}],
+            "open": True, "writer": "prior", "seq": 1,
+        })
+        self.db.data["status"] = {"current": {"state": 1, "total_energy": 100}}
+        tracker = self.sink.tracker
+        tracker.seeded = False
+        with mock.patch.object(FakeQuery, "stream", side_effect=RuntimeError("offline")):
+            tracker.seed()
+            self.observe(state=3, session=6000, elapsed=3600, vehicle=1)
+            self.assertFalse(self.marker_writes())
+            self.assertTrue(tracker.session_recovery_pending)
+        tracker._open_retry_at = 0
+        self.observe(state=3, session=6100, elapsed=3720, vehicle=1)
+        self.assertFalse(tracker.session_recovery_pending)
+        self.assertFalse(self.marker_writes())
+        self.observe(state=1, session=6100, elapsed=3720, vehicle=1)
+        self.assertEqual([day for day, _, _ in self.marker_writes()], [DAY])
 
     def test_slow_markers_delay_status_but_keep_the_observation(self):
         self.observe()
