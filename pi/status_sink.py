@@ -558,7 +558,13 @@ class StatusSink:
         """
         with self._lock:
             self.tracker.consider_history_flush()
+            self.tracker.consider_session_checkpoint()
             self._check_day_close()
+
+    def consider_session_checkpoint(self):
+        """Service the session checkpoint cadence without waiting for an apply."""
+        with self._lock:
+            self.tracker.consider_session_checkpoint()
 
     def drain_history(self, *, started_at=None):
         """Flush history, checkpoint/drain sessions, then check day-close markers.
@@ -782,6 +788,7 @@ class StatusSink:
         # (issue #94); rollover and session-close flushes fired inside the
         # record/observe calls above.
         tracker.consider_history_flush()
+        tracker.consider_session_checkpoint()
         # Run after the full tracker update: a rollover drain can happen
         # before observe() has updated the open interval in this same apply.
         valid_observation = status_fresh and complete and _is_number(fields.get("state"))

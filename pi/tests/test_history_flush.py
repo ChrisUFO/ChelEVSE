@@ -373,6 +373,39 @@ class SinkIntervalTests(unittest.TestCase):
         (write,) = self.history_writes()
         self.assertAlmostEqual(write[3]["kwh"]._value, 0.04)
 
+    def test_apply_checkpoints_a_growing_block(self):
+        start = datetime(2026, 10, 21, 21, 0, tzinfo=UTC)
+        self.apply(start, state=3, session_energy=0, elapsed=0, total_energy=100)
+        self.clock.advance(300)
+        self.apply(start + timedelta(seconds=300), state=3, session_energy=150,
+                   elapsed=300, total_energy=100.15)
+        (row,) = self.db.data["sessions"].values()
+        self.assertEqual(row["wh"], 150)
+        self.assertIs(row["open"], True)
+
+    def test_scheduler_covers_a_silent_charger_without_duplicate_writes(self):
+        start = datetime(2026, 10, 21, 21, 0, tzinfo=UTC)
+        self.apply(start, state=3, session_energy=0, elapsed=0, total_energy=100)
+        self.clock.advance(60)
+        self.apply(start + timedelta(seconds=60), state=3, session_energy=30,
+                   elapsed=60, total_energy=100.03)
+        self.assertFalse(self.db.data.get("sessions"))
+        self.clock.advance(300)
+        checkpoint = self.tracker.consider_session_checkpoint
+        with mock.patch.object(bridge.time, "clock_gettime", return_value=self.clock()):
+            with mock.patch.object(self.tracker, "consider_session_checkpoint") as consider:
+                def locked_checkpoint():
+                    self.assertTrue(self.sink._lock.locked())
+                    checkpoint()
+
+                consider.side_effect = locked_checkpoint
+                bridge._status_scheduler_tick(self.sink)
+                self.assertEqual(consider.call_count, 2)
+        self.assertEqual([w[1] for w in self.db.writes if w[1] in ("history", "sessions")],
+                         ["history", "sessions"])
+        (row,) = self.db.data["sessions"].values()
+        self.assertEqual(row["wh"], 30)
+
     def test_idle_energy_waits_for_a_non_interval_flush_point(self):
         # Standby creep while idle never triggers the interval (0 idle
         # writes); the energy rides until a rollover, close or shutdown.
