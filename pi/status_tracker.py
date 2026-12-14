@@ -246,6 +246,7 @@ class StatusTracker:
         # of a run's writes.
         self.counter = counter or WriteCounter()
         self.total_energy = None
+        self.total_step_wh = None
         self.history_seen_at = None
         self.state = None
         self.charger_online = None
@@ -2394,7 +2395,10 @@ class StatusTracker:
         since the last observation (``history_seen_at``) so a corrupt meter
         jump cannot pollute daily history, while a transient ``0`` reading
         when ``total_energy > 0`` is ignored without wiping the baseline.
+        Expose the raw step in Wh for a session observation on the same tick,
+        independent of the history accumulator's acceptance and flush rules.
         """
+        self.total_step_wh = None
         if not _is_number(total) or not math.isfinite(total):
             return
         total = float(total)
@@ -2422,6 +2426,7 @@ class StatusTracker:
             return
         gap = None if self.history_seen_at is None else now - self.history_seen_at
         delta = total - previous
+        self.total_step_wh = delta_wh = delta * 1000.0
         if delta < 0:
             log("total_energy reset; rebaselining history")
             self.total_energy = total
@@ -2432,7 +2437,6 @@ class StatusTracker:
             self.history_seen_at = now
             return
         allowed_wh = _interval_step_allowance(gap) if _is_number(gap) else None
-        delta_wh = delta * 1000.0
         if allowed_wh is not None and delta_wh > allowed_wh:
             log(
                 f"history step dropped: {delta:.3f} kWh ({delta_wh:.0f} Wh) in "
