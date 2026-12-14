@@ -4460,6 +4460,36 @@ class CloseTickCreditTests(unittest.TestCase):
         self.assertNotIn("open", row)
         self.assertEqual(self.refusals(), [])
 
+    def test_credited_close_reconciles_with_a_prefix_ahead_of_the_boot_seed(self):
+        for has_raw_close, reading, lifetime_step, growth in (
+            (True, 1125, 125, 125), (False, 1125, 125, 125), (True, 975, 25, 0),
+        ):
+            with self.subTest(has_raw_close=has_raw_close, reading=reading):
+                db = FakeDB()
+                start = self.now - timedelta(seconds=1800)
+                end = self.now - timedelta(seconds=60)
+                prefix = {
+                    "started_at": start, "ended_at": end, "elapsed": 1740, "wh": 1000,
+                    "intervals": [{"started_at": start, "ended_at": end, "wh": 1000}],
+                }
+                if has_raw_close:
+                    prefix["counter_close_wh"] = 1000
+                db.data["sessions"] = {"prefix": prefix}
+                db.data["status"] = {"current": {
+                    "state": 3, "session_energy": 950, "elapsed": 1800, "total_energy": 700,
+                }}
+                basis = bridge.ArchiveReconciler(db).basis
+                self.db = db
+                self.tracker = bridge.SessionBasisTracker(db, basis=basis)
+                self.assertTrue(self.tracker.seed())
+                self.sink = bridge.StatusSink(db, self.tracker, mock.Mock())
+                self.tick(3, 950, 1810, 700, fresh=False)
+                self.assertFalse(self.tracker.block_open_live)
+                self.tick(2, reading, 2110, 700 + lifetime_step / 1000, step=300)
+                self.assert_close(1000 + growth, max(1000, reading), [1000, growth] if growth else [1000])
+                self.assertEqual(list(db.data["sessions"]), ["prefix"])
+                self.assertEqual(basis.basis_for_day("2026-12-07"), growth)
+
 
 class RestoredCounterTests(unittest.TestCase):
     def setUp(self):

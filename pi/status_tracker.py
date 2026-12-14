@@ -891,7 +891,7 @@ class StatusTracker:
             # A seeded state lets the first tick after a restart close a
             # session that ended while the bridge was down; with no seed the
             # first tick only establishes state.
-            self._finalize_session(data, observed_at=observed_at, observed_boot=now,
+            self._finalize_session(data, observed_at=observed_at, observed_boot=now, close_credited=delta > 0,
                                    write_timeout=write_timeout)
             # The session edge is a history flush point (issue #94): the
             # energy observed during the session lands before the tracker
@@ -1000,6 +1000,7 @@ class StatusTracker:
             )
             reason = f"session_energy {step:+.0f} Wh but {meter}"
         else:
+            self._note_seed_step(previous, reading, step)
             self.open_interval["wh"] += step
             self.session_wh += step
             self.last_charging_energy = self.interval_energy = reading
@@ -1464,7 +1465,12 @@ class StatusTracker:
         # a finalized `wh` and the interval list share one observation basis
         # (#195).
         self.session_wh += delta
-        if self._seed_step_pending and reading is not None:
+        if reading is not None:
+            self._note_seed_step(previous_energy, reading, delta)
+        return delta
+
+    def _note_seed_step(self, previous_energy, reading, delta):
+        if self._seed_step_pending:
             # An equal delivery leaves the seed eligible. Once a fresh
             # reading supplants it, revisiting its value does not make a
             # later live step seed-derived.
@@ -1472,7 +1478,6 @@ class StatusTracker:
             if measured_from_seed and delta > 0:
                 self.block_first_step_wh = delta
             self._seed_step_pending = measured_from_seed and reading == self.block_seed_wh
-        return delta
 
     def _note_stop_stamp(self, data, observed_at):
         """Record ``charging_stopped_at`` on the charging-state stop edge.
@@ -1588,7 +1593,8 @@ class StatusTracker:
         return {**target.stored, "_id": target.id}, target
 
     def _finalize_session(
-        self, data, *, checkpoint=False, force=False, observed_at=None, observed_boot=None, write_timeout=None
+        self, data, *, checkpoint=False, force=False, observed_at=None, observed_boot=None,
+        write_timeout=None, close_credited=False,
     ):
         """Write (or merge into) the record for a just-ended charging session.
 
@@ -1789,6 +1795,7 @@ class StatusTracker:
             block_seed_wh=block_seed_wh,
             block_first_step_wh=block_first_step_wh,
             block_open_live=block_open_live,
+            close_credited=close_credited,
             block_step_rejected=block_step_rejected if sample is None else sample.step_rejected,
             rolled_back=rolled_back if sample is None else sample.rolled_back,
             counter_rebased=counter_rebase is not None,
@@ -2605,6 +2612,7 @@ def _merge_session_projection(
     block_seed_wh=None,
     block_first_step_wh=None,
     block_open_live=False,
+    close_credited=False,
     block_step_rejected=False,
     rolled_back=False,
     counter_rebased=False,
@@ -2895,6 +2903,15 @@ def _merge_session_projection(
         and not (overlaps or close_start or cumulative or resumed or latched_merge)
     ):
         return dict(record), seed_represented, 0.0
+    credited_seed_step = close_credited and not block_open_live and block_first_step_wh is not None
+    if (
+        credited_seed_step and delta is None and not cleared_boundary
+        and not (reset_seen or rolled_back or counter_rebased or block_step_rejected)
+        and previous_close is not None and block_close is not None
+    ):
+        # The selected prefix already covers the stale part of the seed step.
+        # The close measures growth within that merge, not the block's identity.
+        delta = max(0.0, block_close - previous_close)
     merged = dict(record)
     # ``_write_session`` replaces the whole projection, so a
     # merged write must copy every field it keeps by hand. Provenance belongs
@@ -2911,6 +2928,7 @@ def _merge_session_projection(
     # and a cleared epoch's close is a different epoch's figure.
     if (
         not cleared_boundary
+        and not close_credited
         and provenance is not None
         and _seeded_close_unconfirmed(block_seed_wh, block_open_live)
     ):
@@ -2975,6 +2993,14 @@ def _merge_session_projection(
             log(f"resumed accumulation stands on {resume_wh:g} Wh")
             projected += resume_wh
         merged["wh"] = max(existing_wh, projected)
+        if credited_seed_step and previous_close is None and not (
+            carried_accumulation or reset_seen or counter_rebased or rolled_back
+        ):
+            # A legacy prefix has no raw baseline. It can settle only the
+            # part of this seed-derived step the merged aggregate adds.
+            trim_wh = max(0.0, block_first_step_wh - (merged["wh"] - existing_wh))
+            if trim_wh:
+                new_intervals = _trim_first_interval(new_intervals, trim_wh)
     else:
         # The counter continued: the raw difference is the energy drawn since
         # the previous document's own close, so it adds to the previous figure
@@ -2982,10 +3008,12 @@ def _merge_session_projection(
         # the two figures have different bases (the prior's wh may already hold
         # an earlier epoch, and the block's may be the accumulation).
         merged["wh"] = existing_wh + delta
-        merged["counter_close_wh"] = block_close
+        merged["counter_close_wh"] = max(previous_close, block_close) if credited_seed_step else block_close
         trim_wh = _stale_seed_trim(block_seed_wh, block_first_step_wh, previous_close)
         trimmed_note = ""
         if trim_wh is not None:
+            if credited_seed_step:
+                trim_wh = min(trim_wh, block_first_step_wh)
             new_intervals = _trim_first_interval(new_intervals, trim_wh)
             trimmed_note = f"; stale seed step trimmed by {trim_wh:g} Wh"
         log(
@@ -3130,8 +3158,8 @@ def _seeded_close_unconfirmed(block_seed_wh, block_open_live):
 
     ``block_seed_wh`` is set when the seed reported state 3 with a usable
     reading, and ``block_open_live`` says whether the block's opening reading
-    came from a usable live charging tick. Only a live opening confirms the
-    close: a block whose first live readings carried no usable
+    came from a usable live charging tick. Apart from a separately credited
+    close, a block whose first live readings carried no usable
     ``session_energy`` keeps the seeded baseline as its opening (the tracker's
     ``interval_energy`` is still the seed and no live tick supplied it), and
     that provenance -- not the values matching -- is the replay case: the
