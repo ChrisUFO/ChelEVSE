@@ -1681,15 +1681,6 @@ class StatusTracker:
         if (reverse or split) and checkpoint and not force:
             # Keep the durable projection in place until close or clean stop.
             return False
-        if split and not checkpoint:
-            # A periodic merge borrowed an older closed row. New evidence can
-            # make the ordinary close split. Don't roll the saved energy back
-            # mid-block; restore the old row by CAS before writing the split.
-            if not self._write_session(
-                target.id, candidate, target=target, checkpoint=True, write_timeout=write_timeout,
-            ):
-                return False
-            active_target = None
         id_start = merge_facts["plug_in_started_at"] if disconnected else merged["started_at"]
         destination = target if reverse else (None if split else active_target) or (
             target if merged_id is not None else _SessionTarget(str(int(id_start.timestamp())))
@@ -1715,7 +1706,7 @@ class StatusTracker:
                 first_day = next(iter(basis_days))
                 excluded[first_day] = excluded.get(first_day, 0.0) + trim_wh
             local_basis = (base, version, live_days, excluded)
-        if reverse or (split and checkpoint):
+        if reverse or split:
             if checkpoint:
                 self._seq += 1
                 merged.update({OPEN_FIELD: True, "writer": self.writer, "seq": self._seq})
@@ -1803,7 +1794,9 @@ class StatusTracker:
                         raise _SessionConflict(f"session {target.id} has no update time")
                     option = self.db.write_option(last_update_time=target.version)
                     batch.update(ref, _session_update_fields(target.stored, payload), option=option)
-            rpc_options = _session_rpc_options(write_timeout)
+            # A retried commit can turn a lost acknowledgement into a
+            # precondition error. Resolve it ourselves against both results.
+            rpc_options = {"retry": None, **_session_rpc_options(write_timeout)}
         except _SessionConflict as exc:
             log(str(exc))
             return _MoveResult.CONFLICT

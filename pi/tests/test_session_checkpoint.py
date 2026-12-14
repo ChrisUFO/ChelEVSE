@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import bridge  # noqa: E402
 import status_sink  # noqa: E402
-from fakes import FakeDB, FakeDocument, FakeQuery  # noqa: E402
+from fakes import FakeBatch, FakeDB, FakeDocument, FakeQuery  # noqa: E402
 from mqtt_source import MqttSource, Snapshot  # noqa: E402
 
 
@@ -371,6 +371,46 @@ class SessionCheckpointTests(unittest.TestCase):
         self.restart(wh=0, state=1)
         self.tick(1, 0, 0, vehicle=0)
         self.assert_split_reset_rows(old_id, original)
+
+    def test_rejected_atomic_split_leaves_the_prior_checkpoint_on_reboot(self):
+        old_id, _ = self.provisional_merge_then_reset()
+        prior = self.only()
+        with mock.patch.object(FakeDocument, "create", side_effect=PermissionDenied("denied")):
+            self.tick(1, 100, 300, seconds=10)
+        self.assertEqual(self.only(), prior)
+        self.restart(wh=0, state=1)
+        self.tick(1, 0, 0, vehicle=0)
+        self.assertEqual(self.only()[0], old_id)
+        self.assert_closed(6100, intervals=2)
+
+    def test_split_commit_with_lost_ack_survives_reboot_before_retry(self):
+        old_id, original = self.provisional_merge_then_reset()
+        self.db.lose_next_write_ack = True
+        get = FakeDocument.get
+
+        def reads_unavailable_after_commit(ref, **kwargs):
+            if not self.db.lose_next_write_ack:
+                raise DeadlineExceeded("split readback unavailable")
+            return get(ref, **kwargs)
+
+        with mock.patch.object(FakeDocument, "get", reads_unavailable_after_commit):
+            self.tick(1, 100, 300, seconds=10)
+        self.assertTrue(self.tracker.session_recovery_pending)
+        self.assert_split_reset_rows(old_id, original)
+        self.restart(wh=0, state=1)
+        self.tick(1, 0, 0, vehicle=0)
+        self.assert_split_reset_rows(old_id, original)
+
+    def test_lost_atomic_split_ack_adopts_both_exact_results_without_rewriting(self):
+        old_id, original = self.provisional_merge_then_reset()
+        self.db.lose_next_write_ack = True
+        with mock.patch.object(FakeBatch, "commit", autospec=True, side_effect=FakeBatch.commit) as commit:
+            self.tick(1, 100, 300, seconds=10)
+        commit.assert_called_once_with(mock.ANY, retry=None)
+        self.assert_split_reset_rows(old_id, original)
+        self.assertFalse(self.tracker.session_recovery_pending)
+        self.assertEqual(len(self.db.commits), 1)
+        self.assertEqual(len(self.db.commits[0]), 2)
 
     def test_repeated_periodic_ack_loss_does_not_duplicate_writes_or_rebase(self):
         self.begin()
