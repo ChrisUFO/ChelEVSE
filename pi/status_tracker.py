@@ -1472,7 +1472,7 @@ class StatusTracker:
             return
         if energy is None and accumulated is None and not resume_tail:
             return
-        if not (_is_number(elapsed) and elapsed > 0):
+        if not checkpoint and not (_is_number(elapsed) and elapsed > 0):
             tick_elapsed = data.get("elapsed")
             if _is_number(tick_elapsed) and tick_elapsed > 0:
                 elapsed = tick_elapsed

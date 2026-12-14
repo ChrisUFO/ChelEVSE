@@ -123,6 +123,17 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertEqual(row["wh"], 340)
         self.assertEqual([interval["wh"] for interval in row["intervals"]], [300])
 
+    def test_checkpoint_keeps_zero_elapsed_from_the_positive_sample(self):
+        self.begin()
+        self.stop()
+        self.restart()
+        self.tick(3, 6000, 0, seconds=0)
+        self.tick(3, 0, 3700)
+        self.stop()
+        _, row = self.only()
+        self.assertEqual(row["started_at"], self.start)
+        self.assertEqual(row["elapsed"], 3600)  # The prior checkpoint's elapsed wins the merge.
+
     def test_in_block_reset_projection_is_byte_identical_at_close(self):
         results = []
         for checkpointed in (False, True):
