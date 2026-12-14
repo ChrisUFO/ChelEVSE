@@ -4326,7 +4326,7 @@ class RestoredCounterTests(unittest.TestCase):
         if total is not None:
             data["total_energy"] = total
             self.tracker.record_history(total, observed_local=self.now, acquired_boot=self.boot)
-        self.tracker.observe(
+        return self.tracker.observe(
             data, counter_fresh=fresh, observed_local=self.now,
             acquired_wall=self.now, acquired_boot=self.boot,
         )
@@ -4614,6 +4614,99 @@ class RestoredCounterTests(unittest.TestCase):
                 self.tick(2, 12700, 4800)
                 self.assertEqual(self.assert_figures(2800, [2100, 700], 12700), session_id)
                 self.assertEqual([call.args[0] for call in basis.observe.call_args_list], [700])
+
+    def test_rollback_on_first_fresh_counter_only_sets_the_baseline(self):
+        for opening in ("direct", "missing", "cached"):
+            with self.subTest(opening=opening):
+                self.db = FakeDB()
+                basis = mock.Mock()
+                self.tracker = bridge.SessionBasisTracker(self.db, basis=basis)
+                self.journal.reset_mock()
+                for _ in range(2):
+                    self.tick(1, 9557, vehicle=0)
+                if opening != "direct":
+                    self.tick(3, 0 if opening == "cached" else None, fresh=opening != "cached")
+                self.tick(3, 2631, step=1800)
+                self.tick(3, 3331, 1200, step=1200)
+                self.tick(3, 4031, 2400, step=1200)
+                self.tick(1, 4031, 2400, vehicle=0)
+                self.assert_figures(1400, [1400], 4031)
+                self.assertEqual([call.args[0] for call in basis.observe.call_args_list], [700, 700])
+                self.assertEqual(len(self.lines("interval counter rolled back:")), 1)
+
+    def test_checkpoint_correction_survives_missing_timer_or_plateau(self):
+        for missing_timer in (True, False):
+            with self.subTest(missing_timer=missing_timer):
+                self.db = FakeDB()
+                self.tracker = bridge.StatusTracker(self.db)
+                self.tick(3, 0)
+                first = self.tick(3, 700, 1200, step=1200)
+                self.tracker.note_status_revision(first, self.now)
+                self.db.lose_next_write_ack = missing_timer
+                self.tracker.checkpoint_session("test", force=True)
+                session_id, initial = self.only()
+                rejected = self.tick(3, 1700, None if missing_timer else 1210)
+                rejected_at = self.now
+                self.tracker.note_status_revision(rejected, self.now)
+                if missing_timer:
+                    self.tracker.drain_session(write_timeout=lambda: 5)
+                else:
+                    due = self.tracker.open_interval["checkpoint_at"]
+                    with mock.patch.object(bridge.time, "monotonic", return_value=due):
+                        self.tracker.consider_session_checkpoint()
+                    writes = len(self.db.writes)
+                    with mock.patch.object(bridge.time, "monotonic", return_value=due + 300):
+                        self.tracker.consider_session_checkpoint()
+                    self.assertEqual(len(self.db.writes), writes)
+                saved = self.only()[1]
+                self.restart(3, 1700, 1210)
+                self.tick(3, 1700, 2710, step=1500)
+                self.tick(2, 1700, 2710)
+                self.assertEqual(self.assert_figures(700, [700], 1700), session_id)
+                self.assertEqual((saved["wh"], saved["counter_close_wh"], saved["ended_at"]),
+                                 (700, 1700, rejected_at))
+                if missing_timer:
+                    self.assertEqual(saved["intervals"], initial["intervals"])
+                    self.assertEqual(saved["covered_status_updates"], initial["covered_status_updates"])
+
+    def test_rebased_stale_seed_deduplicates_an_already_archived_step(self):
+        from archive_reconcile import SessionBasisAccumulator
+
+        for checkpoint in (False, True):
+            with self.subTest(checkpoint=checkpoint):
+                self.db = FakeDB()
+                self.tracker = bridge.StatusTracker(self.db)
+                session_id = self.settled_prefix_then_restart_idle()
+                basis = SessionBasisAccumulator()
+                self.restart(3, 1400, 3600, basis=basis)
+                self.tick(3, 2100, 3600)
+                self.tick(3, 12000, 3610)
+                self.tick(3, 12700, 4810, step=1200)
+                if checkpoint:
+                    self.tracker.checkpoint_session("test", force=True)
+                    key, row = self.only()
+                    self.assertEqual((key, row["wh"], row["open"]), (session_id, 2800, True))
+                    self.assertEqual([iv["wh"] for iv in row["intervals"]], [2100, 700])
+                self.tick(2, 12700, 4810)
+                self.assertEqual(self.assert_figures(2800, [2100, 700], 12700), session_id)
+                self.assertEqual(basis.basis_for_day(self.now.date().isoformat()), 700)
+
+    def test_later_ordinary_block_keeps_growth_after_settled_rollback(self):
+        basis = mock.Mock()
+        session_id = self.settled_prefix_then_restart_idle(basis=basis)
+        self.tick(3, 2100, 3600)
+        self.tick(3, 2800, 4800, step=1200)
+        self.tick(2, 2800, 4800)
+        self.assertEqual(self.assert_figures(2800, [2100, 700], 2800), session_id)
+        self.tick(3, 500, 4800)
+        self.tick(3, 1200, 6000, step=1200)
+        self.tick(2, 1200, 6000)
+        self.assertEqual(self.assert_figures(3500, [2100, 700, 700], 1200), session_id)
+        self.tick(3, 1200, 6000)
+        self.tick(3, 1300, 6600, step=600)
+        self.tick(2, 1300, 6600)
+        self.assertEqual(self.assert_figures(3600, [2100, 700, 700, 100], 1300), session_id)
+        self.assertEqual([call.args[0] for call in basis.observe.call_args_list], [700, 700, 100])
 
 
 class MergeIntervalTests(unittest.TestCase):
