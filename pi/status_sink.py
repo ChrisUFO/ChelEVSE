@@ -738,6 +738,7 @@ class StatusSink:
             accepted = tracker.observe(
                 fields, counter_fresh=counter_fresh, vehicle_fresh=vehicle_fresh,
                 observed_local=observed_local, acquired_wall=acquired_wall, acquired_boot=acquired_boot,
+                total_step_wh=tracker.total_step_wh if total_fresh else None,
             )
             if fields.get("state") != 3:
                 self._counter_observation = None

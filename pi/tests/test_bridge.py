@@ -4338,7 +4338,7 @@ class CloseTickCreditTests(unittest.TestCase):
         self.tick(2, energy, 1955, total, step=1956, **freshness)
 
     def assert_close(self, wh, raw_close, intervals):
-        (row,) = self.db.data["sessions"].values()
+        (row,) = self.db.data.get("sessions", {}).values()
         self.assertAlmostEqual(row["wh"], wh)
         self.assertAlmostEqual(row["counter_close_wh"], raw_close)
         self.assertEqual(len(row["intervals"]), len(intervals))
@@ -4352,11 +4352,10 @@ class CloseTickCreditTests(unittest.TestCase):
 
     def test_c1_outage_credit_leaves_the_charging_timer_unchanged(self):
         self.charge()
-        started_at = self.now - timedelta(seconds=1200)
         self.close()
         row = self.assert_close(1338.2, 1338.2, [1338.2])
         self.assertEqual(row["elapsed"], 1200)
-        self.assertEqual(row["started_at"], started_at)
+        self.assertEqual(row["started_at"], self.now - timedelta(seconds=1200))
         self.assertEqual(self.tracker.interval_energy, 1338.2)
         self.assertEqual(self.tracker.interval_seen_at, self.boot)
         self.assertEqual(self.refusals(), [])

@@ -25,6 +25,7 @@ from google.cloud.firestore_v1.field_path import FieldPath
 
 from history_accumulator import HISTORY_FLUSH_SEC, HistoryAccumulator
 from parsing import (
+    INTERVAL_STEP_FLOOR_WH,
     _gap_seconds,
     _interval_clock,
     _interval_step_allowance,
@@ -748,23 +749,23 @@ class StatusTracker:
 
     def observe(
         self, data, counter_fresh=True, *, vehicle_fresh=True, observed_local=None,
-        acquired_wall=None, acquired_boot=None,
+        acquired_wall=None, acquired_boot=None, total_step_wh=None,
     ):
         """Track charging state from a successful tick; finalize ended sessions.
 
         ``counter_fresh`` says this observation's ``session_energy`` was newly
         delivered (a fresh HTTP poll, or an MQTT burst that carried the counter
         field), rather than inherited from the MQTT snapshot cache by a
-        liveness-only burst. Only a new delivery is a new live sample, and it
-        gates both facts this flag reaches: the clear-evidence pair below, and
-        the counter a block may latch as its opening -- and therefore whether
-        the block can open the cleared-epoch branch (#245 PR-2/PR-3).
+        liveness-only burst. Only a new delivery can supply clear evidence,
+        a live block opening or close-tick credit. ``total_step_wh`` is the
+        lifetime meter's step on this observation, not a cached reading.
         """
         observation = (
             data.copy(), counter_fresh, vehicle_fresh,
             _utcnow() if acquired_wall is None else acquired_wall,
             _interval_clock() if acquired_boot is None else acquired_boot,
             _localnow() if observed_local is None else observed_local,
+            total_step_wh,
         )
         if not self._resume_open_session():
             self._deferred_observations.append(observation)
@@ -800,7 +801,7 @@ class StatusTracker:
         return started
 
     def _observe_session(self, data, counter_fresh, vehicle_fresh, observed_at, now,
-                         observed_local, *, write_timeout=None, draining=False):
+                         observed_local, total_step_wh, *, write_timeout=None, draining=False):
         self._last_observation = (data, observed_at, now)
         if not draining:
             self._retry_marker_retirement(write_timeout=write_timeout)
@@ -871,6 +872,11 @@ class StatusTracker:
             state == 3, previous_energy, gap, connected, observed_at, now,
             step_gap=step_gap, raw_gap=raw_gap, previous_charging_at=previous_charging_at,
         )
+        closing = self.has_state and self.previous_state == 3 and state != 3
+        if closing and self.open_interval is not None and counter_fresh:
+            delta = self._credit_close_tick(
+                data.get("session_energy"), total_step_wh, now, gap, step_gap,
+            )
         self._attribute_session_delta(delta, observed_local)
         if delta > 0:
             basis_days = self.open_interval.setdefault("basis_days", {})
@@ -881,7 +887,7 @@ class StatusTracker:
             and self._resume_target.id == self.boot_session_prefix[0]
         ):
             self.boot_live_days.add(observed_local.date().isoformat())
-        if self.has_state and self.previous_state == 3 and state != 3:
+        if closing:
             # A seeded state lets the first tick after a restart close a
             # session that ended while the bridge was down; with no seed the
             # first tick only establishes state.
@@ -971,6 +977,41 @@ class StatusTracker:
 
     def _attribute_session_delta(self, delta, observed_local):
         """Hook for archive reconciliation's per-observation basis."""
+
+    def _credit_close_tick(self, energy, total_step_wh, now, gap, step_gap):
+        reading = _usable_reading(energy)
+        previous = _usable_reading(self.interval_energy)
+        if reading is None or previous is None or reading <= previous:
+            return 0.0
+        step = reading - previous
+        elapsed = 0 if gap is None else gap
+        deliverable_gap = elapsed if step_gap is None else step_gap
+        if step > _interval_step_allowance(elapsed) or self._judged_rise(
+            reading, previous, deliverable_gap, report=False,
+        ):
+            reason = f"{step:+.0f} Wh in {_gap_seconds(elapsed)} is not energy the charger could deliver"
+        elif (
+            total_step_wh is None or total_step_wh < 0
+            or abs(total_step_wh - step) > INTERVAL_STEP_FLOOR_WH
+        ):
+            meter = (
+                "total_energy step is unknown" if total_step_wh is None
+                else f"total_energy moved {total_step_wh:+.0f} Wh"
+            )
+            reason = f"session_energy {step:+.0f} Wh but {meter}"
+        else:
+            self.open_interval["wh"] += step
+            self.session_wh += step
+            self.last_charging_energy = self.interval_energy = reading
+            self.interval_seen_at = now if self.interval_seen_at is None else max(self.interval_seen_at, now)
+            self.interval_fresh_at = now if self.interval_fresh_at is None else max(self.interval_fresh_at, now)
+            self._seed_only = False
+            return step
+        log(
+            f"close tick not credited: {reason}; "
+            f"the interval closes on its last charging reading {previous:g} Wh"
+        )
+        return 0.0
 
     def _exclude_seed_overlap(self, day, wh):
         """Hook for a live step already represented by a settled prefix."""
@@ -1583,8 +1624,9 @@ class StatusTracker:
         Beside the aggregates the record carries ``counter_close_wh`` (#245):
         the charger's raw ``session_energy`` at this document's last usable
         reading — the same figure ``wh`` falls back to, ``energy`` here: the
-        last charging observation when it reported a positive figure,
-        otherwise the close tick's own positive figure. A checkpoint uses
+        credited close when the two counters agree, otherwise the last
+        positive charging observation or the close tick's own positive
+        figure if there was no such charging observation. A checkpoint uses
         the last trustworthy positive charging sample for energy and receipts;
         a newer judged reading may separately update its raw resume baseline.
         It is otherwise written on every
