@@ -859,6 +859,10 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertEqual(session_id, old_id)
         self.assertIs(record["open"], True)
         self.assertEqual((record["wh"], sum(iv["wh"] for iv in record["intervals"])), (8000, 8000))
+        prefix, tail = record["intervals"]
+        self.assertEqual((prefix["wh"], tail["wh"]), (7000, 1000))
+        self.assertEqual(tail["started_at"], prefix["ended_at"])
+        self.assertEqual(tail["ended_at"] - tail["started_at"], timedelta(minutes=15))
         self.assertFalse(self.tracker.pending_sessions)
 
     def test_pending_pause_does_not_clobber_own_checkpoint_with_lost_ack(self):

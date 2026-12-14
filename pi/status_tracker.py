@@ -229,6 +229,7 @@ class StatusTracker:
         # Charging intervals: the open one while state 3 and the session_energy
         # baseline the next tick's grown-by delta is measured from.
         self.open_interval = None
+        self._last_closed_interval_end = None
         self.interval_energy = None
         # Whether *this* observation delivered ``interval_energy`` itself, as a
         # usable charging reading (``counter_fresh``), rather than inheriting it
@@ -968,6 +969,7 @@ class StatusTracker:
         current = self.interval_energy
         if not same_plug_in:
             self.charging_block_id = self._seed_block_id = None
+            self._last_closed_interval_end = None
             self._resume_target = self._resume_wh = None
             self._resumed_from_zero = False
             self.plug_in_live = True
@@ -1310,9 +1312,20 @@ class StatusTracker:
                 anchor = interval.get("span_gap")
                 if _is_number(anchor) and anchor > 0:
                     started_at = ended_at - timedelta(seconds=float(anchor))
+                    if self._last_closed_interval_end is not None:
+                        previous_end, previous_boot = self._last_closed_interval_end
+                        started_at = max(started_at, previous_end)
+                        if ended_at <= started_at:
+                            # A backdated tick can still have real elapsed time
+                            # after the previous close on the boottime clock.
+                            if _is_number(closed_boot) and _is_number(previous_boot) and closed_boot > previous_boot:
+                                ended_at = started_at + timedelta(seconds=closed_boot - previous_boot)
+                    if ended_at <= started_at:
+                        log(f"interval dropped: no measured span after the preceding close ({wh:.0f} Wh)")
+                        return []
                     log(
-                        f"interval span anchored: {float(anchor):g}s back to the "
-                        f"previous charging observation ({float(wh):.0f} Wh)"
+                        f"interval span anchored: {(ended_at - started_at).total_seconds():g}s "
+                        f"within the measured charging gap ({float(wh):.0f} Wh)"
                     )
                 else:
                     log(
@@ -1320,6 +1333,8 @@ class StatusTracker:
                         f"measured span ({float(wh):.0f} Wh)"
                     )
                     return []
+        if detach:
+            self._last_closed_interval_end = ended_at, closed_boot
         return [{"started_at": started_at, "ended_at": ended_at, "wh": float(wh)}]
 
     def _latest_session(self, *, resume_target, disconnected, write_timeout=None):
