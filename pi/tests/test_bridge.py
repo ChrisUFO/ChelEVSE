@@ -4427,6 +4427,38 @@ class CloseTickCreditTests(unittest.TestCase):
         self.tick(3, 100, 180, 700.1, step=180)
         self.tick(2, 200, 360, 700.1, step=180, total_fresh=False)
         self.assert_close(100, 100, [100])
+        self.assertEqual(len(self.refusals()), 1)
+        self.assertIn("total_energy step is unknown", self.refusals()[0])
+
+    def test_agreement_tolerance_includes_50_wh(self):
+        self.tick(3, 0, 0, 700.0)
+        self.tick(3, 125, 300, 700.125, step=300)
+        self.tick(2, 200, 480, 700.25, step=180)
+        self.assert_close(200, 200, [200])
+        self.assertEqual(self.refusals(), [])
+
+    def test_a_negative_total_step_cannot_corroborate_even_inside_50_wh(self):
+        self.tick(3, 0, 0, 700.0)
+        self.tick(3, 125, 300, 700.125, step=300)
+        self.tick(2, 130, 310, 700.12)
+        self.assert_close(125, 125, [125])
+        self.assertEqual(len(self.refusals()), 1)
+        self.assertIn("total_energy moved -5 Wh", self.refusals()[0])
+
+    def test_a_checkpoint_and_the_first_close_after_boot_do_not_credit(self):
+        self.charge()
+        self.tracker.checkpoint_session("test", force=True)
+        ((session_id, saved),) = self.db.data["sessions"].items()
+        self.assertTrue(saved["open"])
+        self.assertAlmostEqual(saved["wh"], 615.2)
+        self.tracker = bridge.StatusTracker(self.db)
+        self.assertTrue(self.tracker.seed())
+        self.sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+        self.tick(2, 1338.2, 1955, 701.3382, step=1956, vehicle=0)
+        row = self.assert_close(615.2, 615.2, [615.2])
+        self.assertEqual(list(self.db.data["sessions"]), [session_id])
+        self.assertNotIn("open", row)
+        self.assertEqual(self.refusals(), [])
 
 
 class RestoredCounterTests(unittest.TestCase):
