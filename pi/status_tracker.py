@@ -12,15 +12,18 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from enum import Enum, auto
 from functools import partial
 from uuid import uuid4
 
 from firebase_admin import firestore
-from google.api_core.exceptions import AlreadyExists, FailedPrecondition, NotFound
+from google.api_core.exceptions import (
+    AlreadyExists, FailedPrecondition, InvalidArgument, NotFound, PermissionDenied, Unauthenticated,
+)
 from google.cloud.firestore_v1 import FieldFilter
 from google.cloud.firestore_v1.field_path import FieldPath
 
-from history_accumulator import HistoryAccumulator
+from history_accumulator import HISTORY_FLUSH_SEC, HistoryAccumulator
 from parsing import (
     _gap_seconds,
     _interval_clock,
@@ -99,6 +102,9 @@ MAX_SESSION_INTERVALS = 100
 OPEN_FIELD = "open"
 COVERED_STATUS_UPDATES = "covered_status_updates"
 MAX_STATUS_RECEIPTS = 8
+SESSION_CHECKPOINT_SEC = HISTORY_FLUSH_SEC
+# Bound the periodic lock hold well below the systemd 90 s stop window.
+PERIODIC_SESSION_RPC_BUDGET_SEC = 5
 
 
 @dataclass
@@ -151,6 +157,7 @@ class _MarkerObligation:
     adopted_open: bool = False
     retirement_attempt: dict | None = None
     retirement_basis: tuple | None = None
+    release_if_foreign: bool = False
     metadata_only: bool = False
 
     def adopts(self, payload):
@@ -176,12 +183,42 @@ class _SessionConflict(Exception):
     """The target no longer contains the version this projection owns."""
 
 
+class _MoveResult(Enum):
+    CONFIRMED = auto()
+    RETRY = auto()
+    CONFLICT = auto()
+
+
+@dataclass
+class _CheckpointMove:
+    source: _SessionTarget
+    destination: _SessionTarget
+    source_after: dict | None
+    payload: dict
+    checkpoint: bool
+    local_basis: tuple | None
+    acknowledgement_uncertain: bool = False
+
+
+def _session_update_fields(stored, payload):
+    fields = {
+        FieldPath(key).to_api_repr(): value for key, value in payload.items()
+        if key not in stored or stored[key] != value
+    }
+    fields.update({
+        FieldPath(key).to_api_repr(): firestore.DELETE_FIELD
+        for key in stored.keys() - payload.keys()
+    })
+    # A no-op still validates the version the projection was built against.
+    return fields or {"wh": payload["wh"]}
+
+
 def _session_rpc_options(write_timeout):
     if write_timeout is None:
         return {}
     timeout = write_timeout()
     if timeout <= 0:
-        raise TimeoutError("shutdown session write budget exhausted")
+        raise TimeoutError("session RPC budget exhausted")
     return {"retry": None, "timeout": timeout}
 
 
@@ -225,6 +262,8 @@ class StatusTracker:
         self._charging_observation = None
         self._checkpoint_base = None
         self._checkpoint_target = None
+        self._checkpoint_move = None
+        self._foreign_open_after_move = set()
         self._last_observation = None
         self._open_lookup_done = False
         self._open_retry_at = 0.0
@@ -596,6 +635,10 @@ class StatusTracker:
                         self.counter.record("session")
                     obligation.adopted_open = True
                 elif not obligation.authorizes(generation):
+                    if obligation.release_if_foreign:
+                        self._foreign_open_after_move.add(obligation.id)
+                        self._retiring_marker = None
+                        return True
                     raise _SessionConflict("marker generation changed")
                 if current.version is None:
                     raise _SessionConflict("marker has no update time")
@@ -709,6 +752,7 @@ class StatusTracker:
         return (
             not self._open_lookup_done or self._boot_open is not None
             or self._retiring_marker is not None or bool(self._closes_waiting_for_candidate)
+            or self._checkpoint_move is not None
             or bool(self._pending_live_basis)
         )
 
@@ -1198,6 +1242,8 @@ class StatusTracker:
                 "started_boot": now,
                 "span_gap": span_gap,
                 "wh": 0.0,
+                # Cadence starts when applied, not when a queued sample was acquired.
+                "checkpoint_at": time.monotonic() + SESSION_CHECKPOINT_SEC,
             }
             baseline = f"{float(current):.0f} Wh" if _is_number(current) else "unknown"
             log(f"interval opened: baseline {baseline}")
@@ -1356,7 +1402,7 @@ class StatusTracker:
         return {**target.stored, "_id": target.id}, target
 
     def _finalize_session(
-        self, data, *, checkpoint=False, observed_at=None, observed_boot=None, write_timeout=None
+        self, data, *, checkpoint=False, force=False, observed_at=None, observed_boot=None, write_timeout=None
     ):
         """Write (or merge into) the record for a just-ended charging session.
 
@@ -1560,7 +1606,7 @@ class StatusTracker:
         project = partial(
             self._project_session, record,
             _vehicle_connected(data) if sample is None else sample.vehicle_connected, merge_facts,
-            checkpoint=checkpoint, seed_revision=seed_revision, seed_only=seed_only,
+            checkpoint=checkpoint, force=force, seed_revision=seed_revision, seed_only=seed_only,
             basis_days=basis_days,
             disconnected=self._boot_disconnect, resume_target=self._resume_target,
             resume_wh=self._resume_wh,
@@ -1573,16 +1619,25 @@ class StatusTracker:
             if self._closes_waiting_for_candidate or not project(write_timeout=write_timeout):
                 self._closes_waiting_for_candidate.append(project)
         else:
-            project(write_timeout=write_timeout)
+            return project(write_timeout=write_timeout)
 
     def _project_session(
-        self, record, vehicle_connected, merge_facts, *, checkpoint, seed_revision, seed_only, basis_days,
+        self, record, vehicle_connected, merge_facts, *, checkpoint, force, seed_revision, seed_only, basis_days,
         disconnected, resume_target, resume_wh, write_timeout,
     ):
-        """Return false only when the completed facts still need a candidate read."""
+        """Return false if the projection still needs a read or an atomic move."""
         marker = self._retiring_marker
         if marker is not None:
             return False
+        if self._checkpoint_move is not None:
+            move = self._checkpoint_move
+            result = self._read_checkpoint_move(move, write_timeout=write_timeout)
+            if result is _MoveResult.CONFLICT:
+                return not checkpoint
+            if result is _MoveResult.CONFIRMED and not move.checkpoint:
+                return True
+            if self._checkpoint_move is not None:
+                return False
         try:
             if self._checkpoint_base is not None:
                 candidate, target, candidate_basis = self._checkpoint_base
@@ -1600,12 +1655,13 @@ class StatusTracker:
             if seed_only and seed_revision is not None and self._closed_seed_receipt(
                 target, seed_revision, write_timeout
             ):
-                return True
+                return not checkpoint
         except Exception as exc:
             suffix = "" if checkpoint else "; close retained for retry"
             log(f"session lookup failed ({exc.__class__.__name__}: {exc}){suffix}")
             return False
         resumed = target is not None and target is resume_target
+        active_target = self._checkpoint_target
         intervals = record.get("intervals")
         try:
             merged, seed_represented, trim_wh = _merge_session_projection(
@@ -1615,10 +1671,7 @@ class StatusTracker:
                 resumed=resumed,
                 resume_wh=resume_wh if resumed else None,
                 checkpoint=checkpoint,
-                latched_merge=(
-                    target is self._checkpoint_target
-                    if self._checkpoint_target is not None else None
-                ),
+                latched_merge=(target is active_target if resumed and active_target is not None else None),
                 **merge_facts,
             )
         except (TypeError, ValueError) as exc:
@@ -1628,12 +1681,20 @@ class StatusTracker:
             seed_represented = seed_only
             trim_wh = 0.0
         if merged is None:
-            return True
+            return not checkpoint
         merged_id = merged.pop("_id", None)
+        if merged_id in self._foreign_open_after_move and target.stored.get(OPEN_FIELD) is True:
+            log(f"session {merged_id} is open under foreign ownership; discarded overlapping close")
+            return not checkpoint
         if checkpoint and not intervals and merged_id is None:
-            return True
+            return False
+        reverse = active_target is not None and target is not active_target and merged_id is not None
+        split = active_target is not None and active_target is target and not resumed and merged_id is None
+        if (reverse or split) and checkpoint and not force:
+            # Keep the durable projection in place until close or clean stop.
+            return False
         id_start = merge_facts["plug_in_started_at"] if disconnected else merged["started_at"]
-        destination = self._checkpoint_target or (
+        destination = target if reverse else (None if split else active_target) or (
             target if merged_id is not None else _SessionTarget(str(int(id_start.timestamp())))
         )
         session_id = destination.id
@@ -1646,27 +1707,6 @@ class StatusTracker:
         coverage = _recent_revisions((*prefix, *publications), pins)
         if coverage:
             merged[COVERED_STATUS_UPDATES] = [_revision_value(revision) for revision in coverage]
-        if split_resume and target.stored.get(OPEN_FIELD) is True:
-            # Retire the previous marker before latching/writing another one.
-            cleared = self._close_open_document(target, write_timeout=write_timeout)
-            if checkpoint and not cleared:
-                return True
-        if checkpoint:
-            self._checkpoint_base = (candidate, target, candidate_basis)
-            self._checkpoint_target = destination
-            self._seq += 1
-            merged.update({OPEN_FIELD: True, "writer": self.writer, "seq": self._seq})
-        else:
-            self._owe_marker(destination)
-            self._checkpoint_base = self._checkpoint_target = None
-        if split_resume:
-            if self._resume_target is resume_target:
-                self._resume_target = self._resume_wh = None
-            if checkpoint:
-                self._checkpoint_base = (None, None, (None, None, {}, {}))
-                self._resumed_tail = False
-        if not checkpoint:
-            self._last_finalized_session_id = session_id
         local_basis = None
         if merged_id is not None and basis_days:
             base, version, prior_days, prior_excluded = candidate_basis
@@ -1678,11 +1718,194 @@ class StatusTracker:
                 first_day = next(iter(basis_days))
                 excluded[first_day] = excluded.get(first_day, 0.0) + trim_wh
             local_basis = (base, version, live_days, excluded)
-        self._write_session(
+        if reverse or split:
+            if checkpoint:
+                self._seq += 1
+                merged.update({OPEN_FIELD: True, "writer": self.writer, "seq": self._seq})
+            source_after = {key: value for key, value in candidate.items() if key != "_id"} if split else None
+            move = _CheckpointMove(active_target, destination, source_after, merged, checkpoint, local_basis)
+            result = self._commit_checkpoint_move(move, write_timeout=write_timeout)
+            return result is _MoveResult.CONFIRMED or (not checkpoint and result is _MoveResult.CONFLICT)
+        if split_resume and target.stored.get(OPEN_FIELD) is True:
+            # Retire the previous marker before latching/writing another one.
+            cleared = self._close_open_document(target, write_timeout=write_timeout)
+            if checkpoint and not cleared:
+                return False
+        if checkpoint:
+            attempted_before = destination.attempted
+            if attempted_before is not None and (
+                self.open_interval.get("checkpoint_attempt_wh") == merge_facts["live_wh"]
+            ):
+                # Resolve the exact payload on a plateau, not a new seq with
+                # the same energy. If it did not land, retry that payload.
+                merged = attempted_before
+            else:
+                self._seq += 1
+                merged.update({OPEN_FIELD: True, "writer": self.writer, "seq": self._seq})
+        else:
+            self._owe_marker(destination)
+            self._checkpoint_base = self._checkpoint_target = None
+        if split_resume and not checkpoint:
+            if self._resume_target is resume_target:
+                self._resume_target = self._resume_wh = None
+        if not checkpoint:
+            self._last_finalized_session_id = session_id
+        confirmed = self._write_session(
             session_id, merged, target=destination, checkpoint=checkpoint,
             write_timeout=write_timeout, local_basis=local_basis,
         )
-        return True
+        if not checkpoint:
+            return True
+        generation = _session_generation(destination.attempted)
+        ambiguous = generation is not None and generation[0] == self.writer
+        if not ambiguous:
+            self.open_interval.pop("checkpoint_attempt_wh", None)
+        elif destination.attempted is not attempted_before:
+            self.open_interval["checkpoint_attempt_wh"] = merge_facts["live_wh"]
+        if confirmed or ambiguous:
+            # Keep the original arithmetic base only for a saved projection
+            # or while the exact attempted payload may already be on disk.
+            self._checkpoint_base = (candidate, target, candidate_basis)
+            self._checkpoint_target = destination
+            if split_resume:
+                if self._resume_target is resume_target:
+                    self._resume_target = self._resume_wh = None
+                self._checkpoint_base = (None, None, (None, None, {}, {}))
+                self._resumed_tail = False
+        return confirmed
+
+    def _commit_checkpoint_move(self, move, *, write_timeout):
+        source, destination = move.source, move.destination
+        sessions = self.db.collection("sessions")
+        try:
+            if source.id == destination.id:
+                raise _SessionConflict("checkpoint move needs distinct document IDs")
+            for target in (source, destination):
+                if target.attempted is None and (target.stored is None or target.version is not None):
+                    continue
+                snapshot = sessions.document(target.id).get(**_session_rpc_options(write_timeout))
+                stored = snapshot.to_dict()
+                if target.attempted is not None and stored == target.attempted:
+                    self.counter.record("session")
+                elif stored != target.stored or (
+                    target.version is not None and snapshot.update_time != target.version
+                ):
+                    raise _SessionConflict(f"session {target.id} changed")
+                target.stored, target.version, target.attempted = stored, snapshot.update_time, None
+            batch = self.db.batch()
+            for target, payload in ((source, move.source_after), (destination, move.payload)):
+                ref = sessions.document(target.id)
+                if payload is None:
+                    option = self.db.write_option(
+                        **({"exists": False} if target.stored is None else {"last_update_time": target.version})
+                    )
+                    batch.delete(ref, option=option)
+                elif target.stored is None:
+                    batch.create(ref, payload)
+                else:
+                    if target.version is None:
+                        raise _SessionConflict(f"session {target.id} has no update time")
+                    option = self.db.write_option(last_update_time=target.version)
+                    batch.update(ref, _session_update_fields(target.stored, payload), option=option)
+            # A retried commit can turn a lost acknowledgement into a
+            # precondition error. Resolve it ourselves against both results.
+            rpc_options = {"retry": None, **_session_rpc_options(write_timeout)}
+        except _SessionConflict as exc:
+            log(str(exc))
+            return self._read_checkpoint_move(move, write_timeout=write_timeout)
+        except Exception as exc:
+            self.counter.note_failure(exc)
+            log(f"session move preparation failed ({exc}); will retry")
+            return _MoveResult.RETRY
+        try:
+            results = batch.commit(**rpc_options)
+        except (AlreadyExists, FailedPrecondition, NotFound) as exc:
+            log(f"session move precondition failed ({exc})")
+            return self._read_checkpoint_move(move, write_timeout=write_timeout)
+        except (InvalidArgument, PermissionDenied, Unauthenticated) as exc:
+            self.counter.note_failure(exc)
+            log(f"session move rejected ({exc}); will retry")
+            return _MoveResult.RETRY
+        except Exception as exc:
+            self.counter.note_failure(exc)
+            log(f"session move acknowledgement uncertain ({exc}); checking both rows")
+            move.acknowledgement_uncertain = True
+            return self._read_checkpoint_move(move, write_timeout=write_timeout)
+        self._confirm_checkpoint_move(move, tuple(result.update_time for result in results))
+        return _MoveResult.CONFIRMED
+
+    def _read_checkpoint_move(self, move, *, write_timeout):
+        rows = self.db.collection("sessions")
+        targets = (move.source, move.destination)
+        try:
+            snapshots = tuple(
+                rows.document(target.id).get(**_session_rpc_options(write_timeout)) for target in targets
+            )
+        except Exception as exc:
+            self._checkpoint_move = move
+            log(f"session move readback unavailable ({exc}); will retry")
+            return _MoveResult.RETRY
+        payloads = tuple(snapshot.to_dict() for snapshot in snapshots)
+        versions = tuple(snapshot.update_time for snapshot in snapshots)
+        self._checkpoint_move = None
+        if move.acknowledgement_uncertain and payloads == (move.source_after, move.payload) and all(
+            payload is None or version is not None for payload, version in zip(payloads, versions)
+        ):
+            self._confirm_checkpoint_move(move, versions)
+            return _MoveResult.CONFIRMED
+        if move.source.id != move.destination.id and tuple(zip(payloads, versions)) == tuple(
+            (target.stored, target.version) for target in targets
+        ):
+            return _MoveResult.RETRY
+        self._resolve_checkpoint_move_conflict(move, snapshots, write_timeout=write_timeout)
+        return _MoveResult.CONFLICT
+
+    def _resolve_checkpoint_move_conflict(self, move, snapshots, *, write_timeout):
+        """Discard the superseded move, and retire only a marker we still own."""
+        self._checkpoint_base = self._checkpoint_target = None
+        owned = None
+        for target, snapshot in zip((move.source, move.destination), snapshots):
+            current = _SessionTarget.from_snapshot(snapshot)
+            if not current.stored or current.stored.get(OPEN_FIELD) is not True:
+                continue
+            generation = _session_generation(current.stored)
+            authorized = (
+                generation == _session_generation(target.stored) or current.stored == target.attempted
+                or (target is move.destination and move.acknowledgement_uncertain
+                    and generation == _session_generation(move.payload))
+            )
+            if owned is None and generation is not None and generation[0] == self.writer and authorized:
+                owned = current
+            else:
+                self._foreign_open_after_move.add(current.id)
+        if owned is not None:
+            marker = self._owe_marker(owned, metadata_only=True)
+            marker.release_if_foreign = True
+            self._probe_marker(marker, write_timeout=write_timeout, refresh=False)
+        log(f"session move {move.source.id} -> {move.destination.id} superseded; preserved authoritative rows")
+
+    def _confirm_checkpoint_move(self, move, versions):
+        for target, payload, version in zip(
+            (move.source, move.destination), (move.source_after, move.payload), versions,
+        ):
+            target.stored, target.version, target.attempted = payload, version, None
+            self.counter.record("session")
+        source_basis = (
+            self._checkpoint_base[2] if move.source_after is not None and self.boot_session_prefix
+            and move.source.id == self.boot_session_prefix[0] else None
+        )
+        self._confirm_session_write(move.source, source_basis)
+        boot_row = self.boot_session_prefix and move.destination.id == self.boot_session_prefix[0]
+        self._confirm_session_write(move.destination, move.local_basis if boot_row else None,
+                                    checkpoint=move.checkpoint)
+        if move.checkpoint:
+            self._checkpoint_target = move.destination
+            if self.open_interval is not None:
+                self.open_interval.pop("checkpoint_attempt_wh", None)
+        else:
+            self._checkpoint_base = self._checkpoint_target = None
+            self._last_finalized_session_id = move.destination.id
+        log(f"session moved: {move.source.id} -> {move.destination.id} ({move.payload['wh']:g} Wh)")
 
     def _closed_seed_receipt(self, target, revision, write_timeout):
         def covers(payload):
@@ -1738,27 +1961,20 @@ class StatusTracker:
             if target.stored is not None and target.version is None:
                 raise _SessionConflict(f"session {target.id} has no update time")
             rpc_options = _session_rpc_options(write_timeout)
-            target.attempted = payload
             try:
                 if target.stored is None:
+                    target.attempted = payload
                     result = ref.create(payload, **rpc_options)
                 else:
-                    fields = {
-                        FieldPath(key).to_api_repr(): value for key, value in payload.items()
-                        if key not in target.stored or target.stored[key] != value
-                    }
-                    fields.update({
-                        FieldPath(key).to_api_repr(): firestore.DELETE_FIELD
-                        for key in target.stored.keys() - payload.keys()
-                    })
-                    if not fields:
-                        # No mutation is needed, but validate that the version
-                        # is still the one this projection was built against.
-                        fields["wh"] = payload["wh"]
-                    result = ref.update(
-                        fields, option=self.db.write_option(last_update_time=target.version),
-                        **rpc_options,
-                    )
+                    fields = _session_update_fields(target.stored, payload)
+                    option = self.db.write_option(last_update_time=target.version)
+                    target.attempted = payload
+                    result = ref.update(fields, option=option, **rpc_options)
+            except (InvalidArgument, PermissionDenied, Unauthenticated):
+                # These rejections cannot have committed. Transport errors
+                # are not proof of failure; retain the payload for readback.
+                target.attempted = None
+                raise
             except (AlreadyExists, FailedPrecondition, NotFound):
                 # Refresh on the next iteration. A foreign version cannot
                 # authorize writing this stale projection.
@@ -1788,6 +2004,8 @@ class StatusTracker:
         try:
             self._commit_session(target, payload, write_timeout=write_timeout, retrying=retrying)
         except _SessionConflict as exc:
+            if checkpoint:
+                target.attempted = None
             if local_basis is not None:
                 self.discarded_boot_basis_days.update(local_basis[2])
             self.pending_sessions.pop(session_id, None)
@@ -1854,20 +2072,51 @@ class StatusTracker:
                                 target=self._pending_targets.get(session_id),
                                 write_timeout=write_timeout, retrying=True)
 
-    def checkpoint_session(self, reason, *, write_timeout=None):
+    def consider_session_checkpoint(self):
+        """Checkpoint a growing open block on its five-minute cadence."""
+        self.checkpoint_session("charging interval")
+
+    def checkpoint_session(self, reason, force=False, *, write_timeout=None):
         """Persist the last charging observation without consuming block facts."""
-        if self.open_interval is None or self._last_observation is None:
+        interval, sample = self.open_interval, self._last_positive
+        if interval is None or sample is None or self._last_observation is None:
             return
+        data, observed_at, observed_boot = self._last_observation
+        if data.get("state") != 3:
+            return
+        if not force:
+            if sample.interval_wh <= interval.get("checkpoint_wh", 0.0):
+                return
+            now = time.monotonic()
+            if now < interval["checkpoint_at"]:
+                return
+            # Failed attempts wait for the next cadence rather than spinning.
+            interval["checkpoint_at"] = now + SESSION_CHECKPOINT_SEC
+            if write_timeout is None:
+                deadline = now + PERIODIC_SESSION_RPC_BUDGET_SEC
+                write_timeout = lambda: deadline - time.monotonic()
         if self._retiring_marker is not None:
             log(f"session checkpoint skipped on {reason}: marker {self._retiring_marker.id} unresolved")
             return
         if self._closes_waiting_for_candidate:
             log(f"session checkpoint skipped on {reason}: previous close candidate unresolved")
             return
-        data, observed_at, observed_boot = self._last_observation
-        if data.get("state") == 3:
-            self._finalize_session(data, checkpoint=True, observed_at=observed_at,
-                                   observed_boot=observed_boot, write_timeout=write_timeout)
+        if self._foreign_open_after_move:
+            try:
+                for session_id in tuple(self._foreign_open_after_move):
+                    row = self.db.collection("sessions").document(session_id).get(
+                        **_session_rpc_options(write_timeout)
+                    ).to_dict()
+                    if row and row.get(OPEN_FIELD) is True:
+                        return
+                    self._foreign_open_after_move.discard(session_id)
+            except Exception as exc:
+                log(f"session checkpoint ownership lookup failed ({exc}); will retry")
+                return
+        if self._finalize_session(data, checkpoint=True, force=force, observed_at=observed_at,
+                                  observed_boot=observed_boot, write_timeout=write_timeout):
+            # Only a write or an exact CAS readback confirms saved growth.
+            interval["checkpoint_wh"] = sample.interval_wh
 
     def drain_session(self, *, write_timeout):
         """Clear checkpoint prerequisites before spending budget on unrelated closes."""
@@ -1892,7 +2141,7 @@ class StatusTracker:
                     if write_timeout() <= 0 or not self._probe_marker(marker, write_timeout=write_timeout):
                         break
             if write_timeout() > 0:
-                self.checkpoint_session("shutdown", write_timeout=write_timeout)
+                self.checkpoint_session("shutdown", force=True, write_timeout=write_timeout)
         pending = sorted(
             (
                 (key, record) for key, record in self.pending_sessions.items()

@@ -558,7 +558,13 @@ class StatusSink:
         """
         with self._lock:
             self.tracker.consider_history_flush()
+            self.tracker.consider_session_checkpoint()
             self._check_day_close()
+
+    def consider_session_checkpoint(self):
+        """Service the session checkpoint cadence without waiting for an apply."""
+        with self._lock:
+            self.tracker.consider_session_checkpoint()
 
     def drain_history(self, *, started_at=None):
         """Flush history, checkpoint/drain sessions, then check day-close markers.
@@ -812,6 +818,7 @@ class StatusSink:
         # Finish marker attempts before status can trigger a History read. The
         # shared per-check budget bounds this to three reads and three commits.
         self._consider_publish()
+        tracker.consider_session_checkpoint()
 
 
 def mqtt_health_fields(mqtt):

@@ -4133,6 +4133,27 @@ class SessionProvenanceTests(unittest.TestCase):
         # post-boot energy; F2 is exact, but a later legacy max would not be.
         self._safe_for_legacy = False
 
+    def _phase_checkpointed_mid_block_boot(self, rng):
+        self._elapsed += 600
+        self.tick(3, self._counter, self._elapsed)
+        self._draw(rng.uniform(100, 1500))
+        self._elapsed += 600
+        self.tick(3, self._counter, self._elapsed, step=timedelta(seconds=600))
+        with mock.patch.object(bridge.time, "monotonic", return_value=self.mono):
+            self.tracker.consider_session_checkpoint()
+        self._record_close()
+        self._assert_world("open checkpoint")
+        (checkpoint,) = (row for row in self.sessions().values() if row.get("open"))
+        self.assertEqual(checkpoint["counter_close_wh"], self._counter)
+        self.restart(3, self._counter, self._elapsed)
+        self._draw(rng.uniform(100, 1500))
+        self._elapsed += 600
+        self.tick(3, self._counter, self._elapsed)
+        self._record_close()
+        self.tick(1, self._counter, self._elapsed)
+        self.assertFalse(any(row.get("open") for row in self.sessions().values()))
+        self._safe_for_legacy = False
+
     def _phase_unwitnessed_clear(self, rng):
         # The counter was cleared while the bridge was down and observed at
         # zero before the block opens, so the block is a new epoch (F1).
@@ -4204,6 +4225,7 @@ class SessionProvenanceTests(unittest.TestCase):
             choices = [
                 self._phase_pause_resume,
                 self._phase_mid_block_boot,
+                self._phase_checkpointed_mid_block_boot,
                 self._phase_unwitnessed_clear,
             ]
             if self._safe_for_legacy:
@@ -4244,6 +4266,7 @@ class SessionProvenanceTests(unittest.TestCase):
                 "_phase_unwitnessed_clear",
                 "_phase_pause_resume",
                 "_phase_mid_block_boot",
+                "_phase_checkpointed_mid_block_boot",
                 "_phase_live_clear",
                 "_phase_in_block_reset",
             },

@@ -780,18 +780,29 @@ writes/day** and **50,000 document reads/day** are hard stops. The write
 policy above (#93/#94/#95) was sized for the real workload — one charger,
 two vehicles, 12–14 h/day charging:
 
-| Day                                   | status | history | idle heartbeat | edges + sessions + config + commands | Total  | Share of 20k |
-| ------------------------------------- | ------ | ------- | -------------- | ------------------------------------ | ------ | ------------ |
-| No charging                           | 0      | 0       | 288            | ~30                                  | ~320   | 1.6 %        |
-| 12 h charging (60 s heartbeat)        | 720    | 144     | 144            | ~50                                  | ~1,060 | 5 %          |
-| 14 h charging (60 s heartbeat)        | 840    | 168     | 120            | ~50                                  | ~1,180 | 6 %          |
-| 14 h, worst case (trigger every 30 s) | 1,680  | 168     | 120            | ~50                                  | ~2,020 | 10 %         |
-| Pathological: 24 h charging           | 1,440  | 288     | 0              | ~50                                  | ~1,780 | 9 %          |
+| Day                                   | status | history | idle heartbeat | session checkpoints | edges + session closes + config + commands | Total  | Share of 20k |
+| ------------------------------------- | ------ | ------- | -------------- | ------------------- | ------------------------------------------ | ------ | ------------ |
+| No charging                           | 0      | 0       | 288            | 0                   | ~30                                        | ~320   | 1.6 %        |
+| 12 h charging (60 s heartbeat)        | 720    | 144     | 144            | ≤144                | ~50                                        | ~1,200 | 6 %          |
+| 14 h charging (60 s heartbeat)        | 840    | 168     | 120            | ≤168                | ~50                                        | ~1,350 | 7 %          |
+| 14 h, worst case (trigger every 30 s) | 1,680  | 168     | 120            | ≤168                | ~50                                        | ~2,190 | 11 %         |
+| Pathological: 24 h charging           | 1,440  | 288     | 0              | ≤288                | ~50                                        | ~2,070 | 10 %         |
 
 (The pre-policy burn, for reference, was ~27,000/day — 135 % of the quota,
 exhausting it by early evening every day. Acceptance for #91: ≤400 on a
-no-charge day, ≤1,300 typical / ≤2,200 worst case at the 12–14 h workload —
+no-charge day, ≤1,500 typical / ≤2,200 worst case at the 12–14 h workload —
 verify against the summary line and `writes_24h` after deploy.)
+
+**Measurement (#263).** The Pi's rolling 24 h summary at 2026-12-11
+03:37:42 UTC logged **1,219 total writes, `session=4`**, before periodic
+checkpoints. Replaying the journal's charging edges (13.27 charging hours)
+with steady growth on 10 s observations through the bridge's write counter
+and an in-memory store gave `session=4` without cadence and **`session=162`**
+with it. That's 158 additional writes, or about **1,377 total** if all other
+categories are unchanged. A two-block 14 h control replay gave `session=168`
+(166 checkpoints + 2 closes). These are pre-deploy replays, not live
+post-deploy counts. Use `session=` in the hourly summary to confirm after
+deploy; there is no idle checkpoint cost and no cadence setting to tune.
 
 Two notes on why nothing else was tuned:
 
@@ -1336,7 +1347,10 @@ that extra day: approximate attribution produces `gap_wh: null`, never a
 numeric verdict. A verdict is therefore never derived from a half-trimmed
 or approximate basis. A clean stop preserves the measured prefix for reseeding;
 the live basis then counts only growth after its stored counter close. An
-unclean stop can still drop an entire unsaved block, and an exact day's verdict
+unclean stop can still drop the unsaved tail (300 s cadence plus sample age
+and checkpoint scheduling/commit delay with healthy observations and
+successful scheduled checkpoints). An invalidated provisional merge can
+defer periodic writes until close or clean shutdown. An exact day's verdict
 can disclose that loss.
 
 **Fault localization — which layer lost the energy.** The two seams
@@ -1377,19 +1391,24 @@ cleared block fuses into the previous document instead:
 sessions/1792345678   { started_at, ended_at, wh, elapsed, counter_close_wh?, intervals? }
 ```
 
-**Clean-stop checkpoint (#263).** On shutdown the bridge projects the measured
-open block into its session document, with `ended_at` at the last trustworthy
-positive charging observation.
+**Open-block checkpoint (#263).** While a charging block is open and growing,
+the bridge projects it into its session document every 300 s
+(`SESSION_CHECKPOINT_SEC = HISTORY_FLUSH_SEC`; not configurable). The cadence
+starts when the block is applied; either a status apply or a scheduler tick can
+service it. A periodic attempt shares a 5 s RPC budget across lookup, CAS
+readback, and writes, with SDK retries disabled. This limits how long a
+stalled periodic RPC holds the apply lock when systemd starts its 90 s stop
+window. Shutdown uses a separate deadline: 82 s from stop for history and
+session RPCs (up to 5 s each), with the final 8 s reserved for day-close
+markers and overhead. Idle and already-saved stationary energy add no writes. Clean shutdown
+still forces a checkpoint without waiting for the deadline. The projected
+`ended_at` is the last trustworthy positive charging observation.
 The projection adds `open: true`, an ephemeral process `writer` token and a
 monotonically increasing `seq` within that writer. An in-progress document is
 readable exactly like a closed session: History can price its archived prefix
 and only the residual live tail; repair tools refuse it. The History copy
-“They appear after a car unplugs” is unchanged: a clean-stop checkpoint can
-make a row visible before unplugging. Finalizing removes
-the three metadata fields. There is no periodic session checkpoint in this
-release: a crash or power cut before the first checkpoint can still lose the
-whole open block, and a crash after one can lose all subsequent unsaved growth.
-Energy not observed before a counter reset is not reconstructed.
+“They appear after a car unplugs” is unchanged: a checkpoint can make a row
+visible before unplugging. Finalizing removes the three metadata fields.
 
 On boot the bridge looks up the explicit `open` marker. It measures subsequent
 growth from that document's `counter_close_wh`, not the status seed, and keeps
@@ -1408,15 +1427,27 @@ marker retirement.
 The writer latches the archive/counter pair before the first write. Conditional
 updates and create-if-absent protect both checkpoints and close retries: a lost
 acknowledgement adopts the committed version without adding the block again,
-and a foreign change is left intact. After a final close or marker retirement,
+and a foreign change is left intact. A failed periodic write does not mark
+growth saved; the next cadence retries it even if the counter has plateaued.
+If new evidence changes which row the block should belong to, the bridge
+leaves the last checkpoint intact until close or clean shutdown. It then
+moves the projection in one conditional batch: restore the borrowed row and
+write a separate block, or merge into the original row and delete the
+temporary row. Clean shutdown leaves only the current block open. A rejected
+batch preserves the last checkpoint; an ambiguous acknowledgment is confirmed
+only by exact readback of both results. Deferring the periodic move can
+extend the unsaved window before an unclean stop.
+After a final close or marker retirement,
 a stale seed can be suppressed only if a closed row covers its exact Firestore
 status revision. A candidate read failure on an ordinary close retains
 the completed block and interval for retry. A retirement conflict logs the
 exact id and prevents another open marker until ownership is proved on refresh
-or that id is no longer open. Look for `session checkpoint:`, `session resumed:`
-and `resumed accumulation stands on` in the journal.
-Deploy the first version while idle: the old process being stopped cannot
-checkpoint its open block.
+or that id is no longer open. Look for `session checkpoint: <id> (<Wh> Wh)`
+on each confirmed projection, `session checkpoint failed` for write errors,
+`session lookup failed` for candidate read errors, and `session resumed:` /
+`resumed accumulation stands on` on restart. Deploy while idle if possible:
+the stop still runs the old process, and this periodic bound only takes effect
+once the new process is running.
 
 `wh` is the charger's `session_energy` — unless that cumulative covers more
 than this plug-in, when `wh` becomes the tracked per-tick deltas summed across
@@ -1451,8 +1482,8 @@ for the session's first charging tick, which only supplies the baseline (so up
 to one poll of energy can be missing — ~0.03 kWh at the charger's ceiling). The
 equality is _not_ universal:
 
-- an **unclean restart mid-charge** without a usable checkpoint can leave
-  pre-restart energy in the aggregate and in no interval, or lose it from both;
+- an **unclean restart mid-charge** can leave the unsaved tail out of the
+  intervals and sometimes out of the total, as detailed under accepted limits;
 - a **cleared epoch first observed on a non-zero baseline** (a block whose first
   live reading is 2000 Wh after the counter was cleared) keeps the energy drawn
   before that observation in `wh` only: the new epoch's document holds its exact
@@ -1838,11 +1869,20 @@ intervals are concatenated in start order (one corrupt entry is dropped without
 discarding the rest, and the drop is logged), and the aggregates still cover the
 whole session even when the cap has folded the oldest blocks.
 
-**Accepted limits (#229).** The pre-fix behaviour still covers what nothing the
+**Accepted limits (#229, #263).** The pre-fix behaviour still covers what nothing the
 bridge persists can tell apart from a new session, the continuation path adds
 two under-counts of its own, and the debounced boundary adds one blind spot
 (#240):
 
+- with healthy observations and successful scheduled checkpoints during growing
+  charge, an unclean stop can lose measured energy from a
+  window of 300 s (cadence) plus the saved sample's age at checkpoint start
+  and the delay in starting and committing the next checkpoint. A crash
+  before the first checkpoint can lose the whole measured block so far.
+  Missed observations, failed lookups or writes, downtime, and deferred
+  checkpoints after an invalidated provisional merge or split can extend the
+  uncovered period. The bridge cannot reconstruct energy it never
+  observed before a counter clear;
 - a replug that happens while the bridge is down or the charger unreachable is
   unwitnessed, so the next plug-in opens on whatever the counter says, on the
   pre-fix test: if the counter was carried and its step across the outage is
@@ -3484,6 +3524,9 @@ The write counter's hourly `firestore writes: N in 24h (…)` summary, the
 `write budget warning:` tripwire at 50 % of the quota, and the
 `firestore write quota exceeded` line all land here (see
 [Write budget and counter](#write-budget-and-counter-issue-96)).
+Expect up to 12 additional `session checkpoint:` lines per hour of growing
+charge (158 in the 13.27 h replay); there are none on a steady idle day.
+Existing merge diagnostics may also be logged at a checkpoint.
 
 ## Uninstall
 

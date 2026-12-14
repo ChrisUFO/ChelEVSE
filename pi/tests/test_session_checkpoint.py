@@ -9,10 +9,13 @@ from queue import Queue
 from threading import Event, Thread, current_thread
 from unittest import mock
 
+from google.api_core.exceptions import DeadlineExceeded, PermissionDenied
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import bridge  # noqa: E402
-from fakes import FakeDB, FakeDocument, FakeQuery  # noqa: E402
+import status_sink  # noqa: E402
+from fakes import FakeBatch, FakeDB, FakeDocument, FakeQuery  # noqa: E402
 from mqtt_source import MqttSource, Snapshot  # noqa: E402
 
 
@@ -44,7 +47,7 @@ class SessionCheckpointTests(unittest.TestCase):
         self.tick(3, wh, 3600, seconds=3600)
 
     def checkpoint(self):
-        self.tracker.checkpoint_session("test")
+        self.tracker.checkpoint_session("test", force=True)
 
     def stop(self):
         self.tracker.drain_session(write_timeout=lambda: 5)
@@ -78,6 +81,412 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertAlmostEqual(sum(iv["wh"] for iv in record["intervals"]), wh)
         self.assertFalse({"open", "writer", "seq"} & record.keys())
         return record
+
+    def test_periodic_checkpoint_requires_deadline_and_new_growth(self):
+        consider = self.tracker.consider_session_checkpoint
+        self.tick(3, 0, 0, seconds=0)
+        self.tick(3, 0, 150, seconds=150)
+        consider()
+        self.tick(3, 100, 299, seconds=149)
+        consider()
+        self.assertFalse(self.db.writes)
+        self.tick(3, 100, 300, seconds=1)
+        consider()
+        self.assertEqual(self.only()[1]["wh"], 100)
+        self.tick(3, 100, 600, seconds=300)
+        for _ in range(2):
+            consider()
+        self.assertEqual(len(self.db.writes), 1)
+        self.tick(3, 200, 620, seconds=20)
+        consider()
+        self.assertEqual(self.only()[1]["wh"], 200)
+        self.tick(1, 200, 620)
+        consider()
+        self.assertEqual(len(self.db.writes), 3)
+        self.assert_closed(200)
+
+    def test_periodic_checkpoint_does_not_write_a_positive_baseline_without_growth(self):
+        self.tick(3, 6000, 3600, seconds=0)
+        self.tick(3, 6000, 3900, seconds=300)
+        self.tracker.consider_session_checkpoint()
+        self.assertFalse(self.db.writes)
+
+    def test_rejected_periodic_write_retries_at_next_cadence_without_growth(self):
+        self.tick(3, 0, 0, seconds=0)
+        self.tick(3, 100, 300, seconds=300)
+        with mock.patch.object(FakeDocument, "create", side_effect=PermissionDenied("denied")):
+            self.tracker.consider_session_checkpoint()
+        self.assertFalse(self.db.writes)
+        self.assertFalse(self.tracker.pending_sessions)
+        self.assertIsNone(self.tracker._checkpoint_base)
+        self.assertIsNone(self.tracker._checkpoint_target)
+        self.assertEqual(self.tracker.open_interval.get("checkpoint_wh", 0), 0)
+        self.tick(3, 100, 599, seconds=299)
+        self.tracker.consider_session_checkpoint()
+        self.assertFalse(self.db.writes)
+        self.tick(3, 100, 600, seconds=1)
+        self.tracker.consider_session_checkpoint()
+        self.assertEqual(self.only()[1]["wh"], 100)
+        self.assertEqual(self.tracker.open_interval["checkpoint_wh"], 100)
+        self.assertEqual(len(self.db.writes), 1)
+
+    def test_periodic_lost_ack_confirms_plateau_without_rewriting(self):
+        self.tick(3, 0, 0, seconds=0)
+        self.tick(3, 100, 300, seconds=300)
+        self.db.lose_next_write_ack = True
+        self.tracker.consider_session_checkpoint()
+        original = self.only()
+        self.assertEqual(self.tracker.open_interval.get("checkpoint_wh", 0), 0)
+        self.assertEqual(self.tracker._checkpoint_target.attempted, original[1])
+        self.tick(3, 100, 600, seconds=300)
+        self.tracker.consider_session_checkpoint()
+        self.assertEqual(self.only(), original)
+        self.assertEqual(self.tracker.open_interval["checkpoint_wh"], 100)
+        self.assertIsNone(self.tracker._checkpoint_target.attempted)
+        self.assertEqual(len(self.db.writes), 1)
+
+    def test_stalled_periodic_lookup_releases_lock_for_shutdown_checkpoint(self):
+        self.tick(3, 0, 0, seconds=0)
+        self.tick(3, 100, 300, seconds=300)
+        sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+        stalled, draining = Event(), Event()
+        options = []
+        stream = FakeQuery.stream
+
+        def lookup(query, **kwargs):
+            options.append(kwargs)
+            if len(options) == 1:
+                stalled.set()
+                if not draining.wait(2):
+                    raise AssertionError("drain did not start")
+                self.clock += kwargs.get("timeout", 300)
+                raise DeadlineExceeded("periodic lookup stalled")
+            return stream(query, **kwargs)
+
+        def drain():
+            started_at = self.clock
+            draining.set()
+            sink.drain_history(started_at=started_at)
+
+        periodic = Thread(target=sink.consider_session_checkpoint)
+        shutdown = Thread(target=drain)
+        with mock.patch.object(FakeQuery, "stream", lookup), mock.patch.object(
+            status_sink, "monotonic", side_effect=lambda: self.clock,
+        ):
+            periodic.start()
+            try:
+                self.assertTrue(stalled.wait(2))
+                self.assertTrue(sink._lock.locked())
+            finally:
+                shutdown.start()
+                periodic.join(2)
+                shutdown.join(2)
+        self.assertFalse(periodic.is_alive() or shutdown.is_alive())
+        self.assertEqual(options, [{"retry": None, "timeout": 5}] * 2)
+        self.assertEqual(self.only()[1]["wh"], 100)
+        self.assertIs(self.only()[1]["open"], True)
+        self.assertEqual(len(self.db.writes), 1)
+
+    def test_periodic_lookup_and_write_share_one_rpc_budget(self):
+        self.tick(3, 0, 0, seconds=0)
+        self.tick(3, 100, 300, seconds=300)
+        stream = FakeQuery.stream
+        options = []
+
+        def lookup(query, **kwargs):
+            options.append(kwargs)
+            self.clock += 3
+            return stream(query, **kwargs)
+
+        with mock.patch.object(FakeQuery, "stream", lookup), mock.patch.object(
+            FakeDocument, "create", autospec=True, side_effect=FakeDocument.create,
+        ) as create:
+            self.tracker.consider_session_checkpoint()
+        self.assertEqual(options, [{"retry": None, "timeout": 5}])
+        self.assertEqual(create.call_args.kwargs, {"retry": None, "timeout": 2})
+        self.assertEqual(self.only()[1]["wh"], 100)
+
+    def test_failed_periodic_lookup_latches_nothing_then_merges_real_previous_row(self):
+        self.begin()
+        self.tick(1, 6000, 3600)
+        original = self.only()
+        self.tick(3, 6000, 3600)
+        self.tick(3, 6100, 3900, seconds=300)
+        with mock.patch.object(FakeQuery, "stream", side_effect=RuntimeError("offline")) as stream:
+            self.tracker.consider_session_checkpoint()
+            self.tracker.consider_session_checkpoint()
+        self.assertEqual(stream.call_count, 1)
+        self.assertEqual(len(self.db.writes), 1)
+        self.assertEqual(self.only(), original)
+        self.assertIsNone(self.tracker._checkpoint_base)
+        self.assertIsNone(self.tracker._checkpoint_target)
+        self.tick(3, 6200, 4200, seconds=300)
+        self.tracker.consider_session_checkpoint()
+        session_id, row = self.only()
+        self.assertEqual(session_id, original[0])
+        self.assertEqual(row["wh"], 6200)
+        self.assertEqual([i["wh"] for i in row["intervals"]], [6000, 200])
+
+    def test_periodic_lookup_failure_at_boot_cannot_publish_until_open_is_resolved(self):
+        self.begin()
+        self.stop()
+        original = self.only()
+        with mock.patch.object(FakeQuery, "stream", side_effect=RuntimeError("offline")):
+            self.restart()
+            self.tick(3, 6100, 3900, seconds=300)
+            self.tracker.consider_session_checkpoint()
+        self.assertEqual(len(self.db.writes), 1)
+        self.assertEqual(self.only(), original)
+        self.assertIsNone(self.tracker._checkpoint_base)
+        self.assertIsNone(self.tracker._checkpoint_target)
+        self.tick(3, 6200, 4200, seconds=300)
+        self.tracker.consider_session_checkpoint()
+        self.assertEqual(self.only(), original)
+        self.tick(3, 6200, 4500, seconds=300)
+        self.tracker.consider_session_checkpoint()
+        self.assertEqual(self.only()[0], original[0])
+        self.assertEqual(self.only()[1]["wh"], 6200)
+        self.assertEqual(len(self.only()[1]["intervals"]), 1)
+        self.assertEqual(len(self.db.writes), 2)
+
+    def test_periodic_checkpoints_leave_identical_final_document_after_reset(self):
+        def run(periodic):
+            self.db = FakeDB()
+            self.tracker = bridge.StatusTracker(self.db)
+            self.now, self.clock = self.start, 1000
+            self.begin()
+            self.tick(1, 6000, 3600)
+            session_id, _ = self.only()
+            for wh, elapsed, step in ((6000, 3600, 600), (6200, 3900, 300),
+                                      (0, 0, 10), (100, 300, 300)):
+                self.tick(3, wh, elapsed, seconds=step)
+                if periodic:
+                    self.tracker.consider_session_checkpoint()
+                    if wh in (6200, 100):
+                        checkpoint_id, row = self.only()
+                        self.assertEqual(checkpoint_id, session_id)
+                        self.assertIs(row["open"], True)
+                        self.assertEqual(len(row["intervals"]), 2)
+            self.tick(1, 100, 300, seconds=10)
+            self.assertEqual(len(self.db.writes), 4 if periodic else 2)
+            self.assert_closed(6300, intervals=2)
+            return json.dumps(self.only(), default=str, sort_keys=True).encode()
+
+        self.assertEqual(run(True), run(False))
+
+    def test_reset_after_idle_reboot_revokes_provisional_checkpoint_merge(self):
+        def run(periodic):
+            self.db = FakeDB()
+            self.tracker = bridge.StatusTracker(self.db)
+            self.now, self.clock = self.start, 1000
+            self.begin()
+            self.tick(1, 6000, 3600)
+            old_id, old_row = self.only()
+            self.restart(state=1)
+            for wh, elapsed, step in ((6000, 3600, 600), (6100, 3900, 300),
+                                      (0, 0, 10), (100, 300, 300)):
+                self.tick(3, wh, elapsed, seconds=step)
+                if periodic:
+                    self.tracker.consider_session_checkpoint()
+                    if wh == 6100:
+                        early_id, early = self.only()
+                        self.assertEqual(early_id, old_id)
+                        self.assertIs(early["open"], True)
+                        self.assertEqual(early["wh"], 6100)
+                    elif wh == 100:
+                        self.assertEqual(self.only(), (early_id, early))
+            self.tick(1, 100, 300, seconds=10)
+            rows = self.db.data["sessions"]
+            self.assertEqual(rows[old_id], old_row)
+            self.assertEqual(len(rows), 2)
+            for row in rows.values():
+                self.assertFalse({"open", "writer", "seq"} & row.keys())
+                self.assertEqual(row["wh"], sum(iv["wh"] for iv in row["intervals"]))
+            self.assertEqual(sorted(row["wh"] for row in rows.values()), [200, 6000])
+            self.assertEqual(sum(row["wh"] for row in rows.values()), 6200)
+            new = next(row for key, row in rows.items() if key != old_id)
+            self.assertEqual(new["counter_close_wh"], 100)
+            self.assertEqual(len(new["intervals"]), 1)
+            return rows
+
+        self.assertEqual(run(False), run(True))
+
+    def provisional_merge_then_reset(self):
+        self.begin()
+        self.tick(1, 6000, 3600)
+        old_id, original = self.only()
+        self.restart(state=1)
+        self.tick(3, 6000, 3600, seconds=600)
+        self.tick(3, 6100, 3900, seconds=300)
+        self.tracker.consider_session_checkpoint()
+        self.assertEqual((self.only()[0], self.only()[1]["wh"]), (old_id, 6100))
+        self.tick(3, 0, 0, seconds=10)
+        self.tick(3, 100, 300, seconds=300)
+        return old_id, original
+
+    def assert_split_reset_rows(self, old_id, original, *, opened=False):
+        rows = self.db.data["sessions"]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[old_id], original)
+        tail = next(row for key, row in rows.items() if key != old_id)
+        self.assertEqual((tail["wh"], tail["counter_close_wh"]), (200, 100))
+        self.assertEqual([iv["wh"] for iv in tail["intervals"]], [200])
+        self.assertEqual({key for key in ("open", "writer", "seq") if key in tail},
+                         {"open", "writer", "seq"} if opened else set())
+        self.assertEqual(sum(row["wh"] for row in rows.values()), 6200)
+
+    def test_elapsed_recovery_merges_a_provisional_split_into_legacy_row(self):
+        def run(periodic):
+            self.db = FakeDB()
+            self.tracker = bridge.StatusTracker(self.db)
+            self.now, self.clock = self.start, 1000
+            self.begin()
+            self.tick(1, 6000, 3600)
+            old_id, legacy = self.only()
+            del legacy["counter_close_wh"]
+            self.db.bump_version("sessions", old_id)
+            self.restart(state=1)
+            self.tick(3, 6000, 0, seconds=600)
+            self.tick(3, 6100, 300, seconds=300)
+            if periodic:
+                self.tracker.consider_session_checkpoint()
+                self.assertEqual(len(self.db.data["sessions"]), 2)
+            self.tick(3, 7300, 3900, seconds=3600)
+            if periodic:
+                self.tracker.consider_session_checkpoint()
+            self.tick(1, 7300, 3900, seconds=10)
+            self.assertEqual(self.only()[0], old_id)
+            row = self.assert_closed(7300, intervals=2)
+            self.assertEqual([iv["wh"] for iv in row["intervals"]], [6000, 1300])
+            return json.dumps(self.db.data["sessions"], default=str, sort_keys=True)
+
+        self.assertEqual(run(False), run(True))
+
+    def test_shutdown_moves_invalidated_checkpoint_before_absent_reboot(self):
+        old_id, original = self.provisional_merge_then_reset()
+        self.tracker.consider_session_checkpoint()
+        self.assertEqual(self.only()[1]["wh"], 6100)
+        self.stop()
+        self.assert_split_reset_rows(old_id, original, opened=True)
+        self.restart(wh=0, state=1)
+        self.tick(1, 0, 0, vehicle=0)
+        self.assert_split_reset_rows(old_id, original)
+
+    def test_rejected_atomic_split_leaves_the_prior_checkpoint_on_reboot(self):
+        old_id, _ = self.provisional_merge_then_reset()
+        prior = self.only()
+        with mock.patch.object(FakeDocument, "create", side_effect=PermissionDenied("denied")):
+            self.tick(1, 100, 300, seconds=10)
+        self.assertEqual(self.only(), prior)
+        self.restart(wh=0, state=1)
+        self.tick(1, 0, 0, vehicle=0)
+        self.assertEqual(self.only()[0], old_id)
+        self.assert_closed(6100, intervals=2)
+
+    def test_split_commit_with_lost_ack_survives_reboot_before_retry(self):
+        old_id, original = self.provisional_merge_then_reset()
+        self.db.lose_next_write_ack = True
+        get = FakeDocument.get
+
+        def reads_unavailable_after_commit(ref, **kwargs):
+            if not self.db.lose_next_write_ack:
+                raise DeadlineExceeded("split readback unavailable")
+            return get(ref, **kwargs)
+
+        with mock.patch.object(FakeDocument, "get", reads_unavailable_after_commit):
+            self.tick(1, 100, 300, seconds=10)
+        self.assertTrue(self.tracker.session_recovery_pending)
+        self.assert_split_reset_rows(old_id, original)
+        self.restart(wh=0, state=1)
+        self.tick(1, 0, 0, vehicle=0)
+        self.assert_split_reset_rows(old_id, original)
+
+    def test_lost_atomic_split_ack_adopts_both_exact_results_without_rewriting(self):
+        old_id, original = self.provisional_merge_then_reset()
+        self.db.lose_next_write_ack = True
+        with mock.patch.object(FakeBatch, "commit", autospec=True, side_effect=FakeBatch.commit) as commit:
+            self.tick(1, 100, 300, seconds=10)
+        commit.assert_called_once_with(mock.ANY, retry=None)
+        self.assert_split_reset_rows(old_id, original)
+        self.assertFalse(self.tracker.session_recovery_pending)
+        self.assertEqual(len(self.db.commits), 1)
+        self.assertEqual(len(self.db.commits[0]), 2)
+
+    def test_foreign_version_during_split_retires_only_marker_and_unblocks_next_block(self):
+        old_id, _ = self.provisional_merge_then_reset()
+        doc = self.db.collection("sessions").document(old_id)
+        doc.update({"foreign": True})
+        self.tick(1, 100, 300, seconds=10)
+        self.assertEqual(doc.get().to_dict()["wh"], 6100)
+        self.assertTrue(doc.get().to_dict()["foreign"])
+        self.assertNotIn("open", doc.get().to_dict())
+        self.assertFalse(self.tracker.session_recovery_pending)
+        self.tick(1, 0, 0, vehicle=0)
+        self.tick(1, 0, 0, vehicle=0)
+        self.tick(3, 0, 0)
+        self.tick(3, 300, 300, seconds=300)
+        self.tracker.consider_session_checkpoint()
+        self.tick(1, 300, 300, seconds=10)
+        self.assertEqual(sorted(row["wh"] for row in self.db.data["sessions"].values()), [300, 6100])
+        self.assertFalse(self.tracker.session_recovery_pending)
+
+    def test_move_conflict_cannot_retire_a_foreign_open_generation(self):
+        old_id, _ = self.provisional_merge_then_reset()
+        doc = self.db.collection("sessions").document(old_id)
+        doc.update({"writer": "foreign", "seq": 1})
+        foreign = doc.get().to_dict()
+        self.tick(1, 100, 300, seconds=10)
+        self.assertFalse(self.tracker.session_recovery_pending)
+        self.tick(1, 0, 0, vehicle=0)
+        self.tick(1, 0, 0, vehicle=0)
+        self.tick(3, 0, 0)
+        self.tick(3, 300, 300, seconds=300)
+        self.tracker.consider_session_checkpoint()
+        self.assertEqual(self.only(), (old_id, foreign))
+        self.tick(1, 300, 300, seconds=10)
+        self.assertEqual(doc.get().to_dict(), foreign)
+        self.assertEqual(sorted(row["wh"] for row in self.db.data["sessions"].values()), [300, 6100])
+        self.assertFalse(self.tracker.session_recovery_pending)
+
+    def test_move_ack_readback_requires_exact_source_and_destination(self):
+        old_id, original = self.provisional_merge_then_reset()
+        self.db.lose_next_write_ack = True
+        get = FakeDocument.get
+
+        def change_source_after_commit(ref, **kwargs):
+            if ref.id == old_id:
+                ref.update({"foreign": True})
+            return get(ref, **kwargs)
+
+        with mock.patch.object(FakeDocument, "get", change_source_after_commit):
+            self.tick(1, 100, 300, seconds=10)
+        self.assert_split_reset_rows(old_id, {**original, "foreign": True})
+        self.assertFalse(self.tracker.session_recovery_pending)
+        self.assertNotEqual(self.tracker._last_finalized_session_id, next(
+            row_id for row_id in self.db.data["sessions"] if row_id != old_id
+        ))
+
+    def test_repeated_periodic_ack_loss_does_not_duplicate_writes_or_rebase(self):
+        self.begin()
+        self.tick(1, 6000, 3600)
+        session_id, _ = self.only()
+        self.tick(3, 6000, 3600)
+        for index in range(1, 4):
+            wh = 6000 + index * 100
+            self.tick(3, wh, 3600 + index * 300, seconds=300)
+            self.db.lose_next_write_ack = True
+            self.tracker.consider_session_checkpoint()
+            self.tracker.consider_session_checkpoint()
+            checkpoint_id, row = self.only()
+            self.assertEqual(checkpoint_id, session_id)
+            self.assertEqual((row["seq"], row["wh"]), (index, wh))
+            self.assertEqual(len(self.db.writes), index + 1)
+        self.tick(3, 6300, 4800, seconds=300)
+        self.tracker.consider_session_checkpoint()
+        self.assertEqual(len(self.db.writes), 4)
+        self.tick(1, 6300, 4500)
+        self.assert_closed(6300, intervals=2)
+        self.assertEqual(len(self.db.writes), 5)
 
     def test_projection_rewrites_one_interval_and_keeps_id(self):
         self.begin()
@@ -823,7 +1232,9 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assert_closed(6000)
 
         sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
-        for seconds, wh, elapsed in ((3600, 0, 0), (900, 4000, 900)):
+        # Reboot the second plug-in before cadence: this pins the uncheckpointed
+        # seed-only close rather than retirement of an already archived block.
+        for seconds, wh, elapsed in ((3600, 0, 0), (250, 1000, 250)):
             self.now += timedelta(seconds=seconds)
             self.clock += seconds
             sink.apply_status({"state": 3, "session_energy": wh, "elapsed": elapsed, "vehicle": 1}, "http")
@@ -836,7 +1247,7 @@ class SessionCheckpointTests(unittest.TestCase):
 
         rows = self.db.data["sessions"]
         self.assertEqual(rows[old_id]["covered_status_updates"], [old_receipt])
-        self.assertEqual(sorted(row["wh"] for row in rows.values()), [4000, 6000])
+        self.assertEqual(sorted(row["wh"] for row in rows.values()), [1000, 6000])
         self.assertNotEqual(new_receipt, old_receipt)
         self.assertIn([new_receipt], [row["covered_status_updates"] for row in rows.values()])
 

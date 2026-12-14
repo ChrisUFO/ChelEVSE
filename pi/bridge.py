@@ -1390,6 +1390,7 @@ def _status_scheduler_tick(sink):
     """
     sink.publish_pending()
     sink.consider_history_flush()
+    sink.consider_session_checkpoint()
     sink.counter.maybe_summary()
 
 
