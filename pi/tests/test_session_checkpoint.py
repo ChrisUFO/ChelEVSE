@@ -94,6 +94,21 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertGreater(second["intervals"][0]["ended_at"], first["intervals"][0]["ended_at"])
         self.assertEqual(second["intervals"][0]["wh"], 7000)
 
+    def test_checkpoint_does_not_bill_post_sample_zero_pair(self):
+        self.begin()
+        self.stop()
+        session_id, _ = self.only()
+        self.restart()
+        self.tick(3, 7000, 4500)
+        self.tick(3, 8000, 5400)
+        self.tick(3, 0, 5401, seconds=1)
+        self.tick(3, 0, 5402, seconds=1)
+        self.stop()
+        actual_id, row = self.only()
+        self.assertEqual(actual_id, session_id)
+        self.assertEqual((row["wh"], row["counter_close_wh"], sum(i["wh"] for i in row["intervals"])),
+                         (8000, 8000, 8000))
+
     def test_in_block_reset_projection_is_byte_identical_at_close(self):
         results = []
         for checkpointed in (False, True):

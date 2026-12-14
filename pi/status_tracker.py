@@ -122,6 +122,8 @@ class _PositiveSample:
     reset_seen: bool
     carried: bool
     spanned_reset: bool
+    live_pair_wh: float | None
+    step_rejected: bool
 
 
 @dataclass
@@ -759,12 +761,6 @@ class StatusTracker:
         delta = self._track_interval(
             state == 3, previous_energy, gap, connected, observed_at, now,
         )
-        if state == 3 and self.interval_energy_fresh and _usable_opening(energy) is not None:
-            if _usable_reading(elapsed) is not None:
-                self._last_positive = _PositiveSample(
-                    energy, elapsed, observed_at, now, self.open_interval["wh"], self.session_wh,
-                    self.session_wh_reset_seen, self.session_wh_carried, self.session_wh_spanned_reset,
-                )
         self._attribute_session_delta(delta, observed_local)
         if (
             delta > 0 and self._resume_target is not None and self.boot_session_prefix is not None
@@ -826,6 +822,12 @@ class StatusTracker:
                     self.live_consecutive_wh = pair
             self.live_reading_wh = reading
         if state == 3 and self.interval_energy_fresh and _usable_opening(reading) is not None:
+            if _usable_reading(elapsed) is not None:
+                self._last_positive = _PositiveSample(
+                    energy, elapsed, observed_at, now, self.open_interval["wh"], self.session_wh,
+                    self.session_wh_reset_seen, self.session_wh_carried, self.session_wh_spanned_reset,
+                    self.live_consecutive_wh, self.block_step_rejected,
+                )
             self._seed_only = False
             if self._charging_observation is None:
                 self._charging_observation = object()
@@ -1510,10 +1512,10 @@ class StatusTracker:
             block_seed_wh=block_seed_wh,
             block_first_step_wh=block_first_step_wh,
             block_open_live=block_open_live,
-            block_step_rejected=block_step_rejected,
+            block_step_rejected=block_step_rejected if sample is None else sample.step_rejected,
             carried_accumulation=carried,
             reset_seen=reset_seen,
-            live_pair_wh=self.live_consecutive_wh,
+            live_pair_wh=self.live_consecutive_wh if sample is None else sample.live_pair_wh,
             resume_tail=resume_tail,
             live_wh=live_wh, live_end=live_end, live_span=live_span,
         )
