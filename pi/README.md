@@ -555,9 +555,9 @@ timestamped line and the loop carries on at its next interval.
 
 | Loop          | Firestore document                          | Content                                                                                                                                                                                                                                                                                      |
 | ------------- | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Status        | `status/current`                            | Curated `/status` fields on the write policy's cadence (see below) `charging_block_id` pairs the charging counter with an opaque block ID; a null or absent ID leaves the startup seed on the legacy close path.                                                                             |
+| Status        | `status/current`                            | Curated `/status` fields on the write policy's cadence (see below). The bridge uses the snapshot’s Firestore update time as the revision of a positive charging seed.                                                                                                                        |
 | Status        | `history/<date>`                            | `{kwh, hours: {"00"…"23"}, updated_at}`, accumulated from `total_energy` deltas on the [history flush](#history-flush-issue-94) cadence; `closed_at`, `closed_kwh`, `reopened`, `day_start`, and `day_end` describe meter settlement                                                         |
-| Status        | `sessions/{id}`                             | `{started_at, ended_at, wh, elapsed, counter_close_wh?, intervals?}` per plug-in; a clean-stop checkpoint also has `open: true`, `writer` and `seq` Checkpoints and closes may carry `covered_seed_blocks`, the IDs of charging blocks represented by the row.                               |
+| Status        | `sessions/{id}`                             | `{started_at, ended_at, wh, elapsed, counter_close_wh?, intervals?}` per plug-in; a clean-stop checkpoint also has `open: true`, `writer` and `seq`. Checkpoints and closes may carry `covered_status_updates`, up to eight exact status revisions represented by the row.                   |
 | Reconcile     | `history/<date>`, `history/_reconciliation` | The sessions-archive reconciler's additive disclosure fields only: `gap_wh` on a divergent day (once, on a `["gap_wh"]` field-path merge that touches nothing else) and the one-time `recon_from` marker (see [Sessions-archive reconciliation](#sessions-archive-reconciliation-issue-212)) |
 | Schedule      | `status/current`                            | `schedule: {in_window, active_rule_id}` from the firmware's plan, published on change as a write-policy trigger (#95)                                                                                                                                                                        |
 | Status        | `status/health`                             | Watchdog state, decision reason, probe results, the last restart attempt, and the rolling write counts (`writes_24h`, `writes_by_kind`)                                                                                                                                                      |
@@ -1378,7 +1378,8 @@ sessions/1792345678   { started_at, ended_at, wh, elapsed, counter_close_wh?, in
 ```
 
 **Clean-stop checkpoint (#263).** On shutdown the bridge projects the measured
-open block into its session document, with `ended_at` at the last observation.
+open block into its session document, with `ended_at` at the last trustworthy
+positive charging observation.
 The projection adds `open: true`, an ephemeral process `writer` token and a
 monotonically increasing `seq` within that writer. An in-progress document is
 readable exactly like a closed session: History can price its archived prefix
@@ -1394,12 +1395,12 @@ On boot the bridge looks up the explicit `open` marker. It measures subsequent
 growth from that document's `counter_close_wh`, not the status seed, and keeps
 its archived `wh` separately for the accumulated path. The stored tail is
 the same charging block and is extended once, even if the charger timer moves
-its aggregate start. A live pause with the car present finalizes that block
-without ending the plug-in; only a freshly observed numeric `vehicle: 0`
+its aggregate start. A connected pause without a corroborating positive close
+keeps the checkpoint resumable; only a freshly observed numeric `vehicle: 0`
 confirms that the car left during downtime. A missing or cached vehicle reading
-does not prove it. A checkpoint at an observed in-block zero stores that zero
-as the baseline with the accumulated `wh`; a single fresh zero after boot
-does not establish a clear against a positive checkpoint, but two do. A failed
+does not prove it. A zero or missing reading at shutdown does not replace the
+last positive counter, timer, or measured basis. A fresh zero after resume
+resets the live counter baseline inside the persisted interval. A failed
 lookup postpones session writes and is retried. Day settlement and archive
 reconciliation wait for the lookup, live classification, and any pending
 marker retirement.
@@ -1408,8 +1409,8 @@ The writer latches the archive/counter pair before the first write. Conditional
 updates and create-if-absent protect both checkpoints and close retries: a lost
 acknowledgement adopts the committed version without adding the block again,
 and a foreign change is left intact. After a final close or marker retirement,
-a stale status seed cannot create a second document when the latest archived
-close already covers it. A candidate read failure on an ordinary close retains
+a stale seed can be suppressed only if a closed row covers its exact Firestore
+status revision. A candidate read failure on an ordinary close retains
 the completed block and interval for retry. A retirement conflict logs the
 exact id and prevents another open marker until ownership is proved on refresh
 or that id is no longer open. Look for `session checkpoint:`, `session resumed:`

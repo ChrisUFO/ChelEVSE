@@ -271,12 +271,9 @@ class HeartbeatTests(WritePolicyBase):
                 "local_date",
                 # The charging block's durable identity (#263 PR-A): the boot
                 # seed later proves whether this block is already archived.
-                "charging_block_id",
             },
         )
         self.assertEqual(write["amp"], 15.4)
-        self.assertIsInstance(write["charging_block_id"], str)
-        self.assertTrue(write["charging_block_id"])
 
     def test_temps_feed_health_but_never_reach_the_document(self):
         # The #159 plan amendment: parse_status keeps temp1-temp3 solely for

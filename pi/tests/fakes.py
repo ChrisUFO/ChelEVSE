@@ -6,6 +6,7 @@ shared across test modules (loop-stop stand-in, host and status factories).
 """
 
 import json
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import requests
@@ -411,11 +412,14 @@ class FakeDB:
         self._versions = {}
 
     def document_version(self, collection, doc_id):
-        return self._versions.get((collection, doc_id), 0)
+        version = self._versions.get((collection, doc_id), 0)
+        if collection == "status" and doc_id == "current":
+            return datetime(2026, 1, 1, tzinfo=UTC) + timedelta(microseconds=version)
+        return version
 
     def bump_version(self, collection, doc_id):
         self._versions[(collection, doc_id)] = (
-            self.document_version(collection, doc_id) + 1
+            self._versions.get((collection, doc_id), 0) + 1
         )
 
     @staticmethod

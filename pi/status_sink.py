@@ -11,14 +11,13 @@ import queue
 import threading
 import time
 from datetime import date, timedelta
-from math import isfinite
 from time import monotonic
 
 from firebase_admin import firestore
+from google.api_core.exceptions import FailedPrecondition, NotFound
 
 from day_close import CATCH_UP_DAYS, MARKER_RPC_TIMEOUT
 from parsing import _is_number
-from status_tracker import BLOCK_ID_FIELD
 from write_counter import WriteCounter
 from write_policy import WritePolicy
 
@@ -134,6 +133,11 @@ class StatusSink:
         # many observations have landed. A heartbeat needs a recent observation
         # that no status write has used yet.
         self._latest = {}
+        self._counter_observation = None
+        self._counter_arrival = None
+        self._published_counter = None
+        self._observed_stop = None
+        self._status_may_be_charging = True
         self._applies = 0
         self._published_applies = 0
         self._latest_fresh_apply = 0
@@ -221,6 +225,10 @@ class StatusSink:
         uptime=None,
         confirm_edges=False,
         vehicle_fresh=False,
+        acquired_wall=None,
+        acquired_boot=None,
+        counter_arrival=None,
+        total_fresh=True,
     ):
         """Merge one parsed status snapshot and run the derived edge logic.
 
@@ -284,10 +292,12 @@ class StatusSink:
                 return False
             if seed is not None and seed() is False:
                 return False
-            observed_local = _localnow()
+            observed_local = _localnow() if acquired_wall is None else acquired_wall.astimezone()
             self._apply(
                 fields, source, complete, counter_fresh, status_fresh, observed_at, observed_local,
                 vehicle_fresh=source != "mqtt" or vehicle_fresh,
+                acquired_wall=acquired_wall, acquired_boot=acquired_boot, counter_arrival=counter_arrival,
+                total_fresh=total_fresh,
             )
             if source == "mqtt" and status_fresh:
                 self._mqtt_applies += 1
@@ -348,7 +358,7 @@ class StatusSink:
             self.tracker.charger_online = False
         # Write the state before notifying so a slow push cannot leave the
         # app showing a stale online status.
-        self.counter.counted("status", self.status_doc.set, OFFLINE, merge=True)
+        self._write_status(OFFLINE)
         self._outage_arrival = arrival
         # The outage edge writes immediately, outside the policy's rate limit
         # (issue #93 keeps it intact: rare, and the one write that must not
@@ -374,7 +384,7 @@ class StatusSink:
         # A temperature burst proves reachability, not a new status sample.
         # Merge only the outage flag; no tracker history or heartbeat credit.
         online = {"charger_online": True, "updated_at": firestore.SERVER_TIMESTAMP}
-        self.counter.counted("status", self.status_doc.set, online, merge=True)
+        self._write_status(online)
         self.tracker.charger_online = True
         self._accumulate(online)
         self.policy.note_external(online)
@@ -416,16 +426,51 @@ class StatusSink:
         self.policy.note_external(payload)
         return True
 
-    def _write_status(self, payload):
+    def _write_status(self, payload, *, full=False):
+        observation = self._counter_observation if full else None
+        guarded_metadata = False
+        if not full and self._published_counter is not None:
+            previous_observation, previous_revision = self._published_counter
+            if self.tracker.proves_status_counter(previous_observation):
+                # Inherit the published counter only if the metadata write
+                # really updated that published revision.
+                write = self.status_doc.update
+                option = {"option": self.tracker.db.write_option(last_update_time=previous_revision)}
+                observation = previous_observation
+                guarded_metadata = True
+        if not full and not guarded_metadata and self._status_may_be_charging and self._observed_stop is not None:
+            payload = {**self._observed_stop, **payload}
+        if observation is None or full:
+            write, option = self.status_doc.set, {"merge": True}
         try:
-            self.counter.counted("status", self.status_doc.set, payload, merge=True)
+            try:
+                result = self.counter.counted("status", write, payload, **option)
+            except (FailedPrecondition, NotFound):
+                if not guarded_metadata:
+                    raise
+                # A later revision is not a receipt for this process's counter.
+                # Retry only the metadata (and a known stop), without claiming it.
+                self._published_counter = None
+                observation = None
+                if not self.tracker.proves_status_counter(previous_observation) and self._observed_stop is not None:
+                    payload = {**self._observed_stop, **payload}
+                result = self.counter.counted("status", self.status_doc.set, payload, merge=True)
         except Exception:
             written = self.policy.last_written
             if written and "local_date" in payload and payload["local_date"] != written.get("local_date"):
                 # The RPC can fail after the commit. Do not trust the previous
                 # date as a safety or no-op baseline until a write lands.
                 written.pop("local_date", None)
+            if payload.get("state") == 3:
+                self._status_may_be_charging = True
             raise
+        if "state" in payload:
+            self._status_may_be_charging = payload["state"] == 3
+        self._published_counter = None
+        revision = getattr(result, "update_time", None)
+        if revision is not None and self.tracker.proves_status_counter(observation):
+            self._published_counter = (observation, revision)
+            self.tracker.note_status_revision(observation, revision)
 
     def _consider_publish(self, heartbeat=False):
         """Publish now when the policy owes a write (the lock is held).
@@ -475,14 +520,7 @@ class StatusSink:
             # again would move nothing (a due heartbeat is never skipped).
             self.policy.triggered = False
             return False
-        try:
-            self._write_status(payload)
-        except Exception:
-            if BLOCK_ID_FIELD in payload:
-                self.tracker.note_status_block_write(payload[BLOCK_ID_FIELD], acknowledged=False)
-            raise
-        if BLOCK_ID_FIELD in payload:
-            self.tracker.note_status_block_write(payload[BLOCK_ID_FIELD], acknowledged=True)
+        self._write_status(payload, full=True)
         self._published_applies = self._applies
         self.policy.record_write(payload, now)
         if reason == "date":
@@ -630,7 +668,7 @@ class StatusSink:
 
     def _apply(
         self, fields, source, complete, counter_fresh, status_fresh, observed_at, observed_local,
-        *, vehicle_fresh,
+        *, vehicle_fresh, acquired_wall, acquired_boot, counter_arrival, total_fresh,
     ):
         tracker = self.tracker
         # The health-only temps and the reconciliation-only period counters
@@ -651,7 +689,7 @@ class StatusSink:
                 counter_fresh and fields.get("session_energy") is not None
                 or "elapsed" in fields and fields["elapsed"] != self._latest.get("elapsed")
             ):
-                fields["pricing_observed_at"] = _utcnow() - timedelta(
+                fields["pricing_observed_at"] = acquired_wall or _utcnow() - timedelta(
                     seconds=max(0, now - self._last_observed_at)
                 )
         # The observation merges into the accumulated view first -- a discrete
@@ -659,27 +697,34 @@ class StatusSink:
         # itself is decided after the state machine, so the document and the
         # tracker can never disagree (issue #93: MQTT applies, the scheduler
         # writes).
-        previous_counter = self._latest.get("session_energy", tracker.session_energy)
         self._accumulate(fields)
         if tracker.charger_online is False:
             tracker.charger_online = True
             log(f"charger online ({source})")
-        tracker.record_history(fields.get("total_energy"), observed_local=observed_local)
+        if total_fresh:
+            tracker.record_history(fields.get("total_energy"), observed_local=observed_local,
+                                   acquired_boot=acquired_boot)
         # A pre-seed burst has no state observation to make: absent state
         # would read as "not charging" and stop a session that is still running.
         if complete:
-            tracker.observe(
+            accepted = tracker.observe(
                 fields, counter_fresh=counter_fresh, vehicle_fresh=vehicle_fresh,
-                observed_local=observed_local, counter_at=observed_at,
+                observed_local=observed_local, acquired_wall=acquired_wall, acquired_boot=acquired_boot,
             )
-            counter = fields.get("session_energy")
-            self._latest[BLOCK_ID_FIELD] = (
-                tracker.charging_block_id
-                if fields.get("state") == tracker.state == 3 and _is_number(counter)
-                and tracker.session_energy == counter
-                and (counter_fresh or previous_counter == counter)
-                else None
-            )
+            if fields.get("state") != 3:
+                self._counter_observation = None
+                self._counter_arrival = None
+                self._observed_stop = {
+                    key: fields[key] for key in ("state", "state_label", "session_energy", "elapsed", "vehicle")
+                    if key in fields
+                }
+            elif counter_fresh:
+                self._counter_observation = accepted
+                self._counter_arrival = counter_arrival if accepted is not None else None
+            elif "session_energy" in fields and (
+                counter_arrival is None or counter_arrival != self._counter_arrival
+            ):
+                self._counter_observation = self._counter_arrival = None
             # The stop stamp rides the accumulated view (issue #122): the
             # tracker's charging_stopped_at is what the document should
             # carry. It merges only once one exists -- seeded from the
@@ -692,6 +737,8 @@ class StatusSink:
                 or "charging_stopped_at" in self._latest
             ):
                 self._latest["charging_stopped_at"] = tracker.charging_stopped_at
+                if fields.get("state") != 3:
+                    self._observed_stop["charging_stopped_at"] = tracker.charging_stopped_at
             if tracker.stamp_write_pending:
                 # One forced write per charging block's stop: the same write
                 # the state change already owes the policy, published at the
@@ -703,9 +750,9 @@ class StatusSink:
                 self.policy.forced = True
         elif (
             "state" in fields and fields["state"] != 3
-            or "session_energy" in fields and fields["session_energy"] != previous_counter
+            or "session_energy" in fields
         ):
-            self._latest[BLOCK_ID_FIELD] = None
+            self._counter_observation = self._counter_arrival = None
         self._applies += 1
         if status_fresh:
             self._latest_fresh_apply = self._applies
@@ -813,8 +860,9 @@ def dequeue_latest(snapshots, timeout):
 def enqueue_latest(snapshots, snapshot):
     """Queue a delivered snapshot for the apply worker without losing an edge.
 
-    Coalesce telemetry within an unchanged ``state`` and ``vehicle`` while
-    preserving the fresh counter witnesses and the state/vehicle edges.
+    Only the newest telemetry at an unchanged ``state`` and ``vehicle`` is
+    worth applying. Changes to either value are kept in order behind the
+    queued snapshots so a busy worker can still see both kinds of edges.
 
     The bound reserves room for the edges: coalescing removes repeated telemetry
     only, and the queue holds ``MQTT_PENDING_SNAPSHOTS`` telemetry slots plus
@@ -850,59 +898,30 @@ def enqueue_latest(snapshots, snapshot):
 
 
 def _coalesce(pending):
-    """Collapse repeated telemetry without joining disjoint fresh zero runs."""
+    """Collapse repeated telemetry; keep edges and explicit vehicle witnesses."""
     kept = []
-    run = []
     liveness = None
     for record in pending:
         if not record.status_fresh:
             if liveness is None or record.arrival > liveness.arrival:
                 liveness = record
             continue
-        if run and any(run[-1].fields.get(key) != record.fields.get(key) for key in ("state", "vehicle")):
-            kept.extend(_coalesce_run(run))
-            run.clear()
-        run.append(record)
-    kept.extend(_coalesce_run(run))
+        if (
+            kept
+            and (not kept[-1].vehicle_fresh or record.vehicle_fresh)
+            and all(
+                kept[-1].fields.get(key) == record.fields.get(key)
+                for key in ("state", "vehicle")
+            )
+        ):
+            # Never transfer the witness to a later arrival: HTTP may have
+            # put its watermark between the explicit report and cached data.
+            kept[-1] = record
+        else:
+            kept.append(record)
     if liveness is not None:
         # Newer mapped status already proves liveness; otherwise keep one
         # record at the tail, without letting it replace a status observation.
         if not kept or liveness.arrival > kept[-1].arrival:
             kept.append(liveness)
     return kept
-
-
-def _coalesce_run(run):
-    if not run:
-        return []
-    telemetry = []
-    witnesses = set()
-    zeros = {}
-    positive = None
-    for index, record in enumerate(run):
-        if telemetry and (not run[telemetry[-1]].vehicle_fresh or record.vehicle_fresh):
-            telemetry[-1] = index
-        else:
-            telemetry.append(index)
-        if not record.complete or not record.counter_fresh or record.fields.get("state") != 3:
-            continue
-        reading = record.fields.get("session_energy")
-        if not _is_number(reading) or not isfinite(reading) or reading < 0:
-            continue
-        if reading == 0:
-            if positive is not None:
-                witnesses.add(positive)
-                positive = None
-            zeros.pop(record.arrival, None)
-            zeros[record.arrival] = index
-            if len(zeros) > 2:
-                del zeros[next(iter(zeros))]
-        else:
-            witnesses.update(zeros.values())
-            zeros.clear()
-            positive = index
-    witnesses.update(zeros.values())
-    if positive is not None:
-        witnesses.add(positive)
-    # A reconcile watermark can fall between any of these original deliveries.
-    return [run[index] for index in sorted(witnesses.union(telemetry))]

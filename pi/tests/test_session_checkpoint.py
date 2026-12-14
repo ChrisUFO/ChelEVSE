@@ -49,15 +49,23 @@ class SessionCheckpointTests(unittest.TestCase):
     def stop(self):
         self.tracker.drain_session(write_timeout=lambda: 5)
 
-    def restart(self, *, wh=6000, state=3, block_id=None):
+    def restart(self, *, wh=6000, state=3):
         self.db.data["status"] = {
-            "current": {
-                "state": state, "session_energy": wh, "elapsed": 3600,
-                "charging_block_id": block_id,
-            }
+            "current": {"state": state, "session_energy": wh, "elapsed": 3600}
         }
+        self.db.bump_version("status", "current")
+        self.reboot()
+
+    def reboot(self):
         self.tracker = bridge.StatusTracker(self.db)
         self.tracker.seed()
+
+    def publish_seed(self, wh=6000, elapsed=3600):
+        sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+        sink.apply_status({"state": 3, "session_energy": wh, "elapsed": elapsed, "vehicle": 1}, "http")
+        snapshot = self.db.collection("status").document("current").get()
+        timestamp = snapshot.update_time
+        return {"seconds": int(timestamp.timestamp()), "nanos": timestamp.microsecond * 1000}
 
     def only(self):
         (item,) = self.db.data.get("sessions", {}).items()
@@ -92,8 +100,7 @@ class SessionCheckpointTests(unittest.TestCase):
             self.db = FakeDB()
             self.tracker = bridge.StatusTracker(self.db)
             self.now = self.start
-            with mock.patch("status_tracker.uuid4", return_value=mock.Mock(hex="same-block")):
-                self.begin()
+            self.begin()
             if checkpointed:
                 self.checkpoint()
             self.tick(3, 0, 0)
@@ -118,6 +125,50 @@ class SessionCheckpointTests(unittest.TestCase):
         lines = [call.args[0] for call in log.call_args_list]
         self.assertTrue(any("counter continued from 6000 Wh" in line for line in lines))
         self.assertFalse(any("stale seed step trimmed" in line for line in lines))
+
+    def test_first_resumed_tick_is_enough_to_extend_the_persisted_tail(self):
+        self.begin()
+        self.stop()
+        old_id, _ = self.only()
+        self.restart()
+        self.tick(3, 7000, 4500, seconds=900)
+        self.stop()
+        session_id, row = self.only()
+        self.assertEqual(session_id, old_id)
+        self.assertEqual((row["wh"], row["counter_close_wh"]), (7000, 7000))
+        self.assertEqual(row["intervals"], [{"started_at": self.start, "ended_at": self.now, "wh": 7000}])
+
+    def test_rollback_anchored_tail_uses_the_retained_prefix_bound(self):
+        self.begin()
+        prefix_end = self.now
+        self.stop()
+        self.restart()
+        self.now -= timedelta(minutes=30)
+        self.tick(3, 6000, 3600, seconds=0)
+        self.tick(1, 6000, 3600, seconds=900)
+        self.tick(3, 8000, 5100, seconds=600)
+        self.stop()
+        _, row = self.only()
+        self.assertEqual(row["wh"], 8000)
+        self.assertEqual(row["intervals"], [
+            {"started_at": self.start, "ended_at": prefix_end, "wh": 6000},
+            {"started_at": prefix_end, "ended_at": prefix_end + timedelta(minutes=25), "wh": 2000},
+        ])
+
+    def test_cached_absence_holds_the_disconnect_debounce(self):
+        self.begin()
+        self.stop()
+        self.restart()
+        self.tick(3, 7000, 4500)
+        for expected, fresh in ((1, True), (1, False), (2, True)):
+            self.tick(1, 7000, 4500, vehicle=0, vehicle_fresh=fresh)
+            self.assertEqual(self.tracker.vehicle_absent_ticks, expected)
+        self.tick(3, 0, 0)
+        self.tick(3, 4000, 900)
+        self.tick(1, 4000, 900)
+        rows = self.db.data["sessions"].values()
+        self.assertEqual(sorted((row["wh"], sum(iv["wh"] for iv in row["intervals"])) for row in rows),
+                         [(4000, 4000), (7000, 7000)])
 
     def test_between_block_reset_keeps_resumed_base(self):
         self.begin()
@@ -147,7 +198,6 @@ class SessionCheckpointTests(unittest.TestCase):
         self.stop()
         self.assertEqual((self.only()[1]["wh"], self.only()[1]["counter_close_wh"]), (8000, 2000))
         self.restart(wh=2300)
-        self.tick(3, 0, 0, seconds=1)  # A single zero does not replace the boot baseline.
         self.tick(3, 2500, 1200)
         self.tick(3, 0, 0)
         self.tick(3, 1000, 900)
@@ -166,7 +216,7 @@ class SessionCheckpointTests(unittest.TestCase):
                     self.tick(3, 0, 3601, seconds=0, counter_fresh=False)
                     self.stop()
                     session_id, checkpoint = self.only()
-                    self.assertEqual((checkpoint["wh"], checkpoint["counter_close_wh"]), (6000, 0))
+                    self.assertEqual((checkpoint["wh"], checkpoint["counter_close_wh"]), (6000, 6000))
                     self.restart()
                 self.tick(3, 0, 3602, seconds=1)
                 self.tick(3, 2000, 4501)
@@ -193,6 +243,32 @@ class SessionCheckpointTests(unittest.TestCase):
                     self.assertEqual(self.only()[0], session_id)
                 self.assert_closed(6000)
 
+    def test_last_positive_checkpoint_survives_a_connected_paused_boot(self):
+        for unusable, regrowth, gap, expected_wh in ((0, 6000, 1, 6000), (None, 2000, 900, 8000)):
+            with self.subTest(last_counter=unusable, regrowth=regrowth):
+                self.db = FakeDB()
+                self.tracker = bridge.StatusTracker(self.db)
+                self.now = self.start
+                self.begin()
+                positive_end = self.now
+                self.tick(3, unusable, 3601, seconds=1)
+                self.stop()
+                session_id, record = self.only()
+                self.assertEqual((record["wh"], record["counter_close_wh"], record["elapsed"]), (6000, 6000, 3600))
+                self.assertEqual(record["ended_at"], positive_end)
+                self.assertEqual(record["intervals"][0]["ended_at"], positive_end)
+                self.assertNotIn("counter_zero", record)
+                self.restart(state=1, wh=0)
+                self.tick(1, 0, 0, vehicle=1)
+                self.stop()
+                self.assertIs(self.only()[1]["open"], True)
+                self.reboot()
+                self.tick(3, 0, 0, seconds=1)
+                self.tick(3, regrowth, 3602, seconds=gap)
+                self.tick(1, regrowth, 3602)
+                self.assertEqual(self.only()[0], session_id)
+                self.assert_closed(expected_wh)
+
     def test_checkpoint_zero_keeps_accumulated_base_across_a_live_pause(self):
         self.begin()
         self.tick(3, 0, 3601, seconds=1)
@@ -200,10 +276,11 @@ class SessionCheckpointTests(unittest.TestCase):
         session_id, _ = self.only()
         self.restart()
         self.tick(1, 0, 3601, vehicle=1)
+        self.tick(3, 0, 3602, seconds=1)
         self.tick(3, 2000, 4501)
         self.tick(1, 2000, 4501)
         self.assertEqual(self.only()[0], session_id)
-        self.assert_closed(8000, intervals=2)
+        self.assert_closed(8000)
 
     def test_crash_before_first_checkpoint_keeps_legacy_behavior(self):
         self.begin()
@@ -271,64 +348,6 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertEqual(sorted(row["wh"] for row in self.db.data["sessions"].values()), [1200, 6000])
         self.assertNotIn("open", self.db.data["sessions"][old_id])
 
-    def test_two_fresh_boot_zeros_witness_a_distant_clear_before_regrowth(self):
-        for fresh in (True, False):
-            with self.subTest(second_zero_fresh=fresh):
-                self.db = FakeDB()
-                self.tracker = bridge.StatusTracker(self.db)
-                self.now = self.start
-                self.begin(100)
-                self.stop()
-                old_id, _ = self.only()
-                self.restart(wh=100)
-                self.tick(3, 0, 0, seconds=20000)
-                self.assertTrue(self.only()[1]["open"])
-                self.tick(3, 0, 1, seconds=1, counter_fresh=fresh)
-                self.tick(3, 300, 901)
-                self.tick(3, 400, 1801)
-                self.tick(1, 400, 1801)
-                rows = self.db.data["sessions"]
-                self.assertEqual(sorted(row["wh"] for row in rows.values()),
-                                 [100, 400] if fresh else [400])
-                self.assertEqual(rows[old_id]["wh"], 100 if fresh else 400)
-                for row in rows.values():
-                    self.assertNotIn("open", row)
-                    self.assertEqual(sum(iv["wh"] for iv in row["intervals"]), row["wh"])
-
-    def test_mqtt_backlog_preserves_distinct_fresh_boot_zeros(self):
-        for second_fresh, watermark in ((True, False), (False, False), (True, True)):
-            with self.subTest(second_fresh=second_fresh, watermark=watermark):
-                self.db = FakeDB()
-                self.tracker = bridge.StatusTracker(self.db)
-                self.now = self.start
-                self.begin(100)
-                self.stop()
-                self.restart(wh=100)
-                sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
-                pending = Queue(bridge.MQTT_PENDING_QUEUE)
-                self.now += timedelta(seconds=20000)
-                self.clock += 20000
-                zero = {"state": 3, "session_energy": 0, "elapsed": 1, "vehicle": 1}
-                bridge.enqueue_latest(pending, Snapshot(zero, 1, True, observed_at=self.clock))
-                bridge.enqueue_latest(
-                    pending, Snapshot(zero, 2, True, second_fresh, observed_at=self.clock + 1),
-                )
-                if watermark:
-                    sink.apply_status(zero, "http", arrival=1, counter_fresh=False)
-                with mock.patch.object(bridge, "_stop") as stop:
-                    stop.is_set.side_effect = pending.empty
-                    bridge.mqtt_status_loop(sink, pending)
-                self.tick(3, 300, 901)
-                self.tick(3, 400, 1801)
-                self.tick(1, 400, 1801)
-                rows = self.db.data["sessions"].values()
-                self.assertEqual(
-                    sorted(row["wh"] for row in rows),
-                    [100, 400] if second_fresh and not watermark else [400],
-                )
-                for row in rows:
-                    self.assertEqual(sum(iv["wh"] for iv in row["intervals"]), row["wh"])
-
     def test_mqtt_worker_cannot_pop_past_the_head_during_queue_rewrite(self):
         self.begin(100)
         self.stop()
@@ -350,13 +369,16 @@ class SessionCheckpointTests(unittest.TestCase):
 
         pending = InterleavedQueue(bridge.MQTT_PENDING_QUEUE)
 
-        def snapshot(arrival, wh, offset, *, vehicle_fresh=False):
+        def snapshot(arrival, wh, offset, *, vehicle=1, vehicle_fresh=False):
             return Snapshot(
-                {"state": 3, "vehicle": 1, "session_energy": wh, "elapsed": offset},
+                {"state": 3, "vehicle": vehicle, "session_energy": wh, "elapsed": offset},
                 arrival, True, observed_at=clock + offset, vehicle_fresh=vehicle_fresh,
+                acquired_wall=when + timedelta(seconds=offset), acquired_boot=clock + offset,
             )
 
-        for record in (snapshot(1, 0, 0), snapshot(2, 0, 1), snapshot(3, 300, 901, vehicle_fresh=True)):
+        for record in (
+            snapshot(1, 0, 0), snapshot(2, 0, 1, vehicle=0), snapshot(3, 300, 901, vehicle_fresh=True),
+        ):
             pending.put_nowait(record)
 
         def produce():
@@ -367,8 +389,6 @@ class SessionCheckpointTests(unittest.TestCase):
 
         def observe(fields, source, *, arrival, observed_at, **kwargs):
             arrivals.append(arrival)
-            self.clock = observed_at
-            self.now = when + timedelta(seconds=observed_at - clock)
             applied = apply(fields, source, arrival=arrival, observed_at=observed_at, **kwargs)
             consumer_applied.set()
             refilled.wait(2)
@@ -391,8 +411,61 @@ class SessionCheckpointTests(unittest.TestCase):
             worker.join(3)
             self.assertFalse(producer.is_alive() or worker.is_alive())
         self.assertEqual(arrivals, [1, 2, 3, 4])
+        self.now = when + timedelta(seconds=1801)
+        self.clock = clock + 1801
         self.tick(1, 400, 1801)
-        self.assertEqual(sorted(row["wh"] for row in self.db.data["sessions"].values()), [100, 400])
+        self.assert_closed(500)
+
+    def test_superseded_mqtt_zero_does_not_bill_rebound_twice(self):
+        self.begin(40)
+        sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+        pending = Queue(bridge.MQTT_PENDING_QUEUE)
+        for arrival, wh in enumerate((0, 40), 1):
+            bridge.enqueue_latest(pending, Snapshot(
+                {"state": 3, "vehicle": 1, "session_energy": wh, "elapsed": 3600 + arrival},
+                arrival, True, acquired_wall=self.now + timedelta(seconds=arrival),
+                acquired_boot=self.clock + arrival,
+            ))
+        with mock.patch.object(bridge._stop, "is_set", side_effect=pending.empty):
+            bridge.mqtt_status_loop(sink, pending)
+        self.tick(1, 40, 3602)
+        self.assert_closed(40)
+
+    def test_repeated_counter_noise_cannot_evict_an_idle_edge(self):
+        pending = Queue(bridge.MQTT_PENDING_QUEUE)
+        for arrival in range(1, 41):
+            bridge.enqueue_latest(pending, Snapshot(
+                {"state": 1 if arrival == 2 else 3, "vehicle": 1, "session_energy": arrival % 2},
+                arrival, True,
+            ))
+        self.assertEqual([pending.get_nowait().arrival for _ in range(3)], [1, 2, 40])
+        self.assertTrue(pending.empty())
+
+    def test_queued_acquisition_gaps_meter_new_epoch_after_witnessed_disconnect(self):
+        self.begin(100)
+        self.stop()
+        self.restart(wh=100)
+        self.tick(1, 0, 0, vehicle=0)
+        sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+        pending = Queue(bridge.MQTT_PENDING_QUEUE)
+        start = self.now + timedelta(hours=5)
+        boot = self.clock + 18000
+        for arrival, (wh, seconds, vehicle) in enumerate(((0, 0, 1), (300, 901, 1), (400, 1801, None)), 1):
+            fields = {"state": 3, "session_energy": wh, "elapsed": seconds}
+            if vehicle is not None:
+                fields["vehicle"] = vehicle
+            bridge.enqueue_latest(pending, Snapshot(
+                fields, arrival, True, vehicle_fresh=arrival == 1,
+                acquired_wall=start + timedelta(seconds=seconds), acquired_boot=boot + seconds,
+            ))
+        self.now = start + timedelta(seconds=1802)
+        self.clock = boot + 1802
+        with mock.patch.object(bridge._stop, "is_set", side_effect=pending.empty):
+            bridge.mqtt_status_loop(sink, pending)
+        self.tick(1, 400, 1802)
+        rows = self.db.data["sessions"].values()
+        self.assertEqual(sorted((row["wh"], sum(iv["wh"] for iv in row["intervals"])) for row in rows),
+                         [(100, 100), (400, 400)])
 
     def test_repeated_boot_before_a_live_observation_is_idempotent(self):
         self.begin()
@@ -405,41 +478,6 @@ class SessionCheckpointTests(unittest.TestCase):
         self.tick(3, 7000, 4500)
         self.tick(1, 7000, 4500)
         self.assert_closed(7000)
-
-    def test_distant_proven_boot_clear_survives_zero_growth_pause_and_close_read_retry(self):
-        self.begin()
-        self.stop()
-        old_id, _ = self.only()
-        self.restart()
-        self.tick(3, 0, 0, seconds=20000)
-        self.tick(3, 0, 1, seconds=1)
-        self.tick(1, 0, 1)
-        self.assert_closed(6000)
-        self.tick(3, 6500, 1800)
-        self.tick(3, 7000, 1900)
-        with mock.patch.object(FakeQuery, "stream", side_effect=RuntimeError("lookup offline")):
-            self.tick(1, 7000, 1900)
-        self.assertTrue(self.tracker.session_recovery_pending)
-        self.tick(1, 0, 0)
-        rows = self.db.data["sessions"]
-        self.assertEqual(sorted(row["wh"] for row in rows.values()), [6000, 7000])
-        self.assertEqual(rows[old_id]["wh"], 6000)
-        for row in rows.values():
-            self.assertEqual(sum(iv["wh"] for iv in row["intervals"]), row["wh"])
-
-    def test_contiguous_proven_boot_clear_after_pause_still_fuses(self):
-        self.begin(100)
-        self.stop()
-        old_id, _ = self.only()
-        self.restart(wh=100)
-        self.tick(3, 0, 0, seconds=1)
-        self.tick(3, 0, 1, seconds=1)
-        self.tick(1, 0, 1, seconds=1)
-        self.tick(3, 300, 43, seconds=42)
-        self.tick(3, 400, 63, seconds=20)
-        self.tick(1, 400, 63, seconds=1)
-        self.assertEqual(self.only()[0], old_id)
-        self.assert_closed(500, intervals=2)
 
     def test_commit_then_raise_reprojects_and_closes_without_counting_twice(self):
         self.begin()
@@ -474,7 +512,8 @@ class SessionCheckpointTests(unittest.TestCase):
                 "http",
             )
         sink.force_write()
-        receipt = self.db.data["status"]["current"].get("charging_block_id")
+        timestamp = self.db.collection("status").document("current").get().update_time
+        receipt = {"seconds": int(timestamp.timestamp()), "nanos": timestamp.microsecond * 1000}
         self.stop()
         session_id, _ = self.only()
         self.tracker = bridge.StatusTracker(self.db)
@@ -491,14 +530,45 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertEqual(self.only()[0], session_id)
         self.assertEqual(record["counter_close_wh"], 2000)
         self.assertIsNotNone(receipt)
-        self.assertIn(receipt, record["covered_seed_blocks"])
+        self.assertIn(receipt, record["covered_status_updates"])
+
+    def test_published_revision_covers_a_counterless_replay_past_a_newer_candidate(self):
+        sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+        for wh, elapsed in ((0, 0), (6000, 3600)):
+            self.now = self.start + timedelta(seconds=elapsed)
+            self.clock = 1000 + elapsed
+            sink.apply_status(
+                {"state": 3, "session_energy": wh, "elapsed": elapsed, "vehicle": 1}, "http",
+            )
+        sink.force_write()
+        self.stop()
+        session_id, _ = self.only()
+        self.tracker = bridge.StatusTracker(self.db)
+        self.tracker.seed()
+        self.tick(3, 6000, 3600, seconds=1)
+        self.tick(3, 0, 0)
+        self.tick(3, 2000, 900)
+        self.db.lose_next_write_ack = True
+        self.tick(1, 2000, 900)
+        self.db.collection("sessions").document("unrelated").set({
+            "started_at": self.now, "ended_at": self.now + timedelta(minutes=1), "wh": 9000,
+        })
+        self.tracker = bridge.StatusTracker(self.db)
+        self.tracker.seed()
+        self.tick(3, None, None)
+        self.tick(1, 0, 0, seconds=3 * 86400, vehicle=0)
+        rows = self.db.data["sessions"]
+        self.assertEqual(set(rows), {session_id, "unrelated"})
+        self.assertEqual(rows[session_id]["wh"], 8000)
+        self.assertEqual(rows[session_id]["counter_close_wh"], 2000)
+        self.assertEqual(sum(iv["wh"] for iv in rows[session_id]["intervals"]), 8000)
 
     def test_distinct_small_seed_is_not_covered_by_older_large_close(self):
         self.begin(9000)
         self.tick(1, 9000, 3600)
         old_id, original = self.only()
         self.db.collection("status").document("current").set(
-            {"state": 3, "session_energy": 2000, "elapsed": 900, "charging_block_id": "new"},
+            {"state": 3, "session_energy": 2000, "elapsed": 900},
         )
         self.tracker = bridge.StatusTracker(self.db)
         self.tracker.seed()
@@ -509,10 +579,10 @@ class SessionCheckpointTests(unittest.TestCase):
 
     def test_unplugged_during_downtime_cannot_lend_its_receipt_to_a_new_plug_in(self):
         self.begin()
-        old_token = self.tracker.charging_block_id
+        old_receipt = self.publish_seed()
         self.stop()
         old_id, _ = self.only()
-        self.restart(block_id=old_token)
+        self.reboot()
         self.tick(1, 0, 0, vehicle=0)
         self.assert_closed(6000)
 
@@ -522,35 +592,102 @@ class SessionCheckpointTests(unittest.TestCase):
             self.clock += seconds
             sink.apply_status({"state": 3, "session_energy": wh, "elapsed": elapsed, "vehicle": 1}, "http")
         sink.force_write()
-        new_token = self.db.data["status"]["current"]["charging_block_id"]
+        revision = self.db.collection("status").document("current").get().update_time
+        new_receipt = {"seconds": int(revision.timestamp()), "nanos": revision.microsecond * 1000}
         self.tracker = bridge.StatusTracker(self.db)
         self.tracker.seed()
         self.tick(1, 0, 0, seconds=3 * 86400, vehicle=0)
 
         rows = self.db.data["sessions"]
-        self.assertEqual(rows[old_id]["covered_seed_blocks"], [old_token])
+        self.assertEqual(rows[old_id]["covered_status_updates"], [old_receipt])
         self.assertEqual(sorted(row["wh"] for row in rows.values()), [4000, 6000])
-        self.assertTrue(new_token)
-        self.assertNotEqual(new_token, old_token)
-        self.assertIn([new_token], [row["covered_seed_blocks"] for row in rows.values()])
+        self.assertNotEqual(new_receipt, old_receipt)
+        self.assertIn([new_receipt], [row["covered_status_updates"] for row in rows.values()])
 
-    def test_a_seed_receipt_ending_after_the_idle_tick_cannot_suppress_it(self):
-        self.begin(9000)
-        token = self.tracker.charging_block_id
-        self.tick(1, 9000, 3600)
-        self.restart(wh=4000, block_id=token)
-        self.tick(1, 0, 0, seconds=-3 * 86400, vehicle=0)
-        self.assertEqual(sorted(row["wh"] for row in self.db.data["sessions"].values()), [4000, 9000])
+    def test_deferred_equal_counter_cannot_borrow_the_seed_receipt(self):
+        self.begin()
+        receipt = self.publish_seed()
+        self.tick(1, 6000, 3600)
+        old_id, _ = self.only()
+        with mock.patch.object(FakeQuery, "stream", side_effect=RuntimeError("lookup offline")):
+            self.reboot()
+            sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+            for state, wh, elapsed, vehicle in ((1, 0, 0, 0), (3, 0, 0, 1), (3, 6000, 3600, 1)):
+                self.now += timedelta(hours=1)
+                self.clock += 3600
+                sink.apply_status(
+                    {"state": state, "vehicle": vehicle, "session_energy": wh, "elapsed": elapsed}, "http",
+                )
+            sink.force_write()
+        self.reboot()
+        self.tick(1, 0, 0, seconds=3 * 86400, vehicle=0)
+        rows = self.db.data["sessions"]
+        self.assertEqual(sorted(row["wh"] for row in rows.values()), [6000, 6000])
+        self.assertEqual(rows[old_id]["covered_status_updates"], [receipt])
+
+    def test_unacknowledged_status_write_does_not_invent_a_receipt(self):
+        for lands in (False, True):
+            with self.subTest(committed=lands):
+                self.db = FakeDB()
+                self.tracker = bridge.StatusTracker(self.db)
+                self.now = self.start
+                self.begin()
+                sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+                sink.apply_status({"state": 3, "session_energy": 6000, "elapsed": 3600, "vehicle": 1}, "http")
+                old_version = self.db.document_version("status", "current")
+                self.db.lose_next_write_ack = lands
+                self.db.fail_writes = not lands
+                with self.assertRaises(RuntimeError):
+                    sink.force_write()
+                self.db.fail_writes = False
+                self.assertEqual(self.db.document_version("status", "current") != old_version, lands)
+                self.stop()
+                self.assertEqual(self.only()[1]["covered_status_updates"], [{
+                    "seconds": int(old_version.timestamp()), "nanos": old_version.microsecond * 1000,
+                }])
+
+    def test_receipt_cap_pins_consumed_boot_and_latest_proven_cached_revision(self):
+        self.restart()
+        boot = self.db.document_version("status", "current")
+        self.tick(3, 6000, 3600, seconds=1)
+        self.now += timedelta(minutes=15)
+        self.clock += 900
+        sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+        fields = {"state": 3, "session_energy": 7000, "elapsed": 4500, "vehicle": 1}
+        sink.apply_status(fields, "mqtt", arrival=1, counter_arrival=1)
+        for _ in range(9):
+            sink.force_write()
+        sink.apply_status(fields, "mqtt", arrival=2, counter_arrival=1, counter_fresh=False)
+        sink.force_write()
+        sink.apply_offline("test")
+        latest = self.db.document_version("status", "current")
+        self.stop()
+        receipts = self.only()[1]["covered_status_updates"]
+        self.assertEqual(len(receipts), 8)
+        self.assertEqual(len({(item["seconds"], item["nanos"]) for item in receipts}), 8)
+        for timestamp in (boot, latest):
+            self.assertIn({"seconds": int(timestamp.timestamp()), "nanos": timestamp.microsecond * 1000}, receipts)
+
+    def test_authentic_seed_revision_stays_covered_after_clock_rollback(self):
+        self.begin()
+        self.publish_seed()
+        self.stop()
+        self.reboot()
+        self.tick(1, 0, 0, vehicle=0)
+        self.reboot()
+        self.now -= timedelta(days=3)
+        self.tick(1, 0, 0, seconds=0, vehicle=0)
+        self.assert_closed(6000)
 
     def test_seed_receipt_read_failure_keeps_frozen_close_behind_newer_candidate(self):
         self.begin()
-        block_id = self.tracker.charging_block_id
+        self.publish_seed()
         self.tick(1, 6000, 3600)
         old_id, original = self.only()
         self.db.collection("sessions").document("newer").set(
             {"started_at": self.now, "ended_at": self.now + timedelta(seconds=900), "wh": 1000}
         )
-        self.restart(block_id=block_id)
+        self.reboot()
         stream = FakeQuery.stream
 
         def fail_receipts(query, **kwargs):
@@ -585,10 +722,10 @@ class SessionCheckpointTests(unittest.TestCase):
                     self.tracker = bridge.StatusTracker(self.db)
                     self.now = self.start
                     self.begin()
-                    block_id = self.tracker.charging_block_id
+                    self.publish_seed()
                     self.stop()
                     session_id, _ = self.only()
-                    self.restart(block_id=block_id)
+                    self.reboot()
                     if removal == "vehicle left":
                         self.tick(1, 0, 0, vehicle=0)
                     else:
@@ -599,7 +736,7 @@ class SessionCheckpointTests(unittest.TestCase):
                                          removal == "lost final close ack")
                     expected = self.assert_closed(6000)
                     if restart:
-                        self.restart(block_id=block_id)
+                        self.reboot()
                     self.tick(1, 0, 0, seconds=3 * 86400, vehicle=0)
                     rows = self.db.data["sessions"]
                     self.assertEqual(sum(row["wh"] for row in rows.values()), 6000)

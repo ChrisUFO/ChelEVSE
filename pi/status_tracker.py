@@ -11,9 +11,8 @@ import math
 import time
 from collections import deque
 from dataclasses import dataclass
-from datetime import datetime, timedelta
-from functools import cache, partial
-from pathlib import Path
+from datetime import UTC, datetime, timedelta
+from functools import partial
 from uuid import uuid4
 
 from firebase_admin import firestore
@@ -93,8 +92,8 @@ VEHICLE_GONE_TICKS = 2
 # stays small (a record is one Firestore document).
 MAX_SESSION_INTERVALS = 100
 OPEN_FIELD = "open"
-BLOCK_ID_FIELD = "charging_block_id"
-COVERED_BLOCKS_FIELD = "covered_seed_blocks"
+COVERED_STATUS_UPDATES = "covered_status_updates"
+MAX_STATUS_RECEIPTS = 8
 SESSION_CHECKPOINT_SEC = HISTORY_FLUSH_SEC
 
 
@@ -112,12 +111,17 @@ class _SessionTarget:
         return cls(snapshot.id, snapshot.to_dict(), snapshot.update_time)
 
 
-@dataclass
-class _BootClear:
-    marker_id: str
-    generation: tuple | None
-    raw_close: float
-    retired_version: object = None
+@dataclass(frozen=True)
+class _PositiveSample:
+    energy: float
+    elapsed: float
+    at: datetime
+    boot: float
+    interval_wh: float
+    session_wh: float
+    reset_seen: bool
+    carried: bool
+    spanned_reset: bool
 
 
 @dataclass
@@ -128,7 +132,7 @@ class _MarkerObligation:
     attempted_open: dict | None
     adopted_open: bool = False
     retirement_attempt: dict | None = None
-    witness: _BootClear | None = None
+    retirement_includes_live_basis: bool = False
     metadata_only: bool = False
 
     def adopts(self, payload):
@@ -163,14 +167,6 @@ def _session_rpc_options(write_timeout):
     return {"retry": None, "timeout": timeout}
 
 
-@cache
-def _counter_clock_id():
-    try:
-        return Path("/proc/sys/kernel/random/boot_id").read_text().strip() or None
-    except OSError:
-        return None
-
-
 class StatusTracker:
     """Status-derived state carried across ticks and bridge restarts."""
 
@@ -194,21 +190,19 @@ class StatusTracker:
         self.has_state = False
         self.last_charging_energy = None
         self.last_charging_elapsed = None
-        self._genuine_charge_sample = None
-        self._zero_run = None
-        self._resume_zero = None
-        self._resumed_from_zero = False
+        self._last_positive = None
         self.seeded = False
         self.seed_retry_at = 0.0
         self.pending_sessions = {}
         self._pending_targets = {}
+        self._pending_live_basis = set()
         self._closes_waiting_for_candidate = deque()
         self.writer = uuid4().hex
         self._seq = 0
-        self.charging_block_id = None
-        self._seed_block_id = None
-        self._status_block_ids = set()
-        self._status_block_ack = False
+        self._seed_revision = None
+        self._seed_only = False
+        self._published_revisions = ()
+        self._charging_observation = None
         self._checkpoint_base = None
         self._checkpoint_target = None
         self._last_observation = None
@@ -216,10 +210,11 @@ class StatusTracker:
         self._open_retry_at = 0.0
         self._deferred_observations = []
         self._boot_open = None
-        self._boot_zero_seen = False
-        self._pause_clear = None
         self._retiring_marker = None
         self.boot_session_prefix = None
+        self.boot_session_version = None
+        self.boot_local_projection_versions = set()
+        self.boot_live_days = set()
         self._resume_target = None
         self._resume_wh = None
         self._resumed_tail = False
@@ -229,7 +224,6 @@ class StatusTracker:
         # Charging intervals: the open one while state 3 and the session_energy
         # baseline the next tick's grown-by delta is measured from.
         self.open_interval = None
-        self._last_closed_interval_end = None
         self.interval_energy = None
         # Whether *this* observation delivered ``interval_energy`` itself, as a
         # usable charging reading (``counter_fresh``), rather than inheriting it
@@ -391,9 +385,8 @@ class StatusTracker:
         stored total_energy is known, history cannot attribute downtime energy.
         """
         try:
-            data = (
-                self.db.collection("status").document("current").get().to_dict() or {}
-            )
+            snapshot = self.db.collection("status").document("current").get()
+            data = snapshot.to_dict() or {}
         except Exception as exc:
             log(f"status seed failed ({exc.__class__.__name__}: {exc})")
             return False
@@ -448,10 +441,9 @@ class StatusTracker:
                     # close means this step already counts energy that document
                     # holds.
                     self.block_seed_wh = float(self.session_energy)
-                    token = data.get(BLOCK_ID_FIELD)
-                    if isinstance(token, str) and token:
-                        self._seed_block_id = self.charging_block_id = token
-                        self._status_block_ids.add(token)
+                    if _usable_opening(self.session_energy) is not None:
+                        self._seed_revision = _status_revision(getattr(snapshot, "update_time", None))
+                        self._seed_only = True
         self.seeded = True
         self._history_paused_logged = False
         log(f"status seeded: state={state} total_energy={self.total_energy}")
@@ -484,6 +476,7 @@ class StatusTracker:
                 if target.stored.get("writer") != self.writer:
                     self._boot_open = target
                     self.boot_session_prefix = (target.id, target.stored)
+                    self.boot_session_version = _version_key(target.version)
             self._open_lookup_done = True
         except Exception as exc:
             log(f"open session lookup failed ({exc.__class__.__name__}: {exc}); will retry")
@@ -497,16 +490,10 @@ class StatusTracker:
         charging = state == 3
         stored = target.stored
         close = _usable_reading(stored.get("counter_close_wh"))
-        witnessed_zero = False
         if charging:
             reading = _usable_reading(data.get("session_energy"))
             if not counter_fresh or reading is None:
                 return False
-            if reading == 0 and close:
-                witnessed_zero = self._boot_zero_seen
-                self._boot_zero_seen = True
-                if not witnessed_zero:
-                    return False
         elif not (_is_number(state) and vehicle_fresh and _usable_reading(vehicle) is not None):
             return False
 
@@ -516,36 +503,26 @@ class StatusTracker:
         self.last_charging_energy = self.last_charging_elapsed = None
         self.previous_state = None
         self.interval_energy = self.block_seed_wh = None
-        self.charging_block_id = self._seed_block_id = None
         if disconnected:
+            self._clear_status_receipts()
             self.vehicle_gone_seen = True
             self._boot_disconnect = True
         elif close is not None and wh is not None:
+            self._seed_revision, self._seed_only = None, False
             self.interval_energy = self.block_seed_wh = close
             self.plug_in_started_at = stored.get("started_at")
             self.plug_in_live = True
             self._resume_target = target
             self._resume_wh = wh
-            self._resumed_tail = charging
-            if close == 0:
-                # A zero captured inside the old block is a baseline,
-                # not a clear witnessed across the restart.
-                self.session_wh_reset_seen = True
-                self._resumed_from_zero = True
-                context = stored.get("counter_zero")
-                self._resume_zero = dict(context) if isinstance(context, dict) else {}
-                self._zero_run = self._resume_zero
             log(f"session resumed: {target.id} left open at {wh:g} Wh (close {close:g} Wh)")
-            if charging:
-                if witnessed_zero:
-                    # Meter the new epoch from zero and let the merge policy
-                    # decide split/fuse using both fresh zero observations.
-                    self.interval_energy = self.block_seed_wh = 0.0
-                    self.live_reading_wh = 0.0
-                    self._pause_clear = _BootClear(target.id, _session_generation(stored), close)
+            corroborated_stop = counter_fresh and close > 0 and _usable_reading(data.get("session_energy")) == close
+            if charging or not corroborated_stop:
+                self._resumed_tail = True
                 self._checkpoint_base = ({**stored, "_id": target.id}, target)
                 return True
 
+        if self._resume_target is not target:
+            self._clear_status_receipts()
         self._close_open_document(target, write_timeout=write_timeout)
         return True
 
@@ -559,10 +536,7 @@ class StatusTracker:
         attempted_open = target.attempted if _session_generation(target.attempted) else None
         if not attempted_open and (target.stored or {}).get(OPEN_FIELD) is not True and not metadata_only:
             return None
-        witness = self._pause_clear
-        if witness is not None and (witness.marker_id != target.id or witness.generation != generation):
-            witness = None
-        obligation = _MarkerObligation(target.id, target, generation, attempted_open, witness=witness,
+        obligation = _MarkerObligation(target.id, target, generation, attempted_open,
                                        metadata_only=metadata_only)
         self._retiring_marker = obligation
         return obligation
@@ -603,6 +577,10 @@ class StatusTracker:
                 payload = {key: value for key, value in current.stored.items() if key not in fields}
                 rpc_options = _session_rpc_options(write_timeout)
                 obligation.retirement_attempt = payload
+                obligation.retirement_includes_live_basis = (
+                    self.boot_session_prefix is not None and obligation.id == self.boot_session_prefix[0]
+                    and _version_key(current.version) in self.boot_local_projection_versions
+                )
                 try:
                     result = ref.update(
                         fields, option=self.db.write_option(last_update_time=current.version), **rpc_options,
@@ -621,12 +599,12 @@ class StatusTracker:
             log(f"session marker retirement pending for {obligation.id} ({exc}); will retry")
             return False
         self._retiring_marker = None
-        if committed_retirement and obligation.witness is not None:
-            obligation.witness.retired_version = current.version
+        if committed_retirement and obligation.retirement_includes_live_basis:
+            self.boot_local_projection_versions.add(_version_key(current.version))
         if obligation.metadata_only:
             if committed_retirement:
                 target.stored, target.version, target.attempted = current.stored, current.version, None
-                if target is self._resume_target and self._checkpoint_base is None and self._resume_zero is None:
+                if target is self._resume_target and self._checkpoint_base is None:
                     self._resume_wh = _usable_reading(target.stored.get("wh"))
             elif target is self._resume_target:
                 self._resume_target = self._resume_wh = None
@@ -668,7 +646,8 @@ class StatusTracker:
         self.seed()
 
     def observe(
-        self, data, counter_fresh=True, *, vehicle_fresh=True, observed_local=None, counter_at=None,
+        self, data, counter_fresh=True, *, vehicle_fresh=True, observed_local=None,
+        acquired_wall=None, acquired_boot=None,
     ):
         """Track charging state from a successful tick; finalize ended sessions.
 
@@ -681,15 +660,16 @@ class StatusTracker:
         the block can open the cleared-epoch branch (#245 PR-2/PR-3).
         """
         observation = (
-            data.copy(), counter_fresh, vehicle_fresh, _utcnow(), _interval_clock(),
+            data.copy(), counter_fresh, vehicle_fresh,
+            _utcnow() if acquired_wall is None else acquired_wall,
+            _interval_clock() if acquired_boot is None else acquired_boot,
             _localnow() if observed_local is None else observed_local,
-            time.monotonic() if counter_at is None else counter_at,
         )
         if not self._resume_open_session():
             self._deferred_observations.append(observation)
             return
         self._replay_session_observations()
-        self._observe_session(*observation)
+        return self._observe_session(*observation)
 
     def _replay_session_observations(self, *, write_timeout=None, draining=False):
         pending, self._deferred_observations = self._deferred_observations, []
@@ -716,7 +696,7 @@ class StatusTracker:
         return started
 
     def _observe_session(self, data, counter_fresh, vehicle_fresh, observed_at, now,
-                         observed_local, counter_at, *, write_timeout=None, draining=False):
+                         observed_local, *, write_timeout=None, draining=False):
         self._last_observation = (data, observed_at, now)
         if not draining:
             self._retry_marker_retirement(write_timeout=write_timeout)
@@ -740,13 +720,19 @@ class StatusTracker:
         # outage on purpose, because the energy drawn during one legitimately
         # lands in the recovering tick.
         gap = None if self.interval_seen_at is None else now - self.interval_seen_at
+        if gap is None and self.open_interval is not None:
+            # A cached opening can witness when charging started without
+            # becoming the genuine counter clock used for later steps.
+            opened_boot = self.open_interval.get("started_boot")
+            if _is_number(opened_boot):
+                gap = now - opened_boot
         # Reset here and set only by this tick's own delivery: a cached or
         # seeded figure is timing evidence, never a counter opening (#245
         # PR-3).
         self.interval_energy_fresh = False
         if state == 3:
             energy = data.get("session_energy")
-            if (self._resumed_tail or self._resume_zero is not None) and not counter_fresh:
+            if not counter_fresh and (self._resumed_tail or self.interval_energy is not None):
                 energy = None
             if _is_number(energy) and energy >= 0:
                 self.last_charging_energy = energy
@@ -757,24 +743,27 @@ class StatusTracker:
                 # MQTT snapshot cache (#245 PR-2/PR-3).
                 self.interval_energy_fresh = bool(counter_fresh)
                 if counter_fresh and _usable_reading(energy) is not None:
-                    if energy == 0:
-                        self._note_genuine_zero(counter_at)
-                    else:
-                        self._zero_run = None
-                    self._genuine_charge_sample = (energy, counter_at)
+                    self.interval_seen_at = now
             elapsed = data.get("elapsed")
             if _is_number(elapsed) and elapsed >= 0:
                 self.last_charging_elapsed = elapsed
-            self.interval_seen_at = now
-        connected = _vehicle_connected(data)
-        if self._resume_target is not None and not (
-            vehicle_fresh and _is_number(data.get("vehicle"))
-        ):
-            connected = True
+        vehicle = _usable_reading(data.get("vehicle")) if vehicle_fresh else None
+        connected = None if vehicle is None else vehicle != 0
         delta = self._track_interval(
-            state == 3, previous_energy, gap, connected, observed_at, now, counter_at,
+            state == 3, previous_energy, gap, connected, observed_at, now,
         )
+        if state == 3 and self.interval_energy_fresh and _usable_opening(energy) is not None:
+            if _usable_reading(elapsed) is not None:
+                self._last_positive = _PositiveSample(
+                    energy, elapsed, observed_at, now, self.open_interval["wh"], self.session_wh,
+                    self.session_wh_reset_seen, self.session_wh_carried, self.session_wh_spanned_reset,
+                )
         self._attribute_session_delta(delta, observed_local)
+        if (
+            delta > 0 and self._resume_target is not None and self.boot_session_prefix is not None
+            and self._resume_target.id == self.boot_session_prefix[0]
+        ):
+            self.boot_live_days.add(observed_local.date().isoformat())
         if self.has_state and self.previous_state == 3 and state != 3:
             # A seeded state lets the first tick after a restart close a
             # session that ended while the bridge was down; with no seed the
@@ -787,6 +776,13 @@ class StatusTracker:
             # flush that just fired cannot double it.
             self.history.flush("session close", write_timeout=write_timeout)
             self._note_stop_stamp(data, observed_at)
+        if (
+            state != 3 and self.vehicle_absent_ticks >= VEHICLE_GONE_TICKS
+            and self._resumed_tail and self.open_interval is None and self._resume_target is not None
+        ):
+            self._close_open_document(self._resume_target, write_timeout=write_timeout)
+            self._resumed_tail = False
+            self._checkpoint_base = self._checkpoint_target = None
         # A session reset while charging had already stopped (the vehicle
         # disconnected after a plugged-in-complete stretch): the counters
         # zeroed, so the plug-in is over and its stop stamp is void. The
@@ -822,52 +818,30 @@ class StatusTracker:
                 if self.live_consecutive_wh is None or pair < self.live_consecutive_wh:
                     self.live_consecutive_wh = pair
             self.live_reading_wh = reading
+        if state == 3 and self.interval_energy_fresh and _usable_opening(reading) is not None:
+            self._seed_only = False
+            if self._charging_observation is None:
+                self._charging_observation = object()
+            return self._charging_observation
 
-    def _note_genuine_zero(self, counter_at):
-        if self._zero_run is not None:
-            previous = self._zero_run.get("pre_zero_wh")
-            count = self._zero_run.get("count", 0)
-        elif self.open_interval is not None and self._genuine_charge_sample is not None:
-            previous = _usable_opening(self._genuine_charge_sample[0])
-            count = 0
-        else:
-            return
-        self._zero_run = {
-            "pre_zero_wh": previous, "zero_at": counter_at,
-            "clock_id": _counter_clock_id(), "count": min(2, count + 1),
-        }
-        if self._resume_zero is not None:
-            self._resume_zero = self._zero_run
+    def _clear_status_receipts(self):
+        self._seed_revision = self._charging_observation = None
+        self._seed_only = False
+        self._published_revisions = ()
 
-    def _qualify_resume_zero(self, current, counter_at):
-        zero, self._resume_zero = self._resume_zero, None
-        stamp = _usable_reading(zero.get("zero_at"))
-        clock_id = _counter_clock_id()
-        gap = (
-            counter_at - stamp
-            if stamp is not None and counter_at >= stamp and clock_id and clock_id == zero.get("clock_id")
-            else None
-        )
-        if zero.get("count", 0) >= 2:
-            return current, gap
-        allowed = _interval_step_allowance(gap)
-        if gap is not None and current <= allowed:
-            return current, gap
-        previous = _usable_opening(zero.get("pre_zero_wh"))
-        growth = max(0.0, current - previous) if previous is not None else 0.0
-        return growth, gap if gap is not None else 0.0
+    def proves_status_counter(self, observation):
+        return observation is not None and observation is self._charging_observation
 
-    def note_status_block_write(self, token, *, acknowledged):
-        if acknowledged:
-            self._status_block_ack = True
-            self._status_block_ids.clear()
-        if token is not None:
-            self._status_block_ids.add(token)
+    def note_status_revision(self, observation, update_time):
+        if self.proves_status_counter(observation):
+            revision = _status_revision(update_time)
+            if revision is not None:
+                self._published_revisions = _recent_revisions((revision, *self._published_revisions))
 
     def _attribute_session_delta(self, delta, observed_local):
         """Hook for archive reconciliation's per-observation basis."""
 
-    def _track_interval(self, charging, previous_energy, gap, connected, observed_at, now, counter_at):
+    def _track_interval(self, charging, previous_energy, gap, connected, observed_at, now):
         """Open a charging interval on the edge and attribute this tick to it.
 
         An interval starts when the bridge first sees state 3 (the charger's
@@ -938,9 +912,8 @@ class StatusTracker:
             # lands one poll later. Whatever charges next is a new plug-in,
             # whose counter -- cleared or carried -- starts the accumulation
             # fresh (#229).
-            self.vehicle_absent_ticks = (
-                0 if connected else self.vehicle_absent_ticks + 1
-            )
+            if connected is not None:
+                self.vehicle_absent_ticks = 0 if connected else self.vehicle_absent_ticks + 1
             if self.vehicle_absent_ticks >= VEHICLE_GONE_TICKS:
                 if self.plug_in_live:
                     # The single edge the session machinery acts on, logged
@@ -955,9 +928,7 @@ class StatusTracker:
                     )
                 self.plug_in_live = False
                 self.vehicle_gone_seen = True
-                self._resume_zero = self._zero_run = None
-                self._pause_clear = None
-                self.charging_block_id = self._seed_block_id = None
+                self._clear_status_receipts()
             return 0.0
         # Charging means the car is plugged in: a charging tick breaks any run
         # of absent readings, so the debounce never carries one across a block.
@@ -968,10 +939,9 @@ class StatusTracker:
         same_plug_in = self.plug_in_live
         current = self.interval_energy
         if not same_plug_in:
-            self.charging_block_id = self._seed_block_id = None
-            self._last_closed_interval_end = None
+            if self.vehicle_gone_seen:
+                self._clear_status_receipts()
             self._resume_target = self._resume_wh = None
-            self._resumed_from_zero = False
             self.plug_in_live = True
             self.plug_in_started_at = observed_at
             self.session_wh_spanned_reset = False
@@ -1031,20 +1001,16 @@ class StatusTracker:
                     f"session's {float(baseline):.0f} Wh after an observed "
                     f"disconnect; this plug-in records only its own growth"
                 )
-        if self.interval_energy_fresh and _usable_reading(current) is not None and self.charging_block_id is None:
-            self.charging_block_id = uuid4().hex
         step = None
         delta = 0.0
         if _is_number(current) and _is_number(previous_energy):
             step = float(current) - float(previous_energy)
-            if self._resume_zero is not None and self.interval_energy_fresh and current > 0:
-                step, gap = self._qualify_resume_zero(current, counter_at)
             if step <= 0:
                 # A reset is a counter that went backwards *inside* an interval.
                 # A first reading has no interval open yet and no earlier
                 # baseline it could contradict: a new plug-in's cleared counter
                 # is a fresh start, not an incident worth chasing in the journal.
-                if step < 0 and self.open_interval is not None:
+                if step < 0 and (self.open_interval is not None or (self._resumed_tail and current == 0)):
                     # Mid-interval, the dropped step is a counter reset: the
                     # epochs after it still belong to this plug-in, so the
                     # accumulated total keeps what came before and the
@@ -1257,7 +1223,7 @@ class StatusTracker:
         else:
             self.charging_stopped_at = None
 
-    def _close_interval(self, *, detach=True, ended_at=None, closed_boot=None):
+    def _close_interval(self, *, detach=True, ended_at=None, closed_boot=None, energy_wh=None):
         """Detach the open interval for the record being written, ending now.
 
         Returns the just-closed interval as a one-item list, or an empty list
@@ -1281,7 +1247,7 @@ class StatusTracker:
             self.open_interval = None
         if interval is None:
             return []
-        wh = interval.get("wh")
+        wh = interval.get("wh") if energy_wh is None else energy_wh
         started_at = interval.get("started_at")
         if not (_is_number(wh) and wh > 0):
             return []
@@ -1312,14 +1278,6 @@ class StatusTracker:
                 anchor = interval.get("span_gap")
                 if _is_number(anchor) and anchor > 0:
                     started_at = ended_at - timedelta(seconds=float(anchor))
-                    if self._last_closed_interval_end is not None:
-                        previous_end, previous_boot = self._last_closed_interval_end
-                        started_at = max(started_at, previous_end)
-                        if ended_at <= started_at:
-                            # A backdated tick can still have real elapsed time
-                            # after the previous close on the boottime clock.
-                            if _is_number(closed_boot) and _is_number(previous_boot) and closed_boot > previous_boot:
-                                ended_at = started_at + timedelta(seconds=closed_boot - previous_boot)
                     if ended_at <= started_at:
                         log(f"interval dropped: no measured span after the preceding close ({wh:.0f} Wh)")
                         return []
@@ -1333,8 +1291,6 @@ class StatusTracker:
                         f"measured span ({float(wh):.0f} Wh)"
                     )
                     return []
-        if detach:
-            self._last_closed_interval_end = ended_at, closed_boot
         return [{"started_at": started_at, "ended_at": ended_at, "wh": float(wh)}]
 
     def _latest_session(self, *, resume_target, disconnected, write_timeout=None):
@@ -1398,8 +1354,8 @@ class StatusTracker:
         the charger's raw ``session_energy`` at this document's last usable
         reading — the same figure ``wh`` falls back to, ``energy`` here: the
         last charging observation when it reported a positive figure,
-        otherwise the close tick's own positive figure. An open checkpoint
-        may store an observed in-block zero as its continuation baseline.
+        otherwise the close tick's own positive figure. A checkpoint uses
+        the last trustworthy positive charging observation and its basis.
         It is otherwise written on every
         session write (a new document, a merged one, a pending retry) and
         omitted when this write's own record has no usable raw figure, which
@@ -1427,18 +1383,25 @@ class StatusTracker:
         energy = self.last_charging_energy
         elapsed = self.last_charging_elapsed
         resume_tail = self._resumed_tail
-        block_id = self.charging_block_id
-        seed_block_id = self._seed_block_id
-        seed_only = (
-            block_seed_wh is not None and self.open_interval is None and energy == block_seed_wh
-        )
-        checkpoint_zero = (
-            checkpoint and self._genuine_charge_sample is not None
-            and self._genuine_charge_sample[0] == 0 and self._zero_run is not None
-            and (self.session_wh_reset_seen or self.session_wh_carried)
-        )
+        sample = self._last_positive if checkpoint else None
+        if checkpoint:
+            if sample is None:
+                return
+            energy, elapsed = sample.energy, sample.elapsed
+            observed_at, observed_boot = sample.at, sample.boot
+        session_wh = self.session_wh if sample is None else sample.session_wh
+        reset_seen = self.session_wh_reset_seen if sample is None else sample.reset_seen
+        carried = self.session_wh_carried if sample is None else sample.carried
+        spanned_reset = self.session_wh_spanned_reset if sample is None else sample.spanned_reset
+        seed_revision = self._seed_revision
+        latest_revision = self._published_revisions[0] if self._published_revisions else None
+        pins = tuple(revision for revision in (seed_revision, latest_revision) if revision is not None)
+        revisions = _recent_revisions((*pins, *self._published_revisions), pins)
+        seed_only = self._seed_only and block_seed_wh is not None and block_seed_wh > 0
+        if seed_only:
+            energy = block_seed_wh
         if not checkpoint:
-            self.charging_block_id = self._seed_block_id = None
+            self._clear_status_receipts()
             self.block_open_wh = None
             self.block_seed_wh = None
             self.block_first_step_wh = None
@@ -1446,21 +1409,28 @@ class StatusTracker:
             self.block_step_rejected = False
             self.last_charging_energy = None
             self.last_charging_elapsed = None
-            self._genuine_charge_sample = None
-            self._zero_run = self._resume_zero
+            self._last_positive = None
             self._resumed_tail = False
+        interval = self.open_interval or {}
+        live_wh = interval.get("wh", 0.0) if sample is None else sample.interval_wh
+        live_end = observed_at
+        start_boot = interval.get("started_boot")
+        live_span = observed_boot - start_boot if _is_number(start_boot) and _is_number(observed_boot) else 0.0
+        if live_span <= 0:
+            live_span = interval.get("span_gap") or 0.0
         intervals = self._close_interval(
-            detach=not checkpoint, ended_at=observed_at, closed_boot=observed_boot
-        )
-        resume_clear_pause = (
-            resume_tail and not intervals and self._pause_clear is not None and energy == 0
+            detach=not checkpoint, ended_at=observed_at, closed_boot=observed_boot,
+            energy_wh=None if sample is None else sample.interval_wh,
         )
         if checkpoint and not intervals and not resume_tail:
             # The persisted tail is the live block, not the preceding pause.
             return
-        if resume_clear_pause:
-            energy = None
-        elif not (_is_number(energy) and energy > 0):
+        if not checkpoint and resume_tail and not intervals and _usable_opening(energy) is None:
+            # A zero/no-growth pause does not replace the trustworthy prefix.
+            self._resumed_tail = True
+            self.live_consecutive_wh = self.live_reading_wh = None
+            return
+        if not (_is_number(energy) and energy > 0):
             # Firmware may zero session_energy on the end tick; use it if the
             # last charging tick had nothing useful (or was before a restart).
             tick_energy = data.get("session_energy")
@@ -1475,15 +1445,15 @@ class StatusTracker:
         # accumulated per-tick total is this plug-in's observed energy. With
         # neither, the charger's own cumulative is written exactly as before.
         accumulated = (
-            self.session_wh
-            if (self.session_wh_reset_seen or self.session_wh_carried)
+            session_wh
+            if (reset_seen or carried)
             else None
         )
         if not (_is_number(accumulated) and accumulated > 0):
             accumulated = None
-        if self._resumed_from_zero and self._resume_target is not None and accumulated is None:
+        if resume_tail and reset_seen and self._resume_target is not None and accumulated is None:
             accumulated = 0.0
-        if self.session_wh_carried and accumulated is None and not resume_tail:
+        if carried and accumulated is None and not resume_tail:
             # A carried plug-in nothing was ever observed growing in: the
             # counters still hold the previous session's energy, so there is
             # no figure this record could own. Writing the cumulative would
@@ -1499,7 +1469,7 @@ class StatusTracker:
                 elapsed = 0
         ended_at = _utcnow() if observed_at is None else observed_at
         started_at = ended_at - timedelta(seconds=elapsed)
-        if self.session_wh_spanned_reset:
+        if spanned_reset:
             # The accumulation crossed a between-blocks reset the plug-in
             # survived (#212): the charger's post-reset timer reaches back
             # only to the reset, so the record adopts the plug-in's observed
@@ -1517,13 +1487,11 @@ class StatusTracker:
             "wh": float(accumulated if accumulated is not None else energy or 0),
             "elapsed": int(elapsed),
         }
-        if block_id is not None:
-            record[COVERED_BLOCKS_FIELD] = [block_id]
+        if revisions:
+            record[COVERED_STATUS_UPDATES] = [_revision_value(revision) for revision in revisions]
         raw_close = _usable_counter_close(energy)
         if raw_close is not None:
             record["counter_close_wh"] = raw_close
-        if checkpoint_zero:
-            record["counter_zero"] = self._zero_run.copy()
         if intervals:
             record["intervals"] = intervals
         merge_facts = dict(
@@ -1536,23 +1504,19 @@ class StatusTracker:
             block_first_step_wh=block_first_step_wh,
             block_open_live=block_open_live,
             block_step_rejected=block_step_rejected,
-            carried_accumulation=self.session_wh_carried,
-            reset_seen=self.session_wh_reset_seen,
+            carried_accumulation=carried,
+            reset_seen=reset_seen,
             live_pair_wh=self.live_consecutive_wh,
             resume_tail=resume_tail,
+            live_wh=live_wh, live_end=live_end, live_span=live_span,
         )
         project = partial(
             self._project_session, record, _vehicle_connected(data), merge_facts,
-            checkpoint=checkpoint, seed_block_id=seed_block_id if seed_only and block_seed_wh > 0 else None,
-            checkpoint_zero=checkpoint_zero,
-            possible_status_ids=frozenset(self._status_block_ids) if self._status_block_ack else None,
-            pause_clear=None if resume_tail or not intervals else self._pause_clear,
+            checkpoint=checkpoint, seed_receipt=seed_revision if seed_only else None, receipt_pins=pins,
             disconnected=self._boot_disconnect, resume_target=self._resume_target,
             resume_wh=self._resume_wh,
         )
         if not checkpoint:
-            if intervals:
-                self._pause_clear = None
             self._boot_disconnect = False
             # Even if its read fails, this completed block owns these facts;
             # later observations belong to the next block, not to its retry.
@@ -1563,10 +1527,13 @@ class StatusTracker:
             project(write_timeout=write_timeout)
 
     def _project_session(
-        self, record, vehicle_connected, merge_facts, *, checkpoint, seed_block_id, checkpoint_zero,
-        possible_status_ids, pause_clear, disconnected, resume_target, resume_wh, write_timeout,
+        self, record, vehicle_connected, merge_facts, *, checkpoint, seed_receipt, receipt_pins,
+        disconnected, resume_target, resume_wh, write_timeout,
     ):
         """Return false only when the completed facts still need a candidate read."""
+        marker = self._retiring_marker
+        if marker is not None:
+            return False
         try:
             candidate, target = (
                 self._checkpoint_base if self._checkpoint_base is not None
@@ -1574,8 +1541,8 @@ class StatusTracker:
                     resume_target=resume_target, disconnected=disconnected, write_timeout=write_timeout,
                 )
             )
-            if seed_block_id is not None and self._closed_seed_receipt(
-                target, seed_block_id, record["ended_at"], write_timeout
+            if seed_receipt is not None and self._closed_seed_receipt(
+                target, seed_receipt, write_timeout
             ):
                 return True
         except Exception as exc:
@@ -1584,30 +1551,6 @@ class StatusTracker:
             return False
         resumed = target is not None and target is resume_target
         intervals = record.get("intervals")
-        if (
-            merge_facts["resume_tail"] and "counter_close_wh" not in record
-            and not intervals and not checkpoint_zero
-        ):
-            # No usable post-boot close or growth: retain the checkpoint's
-            # pair and figures. Only the marker needs to be finalized.
-            if not checkpoint:
-                self._close_open_document(target, write_timeout=write_timeout)
-                self._checkpoint_base = self._checkpoint_target = None
-                if self._pause_clear is not None:
-                    self._resume_target = self._resume_wh = None
-            return True
-        if (
-            pause_clear is not None and target is not None and target.id == pause_clear.marker_id
-            and pause_clear.retired_version is not None and target.version == pause_clear.retired_version
-            and target.stored.get(OPEN_FIELD) is not True
-            and target.stored.get("counter_close_wh") == pause_clear.raw_close
-        ):
-            merge_facts = {**merge_facts, "live_pair_wh": 0.0}
-        elif (
-            pause_clear is not None and self._retiring_marker is not None
-            and self._retiring_marker.witness is pause_clear
-        ):
-            return False
         try:
             merged = _merge_session(
                 candidate,
@@ -1638,20 +1581,17 @@ class StatusTracker:
         session_id = destination.id
         split_resume = resumed and merged_id is None
         if merged_id is not None:
-            prefix = _covered_blocks(candidate)
-            if possible_status_ids is not None and not merge_facts["resume_tail"]:
-                prefix = tuple(token for token in prefix if token in possible_status_ids)
-            coverage = dict.fromkeys((*prefix, *_covered_blocks(record)))
+            coverage = _recent_revisions(
+                (*_covered_revisions(candidate), *_covered_revisions(record)), receipt_pins,
+            )
             if coverage:
-                merged[COVERED_BLOCKS_FIELD] = list(coverage)
+                merged[COVERED_STATUS_UPDATES] = [_revision_value(revision) for revision in coverage]
         if split_resume and target.stored.get(OPEN_FIELD) is True:
             # Retire the previous marker before latching/writing another one.
             cleared = self._close_open_document(target, write_timeout=write_timeout)
             if checkpoint and not cleared:
                 return True
         if checkpoint:
-            if checkpoint_zero:
-                merged["counter_close_wh"] = 0.0
             self._checkpoint_base = (candidate, target)
             self._checkpoint_target = destination
             self._seq += 1
@@ -1669,27 +1609,21 @@ class StatusTracker:
             self._last_finalized_session_id = session_id
         if self._write_session(
             session_id, merged, target=destination, checkpoint=checkpoint,
-            write_timeout=write_timeout,
+            write_timeout=write_timeout, local_basis=bool(merge_facts["live_wh"] and merged_id is not None),
         ) and checkpoint:
             self.open_interval["checkpoint_wh"] = self.open_interval["wh"]
         return True
 
-    def _closed_seed_receipt(self, target, token, ended_at, write_timeout):
+    def _closed_seed_receipt(self, target, revision, write_timeout):
         def covers(payload):
-            if not payload or payload.get(OPEN_FIELD) is True:
-                return False
-            archived_end = payload.get("ended_at")
-            return (
-                isinstance(archived_end, datetime) and archived_end.tzinfo is not None
-                and archived_end <= ended_at and token in _covered_blocks(payload)
-            )
+            return payload and payload.get(OPEN_FIELD) is not True and revision in _covered_revisions(payload)
 
         if target is not None and covers(target.stored):
             return True
         return any(
             covers(snapshot.to_dict())
             for snapshot in self.db.collection("sessions").where(
-                filter=FieldFilter(COVERED_BLOCKS_FIELD, "array_contains", token)
+                filter=FieldFilter(COVERED_STATUS_UPDATES, "array_contains", _revision_value(revision))
             ).stream(**_session_rpc_options(write_timeout))
         )
 
@@ -1768,17 +1702,24 @@ class StatusTracker:
 
     def _write_session(
         self, session_id, record, *, target=None, checkpoint=False, write_timeout=None,
-        retrying=False,
+        retrying=False, local_basis=False,
     ):
         """Persist one absolute projection; only closes are retained for retry."""
         payload = {key: value for key, value in record.items() if key != "_id"}
         if target is None:
             target = _SessionTarget(session_id)
+        if retrying:
+            local_basis = session_id in self._pending_live_basis
+        boot_row = self.boot_session_prefix is not None and session_id == self.boot_session_prefix[0]
+        local_basis = boot_row and (
+            local_basis or _version_key(target.version) in self.boot_local_projection_versions
+        )
         try:
             self._commit_session(target, payload, write_timeout=write_timeout, retrying=retrying)
         except _SessionConflict as exc:
             self.pending_sessions.pop(session_id, None)
             self._pending_targets.pop(session_id, None)
+            self._pending_live_basis.discard(session_id)
             log(str(exc))
             return False
         except Exception as exc:
@@ -1786,6 +1727,9 @@ class StatusTracker:
             if not checkpoint:
                 self.pending_sessions[session_id] = {**payload, "_id": session_id}
                 self._pending_targets[session_id] = target
+                self._pending_live_basis.discard(session_id)
+                if local_basis:
+                    self._pending_live_basis.add(session_id)
             kind = "checkpoint" if checkpoint else "write"
             suffix = "" if checkpoint else "; will retry"
             log(f"session {kind} failed ({exc.__class__.__name__}: {exc}){suffix}")
@@ -1793,6 +1737,9 @@ class StatusTracker:
         else:
             self.pending_sessions.pop(session_id, None)
             self._pending_targets.pop(session_id, None)
+            self._pending_live_basis.discard(session_id)
+            if local_basis:
+                self.boot_local_projection_versions.add(_version_key(target.version))
             marker = self._retiring_marker
             if not checkpoint and marker is not None and marker.target is target:
                 self._retiring_marker = None
@@ -1857,7 +1804,7 @@ class StatusTracker:
             self._write_session(session_id, record, target=self._pending_targets.get(session_id),
                                 write_timeout=write_timeout, retrying=True)
 
-    def record_history(self, total, *, observed_local=None):
+    def record_history(self, total, *, observed_local=None, acquired_boot=None):
         """Accumulate the total_energy delta into the history accumulator.
 
         One flush later moves both counters -- the daily ``kwh`` total and
@@ -1885,7 +1832,7 @@ class StatusTracker:
                 log("history paused: status seed unavailable (retrying)")
                 self._history_paused_logged = True
             return
-        now = _interval_clock()
+        now = _interval_clock() if acquired_boot is None else acquired_boot
         previous = self.total_energy
         if previous is None:
             self.total_energy = total
@@ -1941,11 +1888,35 @@ def _vehicle_connected(data):
     return _is_number(vehicle) and vehicle != 0
 
 
-def _covered_blocks(record):
-    tokens = (record or {}).get(COVERED_BLOCKS_FIELD)
-    if not isinstance(tokens, list):
+def _status_revision(value):
+    if not isinstance(value, datetime) or value.tzinfo is None:
+        return None
+    epoch = value.replace(microsecond=0) - datetime(1970, 1, 1, tzinfo=UTC)
+    nanos = getattr(value, "nanosecond", 0) or value.microsecond * 1000
+    return epoch.days * 86400 + epoch.seconds, nanos
+
+
+def _version_key(value):
+    return _status_revision(value) if isinstance(value, datetime) else value
+
+
+def _revision_value(revision):
+    return {"seconds": revision[0], "nanos": revision[1]}
+
+
+def _recent_revisions(revisions, pins=()):
+    return tuple(dict.fromkeys((*pins, *sorted(set(revisions), reverse=True))))[:MAX_STATUS_RECEIPTS]
+
+
+def _covered_revisions(record):
+    revisions = (record or {}).get(COVERED_STATUS_UPDATES)
+    if not isinstance(revisions, list):
         return ()
-    return tuple(token for token in tokens if isinstance(token, str) and token)
+    return tuple(
+        (item["seconds"], item["nanos"]) for item in revisions
+        if isinstance(item, dict) and type(item.get("seconds")) is int and type(item.get("nanos")) is int
+        and 0 <= item["nanos"] < 1_000_000_000
+    )
 
 
 def _usable_reading(value):
@@ -2016,6 +1987,9 @@ def _merge_session(
     resume_tail=False,
     checkpoint=False,
     latched_merge=None,
+    live_wh=None,
+    live_end=None,
+    live_span=0.0,
 ):
     """Merge one session record into the previous one when it is a continuation.
 
@@ -2376,7 +2350,14 @@ def _merge_session(
         # In an open projection the last entry is this very block. Replace
         # that tail, independent of the charger's aggregate timer or span.
         prior_intervals = prior_intervals[:-1]
-        if new_intervals:
+        if live_wh is not None and isinstance(live_end, datetime):
+            ended_at = max(tail["ended_at"], live_end)
+            if live_end < tail["ended_at"] and live_wh > 0 and live_span > 0:
+                ended_at = tail["ended_at"] + timedelta(seconds=live_span)
+            tail = {**tail, "ended_at": ended_at, "wh": tail["wh"] + live_wh}
+            if resumed and resume_wh is not None:
+                merged["wh"] = resume_wh + live_wh
+        elif new_intervals:
             continued = new_intervals[0]
             tail = {
                 "started_at": tail["started_at"],
@@ -2384,6 +2365,20 @@ def _merge_session(
                 "wh": tail["wh"] + continued["wh"],
             }
         new_intervals = [tail]
+    elif new_intervals and isinstance(live_end, datetime) and prior_intervals:
+        prior_ends = [
+            entry["ended_at"] for raw in prior_intervals if (entry := _usable_interval(raw)) is not None
+        ]
+        first = new_intervals[0]
+        if prior_ends and first["started_at"] < max(prior_ends):
+            bound = max(prior_ends)
+            end = live_end
+            if end <= bound and live_span > 0:
+                end = bound + timedelta(seconds=live_span)
+            new_intervals = (
+                [{**first, "started_at": bound, "ended_at": end}, *new_intervals[1:]]
+                if end > bound else new_intervals[1:]
+            )
     if checkpoint and not new_intervals:
         return None  # No trustworthy live tail to identify on boot.
     intervals = _merge_intervals(
