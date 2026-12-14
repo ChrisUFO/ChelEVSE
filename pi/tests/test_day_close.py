@@ -498,6 +498,51 @@ class PublisherTests(unittest.TestCase):
         self.observe(state=1, session=6100, elapsed=3720, vehicle=1)
         self.assertEqual([day for day, _, _ in self.marker_writes()], [DAY])
 
+    def test_failed_open_lookup_does_not_lose_observed_day_bounds(self):
+        self.now = datetime(2026, 10, 31, 23, 59, tzinfo=UTC)
+        tracker = self.sink.tracker
+        with mock.patch.object(FakeQuery, "stream", side_effect=RuntimeError("offline")):
+            self.observe()
+            self.assertTrue(tracker.session_recovery_pending)
+            self.assertFalse(self.marker_writes())
+        self.now += timedelta(minutes=2)
+        tracker._open_retry_at = 0
+        self.observe()
+        self.observe()
+        doc = self.db.data["history"][DAY]
+        self.assertEqual((doc["closed_kwh"], doc.get("day_start"), doc.get("day_end")), (
+            2.5, datetime(2026, 10, 31, tzinfo=UTC), datetime(2026, 11, 1, tzinfo=UTC),
+        ))
+
+    def test_two_midnights_keep_bounds_through_recovery_and_a_failed_commit(self):
+        self.now = datetime(2026, 10, 31, 23, 59, tzinfo=UTC)
+        tracker = self.sink.tracker
+        self.db.data["history"][TODAY.isoformat()] = {
+            **DAY_DOC, "closed_at": self.now, "closed_kwh": 2.0,
+        }
+        with mock.patch.object(FakeQuery, "stream", side_effect=RuntimeError("offline")):
+            self.observe()
+            self.now += timedelta(minutes=2)
+            self.sink.drain_history()  # Scheduler time cannot witness a midnight.
+            tracker._open_retry_at = 0
+            self.observe()
+            self.assertIs(self.db.data["history"][TODAY.isoformat()].get("reopened"), True)
+            self.now += timedelta(days=1)
+            tracker._open_retry_at = 0
+            self.observe()
+            self.assertFalse(self.marker_writes())
+
+        tracker._open_retry_at = 0
+        with mock.patch.object(FakeBatch, "commit", side_effect=RuntimeError("offline")):
+            self.observe()
+        self.assertFalse(self.marker_writes())
+        self.clock += 3600
+        self.observe()
+        doc = self.db.data["history"][DAY]
+        self.assertEqual((doc["closed_kwh"], doc.get("day_start"), doc.get("day_end")), (
+            2.5, datetime(2026, 10, 31, tzinfo=UTC), datetime(2026, 11, 1, tzinfo=UTC),
+        ))
+
     def test_slow_markers_delay_status_but_keep_the_observation(self):
         self.observe()
         self.observe()
@@ -590,10 +635,11 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(self.marker_reads.count(DAY), 2)
         self.assertEqual(self.marker_writes()[0][1]["closed_kwh"], 0.1)
 
-    def test_missing_seed_defers_startup(self):
+    def test_missing_seed_defers_settlement_but_not_the_current_day_reopen_check(self):
         self.sink.tracker.seeded = False
         self.observe()
-        self.assertFalse(self.marker_reads)
+        self.assertEqual(self.marker_reads, [TODAY.isoformat()])
+        self.assertFalse(self.marker_writes())
         self.sink.tracker.seeded = True
         self.observe()
         self.observe()

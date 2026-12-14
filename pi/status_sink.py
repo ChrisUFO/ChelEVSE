@@ -539,13 +539,13 @@ class StatusSink:
             return
         drained_on = history.last_drained_on
         landed_days = history.last_landed_days
+        reopen_pending = self._day_close.oldest_unresolved_reopen is not None
         if (
-            self._day_close_ready
-            and not self.tracker.session_recovery_pending
-            and (observation_day is not None or draining or drained_on is not None or landed_days)
+            (observation_day is not None or draining or drained_on is not None or landed_days or reopen_pending)
             and self._day_close.check(
                 self.tracker, observation_day=observation_day, drained_on=drained_on,
                 landed_days=landed_days, startup_charge_day=self._startup_charge_day,
+                settlement_ready=self._day_close_ready and not self.tracker.session_recovery_pending,
             )
         ):
             history.last_drained_on = None
@@ -715,12 +715,10 @@ class StatusSink:
         tracker.consider_history_flush()
         # Run after the full tracker update: a rollover drain can happen
         # before observe() has updated the open interval in this same apply.
+        valid_observation = status_fresh and complete and _is_number(fields.get("state"))
         if (
-            self._day_close is not None
-            and tracker.seeded
-            and not tracker.session_recovery_pending
-            and complete
-            and fields.get("state") is not None
+            self._day_close is not None and valid_observation
+            and tracker.seeded and not tracker.session_recovery_pending
         ):
             if tracker.state != 3:
                 self._startup_charge_day = None
@@ -741,7 +739,7 @@ class StatusSink:
                     except (OverflowError, ValueError):
                         pass  # Unknown start: keep the hold until a confirmed stop.
             self._day_close_ready = True
-        self._check_day_close(observation_day=observation_day)
+        self._check_day_close(observation_day=observation_day if valid_observation else None)
         # Finish marker attempts before status can trigger a History read. The
         # shared per-check budget bounds this to three reads and three commits.
         self._consider_publish()

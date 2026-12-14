@@ -70,7 +70,8 @@ class DayClosePublisher:
         self.clock = clock
         self.historical_days = historical_days
         self._last_today = None
-        self._bounds_day = None
+        self._last_observed_day = None
+        self._bounds = {}
         self._next_day = None
         self._candidates = {}
         self._reopens = {}
@@ -82,7 +83,7 @@ class DayClosePublisher:
 
     def check(
         self, tracker, *, observation_day=None, drained_on=None, landed_days=(),
-        startup_charge_day=None,
+        startup_charge_day=None, settlement_ready=True,
     ):
         """Enroll elapsed local days and retry held ones, under the sink apply lock."""
         try:
@@ -93,10 +94,13 @@ class DayClosePublisher:
         startup = self._next_day is None
         if startup:
             self._next_day = today - timedelta(days=self.historical_days)
-        if today != self._last_today:
+        if observation_day is not None:
             # Catch-up alone cannot establish the zone used to attribute a day.
             yesterday = today - timedelta(days=1)
-            self._bounds_day = yesterday if self._last_today == yesterday else None
+            if self._last_observed_day == yesterday and yesterday not in self._bounds:
+                self._bounds[yesterday] = (_local_midnight(yesterday), _local_midnight(today))
+            self._last_observed_day = observation_day
+        if today != self._last_today:
             # A marked day can become current at startup or on either leg of a clock replay.
             self._reopens.setdefault(today, float("-inf"))
         self._last_today = today
@@ -125,6 +129,8 @@ class DayClosePublisher:
                 budget -= 1
                 self._attempt(self._reopens, day, reason, reopen=True)
 
+        if not settlement_ready:
+            return True
         try:
             started_day = startup_charge_day
             if tracker.open_interval is not None:
@@ -150,7 +156,7 @@ class DayClosePublisher:
     def _attempt(self, queue, day, reason, *, reopen=False):
         day_id = day.isoformat()
         try:
-            self._publish(day, reason, reopen=reopen)
+            settled = self._publish(day, reason, reopen=reopen)
         except Exception as exc:
             # Includes version conflicts: retry on a later check with a fresh snapshot.
             queue[day] = self.clock() + MARKER_RETRY_DELAY
@@ -158,6 +164,8 @@ class DayClosePublisher:
             log(f"history marker check failed for {day_id} ({exc}); will retry")
         else:
             del queue[day]
+            if not reopen and settled:
+                self._bounds.pop(day, None)
 
     def _publish(self, day, reason, *, reopen):
         day_id = day.isoformat()
@@ -186,17 +194,15 @@ class DayClosePublisher:
                 marked and not reopened and _valid_meter(previous) and abs(meter - previous) < 1e-6
             )
             if unchanged:
-                return
+                return True
             fields = {
                 "closed_at": firestore.SERVER_TIMESTAMP, "closed_kwh": meter, "reopened": False,
             }
             if (
-                day == self._bounds_day and not marked
+                day in self._bounds and not marked
                 and "day_start" not in doc and "day_end" not in doc
             ):
-                fields.update(
-                    day_start=_local_midnight(day), day_end=_local_midnight(day + timedelta(days=1))
-                )
+                fields["day_start"], fields["day_end"] = self._bounds[day]
         # Commit all marker fields together, only against the meter read above.
         batch = self.db.batch()
         batch.update(ref, fields, option=self._version(snapshot))
@@ -208,6 +214,7 @@ class DayClosePublisher:
             log(f"history re-closed {day_id}: {previous} -> {meter} kWh ({reason})")
         elif not marked:
             log(f"history closed {day_id}: {meter} kWh ({reason})")
+        return True
 
     def _version(self, snapshot):
         if snapshot.update_time is None:
