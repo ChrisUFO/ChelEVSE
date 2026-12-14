@@ -4691,6 +4691,26 @@ class RestoredCounterTests(unittest.TestCase):
                 self.assertEqual(self.assert_figures(2800, [2100, 700], 12700), session_id)
                 self.assertEqual(basis.basis_for_day(self.now.date().isoformat()), 700)
 
+    def test_resume_corrects_timerless_baseline_without_a_live_energy_sample(self):
+        self.tick(3, 0)
+        self.tick(3, 700, 1200, step=1200)
+        self.tracker.checkpoint_session("test", force=True)
+        session_id, initial = self.only()
+        self.restart(3, 1700, 1200)
+        self.tick(3, 1700, None)
+        self.db.lose_next_write_ack = True
+        self.tracker.drain_session(write_timeout=lambda: 5)
+        _, saved = self.only()
+        self.assertEqual((saved["wh"], saved["counter_close_wh"], saved["ended_at"]), (700, 1700, self.now))
+        self.assertEqual(saved["intervals"], initial["intervals"])
+        writes = len(self.db.writes)
+        self.tracker.drain_session(write_timeout=lambda: 5)
+        self.assertEqual(len(self.db.writes), writes)
+        self.restart(3, 1700, 1210)
+        self.tick(3, 1700, 2710, step=1500)
+        self.tick(2, 1700, 2710)
+        self.assertEqual(self.assert_figures(700, [700], 1700), session_id)
+
     def test_later_ordinary_block_keeps_growth_after_settled_rollback(self):
         basis = mock.Mock()
         session_id = self.settled_prefix_then_restart_idle(basis=basis)

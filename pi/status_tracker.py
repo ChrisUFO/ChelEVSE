@@ -131,6 +131,12 @@ class _CounterObservation:
 
 
 @dataclass(frozen=True)
+class _CounterRebase:
+    energy: float
+    at: datetime
+
+
+@dataclass(frozen=True)
 class _PositiveSample:
     energy: float
     elapsed: float
@@ -144,7 +150,7 @@ class _PositiveSample:
     live_pair_wh: float | None
     step_rejected: bool
     rolled_back: bool
-    counter_rebase: object | None
+    counter_rebase: _CounterRebase | None
     counter: _CounterObservation
     vehicle_connected: bool
     plug_in_live_before: bool
@@ -1189,7 +1195,7 @@ class StatusTracker:
         if opening_rollback:
             self.session_wh_carried = True
         if judged or rolled:
-            self._counter_rebase = object()
+            self._counter_rebase = _CounterRebase(reading, observed_at)
         step = None
         delta = 0.0
         if judged:
@@ -1579,6 +1585,7 @@ class StatusTracker:
         resume_tail = self._resumed_tail
         sample = self._last_positive if checkpoint else None
         counter_rebase = self._counter_rebase if sample is None else sample.counter_rebase
+        baseline_override = self._counter_rebase if checkpoint and self._counter_rebase is not counter_rebase else None
         if checkpoint:
             if sample is None:
                 return
@@ -1718,7 +1725,7 @@ class StatusTracker:
             self._project_session, record,
             _vehicle_connected(data) if sample is None else sample.vehicle_connected, merge_facts,
             checkpoint=checkpoint, force=force, seed_revision=seed_revision, seed_only=seed_only,
-            counter_rebase=counter_rebase,
+            counter_rebase=counter_rebase, baseline_override=baseline_override,
             basis_days=basis_days,
             disconnected=self._boot_disconnect, resume_target=self._resume_target,
             resume_wh=self._resume_wh,
@@ -1735,7 +1742,7 @@ class StatusTracker:
 
     def _project_session(
         self, record, vehicle_connected, merge_facts, *, checkpoint, force, seed_revision, seed_only, basis_days,
-        counter_rebase, disconnected, resume_target, resume_wh, write_timeout,
+        counter_rebase, baseline_override, disconnected, resume_target, resume_wh, write_timeout,
     ):
         """Return false if the projection still needs a read or an atomic move."""
         marker = self._retiring_marker
@@ -1794,6 +1801,11 @@ class StatusTracker:
             trim_wh = 0.0
         if merged is None:
             return not checkpoint
+        if baseline_override is not None:
+            # The rejected tick need not have a timer. Keep the older
+            # sample's interval, energy and receipts, but resume from the raw
+            # counter and acquisition time of the judgment.
+            merged.update(counter_close_wh=baseline_override.energy, ended_at=baseline_override.at)
         merged_id = merged.pop("_id", None)
         if merged_id in self._foreign_open_after_move and target.stored.get(OPEN_FIELD) is True:
             log(f"session {merged_id} is open under foreign ownership; discarded overlapping close")
@@ -1854,6 +1866,7 @@ class StatusTracker:
             if attempted_before is not None and (
                 self.open_interval.get("checkpoint_attempt_wh") == merge_facts["live_wh"]
                 and attempted_before.get("counter_close_wh") == merged.get("counter_close_wh")
+                and (baseline_override is None or attempted_before.get("ended_at") == baseline_override.at)
             ):
                 # On an unchanged plateau, resolve or retry the exact payload.
                 merged = attempted_before
@@ -2204,13 +2217,20 @@ class StatusTracker:
     def checkpoint_session(self, reason, force=False, *, write_timeout=None):
         """Persist the last charging observation without consuming block facts."""
         interval, sample = self.open_interval, self._last_positive
-        if interval is None or sample is None or self._last_observation is None:
+        if interval is None or self._last_observation is None:
+            return
+        target = self._checkpoint_target or (self._resume_target if self._resumed_tail else None)
+        rebase = self._counter_rebase
+        correction_due = (
+            target is not None and rebase is not None and interval.get("checkpoint_rebase") is not rebase
+        )
+        if sample is None and not correction_due:
             return
         data, observed_at, observed_boot = self._last_observation
         if data.get("state") != 3:
             return
         if not force:
-            if sample.interval_wh <= interval.get("checkpoint_wh", 0.0):
+            if not correction_due and sample.interval_wh <= interval.get("checkpoint_wh", 0.0):
                 return
             now = time.monotonic()
             if now < interval["checkpoint_at"]:
@@ -2238,10 +2258,37 @@ class StatusTracker:
             except Exception as exc:
                 log(f"session checkpoint ownership lookup failed ({exc}); will retry")
                 return
-        if self._finalize_session(data, checkpoint=True, force=force, observed_at=observed_at,
-                                  observed_boot=observed_boot, write_timeout=write_timeout):
+        if sample is None:
+            # A timer-less first tick after resuming can correct the inherited
+            # baseline without producing a new measured sample.
+            confirmed = self._checkpoint_baseline(target, rebase, write_timeout=write_timeout)
+        else:
+            confirmed = self._finalize_session(
+                data, checkpoint=True, force=force, observed_at=observed_at,
+                observed_boot=observed_boot, write_timeout=write_timeout,
+            )
+        if confirmed:
             # Only a write or an exact CAS readback confirms saved growth.
-            interval["checkpoint_wh"] = sample.interval_wh
+            if sample is not None:
+                interval["checkpoint_wh"] = sample.interval_wh
+            interval["checkpoint_rebase"] = rebase
+
+    def _checkpoint_baseline(self, target, rebase, *, write_timeout):
+        if self._checkpoint_move is not None:
+            return False  # Only the regular projection can resolve a pending row move.
+        stored = target.attempted or target.stored or {}
+        if stored.get(OPEN_FIELD) is not True:
+            return False
+        if (stored.get("counter_close_wh"), stored.get("ended_at")) == (rebase.energy, rebase.at):
+            payload = stored  # Confirm an ambiguous write without another generation.
+        else:
+            self._seq += 1
+            payload = {**stored, "counter_close_wh": rebase.energy, "ended_at": rebase.at,
+                       "writer": self.writer, "seq": self._seq}
+        if self._write_session(target.id, payload, target=target, checkpoint=True, write_timeout=write_timeout):
+            self._checkpoint_target = target
+            return True
+        return False
 
     def drain_session(self, *, write_timeout):
         """Clear checkpoint prerequisites before spending budget on unrelated closes."""
