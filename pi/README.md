@@ -1742,7 +1742,10 @@ not move backwards: doing so would count settled energy again. The bridge
 keeps the latest raw reading for step validation but excludes the settled
 portion from later growth in the same counter epoch. Trimmed close energy
 also stays out of the plug-in accumulation if a later reset makes that
-accumulation the record's `wh`. If a legacy prefix has
+accumulation the record's `wh`. If the prefix lookup fails, later session
+observations wait in memory and replay in order once it succeeds; status and
+lifetime meter ingestion continue without replaying meter steps. A stop before
+the lookup recovers can lose those buffered session observations. If a legacy prefix has
 no raw close, a close absorbed below that prefix leaves provenance unknown
 rather than inventing a raw baseline. The field holds **the counter, not the
 document's energy**: a carried

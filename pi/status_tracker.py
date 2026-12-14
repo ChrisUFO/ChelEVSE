@@ -270,6 +270,7 @@ class StatusTracker:
         self._pending_targets = {}
         self._pending_live_basis = {}
         self._closes_waiting_for_candidate = deque()
+        self._prefix_close_pending = None
         self.writer = uuid4().hex
         self._seq = 0
         self._seed_revision = None
@@ -285,7 +286,7 @@ class StatusTracker:
         self._last_observation = None
         self._open_lookup_done = False
         self._open_retry_at = 0.0
-        self._deferred_observations = []
+        self._deferred_observations = deque()
         self._boot_open = None
         self._retiring_marker = None
         self.boot_session_prefix = None
@@ -777,16 +778,30 @@ class StatusTracker:
             _localnow() if observed_local is None else observed_local,
             total_step_wh, total_step_accepted,
         )
+        self._deferred_observations.append(observation)
         if not self._resume_open_session():
-            self._deferred_observations.append(observation)
             return
-        self._replay_session_observations()
-        return self._observe_session(*observation)
+        return self._replay_session_observations()
 
     def _replay_session_observations(self, *, write_timeout=None, draining=False):
-        pending, self._deferred_observations = self._deferred_observations, []
-        for observation in pending:
-            self._observe_session(*observation, write_timeout=write_timeout, draining=draining)
+        accepted = None
+        while self._deferred_observations:
+            if self._prefix_close_pending is not None:
+                if draining:
+                    break  # The drain retries closes and marker retirement under its timeout.
+                self._retry_marker_retirement(write_timeout=write_timeout)
+                self._flush_pending_session(write_timeout=write_timeout)
+                while self._prefix_close_pending is not None:
+                    if not self._retry_close_candidate(write_timeout=write_timeout):
+                        # Status and the watchdog still need the latest live
+                        # state; the session edge uses previous_state instead.
+                        self.state = self._deferred_observations[-1][0].get("state")
+                        return None
+            if write_timeout is not None and write_timeout() <= 0:
+                break
+            observation = self._deferred_observations.popleft()
+            accepted = self._observe_session(*observation, write_timeout=write_timeout, draining=draining)
+        return accepted
 
     @property
     def session_recovery_pending(self):
@@ -1867,6 +1882,10 @@ class StatusTracker:
             self.live_consecutive_wh = self.live_reading_wh = None
             if self._closes_waiting_for_candidate or not project(write_timeout=write_timeout):
                 self._closes_waiting_for_candidate.append(project)
+                if close_credited and not block_open_live and block_first_step_wh is not None:
+                    # Later steps cannot know their unsettled share until this
+                    # seed-derived close identifies the prefix it belongs to.
+                    self._prefix_close_pending = project
         else:
             return project(write_timeout=write_timeout)
 
@@ -2223,6 +2242,8 @@ class StatusTracker:
         if not project(write_timeout=write_timeout):
             return False
         self._closes_waiting_for_candidate.popleft()
+        if project is self._prefix_close_pending:
+            self._prefix_close_pending = None
         return True
 
     def _commit_session(self, target, payload, *, write_timeout, retrying):
@@ -2460,11 +2481,13 @@ class StatusTracker:
         """Clear checkpoint prerequisites before spending budget on unrelated closes."""
         attempted_owners = []
         if write_timeout() > 0 and self._resume_open_session(write_timeout=write_timeout):
-            self._replay_session_observations(write_timeout=write_timeout, draining=True)
             while write_timeout() > 0:
+                self._replay_session_observations(write_timeout=write_timeout, draining=True)
                 while self._closes_waiting_for_candidate and write_timeout() > 0:
                     if not self._retry_close_candidate(write_timeout=write_timeout):
                         break
+                if self._deferred_observations and self._prefix_close_pending is None and write_timeout() > 0:
+                    continue
                 marker = self._retiring_marker
                 if marker is None or write_timeout() <= 0:
                     break

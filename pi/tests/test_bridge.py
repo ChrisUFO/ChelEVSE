@@ -4471,6 +4471,69 @@ class CloseTickCreditTests(unittest.TestCase):
         self.assertNotIn("open", row)
         self.assertEqual(self.refusals(), [])
 
+    def test_a_deferred_seed_close_replays_later_growth_after_prefix_selection(self):
+        def run(has_raw_close, recovery, fail):
+            self.now = datetime(2026, 12, 7, 20, tzinfo=UTC)
+            db = self.db = FakeDB()
+            start = self.now - timedelta(seconds=1800)
+            end = self.now - timedelta(seconds=60)
+            prefix = {
+                "started_at": start, "ended_at": end, "elapsed": 1740, "wh": 1000,
+                "intervals": [{"started_at": start, "ended_at": end, "wh": 1000}],
+            }
+            if has_raw_close:
+                prefix["counter_close_wh"] = 1000
+            db.data["sessions"] = {"prefix": prefix}
+            db.data["status"] = {"current": {
+                "state": 3, "session_energy": 500, "elapsed": 1800, "total_energy": 700,
+            }}
+            basis = bridge.ArchiveReconciler(db).basis
+            self.tracker = bridge.SessionBasisTracker(db, basis=basis)
+            self.assertTrue(self.tracker.seed())
+            self.sink = bridge.StatusSink(db, self.tracker, mock.Mock())
+            day = "2026-12-07"
+            with mock.patch.object(self.tracker, "_latest_session", wraps=self.tracker._latest_session) as lookup:
+                if fail:
+                    lookup.side_effect = OSError("unavailable")
+                self.tick(3, 500, 1810, 700, fresh=False)
+                self.tick(2, 550, 2110, 700.05, step=300)
+                self.tick(3, 550, 2120, 700.05, fresh=False)
+                if recovery == "mid-block":
+                    self.tick(3, 750, 2480, 700.25, step=360)
+                    if fail:
+                        self.assertEqual(self.tracker.state, 3)
+                        self.assertIsNone(self.tracker.open_interval)
+                    lookup.side_effect = None
+                    self.tick(3, 750, 2490, 700.25)
+                    self.tick(2, 1050, 3030, 700.55, step=540)
+                else:
+                    self.tick(2, 1050, 3030, 700.55, step=910)
+                    lookup.side_effect = None
+                    if recovery == "shutdown":
+                        self.tracker.drain_session(write_timeout=lambda: 5)
+                self.tick(2, 1050, 3040, 700.55)
+                self.tick(2, 1050, 3050, 700.55)
+            continued = db.data["sessions"]["prefix"]
+            continued_basis = basis.basis_for_day(day)
+            self.tick(3, 1050, 3060, 700.55, fresh=False)
+            self.tick(3, 0, 0, 700.55)
+            self.tick(3, 25, 300, 700.575, step=300)
+            self.tick(2, 50, 610, 700.6, step=300)
+            (reset,) = [row for key, row in db.data["sessions"].items() if key != "prefix"]
+            return (
+                continued["wh"], [iv["wh"] for iv in continued["intervals"]], continued_basis,
+                reset["wh"], [iv["wh"] for iv in reset["intervals"]], basis.basis_for_day(day),
+                round(db.data["history"][day]["kwh"], 6),
+                [(iv["started_at"], iv["ended_at"]) for iv in continued["intervals"]],
+            )
+
+        for known in (True, False):
+            for recovery in ("idle", "mid-block", "shutdown"):
+                with self.subTest(known=known, recovery=recovery):
+                    control = run(known, recovery, fail=False)
+                    self.assertEqual(control[:-1], (1050, [1000, 50], 50, 100, [50], 100, 0.6))
+                    self.assertEqual(run(known, recovery, fail=True), control)
+
     def test_credited_close_reconciles_with_a_prefix_ahead_of_the_boot_seed(self):
         for has_raw_close, seed_wh, reading, growth, followup in (
             (True, 950, 1125, 125, None), (False, 950, 1125, 125, None),
@@ -4525,10 +4588,12 @@ class CloseTickCreditTests(unittest.TestCase):
                 elif followup == "reset" or defer:
                     self.tick(3, 0, 0, meter)
                     self.tick(3, 25, 300, meter + 0.025, step=300)
-                    self.assertEqual(self.tracker.open_interval["wh"], 25)
+                    if not defer:
+                        self.assertEqual(self.tracker.open_interval["wh"], 25)
                     self.tick(2, 50, 610, meter + 0.05, step=300)
                     if defer:
-                        self.assertEqual(len(self.tracker._closes_waiting_for_candidate), 2)
+                        self.assertEqual(len(self.tracker._closes_waiting_for_candidate), 1)
+                        self.assertEqual(len(self.tracker._deferred_observations), 4)
                         lookup.stop()
                         self.tick(2, 50, 620, meter + 0.05)
                         self.tick(2, 50, 630, meter + 0.05)
