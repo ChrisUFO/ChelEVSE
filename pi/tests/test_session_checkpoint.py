@@ -5,12 +5,14 @@ import sys
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from queue import Queue
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import bridge  # noqa: E402
 from fakes import FakeDB, FakeDocument, FakeQuery  # noqa: E402
+from mqtt_source import Snapshot  # noqa: E402
 
 
 class SessionCheckpointTests(unittest.TestCase):
@@ -290,6 +292,40 @@ class SessionCheckpointTests(unittest.TestCase):
                 self.assertEqual(rows[old_id]["wh"], 100 if fresh else 400)
                 for row in rows.values():
                     self.assertNotIn("open", row)
+                    self.assertEqual(sum(iv["wh"] for iv in row["intervals"]), row["wh"])
+
+    def test_mqtt_backlog_preserves_distinct_fresh_boot_zeros(self):
+        for second_fresh, watermark in ((True, False), (False, False), (True, True)):
+            with self.subTest(second_fresh=second_fresh, watermark=watermark):
+                self.db = FakeDB()
+                self.tracker = bridge.StatusTracker(self.db)
+                self.now = self.start
+                self.begin(100)
+                self.stop()
+                self.restart(wh=100)
+                sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+                pending = Queue(bridge.MQTT_PENDING_QUEUE)
+                self.now += timedelta(seconds=20000)
+                self.clock += 20000
+                zero = {"state": 3, "session_energy": 0, "elapsed": 1, "vehicle": 1}
+                bridge.enqueue_latest(pending, Snapshot(zero, 1, True, observed_at=self.clock))
+                bridge.enqueue_latest(
+                    pending, Snapshot(zero, 2, True, second_fresh, observed_at=self.clock + 1),
+                )
+                if watermark:
+                    sink.apply_status(zero, "http", arrival=1, counter_fresh=False)
+                with mock.patch.object(bridge, "_stop") as stop:
+                    stop.is_set.side_effect = pending.empty
+                    bridge.mqtt_status_loop(sink, pending)
+                self.tick(3, 300, 901)
+                self.tick(3, 400, 1801)
+                self.tick(1, 400, 1801)
+                rows = self.db.data["sessions"].values()
+                self.assertEqual(
+                    sorted(row["wh"] for row in rows),
+                    [100, 400] if second_fresh and not watermark else [400],
+                )
+                for row in rows:
                     self.assertEqual(sum(iv["wh"] for iv in row["intervals"]), row["wh"])
 
     def test_repeated_boot_before_a_live_observation_is_idempotent(self):

@@ -11,6 +11,7 @@ import queue
 import threading
 import time
 from datetime import date, timedelta
+from math import isfinite
 from time import monotonic
 
 from firebase_admin import firestore
@@ -807,9 +808,8 @@ _enqueue_lock = threading.Lock()
 def enqueue_latest(snapshots, snapshot):
     """Queue a delivered snapshot for the apply worker without losing an edge.
 
-    Only the newest telemetry at an unchanged ``state`` and ``vehicle`` is
-    worth applying. Changes to either value are kept in order behind the
-    queued snapshots so a busy worker can still see both kinds of edges.
+    Coalesce telemetry within an unchanged ``state`` and ``vehicle`` while
+    preserving the fresh counter witnesses and the state/vehicle edges.
 
     The bound reserves room for the edges: coalescing removes repeated telemetry
     only, and the queue holds ``MQTT_PENDING_SNAPSHOTS`` telemetry slots plus
@@ -844,30 +844,59 @@ def enqueue_latest(snapshots, snapshot):
 
 
 def _coalesce(pending):
-    """Collapse repeated telemetry; keep edges and explicit vehicle witnesses."""
+    """Collapse repeated telemetry without joining disjoint fresh zero runs."""
     kept = []
+    run = []
     liveness = None
     for record in pending:
         if not record.status_fresh:
             if liveness is None or record.arrival > liveness.arrival:
                 liveness = record
             continue
-        if (
-            kept
-            and (not kept[-1].vehicle_fresh or record.vehicle_fresh)
-            and all(
-                kept[-1].fields.get(key) == record.fields.get(key)
-                for key in ("state", "vehicle")
-            )
-        ):
-            # Never transfer the witness to a later arrival: HTTP may have
-            # put its watermark between the explicit report and cached data.
-            kept[-1] = record
-        else:
-            kept.append(record)
+        if run and any(run[-1].fields.get(key) != record.fields.get(key) for key in ("state", "vehicle")):
+            kept.extend(_coalesce_run(run))
+            run.clear()
+        run.append(record)
+    kept.extend(_coalesce_run(run))
     if liveness is not None:
         # Newer mapped status already proves liveness; otherwise keep one
         # record at the tail, without letting it replace a status observation.
         if not kept or liveness.arrival > kept[-1].arrival:
             kept.append(liveness)
     return kept
+
+
+def _coalesce_run(run):
+    if not run:
+        return []
+    telemetry = []
+    witnesses = set()
+    zeros = {}
+    positive = None
+    for index, record in enumerate(run):
+        if telemetry and (not run[telemetry[-1]].vehicle_fresh or record.vehicle_fresh):
+            telemetry[-1] = index
+        else:
+            telemetry.append(index)
+        if not record.complete or not record.counter_fresh or record.fields.get("state") != 3:
+            continue
+        reading = record.fields.get("session_energy")
+        if not _is_number(reading) or not isfinite(reading) or reading < 0:
+            continue
+        if reading == 0:
+            if positive is not None:
+                witnesses.add(positive)
+                positive = None
+            zeros.pop(record.arrival, None)
+            zeros[record.arrival] = index
+            if len(zeros) > 2:
+                del zeros[next(iter(zeros))]
+        else:
+            witnesses.update(zeros.values())
+            zeros.clear()
+            positive = index
+    witnesses.update(zeros.values())
+    if positive is not None:
+        witnesses.add(positive)
+    # A reconcile watermark can fall between any of these original deliveries.
+    return [run[index] for index in sorted(witnesses.union(telemetry))]
