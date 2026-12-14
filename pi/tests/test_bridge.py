@@ -4687,7 +4687,12 @@ class RestoredCounterTests(unittest.TestCase):
                     key, row = self.only()
                     self.assertEqual((key, row["wh"], row["open"]), (session_id, 2800, True))
                     self.assertEqual([iv["wh"] for iv in row["intervals"]], [2100, 700])
+                    self.db.lose_next_write_ack = True
                 self.tick(2, 12700, 4810)
+                if checkpoint:
+                    self.assertTrue(self.tracker.session_recovery_pending)
+                    self.tick(2, 12700, 4810)
+                    self.tick(2, 12700, 4810)
                 self.assertEqual(self.assert_figures(2800, [2100, 700], 12700), session_id)
                 self.assertEqual(basis.basis_for_day(self.now.date().isoformat()), 700)
 

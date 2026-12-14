@@ -116,6 +116,7 @@ class _SessionTarget:
     version: object = None
     attempted: dict | None = None
     settles_rebase: tuple | None = None
+    seed_overlap: tuple | None = None
 
     @classmethod
     def from_snapshot(cls, snapshot):
@@ -778,6 +779,7 @@ class StatusTracker:
             or self._retiring_marker is not None or bool(self._closes_waiting_for_candidate)
             or self._checkpoint_move is not None
             or bool(self._pending_live_basis)
+            or any(target.seed_overlap is not None for target in self._pending_targets.values())
         )
 
     @property
@@ -959,6 +961,9 @@ class StatusTracker:
 
     def _attribute_session_delta(self, delta, observed_local):
         """Hook for archive reconciliation's per-observation basis."""
+
+    def _exclude_seed_overlap(self, day, wh):
+        """Hook for a live step already represented by a settled prefix."""
 
     def _note_capability(self, data):
         pilot = _usable_opening(data.get("pilot"))
@@ -1393,7 +1398,7 @@ class StatusTracker:
         self.session_wh += delta
         if (
             self.block_seed_wh is not None and previous_energy == self.block_seed_wh
-            and self.block_first_step_wh is None
+            and self.block_first_step_wh is None and self._counter_rebase is None
             and delta > 0
         ):
             # The seeded baseline's first attributed step (#245 PR-2): the one
@@ -1848,6 +1853,10 @@ class StatusTracker:
                 (counter_rebase, close) if counter_rebase is not None and close is not None
                 and close == merged.get("counter_close_wh") else None
             )
+            destination.seed_overlap = (
+                (next(iter(basis_days)), trim_wh)
+                if trim_wh and basis_days and merge_facts["counter_rebased"] and not resumed else None
+            )
         if reverse or split:
             if checkpoint:
                 self._seq += 1
@@ -2176,6 +2185,9 @@ class StatusTracker:
             target.settles_rebase = None
             if self._counter_rebase is rebase and (target.stored or {}).get("counter_close_wh") == close:
                 self._counter_rebase = None
+        if not checkpoint and target.seed_overlap is not None:
+            self._exclude_seed_overlap(*target.seed_overlap)
+            target.seed_overlap = None
         marker = self._retiring_marker
         if not checkpoint and marker is not None and marker.target is target:
             self._retiring_marker = None
@@ -2862,7 +2874,21 @@ def _merge_session_projection(
         # the latched pre-checkpoint base), so only this block's accepted
         # growth is new. Neither the process-wide plug-in sum nor the raw
         # counter can tell how much of that prefix this process observed.
-        merged["wh"] = existing_wh + live_wh
+        if (
+            block_open_live and previous_close is not None and block_open is not None
+            and block_open >= previous_close - 1e-6 and block_first_step_wh is not None
+            and _usable_reading(block_seed_wh) is not None
+            and abs(block_open - (block_seed_wh + block_first_step_wh)) <= 1e-6
+        ):
+            # The accepted seed step reached this prefix's close before the
+            # later rebase. Reuse its overlap evidence, not the final raw
+            # close. A judged opening never latches an accepted seed step.
+            overlap = _stale_seed_trim(block_seed_wh, block_first_step_wh, previous_close)
+            if overlap is not None:
+                trim_wh = min(overlap, block_first_step_wh, live_wh)
+                new_intervals = _trim_first_interval(new_intervals, trim_wh)
+                log(f"rebased merge: stale seed step trimmed by {trim_wh:g} Wh")
+        merged["wh"] = existing_wh + live_wh - (trim_wh or 0.0)
     elif delta is None:
         # max, not sum: wh on either side already covers the whole plug-in --
         # the charger's cumulative when no reset was seen, or the per-tick

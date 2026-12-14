@@ -175,6 +175,11 @@ class SessionBasisAccumulator:
         """Session-basis Wh attributed to one day (caller holds the apply lock)."""
         return self._by_day.get(day, 0.0)
 
+    def exclude(self, day, wh):
+        """Remove a live delta already represented in a settled prefix."""
+        if day in self._by_day:
+            self._by_day[day] -= wh
+
     def retains(self, day):
         """Whether zero basis for this day can still mean no observed energy."""
         return day >= self._trimmed_before
@@ -210,6 +215,10 @@ class SessionBasisTracker(StatusTracker):
     def _attribute_session_delta(self, delta, observed_local):
         if self.basis is not None and delta > 0:
             self.basis.observe(delta, observed_local)
+
+    def _exclude_seed_overlap(self, day, wh):
+        if self.basis is not None:
+            self.basis.exclude(day, wh)
 
 
 def _next_local_midnight(moment, zone):
