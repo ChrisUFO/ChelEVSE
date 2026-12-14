@@ -1460,8 +1460,8 @@ it, the same observation basis as `intervals`. That happens when the bridge saw
 the counter reset while the plug-in persisted — inside a charging block (#195)
 or between blocks (#212) — so the cumulative is only the last epoch's, and when
 the plug-in opened after an observed disconnect on a counter the charger did not
-clear (#229 — _carried_: the previous tick's raw reading was a figure, since a
-cleared counter reports `0`, and this plug-in's first reading is at or above
+clear (#229 — _carried_: the last fresh raw reading was positive, since a
+cleared counter reports `0`, and this plug-in's first fresh reading is at or above
 it), so the cumulative still holds the previous session's energy. A judged
 restore rise or a rollback opening a new plug-in also uses this accumulated
 basis (#267): the older counter level is not energy this plug-in drew. A
@@ -1625,14 +1625,14 @@ plug-in's accounting` — the plug-in's own boundary, logged once per plug-in on
 - `session opened on a carried counter: <n> Wh at or above the previous
 session's <m> Wh after an observed disconnect; this plug-in records only its own
 growth` — a plug-in opened on a counter the charger did not clear (#229). The
-  baseline it is read against is the previous tick's **raw** reading, whatever
-  state that tick reported: `0` there means the charger cleared its counter
-  while the vehicle was gone (nothing is carried), and a figure means it did
-  not. The first reading must be non-zero and at or above that figure. No step
-  allowance is applied to this test on its own: a boundary step the step rule
-  below drops as undeliverable — a jump larger than the elapsed gap allows —
-  withdraws the carried reading and leaves the plug-in on the cumulative path it
-  had before the fix, so a phantom's lack of growth cannot swallow its record.
+  first fresh charging reading is compared with the last fresh **raw** reading
+  whether charging opened directly or on a cached or missing counter.
+  A non-zero first reading at or above a positive raw baseline can be carried;
+  a lower, deliverable landing stays on the cumulative path. If no timed raw
+  reading is available, the bridge keeps the legacy baseline comparison.
+  The generic step bound can withdraw a carried reading when it drops the
+  boundary step. A judged restore or rollback instead follows the rebase rules
+  above.
 
 A stored interval carries no boottime sample (the document shape has no room for
 one), so a reversed pair read back from Firestore cannot be re-anchored: the

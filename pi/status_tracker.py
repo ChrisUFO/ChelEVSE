@@ -1108,6 +1108,7 @@ class StatusTracker:
         # or a replug starts one here.
         same_plug_in = self.plug_in_live
         earlier_charging_sample = same_plug_in and self.plug_in_counter_seen
+        timed_charging_baseline = step_gap is not None
         current = self.interval_energy
         reading = None
         judged = False
@@ -1151,34 +1152,20 @@ class StatusTracker:
             # plug-in's energy is never inherited.
             self.session_wh = 0.0
             self.session_wh_reset_seen = False
-            # The baseline the carried test reads: the previous tick's *raw*
-            # reading, whatever state it reported, falling back to the last
-            # charging reading only when that tick had no reading at all. The
-            # raw one is what tells a cleared counter from a carried one: the
-            # charger that cleared it while the vehicle was away reports 0 on
-            # the unplug ticks, and one that did not keeps the figure -- the
-            # last *charging* reading cannot see that difference, because it
-            # predates the unplug (#229).
+        first_fresh = reading is not None and not earlier_charging_sample
+        timed_opening = first_fresh and raw_gap is not None
+        if first_fresh or not same_plug_in:
+            # The same #229 carry test applies whether charging opened on this
+            # delivery or on a cache/missing tick. Only a fresh raw observation
+            # establishes a timed pre-opening level; keep the legacy fallback
+            # when no such reading is available.
             baseline = (
-                self.session_energy
-                if _is_number(self.session_energy)
-                else previous_energy
+                self.raw_reading_wh if timed_opening
+                else self.session_energy if _is_number(self.session_energy) else previous_energy
             )
-            # The counter was carried across an observed replug (#229): the
-            # firmware does not always clear session_energy at unplug, so this
-            # plug-in's first reading can still hold the previous session's
-            # energy. Its figure is then its own growth, never the charger's
-            # cumulative.
-            #
-            # A baseline of zero (or none) carries nothing -- a cleared counter
-            # is a fresh start, and comparing against 0 would be vacuous and
-            # would hide a first reading no tick ever stepped from, the one
-            # figure the cumulative exists to carry. The first reading must
-            # also be at or above that baseline: a counter that dropped is not
-            # the previous one. No step allowance is applied here: a boundary
-            # step the step rule later drops as undeliverable clears the
-            # carried reading instead (below), so a jump too large to be this
-            # plug-in's own growth never leaves it vouched either.
+            # Zero carries nothing. A lower reading that could have regrown
+            # stays cumulative; judged rollbacks and impossible rises have
+            # their own accounting paths below.
             self.session_wh_carried = bool(
                 self.plug_in_opened_after_disconnect
                 and _is_number(current)
@@ -1187,7 +1174,7 @@ class StatusTracker:
                 and float(baseline) > 0
                 and float(current) >= float(baseline)
             )
-            if self.session_wh_carried and not (judged or rolled):
+            if first_fresh and self.session_wh_carried and not (judged or rolled):
                 log(
                     f"session opened on a carried counter: "
                     f"{float(current):.0f} Wh at or above the previous "
@@ -1196,22 +1183,11 @@ class StatusTracker:
                 )
         if reading is not None:
             self.plug_in_counter_seen = True
-        # A cached/missing opening did not establish a charging baseline.
-        # Compare its first usable delivery with the timed raw reading, not
-        # the cached value. A zero landing carries no energy.
-        delayed_carry = (
-            same_plug_in and not earlier_charging_sample and raw_gap is not None
-            and reading is not None and 0 < reading <= self.raw_reading_wh
+        # A cached charging value isn't a prior measured step. The first
+        # delivery is just a baseline when the only timed evidence is raw.
+        opening_baseline = (timed_opening and not timed_charging_baseline) or (
+            rolled and not earlier_charging_sample
         )
-        opening_baseline = delayed_carry or (rolled and not earlier_charging_sample)
-        if delayed_carry:
-            self.session_wh_carried = True
-            if not (rolled or judged):
-                log(
-                    f"session opened on a carried counter: first fresh reading {reading:g} Wh "
-                    f"did not exceed the earlier {self.raw_reading_wh:g} Wh; "
-                    f"this plug-in records only its own growth"
-                )
         if rolled:
             # Keep the accepted plug-in sum, but let the rebase token (not
             # the legacy sticky reset flag) veto raw arithmetic. A settled
@@ -1274,7 +1250,7 @@ class StatusTracker:
                     # though the counter stays at the elevated figure through
                     # the close (#245 PR-2).
                     self.block_step_rejected = True
-                    if not same_plug_in:
+                    if not same_plug_in or first_fresh:
                         # This tick opened the plug-in, so the dropped jump is
                         # the boundary step: too large to be one window's
                         # growth, it is no evidence that the counter is still
@@ -1295,6 +1271,8 @@ class StatusTracker:
                         f"cumulative, and a reset-seen or carried plug-in "
                         f"drops it from wh too, keeping the interval basis"
                     )
+        if first_fresh and self.session_wh_carried:
+            self.block_carried = True
         if self.open_interval is None:
             # A plug-in boundary the step < 0 test cannot see (#195): a reset
             # that landed exactly on 0 as the plug-in's last charging reading
