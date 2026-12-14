@@ -1314,6 +1314,16 @@ class MidChargeRestartLossTests(ArchiveBase):
         self.tick(_at(21, 9))
         self.assertIsNone(self.day_doc(day)["gap_wh"])
 
+    def test_midnight_at_prime_range_edge_marks_the_preceding_day_unknown(self):
+        self.seed_marker()
+        self.seed_day("2026-11-21", 1.0)
+        self.seed_session(_at(20, 23, 50), _at(21, 0), 1000, 1000)
+        self.recon._started_at = _at(25, 0)
+        self.tick(_at(25, 9))
+        self.assertEqual(self.recon._prime_lower_bound, "2026-11-21")
+        for day in ("2026-11-20", "2026-11-21"):
+            self.assertIsNone((self.day_doc(day) or {}).get("gap_wh", "absent"))
+
     def test_resumed_checkpoint_prefix_reseeds_even_if_block_closes_before_prime(self):
         self.seed_marker()
         self.apply(_at(20, 10), 3, 0, 1000)

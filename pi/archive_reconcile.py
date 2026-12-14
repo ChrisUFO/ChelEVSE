@@ -699,7 +699,7 @@ class ArchiveReconciler:
                 end_local = interval["ended_at"].astimezone(zone)
                 if end_local.time() == time.min:
                     days = (end_local.date().isoformat(), (end_local.date() - timedelta(days=1)).isoformat())
-                    self._queue_inexact(days, lower_bound, "a cold midnight endpoint has ambiguous attribution")
+                    self._queue_inexact(days, self._recon_from_iso, "a cold midnight endpoint has ambiguous attribution")
                 for day, wh in parts.items():
                     archived[day] = archived.get(day, 0.0) + wh
         verdicts = 0
