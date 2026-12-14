@@ -182,6 +182,16 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assert_closed(6040)
         self.assertIn(receipt, self.only()[1]["covered_status_updates"])
 
+    def test_fresh_zero_prevents_a_legacy_stale_positive_seed_close(self):
+        self.begin()
+        self.tick(1, 6000, 3600)
+        original = self.only()
+        self.restart()
+        self.now += timedelta(days=3)
+        self.tick(3, 0, 0)
+        self.tick(1, 0, 0, vehicle=0)
+        self.assertEqual(self.only(), original)
+
     def test_checkpoint_keeps_zero_elapsed_from_the_positive_sample(self):
         self.begin()
         self.stop()

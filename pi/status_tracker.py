@@ -772,6 +772,7 @@ class StatusTracker:
                 # MQTT snapshot cache (#245 PR-2/PR-3).
                 self.interval_energy_fresh = bool(counter_fresh)
                 if counter_fresh and _usable_reading(energy) is not None:
+                    self._seed_only = False
                     self.interval_seen_at = now if self.interval_seen_at is None else max(self.interval_seen_at, now)
             elapsed = data.get("elapsed")
             if _is_number(elapsed) and elapsed >= 0:
@@ -851,7 +852,6 @@ class StatusTracker:
                     self.live_consecutive_wh, self.block_step_rejected,
                     self._charging_observation,
                 )
-            self._seed_only = False
             return self._charging_observation
 
     def _clear_status_receipts(self):
