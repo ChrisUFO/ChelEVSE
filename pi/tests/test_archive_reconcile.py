@@ -1490,6 +1490,15 @@ class MidChargeRestartLossTests(ArchiveBase):
         self.assertEqual(self.recon.basis.basis_for_day(day), 7000)
 
     def test_local_merge_preserves_the_foreign_candidate_basis_at_prime(self):
+        self.assert_foreign_merge_basis(overlap_seconds=1)
+
+    def test_prime_excludes_the_trimmed_live_step_from_the_local_basis(self):
+        self.assert_foreign_merge_basis(overlap_seconds=900)
+
+    def test_prime_reconciles_the_trimmed_close_after_a_lost_ack(self):
+        self.assert_foreign_merge_basis(overlap_seconds=900, lost_ack=True)
+
+    def assert_foreign_merge_basis(self, *, overlap_seconds, lost_ack=False):
         day = "2026-11-18"
         self.seed_marker()
         self.seed_day(day, 8.0)
@@ -1507,14 +1516,40 @@ class MidChargeRestartLossTests(ArchiveBase):
         })
         self.apply(_at(18, 14), 1, 6000)
         self.apply(_at(18, 15), 3, None)
-        self.apply(_at(18, 15) + timedelta(seconds=1), 3, 7000)
+        self.apply(_at(18, 15) + timedelta(seconds=overlap_seconds), 3, 7000)
         self.apply(_at(18, 16), 3, 8000)
+        self.db.lose_next_write_ack = lost_ack
         self.apply(_at(18, 17), 1, 8000)
-        self.assertEqual(self.recon.basis.basis_for_day(day), 1000)
-        self.assertEqual(self.db.data["sessions"][session_id]["wh"], 8000)
+        if lost_ack:
+            self.assertIn(session_id, self.tracker.pending_sessions)
+        self.assertEqual(self.recon.basis.basis_for_day(day), 1000 if overlap_seconds == 1 else 2000)
+        durable = self.db.data["sessions"][session_id]
+        self.assertEqual((durable["wh"], sum(i["wh"] for i in durable["intervals"])), (8000, 8000))
         self.tick(_at(21, 11))
+        self.assertFalse(self.tracker.session_recovery_pending)
         self.assertNotIn("gap_wh", self.day_doc(day))
         self.assertEqual(self.recon.basis.basis_for_day(day), 8000)
+
+    def test_discarded_boot_close_cannot_supply_live_energy_to_prime(self):
+        day = "2026-11-18"
+        self.seed_marker()
+        self.seed_day(day, 7.0)
+        self.seed_session(_at(18, 12), _at(18, 13), 6000, 6000)
+        (session_id, row), = self.db.data["sessions"].items()
+        row.update(open=True, writer="prior", seq=1, counter_close_wh=6000)
+        self.recon._started_at = _at(18, 13)
+        self.tracker = archive_reconcile.SessionBasisTracker(self.db, basis=self.recon.basis)
+        self.sink = bridge.StatusSink(self.db, self.tracker, _QuietNotifier())
+        self.tracker.seed()
+        self.apply(_at(18, 14), 3, 7000)
+        self.db.collection("sessions").document(session_id).update({"annotation": "metadata-only concurrent change"})
+        self.apply(_at(18, 15), 1, 7000)
+        self.apply(_at(18, 16), 1, 7000)
+        durable = self.db.data["sessions"][session_id]
+        self.assertEqual(durable["wh"], 6000)
+        self.assertNotIn("open", durable)
+        self.tick(_at(21, 11))
+        self.assertIsNone(self.day_doc(day)["gap_wh"])
 
     def test_foreign_boot_row_advance_with_unproven_local_overlap_is_unknown(self):
         day = "2026-11-18"

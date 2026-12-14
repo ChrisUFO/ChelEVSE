@@ -140,6 +140,7 @@ class _PositiveSample:
     counter: _CounterObservation
     vehicle_connected: bool
     plug_in_live_before: bool
+    basis_days: tuple
 
 
 @dataclass
@@ -235,6 +236,7 @@ class StatusTracker:
         self.boot_session_version = None
         self.boot_local_projection_bases = {}
         self.boot_live_days = set()
+        self.discarded_boot_basis_days = set()
         self._resume_target = None
         self._resume_wh = None
         self._resumed_tail = False
@@ -539,7 +541,7 @@ class StatusTracker:
             if charging or not corroborated_stop:
                 self._resumed_tail = True
                 self._checkpoint_base = (
-                    {**stored, "_id": target.id}, target, (stored, _version_key(target.version)),
+                    {**stored, "_id": target.id}, target, (stored, _version_key(target.version), {}, {}),
                 )
                 return True
 
@@ -708,6 +710,7 @@ class StatusTracker:
         return (
             not self._open_lookup_done or self._boot_open is not None
             or self._retiring_marker is not None or bool(self._closes_waiting_for_candidate)
+            or bool(self._pending_live_basis)
         )
 
     @property
@@ -785,6 +788,10 @@ class StatusTracker:
             state == 3, previous_energy, gap, connected, observed_at, now,
         )
         self._attribute_session_delta(delta, observed_local)
+        if delta > 0:
+            basis_days = self.open_interval.setdefault("basis_days", {})
+            day = observed_local.date().isoformat()
+            basis_days[day] = basis_days.get(day, 0.0) + delta
         if (
             delta > 0 and self._resume_target is not None and self.boot_session_prefix is not None
             and self._resume_target.id == self.boot_session_prefix[0]
@@ -854,6 +861,7 @@ class StatusTracker:
                     self.live_consecutive_wh, self.block_step_rejected,
                     self._charging_observation,
                     _vehicle_connected(data), self.plug_in_live_before,
+                    tuple(self.open_interval.get("basis_days", {}).items()),
                 )
             return self._charging_observation
 
@@ -1227,7 +1235,7 @@ class StatusTracker:
         # (#195).
         self.session_wh += delta
         if (
-            self.block_seed_wh is not None
+            self.block_seed_wh is not None and previous_energy == self.block_seed_wh
             and self.block_first_step_wh is None
             and delta > 0
         ):
@@ -1453,6 +1461,7 @@ class StatusTracker:
             self._last_positive = None
             self._resumed_tail = False
         interval = self.open_interval or {}
+        basis_days = dict(interval.get("basis_days", {}) if sample is None else sample.basis_days)
         live_wh = interval.get("wh", 0.0) if sample is None else sample.interval_wh
         live_end = observed_at
         start_boot = interval.get("started_boot")
@@ -1555,6 +1564,7 @@ class StatusTracker:
             self._project_session, record,
             _vehicle_connected(data) if sample is None else sample.vehicle_connected, merge_facts,
             checkpoint=checkpoint, seed_revision=seed_revision, seed_only=seed_only,
+            basis_days=basis_days,
             disconnected=self._boot_disconnect, resume_target=self._resume_target,
             resume_wh=self._resume_wh,
         )
@@ -1569,7 +1579,7 @@ class StatusTracker:
             project(write_timeout=write_timeout)
 
     def _project_session(
-        self, record, vehicle_connected, merge_facts, *, checkpoint, seed_revision, seed_only,
+        self, record, vehicle_connected, merge_facts, *, checkpoint, seed_revision, seed_only, basis_days,
         disconnected, resume_target, resume_wh, write_timeout,
     ):
         """Return false only when the completed facts still need a candidate read."""
@@ -1583,13 +1593,13 @@ class StatusTracker:
                 candidate, target = self._latest_session(
                     resume_target=resume_target, disconnected=disconnected, write_timeout=write_timeout,
                 )
-                candidate_basis = (None, None)
+                candidate_basis = (None, None, {}, {})
                 if target is not None:
                     version = _version_key(target.version)
                     if candidate is self.pending_sessions.get(target.id):
                         candidate_basis = self._pending_live_basis.get(target.id, candidate_basis)
                     elif version is not None:
-                        candidate_basis = self.boot_local_projection_bases.get(version, (candidate, version))
+                        candidate_basis = self.boot_local_projection_bases.get(version, (candidate, version, {}, {}))
             if seed_only and seed_revision is not None and self._closed_seed_receipt(
                 target, seed_revision, write_timeout
             ):
@@ -1601,7 +1611,7 @@ class StatusTracker:
         resumed = target is not None and target is resume_target
         intervals = record.get("intervals")
         try:
-            merged, seed_represented = _merge_session_projection(
+            merged, seed_represented, trim_wh = _merge_session_projection(
                 candidate,
                 record,
                 vehicle_connected,
@@ -1619,6 +1629,7 @@ class StatusTracker:
             log(f"session merge skipped ({exc.__class__.__name__}: {exc})")
             merged = dict(record)
             seed_represented = seed_only
+            trim_wh = 0.0
         if merged is None:
             return True
         merged_id = merged.pop("_id", None)
@@ -1655,14 +1666,24 @@ class StatusTracker:
             if self._resume_target is resume_target:
                 self._resume_target = self._resume_wh = None
             if checkpoint:
-                self._checkpoint_base = (None, None, (None, None))
+                self._checkpoint_base = (None, None, (None, None, {}, {}))
                 self._resumed_tail = False
         if not checkpoint:
             self._last_finalized_session_id = session_id
+        local_basis = None
+        if merged_id is not None and basis_days:
+            base, version, prior_days, prior_excluded = candidate_basis
+            live_days = dict(prior_days)
+            excluded = dict(prior_excluded)
+            for day, wh in basis_days.items():
+                live_days[day] = live_days.get(day, 0.0) + wh
+            if trim_wh:
+                first_day = next(iter(basis_days))
+                excluded[first_day] = excluded.get(first_day, 0.0) + trim_wh
+            local_basis = (base, version, live_days, excluded)
         if self._write_session(
             session_id, merged, target=destination, checkpoint=checkpoint,
-            write_timeout=write_timeout,
-            local_basis=candidate_basis if merge_facts["live_wh"] and merged_id is not None else None,
+            write_timeout=write_timeout, local_basis=local_basis,
         ) and checkpoint:
             self.open_interval["checkpoint_wh"] = self.open_interval["wh"]
         return True
@@ -1771,6 +1792,8 @@ class StatusTracker:
         try:
             self._commit_session(target, payload, write_timeout=write_timeout, retrying=retrying)
         except _SessionConflict as exc:
+            if local_basis is not None:
+                self.discarded_boot_basis_days.update(local_basis[2])
             self.pending_sessions.pop(session_id, None)
             self._pending_targets.pop(session_id, None)
             self._pending_live_basis.pop(session_id, None)
@@ -1790,17 +1813,42 @@ class StatusTracker:
             log(f"session {kind} failed ({exc.__class__.__name__}: {exc}){suffix}")
             return False
         else:
-            self.pending_sessions.pop(session_id, None)
-            self._pending_targets.pop(session_id, None)
-            self._pending_live_basis.pop(session_id, None)
-            if local_basis is not None:
-                self.boot_local_projection_bases[_version_key(target.version)] = local_basis
-            marker = self._retiring_marker
-            if not checkpoint and marker is not None and marker.target is target:
-                self._retiring_marker = None
+            self._confirm_session_write(target, local_basis, checkpoint=checkpoint)
             kind = "checkpoint" if checkpoint else "recorded"
             log(f"session {kind}: {session_id} ({payload['wh']:g} Wh)")
             return True
+
+    def _confirm_session_write(self, target, local_basis, *, checkpoint=False):
+        self.pending_sessions.pop(target.id, None)
+        self._pending_targets.pop(target.id, None)
+        self._pending_live_basis.pop(target.id, None)
+        if local_basis is not None:
+            self.boot_local_projection_bases[_version_key(target.version)] = local_basis
+        marker = self._retiring_marker
+        if not checkpoint and marker is not None and marker.target is target:
+            self._retiring_marker = None
+
+    def resolve_boot_close_ack(self, *, timeout):
+        """Confirm an ambiguous boot-row close by readback without issuing a write."""
+        if self.boot_session_prefix is None:
+            return
+        session_id = self.boot_session_prefix[0]
+        target = self._pending_targets.get(session_id)
+        record = self.pending_sessions.get(session_id)
+        if target is None or record is None:
+            return
+        expected = {key: value for key, value in record.items() if key != "_id"}
+        if target.attempted != expected:
+            return
+        try:
+            snapshot = self.db.collection("sessions").document(session_id).get(retry=None, timeout=timeout)
+        except Exception as exc:
+            log(f"boot close readback unavailable for {session_id} ({exc}); will retry")
+            return
+        if snapshot.update_time is not None and snapshot.to_dict() == expected:
+            target.stored, target.version, target.attempted = expected, snapshot.update_time, None
+            self._confirm_session_write(target, self._pending_live_basis.get(session_id))
+            self.counter.record("session")
 
     def _flush_pending_session(self, *, write_timeout=None):
         """Retry at most one write per tick, rotating failures to the back."""
@@ -2203,14 +2251,14 @@ def _merge_session_projection(
         ))
     )
     if not candidate or latched_merge is False:
-        return dict(record), seed_represented
+        return dict(record), seed_represented, 0.0
     try:
         existing_start = candidate["started_at"]
         existing_end = candidate["ended_at"]
         existing_wh = float(candidate["wh"])
         existing_elapsed = float(candidate.get("elapsed") or 0)
     except (KeyError, TypeError, ValueError):
-        return dict(record), seed_represented
+        return dict(record), seed_represented, 0.0
     if (
         opened_after_disconnect
         and isinstance(plug_in_started_at, datetime)
@@ -2221,7 +2269,7 @@ def _merge_session_projection(
         # stays in its own document (#229). The flag is per plug-in, so a
         # disconnect observed on *this* plug-in's close tick -- including a
         # block the bridge booted into -- does not qualify.
-        return dict(record), False
+        return dict(record), False, 0.0
     tolerance = timedelta(seconds=SESSION_MERGE_TOLERANCE)
     overlaps = (
         existing_end + tolerance >= record["started_at"]
@@ -2328,13 +2376,13 @@ def _merge_session_projection(
                 f"closed {block_close:g} Wh; split into a new document "
                 f"(wh {record['wh']:g} Wh)"
             )
-            return dict(record), False
+            return dict(record), False, 0.0
     if (
         delta is None
         and not cleared_boundary
         and not (overlaps or close_start or cumulative or resumed or latched_merge)
     ):
-        return dict(record), seed_represented
+        return dict(record), seed_represented, 0.0
     merged = dict(record)
     # ``_write_session`` replaces the whole projection, so a
     # merged write must copy every field it keeps by hand. Provenance belongs
@@ -2375,6 +2423,7 @@ def _merge_session_projection(
     merged["started_at"] = min(existing_start, record["started_at"])
     merged["ended_at"] = max(existing_end, record["ended_at"])
     new_intervals = record.get("intervals")
+    trim_wh = None
     if cleared_boundary:
         # A contiguous cleared counter (#240's replug inside one observation
         # window): the two epochs stay one record, and the new epoch's energy is
@@ -2431,6 +2480,7 @@ def _merge_session_projection(
         # that tail, independent of the charger's aggregate timer or span.
         prior_intervals = prior_intervals[:-1]
         if live_wh is not None and isinstance(live_end, datetime):
+            trim_wh = None  # The resumed tail uses the original live delta.
             ended_at = max(tail["ended_at"], live_end)
             if live_end < tail["ended_at"] and live_wh > 0 and live_span > 0:
                 ended_at = tail["ended_at"] + timedelta(seconds=live_span)
@@ -2460,7 +2510,7 @@ def _merge_session_projection(
                 if end > bound else new_intervals[1:]
             )
     if checkpoint and not new_intervals:
-        return None, False  # No trustworthy live tail to identify on boot.
+        return None, False, 0.0  # No trustworthy live tail to identify on boot.
     intervals = _merge_intervals(
         prior_intervals,
         new_intervals,
@@ -2475,7 +2525,7 @@ def _merge_session_projection(
         merged.pop("intervals", None)
     if candidate.get("_id") is not None:
         merged["_id"] = candidate["_id"]
-    return merged, seed_represented and not cleared_boundary
+    return merged, seed_represented and not cleared_boundary, trim_wh or 0.0
 
 
 def cleared_epoch_policy():

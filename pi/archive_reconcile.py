@@ -327,6 +327,10 @@ class ArchiveReconciler:
     def tick(self, now_local, sink):
         """One cadence pass: prime once, retry last-visit failures, verdict."""
         today = now_local.date()
+        with sink._lock:
+            resolve_ack = getattr(sink.tracker, "resolve_boot_close_ack", None)
+            if resolve_ack is not None:
+                resolve_ack(timeout=VERDICT_RPC_TIMEOUT)
         if not self._primed:
             with sink._lock:
                 if getattr(sink.tracker, "session_recovery_pending", False):
@@ -667,12 +671,16 @@ class ArchiveReconciler:
             boot_version = getattr(sink.tracker, "boot_session_version", None)
             local_bases = dict(getattr(sink.tracker, "boot_local_projection_bases", {}))
             live_days = set(getattr(sink.tracker, "boot_live_days", ()))
+            discarded_days = set(getattr(sink.tracker, "discarded_boot_basis_days", ()))
+        self._queue_inexact(discarded_days, lower_bound, "checkpoint conflict discarded live basis")
         prefix_id = None
+        projected_live = {}
+        excluded_live = {}
         if prefix is not None:
             prefix_id, boot_record = prefix
             if prefix_id in records:
                 record, version = records[prefix_id]
-                base, base_version = local_bases.get(version, (None, None))
+                base, base_version, projected_live, excluded_live = local_bases.get(version, (None, None, {}, {}))
                 if base is not None:
                     # This exact local version already embeds our live delta.
                     # Reseed the candidate it actually extended, which may
@@ -734,14 +742,15 @@ class ArchiveReconciler:
                     continue  # already verdicted or marked unknown: settled
                 kwh = data.get("kwh")
                 day_wh = float(kwh) if _is_number(kwh) else 0.0
-                gap = round(day_wh * 1000.0 - archived.get(day, 0.0), 3)
+                basis = archived.get(day, 0.0) + projected_live.get(day, 0.0) - excluded_live.get(day, 0.0)
+                gap = round(day_wh * 1000.0 - basis, 3)
                 if gap == 0.0:
                     continue
                 with sink._lock:
                     if getattr(sink.tracker, "session_recovery_pending", False):
                         return False
                     written = self._write_verdict(
-                        snapshot, gap, day_wh=day_wh, basis=archived.get(day, 0.0)
+                        snapshot, gap, day_wh=day_wh, basis=basis
                     )
                 if written:
                     verdicts += 1
@@ -773,8 +782,11 @@ class ArchiveReconciler:
                 return False
             if first_run and not self._write_marker():
                 return False
-            for day, wh in archived.items():
+            for day in archived.keys() | projected_live.keys():
                 if day >= lower_bound:
+                    wh = archived.get(day, 0.0) - excluded_live.get(day, 0.0)
+                    if not self.basis.retains(day):
+                        wh += projected_live.get(day, 0.0)
                     self.basis.seed(day, wh)
         if restart_revisit_day is not None:
             snapshot = day_snapshots.get(restart_revisit_day)
