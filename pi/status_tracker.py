@@ -463,6 +463,10 @@ class StatusTracker:
             self._resume_target = target
             self._resume_wh = wh
             self._resumed_tail = charging
+            if close == 0:
+                # A zero captured inside the old block is a baseline,
+                # not a clear witnessed across the restart.
+                self.session_wh_reset_seen = True
             log(f"session resumed: {target.id} left open at {wh:g} Wh (close {close:g} Wh)")
             if charging:
                 if witnessed_zero:
@@ -470,10 +474,6 @@ class StatusTracker:
                     # decide split/fuse using both fresh zero observations.
                     self.interval_energy = self.block_seed_wh = 0.0
                     self.live_reading_wh = 0.0
-                elif close == 0:
-                    # A zero captured inside the old block is a baseline,
-                    # not a clear witnessed across the restart.
-                    self.session_wh_reset_seen = True
                 self._checkpoint_base = ({**stored, "_id": target.id}, target)
                 return True
 
@@ -483,29 +483,47 @@ class StatusTracker:
     def _close_open_document(self, target, *, write_timeout=None, refresh=False):
         """Retire this generation only; a conflict cannot release the marker gate."""
         self._retiring_marker = target
+        fields = {key: firestore.DELETE_FIELD for key in (OPEN_FIELD, "writer", "seq")}
         try:
-            if refresh:
-                ref = self.db.collection("sessions").document(target.id)
-                current = _SessionTarget.from_snapshot(ref.get(**_session_rpc_options(write_timeout)))
-                if current.stored is None or current.stored.get(OPEN_FIELD) is not True:
-                    if target.attempted is not None and current.stored == target.attempted:
+            ref = self.db.collection("sessions").document(target.id)
+            for _ in range(2):
+                if refresh or target.attempted is not None:
+                    current = _SessionTarget.from_snapshot(ref.get(**_session_rpc_options(write_timeout)))
+                    own_commit = target.attempted is not None and current.stored == target.attempted
+                    if own_commit:
                         self.counter.record("session")
-                        target.stored, target.version = current.stored, current.version
-                        target.attempted = None
-                    elif target is self._resume_target:
-                        self._resume_target = self._resume_wh = None
-                    self._retiring_marker = None
-                    return True
-                if current.version is None or any(
-                    target.stored.get(key) is None or current.stored.get(key) != target.stored[key]
-                    for key in ("writer", "seq")
-                ):
-                    raise _SessionConflict("marker generation changed")
-                target.stored, target.version = current.stored, current.version
+                    if current.stored is None or current.stored.get(OPEN_FIELD) is not True:
+                        if own_commit:
+                            target.stored, target.version = current.stored, current.version
+                            target.attempted = None
+                        elif target is self._resume_target:
+                            self._resume_target = self._resume_wh = None
+                        break
+                    if not own_commit and any(
+                        target.stored.get(key) is None or current.stored.get(key) != target.stored[key]
+                        for key in ("writer", "seq")
+                    ):
+                        raise _SessionConflict("marker generation changed")
+                    target.stored, target.version = current.stored, current.version
+                    target.attempted = None
+                if target.version is None:
+                    raise _SessionConflict("marker has no update time")
+                payload = {key: value for key, value in target.stored.items() if key not in fields}
+                rpc_options = _session_rpc_options(write_timeout)
+                target.attempted = payload
+                try:
+                    result = ref.update(
+                        fields, option=self.db.write_option(last_update_time=target.version), **rpc_options,
+                    )
+                except (FailedPrecondition, NotFound):
+                    refresh = True
+                    continue
+                target.stored, target.version = payload, result.update_time
                 target.attempted = None
-            payload = {key: value for key, value in target.stored.items()
-                       if key not in (OPEN_FIELD, "writer", "seq")}
-            self._commit_session(target, payload, write_timeout=write_timeout, retrying=False)
+                self.counter.record("session")
+                break
+            else:
+                raise _SessionConflict("marker CAS retry exhausted")
         except Exception as exc:
             self.counter.note_failure(exc)
             log(f"session marker retirement pending for {target.id} ({exc}); will retry")

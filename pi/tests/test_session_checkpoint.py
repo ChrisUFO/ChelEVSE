@@ -160,11 +160,24 @@ class SessionCheckpointTests(unittest.TestCase):
                     session_id, checkpoint = self.only()
                     self.assertEqual((checkpoint["wh"], checkpoint["counter_close_wh"]), (6000, 0))
                     self.restart()
+                self.tick(3, 0, 3602, seconds=1)
                 self.tick(3, 2000, 4501)
                 self.tick(1, 2000, 4501)
                 if restart:
                     self.assertEqual(self.only()[0], session_id)
                 self.assert_closed(8000)
+
+    def test_checkpoint_zero_keeps_accumulated_base_across_a_live_pause(self):
+        self.begin()
+        self.tick(3, 0, 3601, seconds=1)
+        self.stop()
+        session_id, _ = self.only()
+        self.restart()
+        self.tick(1, 0, 3601, vehicle=1)
+        self.tick(3, 2000, 4501)
+        self.tick(1, 2000, 4501)
+        self.assertEqual(self.only()[0], session_id)
+        self.assert_closed(8000, intervals=2)
 
     def test_crash_before_first_checkpoint_keeps_legacy_behavior(self):
         self.begin()
@@ -300,7 +313,8 @@ class SessionCheckpointTests(unittest.TestCase):
             )
 
         self.begin()
-        self.tick(1, 6000, 3600)
+        self.tick(3, 6000, 4500)
+        self.tick(1, 6000, 4500, seconds=0)
         uninterrupted = archive_proof()
         for removal in ("normal close", "lost final close ack", "vehicle left"):
             for restart in (False, True):
