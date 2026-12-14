@@ -1573,6 +1573,14 @@ lack it). A checkpoint resume judges its first step using the wall-clock gap
 from the stored `ended_at`; a negative wall gap is unknown. A status seed
 alone has no counter observation time.
 
+**Close-tick credit.** When charging stops with an interval open, a fresh,
+positive `session_energy` rise is added to the interval and plug-in total if
+it fits both the generic allowance and the known charger capability. The
+same observation's `total_energy` step must be non-negative and within 50 Wh
+of the session step. The credited reading becomes the raw close and the next
+block's starting baseline, so the step is not counted twice. The timer and
+its start calculation are unchanged. Success is silent.
+
 A non-positive step is never negative energy: it is dropped and the tick's
 reading becomes the next baseline. What it means depends on where it happens,
 and each case has its own journal line:
@@ -1724,10 +1732,10 @@ Unix timestamp of `started_at`.
 
 Every session write also records `counter_close_wh` when the charger gave a
 usable raw figure: the charger's own `session_energy` at the document's last
-**usable** reading, taken from the same fallback `wh` uses — the last charging
-observation when it reported a positive figure, otherwise the close tick's own
-positive figure (a close tick that reports `0` instead keeps the last charging
-reading). A merged write keeps the new record's close and **never substitutes
+**usable** reading, taken from the same fallback `wh` uses — the credited close
+or the last positive charging reading, otherwise the close tick's own positive
+figure. A zeroed close tick keeps the last charging reading.
+A merged write keeps the new record's close and **never substitutes
 the previous document's**:
 the stored figure always belongs to that document's own last observation, so
 it cannot be a value from an earlier block whose energy the merged `wh`
@@ -1932,6 +1940,11 @@ two under-counts of its own, and the debounced boundary adds one blind spot
   A rollback the bridge did not witness is also not identified. If a
   rollback and replug overlap the previous record with no observed disconnect,
   the identity rules can still merge them into one document;
+- a close without fresh, deliverable, corroborated growth cannot recover the
+  missed energy. Checkpoints and the first stop observation after booting from
+  an open checkpoint are not eligible. The history counter can still have
+  recorded energy the interval lacks; the sessions-archive verdict discloses
+  that residual when the day can be evaluated;
 - with healthy observations and successful scheduled checkpoints during growing
   charge, an unclean stop can lose measured energy from a
   window of 300 s (cadence) plus the saved sample's age at checkpoint start
@@ -2034,9 +2047,15 @@ two under-counts of its own, and the debounced boundary adds one blind spot
 The archive's day verdicts are unaffected either way — they use the per-tick
 interval basis, which never saw the over-count.
 
-The last charging tick's `session_energy` / `elapsed` are used (some firmware
-zeros them on the end tick), falling back to the transition tick's values if
-they are positive. A failed session write is kept in memory and retried at the
+The last charging tick's `elapsed` is used, or the transition tick's value if
+the charging timer was unavailable or zero and the transition tick has a
+positive timer. The energy follows the raw-close rules above.
+A fresh rise refused for disagreement or missing lifetime evidence logs once
+as `close tick not credited: session_energy +<S> Wh but total_energy …`.
+A rise outside the allowance instead logs
+`close tick not credited: +<S> Wh in <gap> is not energy the charger could deliver`.
+Zeroed, unchanged, falling, missing or cached session readings do not log a
+refusal. A failed session write is kept in memory and retried at the
 start of the next status tick. Failed polls (charger offline) are skipped, so
 they never look like the end of a session. At startup `state`, `total_energy`,
 `session_energy` and `elapsed` are seeded from `status/current`; if there is no

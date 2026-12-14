@@ -58,7 +58,13 @@ bridge history …` — not lost energy; the charger counter looks Wh-scaled
    gap of its own. The basis only sees allowed interval deltas, never the
    restored-counter over-count (#267); `interval counter rebaselined:` and
    `interval counter rolled back:` explain those observations without changing
-   the verdict contract or rewriting archived records. The archive uses the
+   the verdict contract or rewriting archived records. An outage close that
+   passes the two-counter check credits the session basis at the same instant
+   as the history step, so matching growth leaves no seam-B gap. If the
+   counters agree only within the 50 Wh allowance, the actual difference can
+   remain. A refused or otherwise uncredited close still discloses any
+   shortfall on an evaluable day; check for `close tick not credited:` in the
+   journal. The archive uses the
    boot snapshot for that prefix, even if
    a backward wall-clock step made its measured interval end appear after
    startup. Reconciliation waits for unresolved marker lookup, live
