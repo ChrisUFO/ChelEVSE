@@ -198,6 +198,20 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertEqual(self.only()[0], original_id)
         self.assert_closed(6000)
 
+    def test_offline_after_lost_charging_ack_cannot_restore_old_idle_payload(self):
+        sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+        sink.apply_status({"state": 1, "session_energy": 0, "vehicle": 0}, "http")
+        sink.apply_status({"state": 3, "session_energy": 4000, "elapsed": 900, "vehicle": 1}, "http")
+        self.db.lose_next_write_ack = True
+        with self.assertRaisesRegex(RuntimeError, "acknowledgement lost"):
+            sink.force_write()
+        sink.apply_offline("test")
+        status = self.db.data["status"]["current"]
+        self.assertEqual((status["state"], status["session_energy"]), (3, 4000))
+        self.reboot()
+        self.tick(1, 0, 0, vehicle=0)
+        self.assertEqual(self.only()[1]["wh"], 4000)
+
     def test_in_block_reset_projection_is_byte_identical_at_close(self):
         results = []
         for checkpointed in (False, True):

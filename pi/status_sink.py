@@ -698,6 +698,8 @@ class StatusSink:
         # tracker can never disagree (issue #93: MQTT applies, the scheduler
         # writes).
         self._accumulate(fields)
+        if fields.get("state") == 3:
+            self._observed_stop = None
         if tracker.charger_online is False:
             tracker.charger_online = True
             log(f"charger online ({source})")
