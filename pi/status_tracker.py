@@ -138,6 +138,8 @@ class _PositiveSample:
     live_pair_wh: float | None
     step_rejected: bool
     counter: _CounterObservation
+    vehicle_connected: bool
+    plug_in_live_before: bool
 
 
 @dataclass
@@ -851,6 +853,7 @@ class StatusTracker:
                     self.session_wh_reset_seen, self.session_wh_carried, self.session_wh_spanned_reset,
                     self.live_consecutive_wh, self.block_step_rejected,
                     self._charging_observation,
+                    _vehicle_connected(data), self.plug_in_live_before,
                 )
             return self._charging_observation
 
@@ -1533,7 +1536,7 @@ class StatusTracker:
         if intervals:
             record["intervals"] = intervals
         merge_facts = dict(
-            plug_in_live=self.plug_in_live_before,
+            plug_in_live=self.plug_in_live_before if sample is None else sample.plug_in_live_before,
             block_carried=self.block_carried,
             plug_in_started_at=self.plug_in_started_at,
             opened_after_disconnect=self.plug_in_opened_after_disconnect,
@@ -1549,7 +1552,8 @@ class StatusTracker:
             live_wh=live_wh, live_end=live_end, live_span=live_span,
         )
         project = partial(
-            self._project_session, record, _vehicle_connected(data), merge_facts,
+            self._project_session, record,
+            _vehicle_connected(data) if sample is None else sample.vehicle_connected, merge_facts,
             checkpoint=checkpoint, seed_revision=seed_revision, seed_only=seed_only,
             disconnected=self._boot_disconnect, resume_target=self._resume_target,
             resume_wh=self._resume_wh,

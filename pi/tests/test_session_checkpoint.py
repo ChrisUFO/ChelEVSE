@@ -192,6 +192,20 @@ class SessionCheckpointTests(unittest.TestCase):
         self.tick(1, 0, 0, vehicle=0)
         self.assertEqual(self.only(), original)
 
+    def test_checkpoint_uses_vehicle_evidence_from_its_positive_sample(self):
+        self.begin()
+        self.tick(1, 6000, 3600, seconds=1)
+        session_id, _ = self.only()
+        ref = self.db.collection("sessions").document(session_id)
+        ref.update({"counter_close_wh": bridge.firestore.DELETE_FIELD})
+        self.restart(state=1, wh=6000)
+        self.tick(3, 6000, 3600, seconds=7200)
+        self.tick(3, 6500, 4500)
+        self.tick(3, 0, 4501, seconds=1, vehicle=0)
+        self.stop()
+        self.assertEqual(self.only()[0], session_id)
+        self.assertEqual(self.only()[1]["wh"], 6500)
+
     def test_checkpoint_keeps_zero_elapsed_from_the_positive_sample(self):
         self.begin()
         self.stop()
