@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import bridge  # noqa: E402
 from fakes import FakeDB, FakeDocument, FakeQuery  # noqa: E402
-from mqtt_source import Snapshot  # noqa: E402
+from mqtt_source import MqttSource, Snapshot  # noqa: E402
 
 
 class SessionCheckpointTests(unittest.TestCase):
@@ -174,6 +174,29 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertEqual({key: row["wh"] for key, row in self.db.data["sessions"].items()},
                          {old_id: 8000, new_id: 1200})
         self.assertNotIn(receipt, new_row.get("covered_status_updates", []))
+
+    def test_http_receipt_advances_through_the_mqtt_seed_cache(self):
+        self.begin()
+        sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+        pending = Queue()
+        mqtt = MqttSource("test", on_status=lambda record: bridge.enqueue_latest(pending, record))
+        self.addCleanup(mqtt.stop)
+        fields = {"state": 3, "session_energy": 6000, "elapsed": 3600, "vehicle": 1}
+        self.assertTrue(bridge._apply_http_status(sink, mqtt, fields, fields, 0, 0))
+        mqtt._pending["pilot"] = 32
+        mqtt.flush()
+        with mock.patch.object(bridge._stop, "is_set", side_effect=pending.empty):
+            bridge.mqtt_status_loop(sink, pending)
+        sink.force_write()
+        self.stop()
+        original_id, _ = self.only()
+        self.reboot()
+        self.tick(1, 0, 0, vehicle=0)
+        self.now -= timedelta(days=3)
+        self.reboot()
+        self.tick(1, 0, 0, vehicle=0)
+        self.assertEqual(self.only()[0], original_id)
+        self.assert_closed(6000)
 
     def test_in_block_reset_projection_is_byte_identical_at_close(self):
         results = []

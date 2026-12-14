@@ -722,7 +722,7 @@ class _QuietMqtt:
     def status_arrival_generation(self):
         return 0
 
-    def seed_if_current(self, _generation, _payload):
+    def seed_if_current(self, _generation, _payload, **_kwargs):
         # A healthy quiet source: the generation never moved, so the raw
         # /status payload is current and the seed is accepted.
         return True

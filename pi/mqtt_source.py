@@ -284,7 +284,7 @@ class Snapshot(NamedTuple):
     vehicle_fresh: bool = False
     acquired_wall: datetime | None = None
     acquired_boot: float | None = None
-    counter_arrival: int | None = None
+    counter_arrival: object = None  # MQTT arrival number or the HTTP seed's identity
     total_fresh: bool = True
 
 
@@ -593,7 +593,7 @@ class MqttSource:
                 self._counter_arrival = None
             self.seeded = True
 
-    def seed_if_current(self, expected_generation, payload):
+    def seed_if_current(self, expected_generation, payload, *, counter_arrival=None):
         """Seed only if no state-bearing snapshot overtook the HTTP request.
 
         The comparison, the merge and the ``seeded`` flag are one critical
@@ -610,7 +610,7 @@ class MqttSource:
                 return False
             self.snapshot.update(payload)
             if "session_energy" in payload:
-                self._counter_arrival = None
+                self._counter_arrival = counter_arrival
             self.seeded = True
             return True
 

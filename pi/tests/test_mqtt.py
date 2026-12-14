@@ -2473,8 +2473,8 @@ class StatusLoopMqttTests(unittest.TestCase):
         seeds = []
         original = self.source.seed_if_current
 
-        def spy(generation, payload):
-            accepted = original(generation, payload)
+        def spy(generation, payload, **kwargs):
+            accepted = original(generation, payload, **kwargs)
             seeds.append((generation, accepted))
             return accepted
 
@@ -2501,8 +2501,8 @@ class StatusLoopMqttTests(unittest.TestCase):
         seeds = []
         original = self.source.seed_if_current
 
-        def spy(generation, payload):
-            accepted = original(generation, payload)
+        def spy(generation, payload, **kwargs):
+            accepted = original(generation, payload, **kwargs)
             seeds.append((generation, accepted))
             return accepted
 

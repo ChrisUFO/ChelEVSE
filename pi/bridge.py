@@ -1345,8 +1345,9 @@ def _apply_http_status(
     in flight invalidates the reply so it cannot rewind the tracker and
     re-fire a transition (a stale state=3 after an MQTT stop).
     """
+    counter_arrival = object()
     seed_snapshot = (
-        (lambda: mqtt.seed_if_current(mqtt_arrivals, payload))
+        (lambda: mqtt.seed_if_current(mqtt_arrivals, payload, counter_arrival=counter_arrival))
         if mqtt is not None
         else None
     )
@@ -1356,6 +1357,7 @@ def _apply_http_status(
         mqtt_mark=mqtt_mark,
         seed=seed_snapshot,
         arrival=mqtt_arrivals,
+        counter_arrival=counter_arrival,
         after_apply=after_apply,
         uptime=payload.get("uptime"),
         confirm_edges=confirm_edges,
