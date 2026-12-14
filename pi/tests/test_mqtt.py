@@ -1629,6 +1629,25 @@ class EnqueueLatestTests(unittest.TestCase):
         self.assertEqual(len(logs), 1)
         self.assertIn("backlog over capacity (2)", logs[0])
 
+    def test_enqueue_overflow_reports_edges_vehicle_reports_and_counter_witnesses(self):
+        snapshots = bridge.queue.Queue()
+        records = [
+            Snapshot({"state": 3, "vehicle": 1}, 1, True, vehicle_fresh=True),
+            Snapshot({"state": 3, "vehicle": 1, "session_energy": 0}, 2, True),
+            Snapshot({"state": 1, "vehicle": 1}, 3, True),
+            Snapshot({"state": 1, "vehicle": 0}, 4, True, vehicle_fresh=True),
+        ]
+        records.extend(self.record(3 if arrival % 2 else 1, arrival) for arrival in range(5, 41))
+        for record in records[:-1]:
+            snapshots.put_nowait(record)
+        with mock.patch.object(bridge, "log") as log:
+            bridge.enqueue_latest(snapshots, records[-1])
+        message = log.call_args.args[0]
+        self.assertIn("dropped 4 record(s)", message)
+        self.assertIn("state edges: 1", message)
+        self.assertIn("vehicle reports/edges: 2", message)
+        self.assertIn("counter witnesses: 1", message)
+
 
 class StatusLoopMqttTests(unittest.TestCase):
     def setUp(self):

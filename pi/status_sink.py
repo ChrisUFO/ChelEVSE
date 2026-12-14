@@ -870,7 +870,7 @@ def enqueue_latest(snapshots, snapshot):
     only, and the queue holds ``MQTT_PENDING_SNAPSHOTS`` telemetry slots plus
     ``MQTT_PENDING_EDGES`` distinct-state records, so a blocked worker cannot
     lose a session by having its transitions mistaken for redundant telemetry.
-    Past that bound — a genuinely stuck worker — the oldest transition is
+    Past that bound — a genuinely stuck worker — the oldest record is
     dropped and that loss is logged, never silently absorbed.
 
     The whole ``Snapshot`` record travels, not just its fields: its arrival and
@@ -890,13 +890,31 @@ def enqueue_latest(snapshots, snapshot):
             dropped = records[:overflow]
             records = records[overflow:]
             log(
-                f"mqtt snapshot backlog over capacity ({capacity}); dropped "
-                f"{overflow} state transition(s), oldest state "
-                f"{dropped[0].fields.get('state')}"
+                f"mqtt snapshot backlog over capacity ({capacity}); dropped {overflow} record(s) "
+                f"({_overflow_breakdown(dropped)}), oldest state {dropped[0].fields.get('state')}"
             )
         for record in records:
             snapshots.put_nowait(record)
         _snapshots_ready.notify_all()
+
+
+def _overflow_breakdown(records):
+    count = dict.fromkeys(("state edges", "vehicle reports/edges", "counter witnesses", "telemetry", "liveness"), 0)
+    previous = None
+    for record in records:
+        if not record.status_fresh:
+            count["liveness"] += 1
+            continue
+        if previous is not None and record.fields.get("state") != previous.get("state"):
+            count["state edges"] += 1
+        elif record.vehicle_fresh or (previous is not None and record.fields.get("vehicle") != previous.get("vehicle")):
+            count["vehicle reports/edges"] += 1
+        elif record.counter_fresh and _is_number(record.fields.get("session_energy")):
+            count["counter witnesses"] += 1
+        else:
+            count["telemetry"] += 1
+        previous = record.fields
+    return ", ".join(f"{kind}: {total}" for kind, total in count.items())
 
 
 def _coalesce(pending):
