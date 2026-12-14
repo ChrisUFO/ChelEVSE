@@ -816,6 +816,10 @@ class StatusTracker:
             self._retry_close_candidate(write_timeout=write_timeout)
         state = data.get("state")
         self._note_capability(data)
+        if state == 3 and not self.plug_in_live:
+            # A new plug-in cannot deliver energy over the previous one's
+            # charging gap. Reset before stamping this tick's fresh reading.
+            self.interval_fresh_at = None
         step_gap = None if self.interval_fresh_at is None else max(0, now - self.interval_fresh_at)
         raw_gap = None if self.raw_seen_at is None else max(0, now - self.raw_seen_at)
         previous_energy = self.interval_energy
@@ -825,6 +829,7 @@ class StatusTracker:
         # the gap stays the elapsed time rather than the awake time. It spans an
         # outage on purpose, because the energy drawn during one legitimately
         # lands in the recovering tick.
+        legacy_charging_baseline = self.deliverable_w is None and self.interval_seen_at is not None
         gap = None if self.interval_seen_at is None else now - self.interval_seen_at
         if gap is None and self.open_interval is not None:
             # A cached opening can witness when charging started without
@@ -863,7 +868,7 @@ class StatusTracker:
         connected = None if vehicle is None else vehicle != 0
         delta = self._track_interval(
             state == 3, previous_energy, gap, connected, observed_at, now,
-            step_gap=step_gap, raw_gap=raw_gap,
+            step_gap=step_gap, raw_gap=raw_gap, legacy_charging_baseline=legacy_charging_baseline,
         )
         self._attribute_session_delta(delta, observed_local)
         if delta > 0:
@@ -1014,7 +1019,7 @@ class StatusTracker:
         return True
 
     def _track_interval(self, charging, previous_energy, gap, connected, observed_at, now,
-                        *, step_gap=None, raw_gap=None):
+                        *, step_gap=None, raw_gap=None, legacy_charging_baseline=False):
         """Open a charging interval on the edge and attribute this tick to it.
 
         An interval starts when the bridge first sees state 3 (the charger's
@@ -1113,7 +1118,7 @@ class StatusTracker:
         # or a replug starts one here.
         same_plug_in = self.plug_in_live
         earlier_charging_sample = same_plug_in and self.plug_in_counter_seen
-        timed_charging_baseline = step_gap is not None
+        timed_charging_baseline = step_gap is not None or legacy_charging_baseline
         current = self.interval_energy
         reading = None
         judged = False
@@ -1188,8 +1193,9 @@ class StatusTracker:
                 )
         if reading is not None:
             self.plug_in_counter_seen = True
-        # A cached charging value isn't a prior measured step. The first
-        # delivery is just a baseline when the only timed evidence is raw.
+        # With a timed raw reading but no fresh charging baseline in this
+        # plug-in, the first delivery only sets its baseline. Unknown
+        # capability keeps the legacy step from the last measured charge.
         opening_baseline = (timed_opening and not timed_charging_baseline) or (
             rolled and not earlier_charging_sample
         )

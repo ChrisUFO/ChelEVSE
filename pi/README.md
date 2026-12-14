@@ -1558,9 +1558,10 @@ A rise above the allowance is a restored counter, not energy. A drop is a
 rollback only if its landing level exceeds what the charger could have
 regrown from zero in the gap.
 
-The bridge measures from the previous fresh usable charging reading, or
-from the last fresh raw reading until it receives one (even if a cached
-or missing counter already opened the interval). Rollbacks compare with
+The bridge measures from the previous fresh usable charging reading in
+the same plug-in. On a new plug-in it discards the prior charging gap and
+measures from the last fresh raw reading (even if a cached or missing
+counter already opened the interval). Rollbacks compare with
 the last fresh raw reading in any state. A rollback can still be a rise
 relative to the previous charging reading; that step must fit the rise
 allowance, and the tick still logs only the rollback. Cached MQTT replays
@@ -1920,9 +1921,11 @@ two under-counts of its own, and the debounced boundary adds one blind spot
   charging tick after boot with no observed counter baseline, remains
   unjudged unless there is a timed open checkpoint. `status/current.updated_at`
   measures writes (including liveness), not when the counter was observed;
-- missing capability leaves the generic bound. A phantom rise within the
-  allowance or a rollback landing within it (for example, after a long
-  outage) is indistinguishable from genuine growth or clear-and-regrowth.
+- missing capability leaves the generic bound. A long gap without fresh
+  observations can still hide a phantom rise or rollback landing that fits
+  what the charger could have delivered or regrown. Time since the previous
+  plug-in charged does not widen the opening allowance if the bridge has a
+  fresher raw reading from the unplugged period.
   A rollback the bridge did not witness is also not identified. If a
   rollback and replug overlap the previous record with no observed disconnect,
   the identity rules can still merge them into one document;

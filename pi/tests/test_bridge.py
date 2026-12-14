@@ -4707,6 +4707,35 @@ class RestoredCounterTests(unittest.TestCase):
                     self.assertEqual(saved["intervals"], initial["intervals"])
                     self.assertEqual(saved["covered_status_updates"], initial["covered_status_updates"])
 
+    def test_restored_opening_cannot_use_the_previous_plug_ins_charging_gap(self):
+        for idle_hours in (0.5, 4, 30):
+            for opening in ("direct", "missing", "cached"):
+                with self.subTest(idle_hours=idle_hours, opening=opening):
+                    self.db = FakeDB()
+                    basis = mock.Mock()
+                    self.tracker = bridge.SessionBasisTracker(self.db, basis=basis)
+                    self.journal.reset_mock()
+                    self.tick(3, 0)
+                    for i in range(1, 4):
+                        self.tick(3, 700 * i, 1200 * i, step=1200)
+                    self.tick(1, 0, 3600, vehicle=0)
+                    self.tick(1, 0, 3600, vehicle=0)
+                    self.tick(1, 0, vehicle=0, step=idle_hours * 3600)
+                    basis.reset_mock()
+                    if opening != "direct":
+                        self.tick(3, 0 if opening == "cached" else None, fresh=opening != "cached")
+                    self.tick(3, 9557, step=20 if opening == "direct" else 10)
+                    self.tick(3, 10257, 1200, step=1200)
+                    self.tick(1, 10257, 1200, vehicle=0)
+                    first, second = sorted(
+                        self.db.data["sessions"].values(), key=lambda row: row["ended_at"]
+                    )
+                    self.assertEqual(first["wh"], 2100)
+                    self.assertEqual((second["wh"], second["counter_close_wh"]), (700, 10257))
+                    self.assertEqual([iv["wh"] for iv in second["intervals"]], [700])
+                    self.assertEqual([call.args[0] for call in basis.observe.call_args_list], [700])
+                    self.assertEqual(len(self.lines("interval counter rebaselined:")), 1)
+
     def test_rebased_stale_seed_deduplicates_an_already_archived_step(self):
         from archive_reconcile import SessionBasisAccumulator
 
