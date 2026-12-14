@@ -690,10 +690,10 @@ class StatusTracker:
         self._replay_session_observations()
         self._observe_session(*observation)
 
-    def _replay_session_observations(self, *, write_timeout=None):
+    def _replay_session_observations(self, *, write_timeout=None, draining=False):
         pending, self._deferred_observations = self._deferred_observations, []
         for observation in pending:
-            self._observe_session(*observation, write_timeout=write_timeout)
+            self._observe_session(*observation, write_timeout=write_timeout, draining=draining)
 
     @property
     def session_recovery_pending(self):
@@ -715,9 +715,10 @@ class StatusTracker:
         return started
 
     def _observe_session(self, data, counter_fresh, vehicle_fresh, observed_at, now,
-                         observed_local, counter_at, *, write_timeout=None):
+                         observed_local, counter_at, *, write_timeout=None, draining=False):
         self._last_observation = (data, observed_at, now)
-        self._retry_marker_retirement(write_timeout=write_timeout)
+        if not draining:
+            self._retry_marker_retirement(write_timeout=write_timeout)
         if self._boot_open is not None and not self._classify_open_session(
             data, counter_fresh, vehicle_fresh, write_timeout
         ):
@@ -726,8 +727,9 @@ class StatusTracker:
         # if it was live when the tick arrived -- ``_track_interval`` clears
         # the flag below, before the finalize that needs it.
         self.plug_in_live_before = self.plug_in_live
-        self._flush_pending_session(write_timeout=write_timeout)
-        self._retry_close_candidate(write_timeout=write_timeout)
+        if not draining:
+            self._flush_pending_session(write_timeout=write_timeout)
+            self._retry_close_candidate(write_timeout=write_timeout)
         state = data.get("state")
         previous_energy = self.interval_energy
         # Seconds between the two charging readings a step is measured across.
@@ -1167,9 +1169,22 @@ class StatusTracker:
             # The wall clock anchors the stored bounds; the boottime stamp is the
             # same instant on the clock a wall-clock step cannot move, so an
             # interval whose endpoints a step inverts still has a measured span.
+            # The step this block attributes was measured across ``gap``. The
+            # stored span keeps that baseline: a block that opens and closes on
+            # one observation (a shutdown checkpoint) would otherwise have no
+            # duration for the energy it measured. Ordinary blocks still start
+            # at the observation; ``_close_interval`` uses the gap only when the
+            # wall and boottime endpoints measure no span at all.
+            span_gap = (
+                float(gap)
+                if same_plug_in and _is_number(previous_energy)
+                and _is_number(gap) and gap > 0
+                else None
+            )
             self.open_interval = {
                 "started_at": observed_at,
                 "started_boot": now,
+                "span_gap": span_gap,
                 "wh": 0.0,
                 "checkpoint_at": time.monotonic(),
                 "checkpoint_wh": 0.0,
@@ -1277,18 +1292,32 @@ class StatusTracker:
             span = None
             if _is_number(started_boot) and _is_number(closed_boot):
                 span = float(closed_boot) - float(started_boot)
-            if span is None or span <= 0:
+            if span is not None and span > 0:
+                step = (started_at - ended_at).total_seconds()
+                ended_at = started_at + timedelta(seconds=span)
                 log(
-                    f"interval dropped: wall clock stepped backwards and no "
-                    f"measured span ({float(wh):.0f} Wh)"
+                    f"interval span derived: wall clock moved back {step:g}s; "
+                    f"{span:g}s measured on CLOCK_BOOTTIME ({float(wh):.0f} Wh)"
                 )
-                return []
-            step = (started_at - ended_at).total_seconds()
-            ended_at = started_at + timedelta(seconds=span)
-            log(
-                f"interval span derived: wall clock moved back {step:g}s; "
-                f"{span:g}s measured on CLOCK_BOOTTIME ({float(wh):.0f} Wh)"
-            )
+            else:
+                # A block opened and closed on one observation (a shutdown
+                # checkpoint) has no span of its own, but its step was measured
+                # across the gap from the previous charging observation. That
+                # gap is the block's measured duration; without it the energy
+                # would be dropped from a session that priced it.
+                anchor = interval.get("span_gap")
+                if _is_number(anchor) and anchor > 0:
+                    started_at = ended_at - timedelta(seconds=float(anchor))
+                    log(
+                        f"interval span anchored: {float(anchor):g}s back to the "
+                        f"previous charging observation ({float(wh):.0f} Wh)"
+                    )
+                else:
+                    log(
+                        f"interval dropped: wall clock stepped backwards and no "
+                        f"measured span ({float(wh):.0f} Wh)"
+                    )
+                    return []
         return [{"started_at": started_at, "ended_at": ended_at, "wh": float(wh)}]
 
     def _latest_session(self, *, resume_target, disconnected, write_timeout=None):
@@ -1764,14 +1793,6 @@ class StatusTracker:
         if self._closes_waiting_for_candidate:
             log(f"session checkpoint skipped on {reason}: previous close candidate unresolved")
             return
-        if any(
-            target.stored is not None and target.stored.get(OPEN_FIELD) is True
-            and target is not self._checkpoint_target
-            and (self._checkpoint_base is None or target is not self._checkpoint_base[1])
-            for target in self._pending_targets.values()
-        ):
-            log(f"session checkpoint skipped on {reason}: previous marker removal pending")
-            return
         data, observed_at, observed_boot = self._last_observation
         if data.get("state") == 3:
             self.open_interval["checkpoint_at"] = time.monotonic()
@@ -1779,20 +1800,28 @@ class StatusTracker:
                                    observed_boot=observed_boot, write_timeout=write_timeout)
 
     def drain_session(self, *, write_timeout):
-        """Checkpoint the open block, then drain pending closes within the budget."""
-        timeout = write_timeout()
-        if timeout > 0 and self._resume_open_session(write_timeout=write_timeout):
-            self._replay_session_observations(write_timeout=write_timeout)
-            if write_timeout() > 0:
-                self._retry_marker_retirement(write_timeout=write_timeout)
+        """Clear checkpoint prerequisites before spending budget on unrelated closes."""
+        blocking_id = None
+        if write_timeout() > 0 and self._resume_open_session(write_timeout=write_timeout):
+            self._replay_session_observations(write_timeout=write_timeout, draining=True)
             while self._closes_waiting_for_candidate and write_timeout() > 0:
                 if not self._retry_close_candidate(write_timeout=write_timeout):
                     break
-            timeout = write_timeout()
-            if timeout > 0:
+            marker = self._retiring_marker
+            if (
+                marker is not None and self._pending_targets.get(marker.id) is marker.target
+                and marker.id in self.pending_sessions and write_timeout() > 0
+            ):
+                blocking_id = marker.id
+                self._write_session(marker.id, self.pending_sessions[marker.id], target=marker.target,
+                                    write_timeout=write_timeout, retrying=True)
+            if self._retiring_marker is not None and write_timeout() > 0:
+                self._probe_marker(self._retiring_marker, write_timeout=write_timeout)
+            if write_timeout() > 0:
                 self.checkpoint_session("shutdown", write_timeout=write_timeout)
         pending = sorted(
-            self.pending_sessions.items(), key=lambda item: (item[1]["started_at"], item[0])
+            ((key, record) for key, record in self.pending_sessions.items() if key != blocking_id),
+            key=lambda item: (item[1]["started_at"], item[0]),
         )
         for index, (session_id, record) in enumerate(pending):
             timeout = write_timeout()

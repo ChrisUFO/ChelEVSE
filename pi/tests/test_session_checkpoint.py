@@ -729,7 +729,6 @@ class SessionCheckpointTests(unittest.TestCase):
             self.assertTrue(self.tracker.session_recovery_pending)
             self.stop()
         self.assertEqual([key for key, row in self.db.data["sessions"].items() if row.get("open")], [old_id])
-        self.tick(3, 4000, 901, seconds=1)
         self.stop()
         rows = self.db.data["sessions"]
         self.assertEqual(rows[old_id]["wh"], 6000)
@@ -737,6 +736,29 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertEqual([row["wh"] for row in rows.values() if row.get("open")], [4000])
         self.restart(wh=4000)
         self.assertIsNotNone(self.tracker.boot_session_prefix)
+
+    def test_shutdown_resolves_blocking_pause_before_projecting_measured_tail(self):
+        self.begin()
+        self.stop()
+        old_id, _ = self.only()
+        self.restart()
+        self.tick(3, 7000, 4500)
+        self.db.fail_writes = True
+        self.tick(1, 7000, 4500)
+        self.tick(3, 8000, 5400)
+        self.assertTrue(self.tracker.pending_sessions)
+        self.db.fail_writes = False
+        before = len(self.db.writes)
+        self.tracker.drain_session(write_timeout=lambda: 0)
+        self.assertEqual(len(self.db.writes), before)
+        self.assertTrue(self.tracker.session_recovery_pending)
+        sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+        sink.drain_history()
+        session_id, record = self.only()
+        self.assertEqual(session_id, old_id)
+        self.assertIs(record["open"], True)
+        self.assertEqual((record["wh"], sum(iv["wh"] for iv in record["intervals"])), (8000, 8000))
+        self.assertFalse(self.tracker.pending_sessions)
 
     def test_pending_pause_does_not_clobber_own_checkpoint_with_lost_ack(self):
         self.begin()
