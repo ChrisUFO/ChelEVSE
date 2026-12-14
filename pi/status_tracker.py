@@ -1197,7 +1197,10 @@ class StatusTracker:
         if reading is not None:
             self.plug_in_counter_seen = True
         opening_rollback = rolled and not earlier_charging_sample
-        if opening_rollback:
+        if rolled:
+            # Keep the accepted plug-in sum, but let the rebase token (not
+            # the legacy sticky reset flag) veto raw arithmetic. A settled
+            # rollback is a usable continuation baseline for the next block.
             self.session_wh_carried = True
         if judged or rolled:
             self._counter_rebase = _CounterRebase(reading, observed_at)
@@ -1219,8 +1222,8 @@ class StatusTracker:
                     # accumulated total keeps what came before and the
                     # charger's cumulative is from here on only the last
                     # epoch's (#195).
-                    self.session_wh_reset_seen = True
                     if not rolled:
+                        self.session_wh_reset_seen = True
                         log(
                             f"interval step skipped: counter reset inside the open "
                             f"interval ({step:.0f} Wh, {_gap_seconds(gap)}); "
@@ -1233,9 +1236,9 @@ class StatusTracker:
                     # charger's cumulative restarts, and the record will span
                     # back to the plug-in's observed start so it merges with
                     # the pre-reset block's record (#212).
-                    self.session_wh_reset_seen = True
                     self.session_wh_spanned_reset = True
                     if not rolled:
+                        self.session_wh_reset_seen = True
                         log(
                             f"interval step skipped: counter reset between "
                             f"charging blocks while still plugged in "
@@ -1607,7 +1610,9 @@ class StatusTracker:
         if (
             counter is not None and acknowledged is not None and acknowledged.block is counter.block
             and acknowledged.ordinal < counter.ordinal
-            and (acknowledged.energy <= counter.energy or (reset_seen and acknowledged.energy <= session_wh))
+            and (acknowledged.energy <= counter.energy or (
+                (reset_seen or rolled_back) and acknowledged.energy <= session_wh
+            ))
         ):
             revisions = _recent_revisions((*revisions, *acknowledged.revisions), acknowledged.revisions[:1])
         seed_only = self._seed_only and block_seed_wh is not None and block_seed_wh > 0
@@ -1665,7 +1670,7 @@ class StatusTracker:
         )
         if not (_is_number(accumulated) and accumulated > 0):
             accumulated = None
-        if resume_tail and reset_seen and self._resume_target is not None and accumulated is None:
+        if resume_tail and (reset_seen or carried) and self._resume_target is not None and accumulated is None:
             accumulated = 0.0
         if carried and accumulated is None and not resume_tail:
             # A carried plug-in nothing was ever observed growing in: the
