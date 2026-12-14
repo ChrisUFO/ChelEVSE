@@ -325,6 +325,7 @@ class StatusTracker:
         # starts its own accumulation whichever way the charger's counter went
         # (#195, #229, #240).
         self.plug_in_live = False
+        self.plug_in_counter_seen = False
         # Consecutive not-charging ticks that have reported the vehicle absent.
         # The boundary above is taken when the run reaches VEHICLE_GONE_TICKS:
         # one bad reading cannot end a plug-in the car never left (#240). Any
@@ -585,6 +586,7 @@ class StatusTracker:
             self.interval_energy = self.block_seed_wh = close
             self.plug_in_started_at = stored.get("started_at")
             self.plug_in_live = True
+            self.plug_in_counter_seen = True  # The stored close was already observed.
             self._resume_target = target
             self._resume_wh = wh
             log(f"session resumed: {target.id} left open at {wh:g} Wh (close {close:g} Wh)")
@@ -1094,7 +1096,9 @@ class StatusTracker:
         # disconnect has been observed since its first charging tick; a boot
         # or a replug starts one here.
         same_plug_in = self.plug_in_live
+        earlier_charging_sample = same_plug_in and self.plug_in_counter_seen
         current = self.interval_energy
+        reading = None
         judged = False
         rolled = False
         if self.interval_energy_fresh:
@@ -1120,6 +1124,7 @@ class StatusTracker:
                 self._clear_status_receipts()
             self._resume_target = self._resume_wh = None
             self.plug_in_live = True
+            self.plug_in_counter_seen = False
             self.plug_in_started_at = observed_at
             self.session_wh_spanned_reset = False
             # The disconnect a carried (un-cleared) counter can follow, and the
@@ -1178,8 +1183,11 @@ class StatusTracker:
                     f"session's {float(baseline):.0f} Wh after an observed "
                     f"disconnect; this plug-in records only its own growth"
                 )
-            if rolled:
-                self.session_wh_carried = True
+        if reading is not None:
+            self.plug_in_counter_seen = True
+        opening_rollback = rolled and not earlier_charging_sample
+        if opening_rollback:
+            self.session_wh_carried = True
         if judged or rolled:
             self._counter_rebase = object()
         step = None
@@ -1187,7 +1195,7 @@ class StatusTracker:
         if judged:
             self.session_wh_carried = self.block_carried = True
             self.block_step_rejected = True
-        elif (same_plug_in or not rolled) and _is_number(current) and _is_number(previous_energy):
+        elif not opening_rollback and _is_number(current) and _is_number(previous_energy):
             step = float(current) - float(previous_energy)
             if step <= 0:
                 # A reset is a counter that went backwards *inside* an interval.
