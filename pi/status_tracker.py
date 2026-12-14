@@ -2803,6 +2803,12 @@ def _merge_session_projection(
             f"closed {block_close:g} Wh; fused into the previous document "
             f"(wh {existing_wh:g} -> {merged['wh']:g} Wh)"
         )
+    elif delta is None and counter_rebased and not resumed and live_wh is not None:
+        # Identity was decided above. The candidate is the settled prefix (or
+        # the latched pre-checkpoint base), so only this block's accepted
+        # growth is new. Neither the process-wide plug-in sum nor the raw
+        # counter can tell how much of that prefix this process observed.
+        merged["wh"] = existing_wh + live_wh
     elif delta is None:
         # max, not sum: wh on either side already covers the whole plug-in --
         # the charger's cumulative when no reset was seen, or the per-tick

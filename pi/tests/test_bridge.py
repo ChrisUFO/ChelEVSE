@@ -4565,11 +4565,7 @@ class RestoredCounterTests(unittest.TestCase):
                 self.tick(3, landing + 700, 4800, step=1200)
                 self.db.lose_next_write_ack = landing == 500
                 self.tick(2, landing + 700, 4800)
-                key, row = self.only()
-                self.assertEqual(key, session_id)
-                self.assertEqual(row["counter_close_wh"], landing + 700)
-                self.assertEqual([iv["wh"] for iv in row["intervals"]], [2100, 700])
-                self.assertLessEqual(row["wh"], 2800)
+                self.assertEqual(self.assert_figures(2800, [2100, 700], landing + 700), session_id)
                 self.assertEqual(len(self.lines(f"interval counter {incident}")), 1)
                 self.assertFalse(self.lines("counter continued"))
                 self.assertFalse(self.lines("counter cleared"))
@@ -4601,13 +4597,23 @@ class RestoredCounterTests(unittest.TestCase):
                 self.assertEqual(saved_close, 1700)
 
     def test_rebased_merge_keeps_settled_prefix_and_live_basis(self):
-        basis = mock.Mock()
-        session_id = self.settled_prefix_then_restart_idle(basis=basis)
-        self.tick(3, 12000, 3600)
-        self.tick(3, 12700, 4800, step=1200)
-        self.tick(2, 12700, 4800)
-        self.assertEqual(self.assert_figures(2800, [2100, 700], 12700), session_id)
-        self.assertEqual([call.args[0] for call in basis.observe.call_args_list], [700])
+        for checkpoint in (False, True):
+            with self.subTest(checkpoint=checkpoint):
+                self.db = FakeDB()
+                self.tracker = bridge.StatusTracker(self.db)
+                basis = mock.Mock()
+                session_id = self.settled_prefix_then_restart_idle(basis=basis)
+                self.tick(3, 12000, 3600)
+                self.tick(3, 12700, 4800, step=1200)
+                if checkpoint:
+                    self.tracker.checkpoint_session("test", force=True)
+                    key, row = self.only()
+                    self.assertEqual(key, session_id)
+                    self.assertEqual(row["wh"], 2800)
+                    self.assertTrue(row["open"])
+                self.tick(2, 12700, 4800)
+                self.assertEqual(self.assert_figures(2800, [2100, 700], 12700), session_id)
+                self.assertEqual([call.args[0] for call in basis.observe.call_args_list], [700])
 
 
 class MergeIntervalTests(unittest.TestCase):
