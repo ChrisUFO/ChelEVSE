@@ -340,6 +340,41 @@ class SessionCheckpointTests(unittest.TestCase):
         self.tick(1, 7000, 4500)
         self.assert_closed(7000)
 
+    def test_distant_proven_boot_clear_survives_zero_growth_pause_and_close_read_retry(self):
+        self.begin()
+        self.stop()
+        old_id, _ = self.only()
+        self.restart()
+        self.tick(3, 0, 0, seconds=20000)
+        self.tick(3, 0, 1, seconds=1)
+        self.tick(1, 0, 1)
+        self.assert_closed(6000)
+        self.tick(3, 6500, 1800)
+        self.tick(3, 7000, 1900)
+        with mock.patch.object(FakeQuery, "stream", side_effect=RuntimeError("lookup offline")):
+            self.tick(1, 7000, 1900)
+        self.assertTrue(self.tracker.session_recovery_pending)
+        self.tick(1, 0, 0)
+        rows = self.db.data["sessions"]
+        self.assertEqual(sorted(row["wh"] for row in rows.values()), [6000, 7000])
+        self.assertEqual(rows[old_id]["wh"], 6000)
+        for row in rows.values():
+            self.assertEqual(sum(iv["wh"] for iv in row["intervals"]), row["wh"])
+
+    def test_contiguous_proven_boot_clear_after_pause_still_fuses(self):
+        self.begin(100)
+        self.stop()
+        old_id, _ = self.only()
+        self.restart(wh=100)
+        self.tick(3, 0, 0, seconds=1)
+        self.tick(3, 0, 1, seconds=1)
+        self.tick(1, 0, 1, seconds=1)
+        self.tick(3, 300, 43, seconds=42)
+        self.tick(3, 400, 63, seconds=20)
+        self.tick(1, 400, 63, seconds=1)
+        self.assertEqual(self.only()[0], old_id)
+        self.assert_closed(500, intervals=2)
+
     def test_commit_then_raise_reprojects_and_closes_without_counting_twice(self):
         self.begin()
         self.db.lose_next_write_ack = True

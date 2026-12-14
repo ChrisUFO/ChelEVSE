@@ -112,6 +112,20 @@ class _SessionTarget:
         return cls(snapshot.id, snapshot.to_dict(), snapshot.update_time)
 
 
+@dataclass
+class _BootClear:
+    marker_id: str
+    generation: tuple
+    raw_close: float
+    retired_version: object = None
+
+
+def _session_generation(payload):
+    if payload and payload.get(OPEN_FIELD) is True and all(payload.get(key) is not None for key in ("writer", "seq")):
+        return payload["writer"], payload["seq"]
+    return None
+
+
 class _SessionConflict(Exception):
     """The target no longer contains the version this projection owns."""
 
@@ -179,6 +193,7 @@ class StatusTracker:
         self._deferred_observations = []
         self._boot_open = None
         self._boot_zero_seen = False
+        self._pause_clear = None
         self._retiring_marker = None
         self.boot_session_prefix = None
         self._resume_target = None
@@ -502,6 +517,7 @@ class StatusTracker:
                     # decide split/fuse using both fresh zero observations.
                     self.interval_energy = self.block_seed_wh = 0.0
                     self.live_reading_wh = 0.0
+                    self._pause_clear = _BootClear(target.id, _session_generation(stored), close)
                 self._checkpoint_base = ({**stored, "_id": target.id}, target)
                 return True
 
@@ -512,6 +528,11 @@ class StatusTracker:
         """Retire this generation only; a conflict cannot release the marker gate."""
         self._retiring_marker = target
         fields = {key: firestore.DELETE_FIELD for key in (OPEN_FIELD, "writer", "seq")}
+        witness = self._pause_clear
+        witnessed_generation = (
+            witness is not None and witness.marker_id == target.id
+            and witness.generation == _session_generation(target.stored)
+        )
         try:
             ref = self.db.collection("sessions").document(target.id)
             for _ in range(2):
@@ -524,6 +545,8 @@ class StatusTracker:
                         if own_commit:
                             target.stored, target.version = current.stored, current.version
                             target.attempted = None
+                            if witnessed_generation:
+                                witness.retired_version = current.version
                         elif target is self._resume_target:
                             self._resume_target = self._resume_wh = None
                         break
@@ -548,6 +571,8 @@ class StatusTracker:
                     continue
                 target.stored, target.version = payload, result.update_time
                 target.attempted = None
+                if witnessed_generation:
+                    witness.retired_version = result.update_time
                 self.counter.record("session")
                 break
             else:
@@ -867,6 +892,7 @@ class StatusTracker:
                 self.plug_in_live = False
                 self.vehicle_gone_seen = True
                 self._resume_zero = self._zero_run = None
+                self._pause_clear = None
             return 0.0
         # Charging means the car is plugged in: a charging tick breaks any run
         # of absent readings, so the debounce never carries one across a block.
@@ -1317,10 +1343,15 @@ class StatusTracker:
         intervals = self._close_interval(
             detach=not checkpoint, ended_at=observed_at, closed_boot=observed_boot
         )
+        resume_clear_pause = (
+            resume_tail and not intervals and self._pause_clear is not None and energy == 0
+        )
         if checkpoint and not intervals and not resume_tail:
             # The persisted tail is the live block, not the preceding pause.
             return
-        if not (_is_number(energy) and energy > 0):
+        if resume_clear_pause:
+            energy = None
+        elif not (_is_number(energy) and energy > 0):
             # Firmware may zero session_energy on the end tick; use it if the
             # last charging tick had nothing useful (or was before a restart).
             tick_energy = data.get("session_energy")
@@ -1406,10 +1437,13 @@ class StatusTracker:
             checkpoint=checkpoint, seed_block_id=seed_block_id if seed_only and block_seed_wh > 0 else None,
             checkpoint_zero=checkpoint_zero,
             possible_status_ids=frozenset(self._status_block_ids) if self._status_block_ack else None,
+            pause_clear=None if resume_tail or not intervals else self._pause_clear,
             disconnected=self._boot_disconnect, resume_target=self._resume_target,
             resume_wh=self._resume_wh,
         )
         if not checkpoint:
+            if intervals:
+                self._pause_clear = None
             self._boot_disconnect = False
             # Even if its read fails, this completed block owns these facts;
             # later observations belong to the next block, not to its retry.
@@ -1421,7 +1455,7 @@ class StatusTracker:
 
     def _project_session(
         self, record, vehicle_connected, merge_facts, *, checkpoint, seed_block_id, checkpoint_zero,
-        possible_status_ids, disconnected, resume_target, resume_wh, write_timeout,
+        possible_status_ids, pause_clear, disconnected, resume_target, resume_wh, write_timeout,
     ):
         """Return false only when the completed facts still need a candidate read."""
         try:
@@ -1450,7 +1484,16 @@ class StatusTracker:
             if not checkpoint:
                 self._close_open_document(target, write_timeout=write_timeout)
                 self._checkpoint_base = self._checkpoint_target = None
+                if self._pause_clear is not None:
+                    self._resume_target = self._resume_wh = None
             return True
+        if (
+            pause_clear is not None and target is not None and target.id == pause_clear.marker_id
+            and pause_clear.retired_version is not None and target.version == pause_clear.retired_version
+            and target.stored.get(OPEN_FIELD) is not True
+            and target.stored.get("counter_close_wh") == pause_clear.raw_close
+        ):
+            merge_facts = {**merge_facts, "live_pair_wh": 0.0}
         try:
             merged = _merge_session(
                 candidate,
