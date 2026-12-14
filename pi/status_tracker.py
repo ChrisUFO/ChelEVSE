@@ -277,6 +277,7 @@ class StatusTracker:
         self.discarded_boot_basis_days = set()
         self._resume_target = None
         self._resume_wh = None
+        self._resume_close_at = None
         self._resumed_tail = False
         self._boot_disconnect = False
         self._last_finalized_session_id = None
@@ -357,9 +358,9 @@ class StatusTracker:
         # could watch it -- so it keeps the pre-fix merge test, and a boot
         # followed by the plug-in's own unplug still writes one record.
         self.plug_in_opened_after_disconnect = False
-        # This plug-in's counter was carried across an observed replug: it
-        # still holds the previous session's energy, so the plug-in's ``wh``
-        # is its own per-tick growth and never the charger's cumulative.
+        # The counter includes energy carried from a previous plug-in (#229)
+        # or a restored counter (#267): use this plug-in's measured growth,
+        # not the charger's cumulative.
         self.session_wh_carried = False
         # The block being written up has a ``wh`` figure that covers the
         # whole plug-in -- the per-tick accumulation (a reset was seen, or
@@ -583,6 +584,9 @@ class StatusTracker:
             corroborated_stop = counter_fresh and close > 0 and _usable_reading(data.get("session_energy")) == close
             if charging or not corroborated_stop:
                 self._resumed_tail = True
+                ended_at = stored.get("ended_at")
+                if isinstance(ended_at, datetime) and ended_at.utcoffset() is not None:
+                    self._resume_close_at = ended_at
                 self._checkpoint_base = (
                     {**stored, "_id": target.id}, target, (stored, _version_key(target.version), {}, {}),
                 )
@@ -868,6 +872,7 @@ class StatusTracker:
         ):
             self._close_open_document(self._resume_target, write_timeout=write_timeout)
             self._resumed_tail = False
+            self._resume_close_at = None
             self._checkpoint_base = self._checkpoint_target = None
         # A session reset while charging had already stopped (the vehicle
         # disconnected after a plugged-in-complete stretch): the counters
@@ -949,6 +954,22 @@ class StatusTracker:
             self.deliverable_w = power_w
             self._deliverable_pilot_voltage = pilot, voltage
 
+    def _judged_rise(self, current, baseline, gap):
+        if self.deliverable_w is None or gap is None or baseline is None or current is None:
+            return False
+        allowed = _interval_step_allowance(gap, self.deliverable_w)
+        step = current - baseline
+        if step <= allowed:
+            return False
+        pilot, voltage = self._deliverable_pilot_voltage
+        log(
+            f"interval counter rebaselined: {step:+.0f} Wh in {_gap_seconds(gap)} "
+            f"exceeds the {allowed:.0f} Wh deliverable at {pilot:g} A x {voltage:g} V; "
+            f"a restored counter, not energy -- the block records only its own "
+            f"growth from {current:g} Wh"
+        )
+        return True
+
     def _track_interval(self, charging, previous_energy, gap, connected, observed_at, now,
                         *, step_gap=None, raw_gap=None):
         """Open a charging interval on the edge and attribute this tick to it.
@@ -965,8 +986,9 @@ class StatusTracker:
         restart, a counter reset or a dropped impossible step intervened.
 
         A step is only attributed when the charger could have delivered it in
-        ``gap`` seconds (``MAX_INTERVAL_POWER_W`` plus a small floor), so an
-        outage's legitimate energy is kept while a corrupt jump is not. A step
+        the measured gap (capability with headroom, or ``MAX_INTERVAL_POWER_W``
+        when unknown, plus a small floor). A judged restore starts a new
+        baseline and excludes the jump from both interval and plug-in Wh. A step
         with no measurable gap — the first reading after a seed, where the
         baseline predates the tracker — is attributed, because it is real
         counter growth and there is nothing to judge it against. A non-positive
@@ -1047,6 +1069,16 @@ class StatusTracker:
         # or a replug starts one here.
         same_plug_in = self.plug_in_live
         current = self.interval_energy
+        judged = False
+        if self.interval_energy_fresh:
+            baseline = _usable_reading(previous_energy)
+            if self._resume_close_at is not None:
+                wall_gap = (observed_at - self._resume_close_at).total_seconds()
+                step_gap = wall_gap if wall_gap >= 0 else None
+                self._resume_close_at = None
+            elif previous_energy is None and self.open_interval is None:
+                baseline, step_gap = self.raw_reading_wh, raw_gap
+            judged = self._judged_rise(_usable_reading(current), baseline, step_gap)
         if not same_plug_in:
             if self.vehicle_gone_seen:
                 self._clear_status_receipts()
@@ -1103,7 +1135,7 @@ class StatusTracker:
                 and float(baseline) > 0
                 and float(current) >= float(baseline)
             )
-            if self.session_wh_carried:
+            if self.session_wh_carried and not judged:
                 log(
                     f"session opened on a carried counter: "
                     f"{float(current):.0f} Wh at or above the previous "
@@ -1112,7 +1144,10 @@ class StatusTracker:
                 )
         step = None
         delta = 0.0
-        if _is_number(current) and _is_number(previous_energy):
+        if judged:
+            self.session_wh_carried = self.block_carried = True
+            self.block_step_rejected = True
+        elif _is_number(current) and _is_number(previous_energy):
             step = float(current) - float(previous_energy)
             if step <= 0:
                 # A reset is a counter that went backwards *inside* an interval.

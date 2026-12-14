@@ -4426,6 +4426,14 @@ class RestoredCounterTests(unittest.TestCase):
                 self.tick(2, energy, 7200)
                 self.assert_figures(energy, [energy], energy)
         self.assertFalse(self.lines("interval counter rebaselined"))
+        self.db = FakeDB()
+        self.tracker = bridge.StatusTracker(self.db)
+        self.tick(3, 0)
+        self.tick(3, 4900, 7200, step=7200)
+        self.tick(3, 4910, 7210)
+        self.tick(2, 4910, 7210)
+        self.assert_figures(10, [10], 4910)
+        self.assertEqual(len(self.lines("rebaselined: +4900 Wh in 7200 s exceeds the 4850 Wh")), 1)
 
     def test_t6_rollback_at_new_plug_in(self):
         for _ in range(2):
