@@ -1688,8 +1688,10 @@ reason: a final close whose last charging observation is a zeroed counter and wh
 close tick offers no usable positive figure is unknown, not zero (that reading
 cannot be told from a transient zeroed snapshot, and a stored `0` would claim
 a cleared counter), so the field is omitted while `wh` survives from the
-accumulation. The open-checkpoint zero is different: it is a continuation
-baseline for observed growth, not proof of a cleared epoch. A merged document
+accumulation. An open checkpoint instead stores its last trustworthy positive
+counter as the continuation baseline. A fresh zero after resume is a separate
+observation, not a replacement for the stored baseline or, on its own, proof
+of a cleared epoch. A merged document
 whose new record lacks it stores no close either — the earlier close is not
 carried over — and takes the legacy path on a later merge.
 **Precondition for the continuation rule (#245, PR-2):** a
