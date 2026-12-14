@@ -780,18 +780,29 @@ writes/day** and **50,000 document reads/day** are hard stops. The write
 policy above (#93/#94/#95) was sized for the real workload — one charger,
 two vehicles, 12–14 h/day charging:
 
-| Day                                   | status | history | idle heartbeat | edges + sessions + config + commands | Total  | Share of 20k |
-| ------------------------------------- | ------ | ------- | -------------- | ------------------------------------ | ------ | ------------ |
-| No charging                           | 0      | 0       | 288            | ~30                                  | ~320   | 1.6 %        |
-| 12 h charging (60 s heartbeat)        | 720    | 144     | 144            | ~50                                  | ~1,060 | 5 %          |
-| 14 h charging (60 s heartbeat)        | 840    | 168     | 120            | ~50                                  | ~1,180 | 6 %          |
-| 14 h, worst case (trigger every 30 s) | 1,680  | 168     | 120            | ~50                                  | ~2,020 | 10 %         |
-| Pathological: 24 h charging           | 1,440  | 288     | 0              | ~50                                  | ~1,780 | 9 %          |
+| Day                                   | status | history | idle heartbeat | session checkpoints | edges + session closes + config + commands | Total  | Share of 20k |
+| ------------------------------------- | ------ | ------- | -------------- | ------------------- | ------------------------------------------ | ------ | ------------ |
+| No charging                           | 0      | 0       | 288            | 0                   | ~30                                        | ~320   | 1.6 %        |
+| 12 h charging (60 s heartbeat)        | 720    | 144     | 144            | ≤144                | ~50                                        | ~1,200 | 6 %          |
+| 14 h charging (60 s heartbeat)        | 840    | 168     | 120            | ≤168                | ~50                                        | ~1,350 | 7 %          |
+| 14 h, worst case (trigger every 30 s) | 1,680  | 168     | 120            | ≤168                | ~50                                        | ~2,190 | 11 %         |
+| Pathological: 24 h charging           | 1,440  | 288     | 0              | ≤288                | ~50                                        | ~2,070 | 10 %         |
 
 (The pre-policy burn, for reference, was ~27,000/day — 135 % of the quota,
 exhausting it by early evening every day. Acceptance for #91: ≤400 on a
-no-charge day, ≤1,300 typical / ≤2,200 worst case at the 12–14 h workload —
+no-charge day, ≤1,500 typical / ≤2,200 worst case at the 12–14 h workload —
 verify against the summary line and `writes_24h` after deploy.)
+
+**Measurement (#263).** The Pi's rolling 24 h summary at 2026-12-11
+03:37:42 UTC logged **1,219 total writes, `session=4`**, before periodic
+checkpoints. Replaying the journal's charging edges (13.27 charging hours)
+with steady growth on 10 s observations through the bridge's write counter
+and an in-memory store gave `session=4` without cadence and **`session=162`**
+with it. That's 158 additional writes, or about **1,377 total** if all other
+categories are unchanged. A two-block 14 h control replay gave `session=168`
+(166 checkpoints + 2 closes). These are pre-deploy replays, not live
+post-deploy counts. Use `session=` in the hourly summary to confirm after
+deploy; there is no idle checkpoint cost and no cadence setting to tune.
 
 Two notes on why nothing else was tuned:
 
