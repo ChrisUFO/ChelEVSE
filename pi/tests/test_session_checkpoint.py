@@ -192,6 +192,22 @@ class SessionCheckpointTests(unittest.TestCase):
         self.tick(1, 0, 0, vehicle=0)
         self.assertEqual(self.only(), original)
 
+    def test_late_seed_does_not_initialize_session_from_its_own_queued_publication(self):
+        sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+        self.db.fail_reads = True
+        self.assertFalse(self.tracker.seed())
+        for state, wh in ((1, 0), (3, 0), (3, 100)):
+            self.now += timedelta(minutes=1)
+            self.clock += 60
+            sink.apply_status({"state": state, "session_energy": wh, "elapsed": 60, "vehicle": 1}, "http")
+        sink.force_write()
+        self.db.fail_reads = False
+        self.tracker._open_retry_at = 0
+        self.assertTrue(self.tracker.seed())
+        self.tick(3, 400, 120, seconds=60)
+        self.tick(1, 400, 120)
+        self.assert_closed(400)
+
     def test_checkpoint_uses_vehicle_evidence_from_its_positive_sample(self):
         self.begin()
         self.tick(1, 6000, 3600, seconds=1)

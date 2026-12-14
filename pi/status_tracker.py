@@ -432,10 +432,10 @@ class StatusTracker:
         if isinstance(stored_stamp, datetime) and not self.stamp_adopted:
             self.charging_stopped_at = stored_stamp
             self.stamp_adopted = True
-        if not self.has_state:
+        if not self.has_state and not self._deferred_observations:
             # Only the first successful seed establishes the state machine. A
-            # retry after live ticks must restore the stored baseline without
-            # rewinding previous_state and inventing a transition.
+            # retry after live ticks (including queued ticks) restores only
+            # the meter baseline, not a newer session state ahead of the FIFO.
             self.state = state
             self.charger_online = data.get("charger_online")
             self.previous_state = state
