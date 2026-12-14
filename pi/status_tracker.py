@@ -138,6 +138,11 @@ class _CounterRebase:
     at: datetime
 
 
+@dataclass
+class _SeedCloseOverlap:
+    wh: float = 0.0
+
+
 @dataclass(frozen=True)
 class _PositiveSample:
     energy: float
@@ -324,6 +329,7 @@ class StatusTracker:
         # never spans two plug-ins, whether or not the charger cleared its
         # counter at the boundary (#229).
         self.session_wh = 0.0
+        self._seed_close_overlap = _SeedCloseOverlap()
         self.session_wh_reset_seen = False
         # The plug-in this accumulation is summing is still connected:
         # charging has been observed and the vehicle has not been reported
@@ -1236,6 +1242,7 @@ class StatusTracker:
             # did to its counter across the boundary (#195): the previous
             # plug-in's energy is never inherited.
             self.session_wh = 0.0
+            self._seed_close_overlap = _SeedCloseOverlap()
             self.session_wh_reset_seen = False
         first_fresh = reading is not None and not earlier_charging_sample
         timed_opening = first_fresh and raw_gap is not None
@@ -1848,6 +1855,8 @@ class StatusTracker:
             counter_rebase=counter_rebase, baseline_override=baseline_override,
             basis_days=basis_days,
             counter_epoch=self._counter_epoch,
+            seed_close_overlap=self._seed_close_overlap,
+            uses_accumulation=accumulated is not None,
             disconnected=self._boot_disconnect, resume_target=self._resume_target,
             resume_wh=self._resume_wh,
         )
@@ -1864,7 +1873,7 @@ class StatusTracker:
     def _project_session(
         self, record, vehicle_connected, merge_facts, *, checkpoint, force, seed_revision, seed_only, basis_days,
         counter_rebase, baseline_override, disconnected, resume_target, resume_wh, write_timeout,
-        counter_epoch,
+        counter_epoch, seed_close_overlap, uses_accumulation,
     ):
         """Return false if the projection still needs a read or an atomic move."""
         marker = self._retiring_marker
@@ -1901,6 +1910,15 @@ class StatusTracker:
             suffix = "" if checkpoint else "; close retained for retry"
             log(f"session lookup failed ({exc.__class__.__name__}: {exc}){suffix}")
             return False
+        if uses_accumulation and seed_close_overlap.wh:
+            # A queued close's gross accumulation may predate the earlier
+            # close's merge. Apply the plug-in debit at projection time.
+            wh = max(0.0, record["wh"] - seed_close_overlap.wh)
+            if not wh and not merge_facts["resume_tail"] and (
+                merge_facts["carried_accumulation"] or "counter_close_wh" not in record
+            ):
+                return not checkpoint
+            record = {**record, "wh": wh}
         resumed = target is not None and target is resume_target
         active_target = self._checkpoint_target
         intervals = record.get("intervals")
@@ -1966,6 +1984,13 @@ class StatusTracker:
             local_basis = (base, version, live_days, excluded)
         if not checkpoint:
             close = record.get("counter_close_wh")
+            if (
+                merge_facts["close_credited"] and not merge_facts["block_open_live"]
+                and merge_facts["block_first_step_wh"] is not None
+            ):
+                # The seed-derived step occurs once per plug-in. Remember the
+                # selected trim across counter resets without debiting retries twice.
+                seed_close_overlap.wh = trim_wh
             if (
                 merge_facts["close_credited"] and trim_wh and merged_id is not None
                 and counter_epoch is self._counter_epoch

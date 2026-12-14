@@ -1740,7 +1740,9 @@ document's. A boot-seed replay or a credited close can still be behind the
 prefix the merge has already settled. In that case a known raw close does
 not move backwards: doing so would count settled energy again. The bridge
 keeps the latest raw reading for step validation but excludes the settled
-portion from later growth in the same counter epoch. If a legacy prefix has
+portion from later growth in the same counter epoch. Trimmed close energy
+also stays out of the plug-in accumulation if a later reset makes that
+accumulation the record's `wh`. If a legacy prefix has
 no raw close, a close absorbed below that prefix leaves provenance unknown
 rather than inventing a raw baseline. The field holds **the counter, not the
 document's energy**: a carried
