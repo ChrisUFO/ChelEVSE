@@ -1601,7 +1601,7 @@ class StatusTracker:
         resumed = target is not None and target is resume_target
         intervals = record.get("intervals")
         try:
-            merged = _merge_session(
+            merged, seed_represented = _merge_session_projection(
                 candidate,
                 record,
                 vehicle_connected,
@@ -1618,6 +1618,7 @@ class StatusTracker:
             # A corrupt previous record must not cost us the current session.
             log(f"session merge skipped ({exc.__class__.__name__}: {exc})")
             merged = dict(record)
+            seed_represented = seed_only
         if merged is None:
             return True
         merged_id = merged.pop("_id", None)
@@ -1630,9 +1631,8 @@ class StatusTracker:
         session_id = destination.id
         split_resume = resumed and merged_id is None
         publications = _covered_revisions(record)
-        # A standalone epoch beside an existing candidate does not archive the
-        # boot baseline it left behind. A seed-only legacy close still does.
-        used_seed = seed_revision if seed_only or merged_id is not None or candidate is None else None
+        # A shared row ID is not proof that a cleared epoch archived the seed.
+        used_seed = seed_revision if seed_represented else None
         pins = (() if used_seed is None else (used_seed,)) + publications[:1]
         prefix = _covered_revisions(candidate) if merged_id is not None else ()
         coverage = _recent_revisions((*prefix, *publications), pins)
@@ -2033,7 +2033,12 @@ def _usable_counter_close(value):
     return _usable_reading(value)
 
 
-def _merge_session(
+def _merge_session(candidate, record, vehicle_connected, **facts):
+    """Return the merged row without the tracker's receipt eligibility facts."""
+    return _merge_session_projection(candidate, record, vehicle_connected, **facts)[0]
+
+
+def _merge_session_projection(
     candidate,
     record,
     vehicle_connected,
@@ -2190,15 +2195,22 @@ def _merge_session(
     physically impossible, so the raw delta would re-admit exactly that energy.
     Both fall back to the legacy accepted basis.
     """
+    seed_represented = (
+        _usable_opening(block_seed_wh) is not None
+        and record["wh"] >= block_seed_wh
+        and not (block_open_live and _cleared_boundary(
+            block_seed_wh, _usable_opening(block_open_wh), _usable_counter_close(record.get("counter_close_wh")),
+        ))
+    )
     if not candidate or latched_merge is False:
-        return dict(record)
+        return dict(record), seed_represented
     try:
         existing_start = candidate["started_at"]
         existing_end = candidate["ended_at"]
         existing_wh = float(candidate["wh"])
         existing_elapsed = float(candidate.get("elapsed") or 0)
     except (KeyError, TypeError, ValueError):
-        return dict(record)
+        return dict(record), seed_represented
     if (
         opened_after_disconnect
         and isinstance(plug_in_started_at, datetime)
@@ -2209,7 +2221,7 @@ def _merge_session(
         # stays in its own document (#229). The flag is per plug-in, so a
         # disconnect observed on *this* plug-in's close tick -- including a
         # block the bridge booted into -- does not qualify.
-        return dict(record)
+        return dict(record), False
     tolerance = timedelta(seconds=SESSION_MERGE_TOLERANCE)
     overlaps = (
         existing_end + tolerance >= record["started_at"]
@@ -2316,13 +2328,13 @@ def _merge_session(
                 f"closed {block_close:g} Wh; split into a new document "
                 f"(wh {record['wh']:g} Wh)"
             )
-            return dict(record)
+            return dict(record), False
     if (
         delta is None
         and not cleared_boundary
         and not (overlaps or close_start or cumulative or resumed or latched_merge)
     ):
-        return dict(record)
+        return dict(record), seed_represented
     merged = dict(record)
     # ``_write_session`` replaces the whole projection, so a
     # merged write must copy every field it keeps by hand. Provenance belongs
@@ -2448,7 +2460,7 @@ def _merge_session(
                 if end > bound else new_intervals[1:]
             )
     if checkpoint and not new_intervals:
-        return None  # No trustworthy live tail to identify on boot.
+        return None, False  # No trustworthy live tail to identify on boot.
     intervals = _merge_intervals(
         prior_intervals,
         new_intervals,
@@ -2463,7 +2475,7 @@ def _merge_session(
         merged.pop("intervals", None)
     if candidate.get("_id") is not None:
         merged["_id"] = candidate["_id"]
-    return merged
+    return merged, seed_represented and not cleared_boundary
 
 
 def cleared_epoch_policy():

@@ -206,6 +206,25 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertEqual(self.only()[0], session_id)
         self.assertEqual(self.only()[1]["wh"], 6500)
 
+    def test_contiguous_clear_does_not_certify_the_unarchived_part_of_a_seed(self):
+        self.begin()
+        self.tick(1, 6000, 3600, seconds=0)
+        session_id, _ = self.only()
+        status = self.db.collection("status").document("current")
+        version = status.set({"state": 3, "session_energy": 6100, "elapsed": 3600}).update_time
+        revision = {"seconds": int(version.timestamp()), "nanos": version.microsecond * 1000}
+        self.reboot()
+        self.tick(3, 100, 0, seconds=1)
+        self.tick(3, 1200, 900, seconds=900)
+        self.tick(1, 1200, 901, seconds=1)
+        self.assertEqual(self.only()[0], session_id)
+        self.assertEqual(self.only()[1]["wh"], 7200)
+        self.assertNotIn(revision, self.only()[1].get("covered_status_updates", ()))
+        self.now += timedelta(days=3)
+        self.reboot()
+        self.tick(1, 0, 0, vehicle=0)
+        self.assertEqual(sorted(row["wh"] for row in self.db.data["sessions"].values()), [6100, 7200])
+
     def test_checkpoint_keeps_zero_elapsed_from_the_positive_sample(self):
         self.begin()
         self.stop()
