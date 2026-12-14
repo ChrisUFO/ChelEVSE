@@ -141,7 +141,7 @@ class _MarkerObligation:
     attempted_open: dict | None
     adopted_open: bool = False
     retirement_attempt: dict | None = None
-    retirement_includes_live_basis: bool = False
+    retirement_basis: tuple | None = None
     metadata_only: bool = False
 
     def adopts(self, payload):
@@ -204,7 +204,7 @@ class StatusTracker:
         self.seed_retry_at = 0.0
         self.pending_sessions = {}
         self._pending_targets = {}
-        self._pending_live_basis = set()
+        self._pending_live_basis = {}
         self._closes_waiting_for_candidate = deque()
         self.writer = uuid4().hex
         self._seq = 0
@@ -222,7 +222,7 @@ class StatusTracker:
         self._retiring_marker = None
         self.boot_session_prefix = None
         self.boot_session_version = None
-        self.boot_local_projection_versions = set()
+        self.boot_local_projection_bases = {}
         self.boot_live_days = set()
         self._resume_target = None
         self._resume_wh = None
@@ -527,7 +527,9 @@ class StatusTracker:
             corroborated_stop = counter_fresh and close > 0 and _usable_reading(data.get("session_energy")) == close
             if charging or not corroborated_stop:
                 self._resumed_tail = True
-                self._checkpoint_base = ({**stored, "_id": target.id}, target)
+                self._checkpoint_base = (
+                    {**stored, "_id": target.id}, target, (stored, _version_key(target.version)),
+                )
                 return True
 
         if self._resume_target is not target:
@@ -588,10 +590,8 @@ class StatusTracker:
                 payload = {key: value for key, value in current.stored.items() if key not in fields}
                 rpc_options = _session_rpc_options(write_timeout)
                 obligation.retirement_attempt = payload
-                obligation.retirement_includes_live_basis = (
-                    self.boot_session_prefix is not None and obligation.id == self.boot_session_prefix[0]
-                    and _version_key(current.version) in self.boot_local_projection_versions
-                )
+                if self.boot_session_prefix is not None and obligation.id == self.boot_session_prefix[0]:
+                    obligation.retirement_basis = self.boot_local_projection_bases.get(_version_key(current.version))
                 try:
                     result = ref.update(
                         fields, option=self.db.write_option(last_update_time=current.version), **rpc_options,
@@ -610,8 +610,8 @@ class StatusTracker:
             log(f"session marker retirement pending for {obligation.id} ({exc}); will retry")
             return False
         self._retiring_marker = None
-        if committed_retirement and obligation.retirement_includes_live_basis:
-            self.boot_local_projection_versions.add(_version_key(current.version))
+        if committed_retirement and obligation.retirement_basis is not None:
+            self.boot_local_projection_bases[_version_key(current.version)] = obligation.retirement_basis
         if obligation.metadata_only:
             if committed_retirement:
                 target.stored, target.version, target.attempted = current.stored, current.version, None
@@ -1552,12 +1552,19 @@ class StatusTracker:
         if marker is not None:
             return False
         try:
-            candidate, target = (
-                self._checkpoint_base if self._checkpoint_base is not None
-                else self._latest_session(
+            if self._checkpoint_base is not None:
+                candidate, target, candidate_basis = self._checkpoint_base
+            else:
+                candidate, target = self._latest_session(
                     resume_target=resume_target, disconnected=disconnected, write_timeout=write_timeout,
                 )
-            )
+                candidate_basis = (None, None)
+                if target is not None:
+                    version = _version_key(target.version)
+                    if candidate is self.pending_sessions.get(target.id):
+                        candidate_basis = self._pending_live_basis.get(target.id, candidate_basis)
+                    elif version is not None:
+                        candidate_basis = self.boot_local_projection_bases.get(version, (candidate, version))
             if seed_only and seed_revision is not None and self._closed_seed_receipt(
                 target, seed_revision, write_timeout
             ):
@@ -1612,7 +1619,7 @@ class StatusTracker:
             if checkpoint and not cleared:
                 return True
         if checkpoint:
-            self._checkpoint_base = (candidate, target)
+            self._checkpoint_base = (candidate, target, candidate_basis)
             self._checkpoint_target = destination
             self._seq += 1
             merged.update({OPEN_FIELD: True, "writer": self.writer, "seq": self._seq})
@@ -1623,13 +1630,14 @@ class StatusTracker:
             if self._resume_target is resume_target:
                 self._resume_target = self._resume_wh = None
             if checkpoint:
-                self._checkpoint_base = (None, None)
+                self._checkpoint_base = (None, None, (None, None))
                 self._resumed_tail = False
         if not checkpoint:
             self._last_finalized_session_id = session_id
         if self._write_session(
             session_id, merged, target=destination, checkpoint=checkpoint,
-            write_timeout=write_timeout, local_basis=bool(merge_facts["live_wh"] and merged_id is not None),
+            write_timeout=write_timeout,
+            local_basis=candidate_basis if merge_facts["live_wh"] and merged_id is not None else None,
         ) and checkpoint:
             self.open_interval["checkpoint_wh"] = self.open_interval["wh"]
         return True
@@ -1722,24 +1730,25 @@ class StatusTracker:
 
     def _write_session(
         self, session_id, record, *, target=None, checkpoint=False, write_timeout=None,
-        retrying=False, local_basis=False,
+        retrying=False, local_basis=None,
     ):
         """Persist one absolute projection; only closes are retained for retry."""
         payload = {key: value for key, value in record.items() if key != "_id"}
         if target is None:
             target = _SessionTarget(session_id)
         if retrying:
-            local_basis = session_id in self._pending_live_basis
+            local_basis = self._pending_live_basis.get(session_id)
         boot_row = self.boot_session_prefix is not None and session_id == self.boot_session_prefix[0]
-        local_basis = boot_row and (
-            local_basis or _version_key(target.version) in self.boot_local_projection_versions
+        local_basis = (
+            local_basis or self.boot_local_projection_bases.get(_version_key(target.version))
+            if boot_row else None
         )
         try:
             self._commit_session(target, payload, write_timeout=write_timeout, retrying=retrying)
         except _SessionConflict as exc:
             self.pending_sessions.pop(session_id, None)
             self._pending_targets.pop(session_id, None)
-            self._pending_live_basis.discard(session_id)
+            self._pending_live_basis.pop(session_id, None)
             log(str(exc))
             return False
         except Exception as exc:
@@ -1747,9 +1756,10 @@ class StatusTracker:
             if not checkpoint:
                 self.pending_sessions[session_id] = {**payload, "_id": session_id}
                 self._pending_targets[session_id] = target
-                self._pending_live_basis.discard(session_id)
-                if local_basis:
-                    self._pending_live_basis.add(session_id)
+                if local_basis is not None:
+                    self._pending_live_basis[session_id] = local_basis
+                else:
+                    self._pending_live_basis.pop(session_id, None)
             kind = "checkpoint" if checkpoint else "write"
             suffix = "" if checkpoint else "; will retry"
             log(f"session {kind} failed ({exc.__class__.__name__}: {exc}){suffix}")
@@ -1757,9 +1767,9 @@ class StatusTracker:
         else:
             self.pending_sessions.pop(session_id, None)
             self._pending_targets.pop(session_id, None)
-            self._pending_live_basis.discard(session_id)
-            if local_basis:
-                self.boot_local_projection_versions.add(_version_key(target.version))
+            self._pending_live_basis.pop(session_id, None)
+            if local_basis is not None:
+                self.boot_local_projection_bases[_version_key(target.version)] = local_basis
             marker = self._retiring_marker
             if not checkpoint and marker is not None and marker.target is target:
                 self._retiring_marker = None

@@ -653,17 +653,22 @@ class ArchiveReconciler:
                 return False
             prefix = getattr(sink.tracker, "boot_session_prefix", None)
             boot_version = getattr(sink.tracker, "boot_session_version", None)
-            local_versions = set(getattr(sink.tracker, "boot_local_projection_versions", ()))
+            local_bases = dict(getattr(sink.tracker, "boot_local_projection_bases", {}))
             live_days = set(getattr(sink.tracker, "boot_live_days", ()))
         prefix_id = None
         if prefix is not None:
             prefix_id, boot_record = prefix
             if prefix_id in records:
                 record, version = records[prefix_id]
-                if version in local_versions:
-                    # This exact local version already embeds the new in-memory basis.
-                    records[prefix_id] = (boot_record, boot_version)
-                elif version != boot_version and record.get("intervals") != boot_record.get("intervals"):
+                base, base_version = local_bases.get(version, (None, None))
+                if base is not None:
+                    # This exact local version already embeds our live delta.
+                    # Reseed the candidate it actually extended, which may
+                    # include a foreign advance beyond the boot snapshot.
+                    records[prefix_id] = (base, base_version)
+                elif version != boot_version and (
+                    version in local_bases or record.get("intervals") != boot_record.get("intervals")
+                ):
                     affected = set()
                     for projection in (record, boot_record):
                         for entry in projection.get("intervals") or []:
@@ -674,8 +679,8 @@ class ArchiveReconciler:
                                 )
                                 affected.update(parts)
                                 affected.add(interval["ended_at"].astimezone(zone).date().isoformat())
-                    if live_days & affected:
-                        self._queue_inexact(affected, lower_bound, "foreign checkpoint advance overlaps live basis")
+                    if version in local_bases or live_days & affected:
+                        self._queue_inexact(affected, lower_bound, "checkpoint provenance cannot separate the live basis")
         archived = {}
         for session_id, (record, _) in records.items():
             for entry in record.get("intervals") or []:
