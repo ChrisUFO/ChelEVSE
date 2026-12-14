@@ -16,7 +16,9 @@ from functools import partial
 from uuid import uuid4
 
 from firebase_admin import firestore
-from google.api_core.exceptions import AlreadyExists, FailedPrecondition, NotFound
+from google.api_core.exceptions import (
+    AlreadyExists, FailedPrecondition, InvalidArgument, NotFound, PermissionDenied, Unauthenticated,
+)
 from google.cloud.firestore_v1 import FieldFilter
 from google.cloud.firestore_v1.field_path import FieldPath
 
@@ -1603,7 +1605,7 @@ class StatusTracker:
             if seed_only and seed_revision is not None and self._closed_seed_receipt(
                 target, seed_revision, write_timeout
             ):
-                return True
+                return not checkpoint
         except Exception as exc:
             suffix = "" if checkpoint else "; close retained for retry"
             log(f"session lookup failed ({exc.__class__.__name__}: {exc}){suffix}")
@@ -1633,10 +1635,10 @@ class StatusTracker:
             seed_represented = seed_only
             trim_wh = 0.0
         if merged is None:
-            return True
+            return not checkpoint
         merged_id = merged.pop("_id", None)
         if checkpoint and not intervals and merged_id is None:
-            return True
+            return False
         if active_target is not None and active_target is target and not resumed and merged_id is None:
             # A periodic merge borrowed an older closed row. New evidence can
             # make the ordinary close split. Don't roll the saved energy back
@@ -1666,21 +1668,24 @@ class StatusTracker:
             # Retire the previous marker before latching/writing another one.
             cleared = self._close_open_document(target, write_timeout=write_timeout)
             if checkpoint and not cleared:
-                return True
+                return False
         if checkpoint:
-            self._checkpoint_base = (candidate, target, candidate_basis)
-            self._checkpoint_target = destination
-            self._seq += 1
-            merged.update({OPEN_FIELD: True, "writer": self.writer, "seq": self._seq})
+            attempted_before = destination.attempted
+            if attempted_before is not None and (
+                self.open_interval.get("checkpoint_attempt_wh") == merge_facts["live_wh"]
+            ):
+                # Resolve the exact payload on a plateau, not a new seq with
+                # the same energy. If it did not land, retry that payload.
+                merged = attempted_before
+            else:
+                self._seq += 1
+                merged.update({OPEN_FIELD: True, "writer": self.writer, "seq": self._seq})
         else:
             self._owe_marker(destination)
             self._checkpoint_base = self._checkpoint_target = None
-        if split_resume:
+        if split_resume and not checkpoint:
             if self._resume_target is resume_target:
                 self._resume_target = self._resume_wh = None
-            if checkpoint:
-                self._checkpoint_base = (None, None, (None, None, {}, {}))
-                self._resumed_tail = False
         if not checkpoint:
             self._last_finalized_session_id = session_id
         local_basis = None
@@ -1694,11 +1699,29 @@ class StatusTracker:
                 first_day = next(iter(basis_days))
                 excluded[first_day] = excluded.get(first_day, 0.0) + trim_wh
             local_basis = (base, version, live_days, excluded)
-        self._write_session(
+        confirmed = self._write_session(
             session_id, merged, target=destination, checkpoint=checkpoint,
             write_timeout=write_timeout, local_basis=local_basis,
         )
-        return True
+        if not checkpoint:
+            return True
+        generation = _session_generation(destination.attempted)
+        ambiguous = generation is not None and generation[0] == self.writer
+        if not ambiguous:
+            self.open_interval.pop("checkpoint_attempt_wh", None)
+        elif destination.attempted is not attempted_before:
+            self.open_interval["checkpoint_attempt_wh"] = merge_facts["live_wh"]
+        if confirmed or ambiguous:
+            # Keep the original arithmetic base only for a saved projection
+            # or while the exact attempted payload may already be on disk.
+            self._checkpoint_base = (candidate, target, candidate_basis)
+            self._checkpoint_target = destination
+            if split_resume:
+                if self._resume_target is resume_target:
+                    self._resume_target = self._resume_wh = None
+                self._checkpoint_base = (None, None, (None, None, {}, {}))
+                self._resumed_tail = False
+        return confirmed
 
     def _closed_seed_receipt(self, target, revision, write_timeout):
         def covers(payload):
@@ -1754,9 +1777,9 @@ class StatusTracker:
             if target.stored is not None and target.version is None:
                 raise _SessionConflict(f"session {target.id} has no update time")
             rpc_options = _session_rpc_options(write_timeout)
-            target.attempted = payload
             try:
                 if target.stored is None:
+                    target.attempted = payload
                     result = ref.create(payload, **rpc_options)
                 else:
                     fields = {
@@ -1771,10 +1794,14 @@ class StatusTracker:
                         # No mutation is needed, but validate that the version
                         # is still the one this projection was built against.
                         fields["wh"] = payload["wh"]
-                    result = ref.update(
-                        fields, option=self.db.write_option(last_update_time=target.version),
-                        **rpc_options,
-                    )
+                    option = self.db.write_option(last_update_time=target.version)
+                    target.attempted = payload
+                    result = ref.update(fields, option=option, **rpc_options)
+            except (InvalidArgument, PermissionDenied, Unauthenticated):
+                # These rejections cannot have committed. Transport errors
+                # are not proof of failure; retain the payload for readback.
+                target.attempted = None
+                raise
             except (AlreadyExists, FailedPrecondition, NotFound):
                 # Refresh on the next iteration. A foreign version cannot
                 # authorize writing this stale projection.
@@ -1804,6 +1831,8 @@ class StatusTracker:
         try:
             self._commit_session(target, payload, write_timeout=write_timeout, retrying=retrying)
         except _SessionConflict as exc:
+            if checkpoint:
+                target.attempted = None
             if local_basis is not None:
                 self.discarded_boot_basis_days.update(local_basis[2])
             self.pending_sessions.pop(session_id, None)
@@ -1898,9 +1927,7 @@ class StatusTracker:
             return
         if self._finalize_session(data, checkpoint=True, observed_at=observed_at,
                                   observed_boot=observed_boot, write_timeout=write_timeout):
-            # Once projected, unchanged energy does not justify another write,
-            # even if the acknowledgement was lost. New growth (or shutdown)
-            # goes through the existing CAS readback.
+            # Only a write or an exact CAS readback confirms saved growth.
             interval["checkpoint_wh"] = sample.interval_wh
 
     def drain_session(self, *, write_timeout):

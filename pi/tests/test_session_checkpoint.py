@@ -9,6 +9,8 @@ from queue import Queue
 from threading import Event, Thread, current_thread
 from unittest import mock
 
+from google.api_core.exceptions import PermissionDenied
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import bridge  # noqa: E402
@@ -107,6 +109,40 @@ class SessionCheckpointTests(unittest.TestCase):
         self.tick(3, 6000, 3900, seconds=300)
         self.tracker.consider_session_checkpoint()
         self.assertFalse(self.db.writes)
+
+    def test_rejected_periodic_write_retries_at_next_cadence_without_growth(self):
+        self.tick(3, 0, 0, seconds=0)
+        self.tick(3, 100, 300, seconds=300)
+        with mock.patch.object(FakeDocument, "create", side_effect=PermissionDenied("denied")):
+            self.tracker.consider_session_checkpoint()
+        self.assertFalse(self.db.writes)
+        self.assertFalse(self.tracker.pending_sessions)
+        self.assertIsNone(self.tracker._checkpoint_base)
+        self.assertIsNone(self.tracker._checkpoint_target)
+        self.assertEqual(self.tracker.open_interval.get("checkpoint_wh", 0), 0)
+        self.tick(3, 100, 599, seconds=299)
+        self.tracker.consider_session_checkpoint()
+        self.assertFalse(self.db.writes)
+        self.tick(3, 100, 600, seconds=1)
+        self.tracker.consider_session_checkpoint()
+        self.assertEqual(self.only()[1]["wh"], 100)
+        self.assertEqual(self.tracker.open_interval["checkpoint_wh"], 100)
+        self.assertEqual(len(self.db.writes), 1)
+
+    def test_periodic_lost_ack_confirms_plateau_without_rewriting(self):
+        self.tick(3, 0, 0, seconds=0)
+        self.tick(3, 100, 300, seconds=300)
+        self.db.lose_next_write_ack = True
+        self.tracker.consider_session_checkpoint()
+        original = self.only()
+        self.assertEqual(self.tracker.open_interval.get("checkpoint_wh", 0), 0)
+        self.assertEqual(self.tracker._checkpoint_target.attempted, original[1])
+        self.tick(3, 100, 600, seconds=300)
+        self.tracker.consider_session_checkpoint()
+        self.assertEqual(self.only(), original)
+        self.assertEqual(self.tracker.open_interval["checkpoint_wh"], 100)
+        self.assertIsNone(self.tracker._checkpoint_target.attempted)
+        self.assertEqual(len(self.db.writes), 1)
 
     def test_failed_periodic_lookup_latches_nothing_then_merges_real_previous_row(self):
         self.begin()
