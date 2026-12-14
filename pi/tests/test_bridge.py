@@ -4725,6 +4725,10 @@ class RestoredCounterTests(unittest.TestCase):
         self.restart(3, 1400, 3600, basis=basis)
         self.tick(3, 2100, 3600, step=1200)
         self.tick(3, 2800, 4800, step=1200)
+        self.db.lose_next_write_ack = True
+        self.tick(2, 2800, 4800)
+        self.assertTrue(self.tracker.session_recovery_pending)
+        self.tick(2, 2800, 4800)
         self.tick(2, 2800, 4800)
         self.assertEqual(self.assert_figures(2800, [2100, 700], 2800), session_id)
         self.assertEqual(basis.basis_for_day(self.now.date().isoformat()), 700)

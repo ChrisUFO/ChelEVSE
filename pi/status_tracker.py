@@ -1875,9 +1875,12 @@ class StatusTracker:
                 (counter_rebase, close) if counter_rebase is not None and close is not None
                 and close == merged.get("counter_close_wh") else None
             )
+            # The boot-prefix projection already carries its exclusion into
+            # archive priming. Ordinary closed prefixes need the live debit.
+            boot_row = self.boot_session_prefix is not None and session_id == self.boot_session_prefix[0]
             destination.seed_overlap = (
                 (next(iter(basis_days)), trim_wh)
-                if trim_wh and basis_days and merge_facts["counter_rebased"] and not resumed else None
+                if trim_wh and basis_days and not boot_row else None
             )
         if reverse or split:
             if checkpoint:

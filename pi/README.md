@@ -1820,7 +1820,8 @@ interval — never from the earlier document's — so the merged list stays
 truthful without a flag and without trusting the per-tick accumulation. A step
 that is entirely pre-close energy is dropped rather than written as zero; the
 part of an outage the bridge never observed still stays in `wh` and in no
-interval, exactly like a mid-charge restart.
+interval, exactly like a mid-charge restart. The same overlap is excluded
+from the archive's session basis when the close is confirmed.
 
 The inference is arithmetic, so it has one wrong case. A **fresh** seed — a
 restart inside a cleared plug-in whose `status/current` already reports the new
