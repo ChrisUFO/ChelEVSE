@@ -1099,7 +1099,10 @@ class StatusTracker:
                 wall_gap = (observed_at - self._resume_close_at).total_seconds()
                 step_gap = wall_gap if wall_gap >= 0 else None
                 self._resume_close_at = None
-            elif previous_energy is None and self.open_interval is None:
+            elif step_gap is None:
+                # A cached or missing opening may start the interval clock
+                # without delivering a charging baseline. Use the timed raw
+                # reading until the first usable charging delivery.
                 baseline, step_gap = self.raw_reading_wh, raw_gap
             judged = not rolled and self._judged_rise(reading, baseline, step_gap)
         if not same_plug_in:
