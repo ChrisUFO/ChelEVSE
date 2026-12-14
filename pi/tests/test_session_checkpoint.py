@@ -109,19 +109,41 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertEqual((row["wh"], row["counter_close_wh"], sum(i["wh"] for i in row["intervals"])),
                          (8000, 8000, 8000))
 
-    def test_earlier_mqtt_acquisition_after_http_does_not_use_the_step_floor(self):
-        sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
-        self.clock = 4720
-        fields = {"state": 3, "session_energy": 40, "elapsed": 0, "vehicle": 1}
-        sink.apply_status(fields, "http")
-        sink.apply_status(
-            {**fields, "session_energy": 340, "elapsed": 30}, "mqtt",
-            acquired_wall=self.now - timedelta(seconds=30), acquired_boot=4690,
-        )
-        self.tick(1, 340, 60, seconds=30)
-        _, row = self.only()
-        self.assertEqual(row["wh"], 340)
-        self.assertEqual([interval["wh"] for interval in row["intervals"]], [300])
+    def test_http_acquisition_before_seed_preserves_the_mqtt_step_and_checkpoint_span(self):
+        for offset, reading, expected in ((90, 340, 340), (90, 100040, 6040), (0, 100040, 6040)):
+            with self.subTest(offset=offset, reading=reading):
+                self.db = FakeDB()
+                self.tracker = bridge.StatusTracker(self.db)
+                self.now, self.clock = self.start, 1000
+                if reading > 340:
+                    self.begin()
+                    self.tick(3, 0, 0, seconds=30)
+                else:
+                    self.tracker.seed()
+                self.clock = 4600
+                acquired = self.now
+                sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+                fields = {"state": 3, "session_energy": 40, "elapsed": 0, "vehicle": 1,
+                          "total_energy": 100}
+
+                def seed_with_concurrent_delivery():
+                    self.clock = 4720
+                    self.now = acquired + timedelta(seconds=120)
+                    return True
+
+                sink.apply_status(fields, "http", seed=seed_with_concurrent_delivery)
+                sink.apply_status(
+                    {**fields, "session_energy": reading, "elapsed": 30, "total_energy": 100.3}, "mqtt",
+                    acquired_wall=acquired + timedelta(seconds=offset), acquired_boot=4600 + offset,
+                )
+                if reading != 340:
+                    self.tick(1, reading, 60, seconds=30)
+                else:
+                    sink.drain_history()
+                    self.assertAlmostEqual(self.db.data["history"][acquired.date().isoformat()]["kwh"], 0.3)
+                _, row = self.only()
+                self.assertEqual(row["wh"], expected)
+                self.assertEqual([i["wh"] for i in row["intervals"]], [300 if reading == 340 else 6040])
 
     def test_checkpoint_keeps_zero_elapsed_from_the_positive_sample(self):
         self.begin()

@@ -18,6 +18,7 @@ from google.api_core.exceptions import FailedPrecondition, NotFound
 
 from day_close import CATCH_UP_DAYS, MARKER_RPC_TIMEOUT
 from parsing import _is_number
+from status_tracker import capture_observation_clocks
 from write_counter import WriteCounter
 from write_policy import WritePolicy
 
@@ -271,6 +272,10 @@ class StatusSink:
         the lock, after a successful apply but before another observation
         can advance the tracker. The meter uses that same pre-I/O timestamp.
         """
+        observed_local = None
+        if source == "http" and acquired_wall is None and acquired_boot is None:
+            acquired_wall, acquired_boot = capture_observation_clocks()
+            observed_local = _localnow()
         with self._lock:
             if source == "mqtt" and not status_fresh:
                 return self._recover_mqtt_outage(arrival)
@@ -292,7 +297,8 @@ class StatusSink:
                 return False
             if seed is not None and seed() is False:
                 return False
-            observed_local = _localnow() if acquired_wall is None else acquired_wall.astimezone()
+            if observed_local is None:
+                observed_local = _localnow() if acquired_wall is None else acquired_wall.astimezone()
             self._apply(
                 fields, source, complete, counter_fresh, status_fresh, observed_at, observed_local,
                 vehicle_fresh=source != "mqtt" or vehicle_fresh,

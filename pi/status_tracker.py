@@ -44,6 +44,11 @@ def _utcnow():
     return bridge._utcnow()
 
 
+def capture_observation_clocks():
+    """Capture the wall/boottime pair before waiting to apply a status response."""
+    return _utcnow(), _interval_clock()
+
+
 def _localnow():
     # seam: tests patch bridge._localnow (PLAN.md facade rule)
     import bridge  # lazy, call-time only
@@ -743,7 +748,9 @@ class StatusTracker:
             if _is_number(opened_boot):
                 gap = now - opened_boot
         if gap is not None and gap < 0:
-            gap = None
+            # Delivery order can disagree with acquisition order. Do not let
+            # a backwards timestamp grant elapsed time or remove the power cap.
+            gap = 0
         # Reset here and set only by this tick's own delivery: a cached or
         # seeded figure is timing evidence, never a counter opening (#245
         # PR-3).
@@ -761,7 +768,7 @@ class StatusTracker:
                 # MQTT snapshot cache (#245 PR-2/PR-3).
                 self.interval_energy_fresh = bool(counter_fresh)
                 if counter_fresh and _usable_reading(energy) is not None:
-                    self.interval_seen_at = now
+                    self.interval_seen_at = now if self.interval_seen_at is None else max(self.interval_seen_at, now)
             elapsed = data.get("elapsed")
             if _is_number(elapsed) and elapsed >= 0:
                 self.last_charging_elapsed = elapsed
@@ -1874,6 +1881,8 @@ class StatusTracker:
                 self._history_paused_logged = True
             return
         now = _interval_clock() if acquired_boot is None else acquired_boot
+        if self.history_seen_at is not None:
+            now = max(self.history_seen_at, now)
         previous = self.total_energy
         if previous is None:
             self.total_energy = total
