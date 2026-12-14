@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import archive_reconcile  # noqa: E402
 import bridge  # noqa: E402
-from fakes import FakeDB, _StopAfter  # noqa: E402
+from fakes import FakeDB, FakeQuery, _StopAfter  # noqa: E402
 from write_counter import WriteCounter  # noqa: E402
 
 
@@ -401,7 +401,7 @@ class LiveVerdictTests(ArchiveBase):
         self.assertIsNone(self.day_doc("2026-11-18")["gap_wh"])
         self.assertEqual(
             self.verdict_writes(),
-            [("set", "history", "2026-11-18", {"gap_wh": None}, ["gap_wh"])],
+            [("update", "history", "2026-11-18", {"gap_wh": None}, None)],
         )
         self.assertEqual(self.recon._unmarked_inexact, {})
         self.assertTrue(
@@ -420,7 +420,7 @@ class LiveVerdictTests(ArchiveBase):
         self.tick(_at(22, 13))
         self.assertEqual(
             self.verdict_writes(),
-            [("set", "history", "2026-11-18", {"gap_wh": None}, ["gap_wh"])],
+            [("update", "history", "2026-11-18", {"gap_wh": None}, None)],
         )
         self.assertIn("2026-11-21", self.recon._evaluated)
         self.assertIn("2026-11-19", self.recon._evaluated)
@@ -446,7 +446,7 @@ class LiveVerdictTests(ArchiveBase):
         self.db.fail_reads = True
         self.tick(_at(21, 9))
         self.db.fail_reads = False
-        self.assertEqual(self.recon._revisit, {"2026-11-18"})
+        self.assertEqual(self.recon._revisit, {"2026-11-18": "error"})
         self.assertNotIn("2026-11-18", self.recon._evaluated)
         self.assertNotIn("gap_wh", self.day_doc("2026-11-18") or {})
         self.assertTrue(
@@ -461,10 +461,52 @@ class LiveVerdictTests(ArchiveBase):
         self.apply(_at(21, 6), 1, 3000, total_kwh=1004.0)
         self.tick(_at(22, 8))
         self.assertEqual(self.day_doc("2026-11-18")["gap_wh"], 1000.0)
-        self.assertEqual(self.recon._revisit, set())
+        self.assertEqual(self.recon._revisit, {})
         self.assertEqual(
             len([w for w in self.verdict_writes() if w[2] == "2026-11-18"]), 1
         )
+
+    def block_recovery_at_final_visit(self):
+        self.seed_marker()
+        self.apply(_at(18, 12), 3, 0, total_kwh=1000.0)
+        self.apply(_at(18, 13), 3, 1000, total_kwh=1002.0)
+        self.tick(_at(20, 9))
+        with mock.patch.object(FakeQuery, "stream", side_effect=RuntimeError("session read offline")):
+            self.apply(_at(21, 8), 1, 1000, total_kwh=1002.0)
+        self.assertTrue(self.tracker.session_recovery_pending)
+        self.tick(_at(21, 9))
+        day = "2026-11-18"
+        self.assertEqual(self.recon._revisit, {day: "recovery_blocked"})
+        self.assertNotIn("gap_wh", self.day_doc(day))
+        return day
+
+    def test_blocked_final_visit_is_retried_exactly_after_recovery(self):
+        day = self.block_recovery_at_final_visit()
+        self.apply(_at(22, 7), 1, 1000, total_kwh=1002.0)
+        self.assertFalse(self.tracker.session_recovery_pending)
+        self.tick(_at(22, 8))
+        self.assertEqual(self.day_doc(day)["gap_wh"], 1000)
+        self.assertNotIn(day, self.recon._revisit)
+
+    def test_recovery_blocked_past_basis_horizon_queues_unknown_until_recovery(self):
+        day = self.block_recovery_at_final_visit()
+        self.tick(_at(23, 8))
+        self.assertNotIn(day, self.recon._revisit)
+        self.assertIn(day, self.recon._unmarked_inexact)
+        self.assertNotIn("gap_wh", self.day_doc(day))
+        self.apply(_at(23, 9), 1, 1000, total_kwh=1002.0)
+        self.tick(_at(23, 10))
+        self.assertIsNone(self.day_doc(day)["gap_wh"])
+        self.assertNotIn(day, self.recon._unmarked_inexact)
+
+    def test_expired_recovery_retry_does_not_rewrite_an_existing_null(self):
+        day = self.block_recovery_at_final_visit()
+        self.tick(_at(23, 8))
+        self.db.collection("history").document(day).update({"gap_wh": None})
+        self.apply(_at(23, 9), 1, 1000, total_kwh=1002.0)
+        self.tick(_at(23, 10))
+        self.assertNotIn(day, self.recon._unmarked_inexact)
+        self.assertEqual(len([write for write in self.verdict_writes() if write[2] == day]), 1)
 
     def test_a_last_visit_verdict_write_failure_is_retried_after_the_window_rolls(self):
         # The enrollment covers the verdict-write arm of the failure
@@ -493,12 +535,12 @@ class LiveVerdictTests(ArchiveBase):
             self.recon, "_write_verdict", side_effect=flaky_verdict
         ):
             self.tick(_at(21, 9))  # the 18th's last visit
-        self.assertEqual(self.recon._revisit, {"2026-11-18"})
+        self.assertEqual(self.recon._revisit, {"2026-11-18": "error"})
         self.assertNotIn("gap_wh", self.day_doc("2026-11-18") or {})
         # Reads and writes recovered: the retry lands the verdict.
         self.tick(_at(22, 8))
         self.assertEqual(self.day_doc("2026-11-18")["gap_wh"], 1000.0)
-        self.assertEqual(self.recon._revisit, set())
+        self.assertEqual(self.recon._revisit, {})
         self.assertEqual(
             len([w for w in self.verdict_writes() if w[2] == "2026-11-18"]), 1
         )
@@ -516,15 +558,15 @@ class LiveVerdictTests(ArchiveBase):
         self.db.fail_reads = True
         self.tick(_at(21, 9))  # the 18th's last visit fails to read
         self.db.fail_reads = False
-        self.assertEqual(self.recon._revisit, {"2026-11-18"})
+        self.assertEqual(self.recon._revisit, {"2026-11-18": "error"})
         # The session never closes: the retry cannot verdict the day,
         # so it takes the null mark instead of silence.
         self.tick(_at(22, 8))
         self.assertIsNone(self.day_doc("2026-11-18")["gap_wh"])
-        self.assertEqual(self.recon._revisit, set())
+        self.assertEqual(self.recon._revisit, {})
         self.assertEqual(self.recon._unmarked_inexact, {})
         self.assertIn(
-            ("set", "history", "2026-11-18", {"gap_wh": None}, ["gap_wh"]),
+            ("update", "history", "2026-11-18", {"gap_wh": None}, None),
             self.verdict_writes(),
         )
 
@@ -541,12 +583,12 @@ class LiveVerdictTests(ArchiveBase):
         self.db.fail_reads = True
         self.tick(_at(21, 9))  # the 18th's last visit fails to read
         self.db.fail_reads = False
-        self.assertEqual(self.recon._revisit, {"2026-11-18"})
+        self.assertEqual(self.recon._revisit, {"2026-11-18": "error"})
         # No tick recovers within the grace day; the day after, the
         # entry is past the horizon and is dropped loudly, never
         # written -- the documented silence, not a dishonest verdict.
         self.tick(_at(23, 8))
-        self.assertEqual(self.recon._revisit, set())
+        self.assertEqual(self.recon._revisit, {})
         self.assertEqual(
             [w for w in self.verdict_writes() if w[2] == "2026-11-18"], []
         )
@@ -672,7 +714,7 @@ class BackfillTests(ArchiveBase):
         self.assertIsNone(self.day_doc("2026-10-18"))
         self.assertIsNone(self.day_doc("2026-10-19")["gap_wh"])
         self.assertIn(
-            ("set", "history", "2026-10-19", {"gap_wh": None}, ["gap_wh"]),
+            ("update", "history", "2026-10-19", {"gap_wh": None}, None),
             self.verdict_writes(),
         )
 
@@ -823,7 +865,7 @@ class RestartTests(ArchiveBase):
         self.tick(_at(22, 9))
 
         self.assertEqual(self.day_doc("2026-11-18")["gap_wh"], 1000.0)
-        self.assertEqual(self.recon._revisit, set())
+        self.assertEqual(self.recon._revisit, {})
         with self.sink._lock:
             self.assertEqual(
                 self.recon.basis.basis_for_day("2026-11-18"), 3000.0
@@ -873,7 +915,7 @@ class RestartTests(ArchiveBase):
         # and only write is the explicit unknown mark, never a number.
         self.assertEqual(
             [w for w in self.verdict_writes() if w[2] == "2026-11-17"],
-            [("set", "history", "2026-11-17", {"gap_wh": None}, ["gap_wh"])],
+            [("update", "history", "2026-11-17", {"gap_wh": None}, None)],
         )
         # No numeric verdict for the day, at any point in the tick.
         self.assertEqual(
@@ -981,8 +1023,8 @@ class RestartTests(ArchiveBase):
         self.assertEqual(
             self.verdict_writes(),
             [
-                ("set", "history", "2026-11-19", {"gap_wh": None}, ["gap_wh"]),
-                ("set", "history", "2026-11-20", {"gap_wh": None}, ["gap_wh"]),
+                ("update", "history", "2026-11-19", {"gap_wh": None}, None),
+                ("update", "history", "2026-11-20", {"gap_wh": None}, None),
             ],
         )
         # The bounded recompute: one sessions range read; the marker read
@@ -1093,7 +1135,7 @@ class RestartTests(ArchiveBase):
         self.assertIn("2026-11-17", self.recon._inexact)
         self.assertEqual(
             self.verdict_writes(),
-            [("set", "history", "2026-11-17", {"gap_wh": None}, ["gap_wh"])],
+            [("update", "history", "2026-11-17", {"gap_wh": None}, None)],
         )
         self.assertIsNone(self.day_doc("2026-11-17")["gap_wh"])
 
@@ -1136,7 +1178,7 @@ class RestartTests(ArchiveBase):
         self.assertIsNone(self.day_doc("2026-11-19")["gap_wh"])
         self.assertIsNone(self.day_doc("2026-11-20")["gap_wh"])
         self.assertIn(
-            ("set", "history", "2026-11-19", {"gap_wh": None}, ["gap_wh"]),
+            ("update", "history", "2026-11-19", {"gap_wh": None}, None),
             self.verdict_writes(),
         )
         # Write-once: a further tick writes nothing at all.
