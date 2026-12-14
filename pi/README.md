@@ -1576,8 +1576,8 @@ alone has no counter observation time.
 **Close-tick credit.** When charging stops with an interval open, a fresh,
 positive `session_energy` rise is added to the interval and plug-in total if
 it fits both the generic allowance and the known charger capability. The
-same observation's `total_energy` step must be non-negative and within 50 Wh
-of the session step. The credited reading becomes the raw close and the next
+same observation's `total_energy` step must be accepted by history,
+non-negative and within 50 Wh of the session step. The credited reading becomes the raw close and the next
 block's starting baseline, so the step is not counted twice. The timer and
 its start calculation are unchanged. Success is silent.
 
@@ -2054,6 +2054,8 @@ A fresh rise refused for disagreement or missing lifetime evidence logs once
 as `close tick not credited: session_energy +<S> Wh but total_energy …`.
 A rise outside the allowance instead logs
 `close tick not credited: +<S> Wh in <gap> is not energy the charger could deliver`.
+A matching step that history rejected logs
+`close tick not credited: history rejected the total_energy step of +<T> Wh`.
 Zeroed, unchanged, falling, missing or cached session readings do not log a
 refusal. A failed session write is kept in memory and retried at the
 start of the next status tick. Failed polls (charger offline) are skipped, so

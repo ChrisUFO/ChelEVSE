@@ -294,12 +294,12 @@ class SessionBasisMirrorTests(ArchiveBase):
 class LiveVerdictTests(ArchiveBase):
     """The live path: deferred while open, one raw verdict when final."""
 
-    def outage_close(self, close_kwh):
+    def outage_close(self, close_kwh, *, recent_meter_only=False):
         self.seed_marker()
         self.tick(_at(7, 9, month=12))
         start = _at(7, 20, 15, month=12)
 
-        def apply(when, state, wh, kwh, elapsed):
+        def apply(when, state, wh, kwh, elapsed, *, complete=True):
             boot = 10000 + (when - start).total_seconds()
             with (
                 mock.patch.object(bridge, "_localnow", return_value=when),
@@ -308,12 +308,14 @@ class LiveVerdictTests(ArchiveBase):
                 self.sink.apply_status(
                     {"state": state, "session_energy": wh, "total_energy": kwh,
                      "elapsed": elapsed, "vehicle": 1, "pilot": 16, "voltage": 120},
-                    "http",
+                    "http", complete=complete,
                 )
 
         apply(start, 3, 0, 1000.0, 0)
         for i in range(1, 11):
             apply(start + timedelta(minutes=2 * i), 3, 61.52 * i, 1000.0 + 0.06152 * i, 120 * i)
+        if recent_meter_only:
+            apply(start + timedelta(seconds=3146), 3, 615.2, 1000.6152, 1200, complete=False)
         apply(start + timedelta(seconds=3156), 2, 1338.2, close_kwh, 1955)
         self.tick(_at(8, 9, month=12))
         return "2026-12-07"
@@ -330,6 +332,18 @@ class LiveVerdictTests(ArchiveBase):
         day = self.outage_close(1001.5152)
         self.assertIn(day, self.recon._evaluated)
         self.assertEqual(self.day_doc(day)["gap_wh"], 900)
+
+    def test_rejected_history_step_cannot_corroborate_a_close(self):
+        day = self.outage_close(1001.3382, recent_meter_only=True)
+        self.assertIn(day, self.recon._evaluated)
+        self.assertEqual(self.verdict_writes(), [])
+        (session,) = self.db.data["sessions"].values()
+        self.assertAlmostEqual(session["wh"], 615.2)
+        self.assertTrue(any("history step dropped:" in line and "119 Wh" in line
+                            for line in self.logs))
+        refusals = [line for line in self.logs if line.startswith("close tick not credited:")]
+        self.assertEqual(len(refusals), 1)
+        self.assertIn("history rejected the total_energy step of +723 Wh", refusals[0])
 
     def test_a_clean_finalized_day_writes_nothing(self):
         self.seed_marker()

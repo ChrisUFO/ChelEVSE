@@ -60,7 +60,8 @@ bridge history …` — not lost energy; the charger counter looks Wh-scaled
    `interval counter rolled back:` explain those observations without changing
    the verdict contract or rewriting archived records. An outage close that
    passes the two-counter check credits the session basis at the same instant
-   as the history step, so matching growth leaves no seam-B gap. If the
+   as the accepted history step, so matching growth leaves no seam-B gap. A
+   lifetime meter step rejected by history cannot corroborate the close. If the
    counters agree only within the 50 Wh allowance, the actual difference can
    remain. A refused or otherwise uncredited close still discloses any
    shortfall on an evaluable day; check for `close tick not credited:` in the

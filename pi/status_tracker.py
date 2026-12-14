@@ -248,6 +248,7 @@ class StatusTracker:
         self.counter = counter or WriteCounter()
         self.total_energy = None
         self.total_step_wh = None
+        self.total_step_accepted = False
         self.history_seen_at = None
         self.state = None
         self.charger_online = None
@@ -749,7 +750,7 @@ class StatusTracker:
 
     def observe(
         self, data, counter_fresh=True, *, vehicle_fresh=True, observed_local=None,
-        acquired_wall=None, acquired_boot=None, total_step_wh=None,
+        acquired_wall=None, acquired_boot=None, total_step_wh=None, total_step_accepted=False,
     ):
         """Track charging state from a successful tick; finalize ended sessions.
 
@@ -759,13 +760,14 @@ class StatusTracker:
         liveness-only burst. Only a new delivery can supply clear evidence,
         a live block opening or close-tick credit. ``total_step_wh`` is the
         lifetime meter's step on this observation, not a cached reading.
+        ``total_step_accepted`` says history accepted that same step.
         """
         observation = (
             data.copy(), counter_fresh, vehicle_fresh,
             _utcnow() if acquired_wall is None else acquired_wall,
             _interval_clock() if acquired_boot is None else acquired_boot,
             _localnow() if observed_local is None else observed_local,
-            total_step_wh,
+            total_step_wh, total_step_accepted,
         )
         if not self._resume_open_session():
             self._deferred_observations.append(observation)
@@ -801,7 +803,7 @@ class StatusTracker:
         return started
 
     def _observe_session(self, data, counter_fresh, vehicle_fresh, observed_at, now,
-                         observed_local, total_step_wh, *, write_timeout=None, draining=False):
+                         observed_local, total_step_wh, total_step_accepted, *, write_timeout=None, draining=False):
         self._last_observation = (data, observed_at, now)
         if not draining:
             self._retry_marker_retirement(write_timeout=write_timeout)
@@ -875,7 +877,7 @@ class StatusTracker:
         closing = self.has_state and self.previous_state == 3 and state != 3
         if closing and self.open_interval is not None and counter_fresh:
             delta = self._credit_close_tick(
-                data.get("session_energy"), total_step_wh, now, gap, step_gap,
+                data.get("session_energy"), total_step_wh, total_step_accepted, now, gap, step_gap,
             )
         self._attribute_session_delta(delta, observed_local)
         if delta > 0:
@@ -978,7 +980,7 @@ class StatusTracker:
     def _attribute_session_delta(self, delta, observed_local):
         """Hook for archive reconciliation's per-observation basis."""
 
-    def _credit_close_tick(self, energy, total_step_wh, now, gap, step_gap):
+    def _credit_close_tick(self, energy, total_step_wh, total_step_accepted, now, gap, step_gap):
         reading = _usable_reading(energy)
         previous = _usable_reading(self.interval_energy)
         if reading is None or previous is None or reading <= previous:
@@ -999,6 +1001,8 @@ class StatusTracker:
                 else f"total_energy moved {total_step_wh:+.0f} Wh"
             )
             reason = f"session_energy {step:+.0f} Wh but {meter}"
+        elif not total_step_accepted:
+            reason = f"history rejected the total_energy step of {total_step_wh:+.0f} Wh"
         else:
             self._note_seed_step(previous, reading, step)
             self.open_interval["wh"] += step
@@ -2444,10 +2448,11 @@ class StatusTracker:
         since the last observation (``history_seen_at``) so a corrupt meter
         jump cannot pollute daily history, while a transient ``0`` reading
         when ``total_energy > 0`` is ignored without wiping the baseline.
-        Expose the raw step in Wh for a session observation on the same tick,
-        independent of the history accumulator's acceptance and flush rules.
+        Expose the raw step in Wh and its acceptance for a session observation
+        on the same tick. Acceptance does not depend on a successful flush.
         """
         self.total_step_wh = None
+        self.total_step_accepted = False
         if not _is_number(total) or not math.isfinite(total):
             return
         total = float(total)
@@ -2482,6 +2487,7 @@ class StatusTracker:
             self.history_seen_at = now
             return
         if delta == 0:
+            self.total_step_accepted = True
             self.total_energy = total
             self.history_seen_at = now
             return
@@ -2497,6 +2503,7 @@ class StatusTracker:
             return
         self.total_energy = total
         self.history_seen_at = now
+        self.total_step_accepted = True
         self.history.observe(
             delta, observed_local if observed_local is not None else _localnow()
         )
