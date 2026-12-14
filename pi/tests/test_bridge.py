@@ -4736,6 +4736,50 @@ class RestoredCounterTests(unittest.TestCase):
                     self.assertEqual([call.args[0] for call in basis.observe.call_args_list], [700])
                     self.assertEqual(len(self.lines("interval counter rebaselined:")), 1)
 
+    def test_deliverable_carried_opening_credits_only_growth_since_the_raw_reading(self):
+        from archive_reconcile import SessionBasisAccumulator
+
+        start, boot = self.now, self.boot
+        for opening_wh, growth, credited in ((30.8, 0, 30.8), (30.8, 700, 30.8), (91, 700, 0)):
+            for opening in ("direct", "missing", "cached"):
+                with self.subTest(opening_wh=opening_wh, growth=growth, opening=opening):
+                    self.now, self.boot = start, boot
+                    self.db = FakeDB()
+                    basis = SessionBasisAccumulator()
+                    self.tracker = bridge.SessionBasisTracker(self.db, basis=basis)
+                    self.journal.reset_mock()
+                    self.tick(3, 0)
+                    for i in range(1, 4):
+                        self.tick(3, 700 * i, 1200 * i, step=1200)
+                    self.tick(1, 2100, 3600, vehicle=0)
+                    self.tick(1, 2100, 3600, vehicle=0)
+                    self.tick(1, 2100, vehicle=0, step=4 * 3600)
+                    if opening != "direct":
+                        self.tick(3, 0 if opening == "cached" else None, fresh=opening != "cached")
+                    landing = 2100 + opening_wh
+                    self.tick(3, landing, 60, step=60 if opening == "direct" else 50)
+                    if not growth and opening == "direct":
+                        # A shutdown on the opening tick still has the measured raw span.
+                        self.tracker.checkpoint_session("test", force=True)
+                        (checkpoint,) = (
+                            row for row in self.db.data["sessions"].values() if row.get("open")
+                        )
+                        self.assertAlmostEqual(checkpoint["intervals"][0]["wh"], credited)
+                    if growth:
+                        self.tick(3, landing + growth, 1260, step=1200)
+                    self.tick(1, landing + growth, 1260 if growth else 60, vehicle=0)
+                    self.assertAlmostEqual(basis.basis_for_day(self.now.date().isoformat()), 2100 + credited + growth)
+                    first, second = sorted(
+                        self.db.data["sessions"].values(), key=lambda row: row["ended_at"]
+                    )
+                    self.assertEqual(first["wh"], 2100)
+                    self.assertAlmostEqual(second["wh"], credited + growth)
+                    self.assertAlmostEqual(second["counter_close_wh"], landing + growth)
+                    self.assertNotIn("open", second)
+                    (interval,) = second["intervals"]
+                    self.assertEqual(len(self.lines("interval counter rebaselined:")), int(credited == 0))
+                    self.assertAlmostEqual(interval["wh"], credited + growth)
+
     def test_rebased_stale_seed_deduplicates_an_already_archived_step(self):
         from archive_reconcile import SessionBasisAccumulator
 

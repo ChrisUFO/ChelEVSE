@@ -829,8 +829,8 @@ class StatusTracker:
         # the gap stays the elapsed time rather than the awake time. It spans an
         # outage on purpose, because the energy drawn during one legitimately
         # lands in the recovering tick.
-        legacy_charging_baseline = self.deliverable_w is None and self.interval_seen_at is not None
-        gap = None if self.interval_seen_at is None else now - self.interval_seen_at
+        previous_charging_at = self.interval_seen_at
+        gap = None if previous_charging_at is None else now - previous_charging_at
         if gap is None and self.open_interval is not None:
             # A cached opening can witness when charging started without
             # becoming the genuine counter clock used for later steps.
@@ -868,7 +868,7 @@ class StatusTracker:
         connected = None if vehicle is None else vehicle != 0
         delta = self._track_interval(
             state == 3, previous_energy, gap, connected, observed_at, now,
-            step_gap=step_gap, raw_gap=raw_gap, legacy_charging_baseline=legacy_charging_baseline,
+            step_gap=step_gap, raw_gap=raw_gap, previous_charging_at=previous_charging_at,
         )
         self._attribute_session_delta(delta, observed_local)
         if delta > 0:
@@ -1019,7 +1019,7 @@ class StatusTracker:
         return True
 
     def _track_interval(self, charging, previous_energy, gap, connected, observed_at, now,
-                        *, step_gap=None, raw_gap=None, legacy_charging_baseline=False):
+                        *, step_gap=None, raw_gap=None, previous_charging_at=None):
         """Open a charging interval on the edge and attribute this tick to it.
 
         An interval starts when the bridge first sees state 3 (the charger's
@@ -1043,9 +1043,9 @@ class StatusTracker:
         step is never negative energy: it is dropped and the tick's reading
         becomes the next baseline. Inside an open interval a negative step is a
         mid-session counter reset (a firmware restart) and is logged with its
-        size and gap; the first reading of a fresh interval is only a baseline —
-        a new plug-in legitimately starts its counter at zero — so it stays
-        silent and the opening is logged instead. Every dropped step is logged
+        size and gap; a fresh cleared opening just sets the baseline. A
+        corroborated carried replug can include growth since its last raw
+        reading. Every dropped step is logged
         once with its size, gap and reason — a session priced from a short list
         is otherwise undiagnosable.
 
@@ -1118,7 +1118,9 @@ class StatusTracker:
         # or a replug starts one here.
         same_plug_in = self.plug_in_live
         earlier_charging_sample = same_plug_in and self.plug_in_counter_seen
-        timed_charging_baseline = step_gap is not None or legacy_charging_baseline
+        timed_charging_baseline = step_gap is not None or (
+            self.deliverable_w is None and previous_charging_at is not None
+        )
         current = self.interval_energy
         reading = None
         judged = False
@@ -1194,7 +1196,7 @@ class StatusTracker:
         if reading is not None:
             self.plug_in_counter_seen = True
         # With a timed raw reading but no fresh charging baseline in this
-        # plug-in, the first delivery only sets its baseline. Unknown
+        # plug-in, the first delivery uses only the raw evidence. Unknown
         # capability keeps the legacy step from the last measured charge.
         opening_baseline = (timed_opening and not timed_charging_baseline) or (
             rolled and not earlier_charging_sample
@@ -1208,10 +1210,24 @@ class StatusTracker:
             self._counter_rebase = _CounterRebase(reading, observed_at)
         step = None
         delta = 0.0
+        opening_growth_gap = None
         if judged:
             self.session_wh_carried = self.block_carried = True
             self.block_step_rejected = True
-        elif not opening_baseline and _is_number(current) and _is_number(previous_energy):
+        elif opening_baseline:
+            if (
+                timed_opening and not rolled and self.session_wh_carried
+                and previous_charging_at is not None and self.raw_seen_at > previous_charging_at
+                and self.raw_reading_wh == previous_energy
+            ):
+                # The later raw reading confirmed the carried closing level.
+                # Credit only growth since that reading, never the previous
+                # plug-in's charging gap or a cached opening value.
+                step = reading - self.raw_reading_wh
+                if 0 < step <= _interval_step_allowance(raw_gap, self.deliverable_w):
+                    delta = step
+                    opening_growth_gap = raw_gap
+        elif _is_number(current) and _is_number(previous_energy):
             step = float(current) - float(previous_energy)
             if step <= 0:
                 # A reset is a counter that went backwards *inside* an interval.
@@ -1379,6 +1395,9 @@ class StatusTracker:
             # restart-mid-charge case (no state change, but no open interval
             # either) clears too.
             self.charging_stopped_at = None
+        if opening_growth_gap is not None:
+            # A checkpoint on the opening tick needs the measured raw span.
+            self.open_interval["span_gap"] = opening_growth_gap
         if not self.block_open_live and self.interval_energy_fresh:
             # The block opened without a positive freshly delivered counter --
             # on the seed, a cached replay, a zero, or nothing -- and this tick

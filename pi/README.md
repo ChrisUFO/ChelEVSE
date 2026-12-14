@@ -1561,7 +1561,9 @@ regrown from zero in the gap.
 The bridge measures from the previous fresh usable charging reading in
 the same plug-in. On a new plug-in it discards the prior charging gap and
 measures from the last fresh raw reading (even if a cached or missing
-counter already opened the interval). Rollbacks compare with
+counter already opened the interval). If an unplugged reading confirms the
+previous charging close on a carried counter, the new plug-in receives
+positive opening growth that fits this raw gap. Rollbacks compare with
 the last fresh raw reading in any state. A rollback can still be a rise
 relative to the previous charging reading; that step must fit the rise
 allowance, and the tick still logs only the rollback. Cached MQTT replays
@@ -1576,8 +1578,9 @@ reading becomes the next baseline. What it means depends on where it happens,
 and each case has its own journal line:
 
 - `interval opened: baseline <n> Wh` — a fresh interval starts here (a new
-  plug-in, or the resume half of a pause). Its first reading is only a baseline;
-  a new plug-in's cleared counter is routine, not an anomaly.
+  plug-in, or the resume half of a pause). A first reading can establish the
+  baseline without adding energy; a new plug-in's cleared counter is routine,
+  not an anomaly.
 - `interval step skipped: counter reset inside the open interval (<Δ> Wh, <gap>)`
   — the counter went backwards while an interval was already open (a firmware
   restart mid-session). The step is dropped and the reading becomes the new
