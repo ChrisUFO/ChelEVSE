@@ -397,6 +397,7 @@ class StatusTracker:
         # that opened on a live edge has no seed, so it never trims.
         self.block_open_wh = None
         self.block_seed_wh = None
+        self._seed_step_pending = False
         self.block_first_step_wh = None
         # Whether the block's opening reading came from a usable live charging
         # tick rather than the persisted seed: the guard that rolls a
@@ -522,6 +523,7 @@ class StatusTracker:
                     # close means this step already counts energy that document
                     # holds.
                     self.block_seed_wh = float(self.session_energy)
+                    self._seed_step_pending = True
                     if _usable_opening(self.session_energy) is not None:
                         self._seed_revision = _status_revision(getattr(snapshot, "update_time", None))
                         self._seed_only = True
@@ -584,6 +586,7 @@ class StatusTracker:
         self.last_charging_energy = self.last_charging_elapsed = None
         self.previous_state = None
         self.interval_energy = self.block_seed_wh = None
+        self._seed_step_pending = False
         if disconnected:
             self._clear_status_receipts()
             self.vehicle_gone_seen = True
@@ -591,6 +594,7 @@ class StatusTracker:
         elif close is not None and wh is not None:
             self._seed_revision, self._seed_only = None, False
             self.interval_energy = self.block_seed_wh = close
+            self._seed_step_pending = True
             self.plug_in_started_at = stored.get("started_at")
             self.plug_in_live = True
             self.plug_in_counter_seen = True  # The stored close was already observed.
@@ -1098,6 +1102,7 @@ class StatusTracker:
                 self.plug_in_live = False
                 self.vehicle_gone_seen = True
                 self._counter_rebase = None
+                self._seed_step_pending = False
                 self._clear_status_receipts()
             return 0.0
         # Charging means the car is plugged in: a charging tick breaks any run
@@ -1392,16 +1397,14 @@ class StatusTracker:
         # a finalized `wh` and the interval list share one observation basis
         # (#195).
         self.session_wh += delta
-        if (
-            self.block_seed_wh is not None and previous_energy == self.block_seed_wh
-            and self.block_first_step_wh is None and self._counter_rebase is None
-            and delta > 0
-        ):
-            # The seeded baseline's first attributed step (#245 PR-2): the one
-            # this block measured from a persisted reading, so it can contain
-            # energy the previous document already holds. A judged opening
-            # cannot supply this evidence, even if the counter revisits the seed.
-            self.block_first_step_wh = delta
+        if self._seed_step_pending and reading is not None:
+            # An equal delivery leaves the seed eligible. Once a fresh
+            # reading supplants it, revisiting its value does not make a
+            # later live step seed-derived.
+            measured_from_seed = previous_energy == self.block_seed_wh and self._counter_rebase is None
+            if measured_from_seed and delta > 0:
+                self.block_first_step_wh = delta
+            self._seed_step_pending = measured_from_seed and reading == self.block_seed_wh
         return delta
 
     def _note_stop_stamp(self, data, observed_at):
@@ -1617,6 +1620,7 @@ class StatusTracker:
             self._clear_status_receipts()
             self.block_open_wh = None
             self.block_seed_wh = None
+            self._seed_step_pending = False
             self.block_first_step_wh = None
             self.block_open_live = False
             self.block_step_rejected = False

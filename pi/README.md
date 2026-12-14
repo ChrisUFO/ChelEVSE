@@ -1786,7 +1786,9 @@ growth or session write. If the existing identity rules select a merge, the
 settled prefix gains only the new block's accepted growth. When its first
 accepted seed-derived step before the restore overlaps the counter range
 already covered by that prefix, the overlap is removed from the aggregate,
-interval and live archive basis. Once a rollback settles, a later clean block can continue from the
+interval and live archive basis. An equal first poll can still leave the seed
+as the baseline; revisiting its value after a clear cannot. Once a rollback
+settles, a later clean block can continue from the
 confirmed raw close. The continuation rule gains no magnitude test because
 only the observations have a measured counter gap. An ordinary zero-growth
 pause can still log
