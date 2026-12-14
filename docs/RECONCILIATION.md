@@ -58,10 +58,13 @@ bridge history …` — not lost energy; the charger counter looks Wh-scaled
    gap of its own. The archive uses the boot snapshot for that prefix, even if
    a backward wall-clock step made its measured interval end appear after
    startup. Reconciliation waits for unresolved marker lookup, live
-   classification, or retirement before gathering a verdict. An unclean stop
-   or failed checkpoint can still leave the
-   session archive short despite a complete day meter. Check for
-   `session checkpoint:` before treating a restart as covered.
+   classification, or retirement before gathering a verdict. Periodic open-block
+   checkpoints bound the measured energy left unsaved at an unclean stop to
+   one 300 s interval when observations and checkpoint writes succeed on
+   schedule. Missed observations, failed checkpoints, and downtime can still
+   leave the session archive short despite a complete day meter. Check the
+   last `session checkpoint:` and the subsequent `session resumed:` before
+   treating a restart as covered.
 
 2. Read the gap direction:
 
