@@ -1400,9 +1400,12 @@ readback, and writes, with SDK retries disabled. This limits how long a
 stalled periodic RPC holds the apply lock when systemd starts its 90 s stop
 window. Shutdown uses a separate deadline: 82 s from stop for history and
 session RPCs (up to 5 s each), with the final 8 s reserved for day-close
-markers and overhead. Idle and already-saved stationary energy add no writes. Clean shutdown
-still forces a checkpoint without waiting for the deadline. The projected
-`ended_at` is the last trustworthy positive charging observation.
+markers and overhead. Idle and unchanged plateaus add no periodic writes. A
+judged rebase can require a checkpoint correction at unchanged Wh: it saves
+the new raw close and its acquisition time without advancing the measured
+interval or status receipts when the sample has no usable timer. Clean
+shutdown still forces a checkpoint without waiting for the deadline. Otherwise
+the projected `ended_at` is the last trustworthy positive charging observation.
 The projection adds `open: true`, an ephemeral process `writer` token and a
 monotonically increasing `seq` within that writer. An in-progress document is
 readable exactly like a closed session: History can price its archived prefix
@@ -1673,8 +1676,8 @@ intervals for energy it did not observe.
 On a `state 3 → non-3` edge without a latched checkpoint candidate, the bridge
 looks up the most recent session. It **merges** the new record into it (keeping
 the earlier `started_at`, the later
-`ended_at`, and `max(elapsed)`, with `wh` decided by the rules below: `max`, or
-a continuation's raw difference) when the previous interval still
+`ended_at`, and `max(elapsed)`, with `wh` decided by the energy rules below)
+when the previous interval still
 touches the new one, the start is within 120 s, or the counters kept growing
 while the plug-in continued (with the previous record less than 48 hours old).
 That third test has two readings. Normally it needs the vehicle still plugged in
@@ -1774,16 +1777,19 @@ and lose the continuation, or, where `wh` sits below the close, keep the
 smaller. That applies to a carried or vouched block as much as to a plain one:
 the record's `wh` stops at its own close, so counting from that close counts
 each Wh once, and `max` is right only where the block's close equals the stored
-one (a pause that added nothing). One carried case is the exception: a block
-whose accumulation dropped a step the allowance called undeliverable keeps the
-legacy accepted basis (`max`), because its `wh` deliberately excludes that jump
-and the raw delta would re-admit exactly the energy the tracker rejected.
+one (a pause that added nothing). A carried accumulation that drops a step
+under the generic bound keeps the legacy accepted basis (`max`), because the
+raw delta would re-admit the rejected jump.
 A judged restore vetoes raw continuation and cleared-epoch arithmetic until
 the new baseline is settled or the plug-in ends, even across a pause with no
 growth or session write. If the existing identity rules select a merge, the
-settled prefix gains only the new block's accepted growth. The continuation
-rule gains no magnitude test because only the observations have a measured
-counter gap. An ordinary zero-growth pause can still log
+settled prefix gains only the new block's accepted growth. When its first
+accepted seed-derived step already reached that prefix's close before the
+restore, the overlap is removed from the aggregate, interval and live archive
+basis. Once a rollback settles, a later clean block can continue from the
+confirmed raw close. The continuation rule gains no magnitude test because
+only the observations have a measured counter gap. An ordinary zero-growth
+pause can still log
 `counter continued … (0 Wh since that close)` — the line says the counter
 continued, not that energy was added. The document id, `started_at` and
 `elapsed` follow the merge rules above. The direction test alone cannot see a

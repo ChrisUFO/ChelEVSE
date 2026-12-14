@@ -1562,7 +1562,8 @@ class StatusTracker:
         reading — the same figure ``wh`` falls back to, ``energy`` here: the
         last charging observation when it reported a positive figure,
         otherwise the close tick's own positive figure. A checkpoint uses
-        the last trustworthy positive charging observation and its basis.
+        the last trustworthy positive charging sample for energy and receipts;
+        a newer judged reading may separately update its raw resume baseline.
         It is otherwise written on every
         session write (a new document, a merged one, a pending retry) and
         omitted when this write's own record has no usable raw figure, which
