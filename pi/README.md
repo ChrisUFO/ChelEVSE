@@ -1556,9 +1556,12 @@ rollback only if its landing level exceeds what the charger could have
 regrown from zero in the gap.
 
 The bridge measures from the previous fresh usable charging reading, or
-from the last fresh raw reading when a block opens without a previous
-charging reading. Rollbacks compare with the last fresh raw reading in any
-state. Cached MQTT replays do not advance either timestamp. The clock is
+from the last fresh raw reading until it receives one (even if a cached
+or missing counter already opened the interval). Rollbacks compare with
+the last fresh raw reading in any state. A rollback can still be a rise
+relative to the previous charging reading; that step must fit the rise
+allowance, and the tick still logs only the rollback. Cached MQTT replays
+do not advance either timestamp. The clock is
 `CLOCK_BOOTTIME`, including suspend (`time.monotonic()` on platforms that
 lack it). A checkpoint resume judges its first step using the wall-clock gap
 from the stored `ended_at`; a negative wall gap is unknown. A status seed
@@ -1775,9 +1778,12 @@ one (a pause that added nothing). One carried case is the exception: a block
 whose accumulation dropped a step the allowance called undeliverable keeps the
 legacy accepted basis (`max`), because its `wh` deliberately excludes that jump
 and the raw delta would re-admit exactly the energy the tracker rejected.
-A judged rise takes that same veto; the continuation rule gains no magnitude
-test because only the observations have a measured counter gap. A zero-growth
-pause can still log
+A judged restore vetoes raw continuation and cleared-epoch arithmetic until
+the new baseline is settled or the plug-in ends, even across a pause with no
+growth or session write. If the existing identity rules select a merge, the
+settled prefix gains only the new block's accepted growth. The continuation
+rule gains no magnitude test because only the observations have a measured
+counter gap. An ordinary zero-growth pause can still log
 `counter continued … (0 Wh since that close)` — the line says the counter
 continued, not that energy was added. The document id, `started_at` and
 `elapsed` follow the merge rules above. The direction test alone cannot see a
@@ -1910,7 +1916,7 @@ two under-counts of its own, and the debounced boundary adds one blind spot
   outage) is indistinguishable from genuine growth or clear-and-regrowth.
   A rollback the bridge did not witness is also not identified. If a
   rollback and replug overlap the previous record with no observed disconnect,
-  the merge can keep the earlier `wh` with the new growth in its interval only;
+  the identity rules can still merge them into one document;
 - with healthy observations and successful scheduled checkpoints during growing
   charge, an unclean stop can lose measured energy from a
   window of 300 s (cadence) plus the saved sample's age at checkpoint start

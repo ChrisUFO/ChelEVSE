@@ -1041,12 +1041,11 @@ class StatusTracker:
         vehicle absent, so one bad reading keeps the plug-in alive (#240). The
         total restarts at *every* plug-in boundary — a boot, or a disconnect
         observed since boot — whether or not the counter went backwards, so it
-        never spans two plug-ins (#195, #229). A plug-in that opens on a
-        counter the charger carried across the disconnect is then carried
-        itself: ``session_wh_carried`` says its ``wh`` is its own growth (the
-        carried fact is the previous tick's raw reading — 0 means the charger
-        cleared its counter while the vehicle was away, a figure means it did
-        not — and a boundary step the allowance drops withdraws it), and
+        never spans two plug-ins (#195, #229). ``session_wh_carried`` selects
+        per-tick growth when the counter includes older energy: a counter
+        carried across a replug, a judged rise, or a rollback opening a new
+        plug-in. The legacy generic bound can withdraw the replug inference,
+        not a timed restore judgment. Separately,
         ``block_carried`` says the block being written covers the plug-in, the
         fact the merge leans on when the charger restarted its timer (Half B).
         That block's boundary step may carry the charger's own creep but no more
@@ -1523,13 +1522,12 @@ class StatusTracker:
         tick's disconnect is not a boundary the record before it lies across.
 
         The just-closed charging interval is written beside the aggregates. The
-        aggregates keep their meaning exactly: ``wh`` is the charger's
-        cumulative session_energy — unless a counter reset was observed while
-        the plug-in persisted, inside an open interval (#195) or between
-        blocks (#212), or the plug-in opened on a counter the charger carried
-        across an observed replug (#229), when that cumulative covers more than
-        this plug-in and ``wh`` becomes the tracker's per-tick accumulation,
-        the same deltas the interval list holds — ``elapsed`` its own timer,
+        default ``wh`` is the charger's cumulative session_energy. A reset
+        inside or between blocks (#195/#212), a carried replug (#229), or a
+        judged restore (#267) instead uses the per-tick accumulation. When a
+        rebased block merges with an existing row, it adds only its accepted
+        live growth to the archived prefix, not the raw jump or already
+        represented plug-in energy. ``elapsed`` remains the charger's timer,
         and ``started_at``/``ended_at`` the plug-in span — so an older reader,
         or a session with no interval (a restart that never saw growth), still
         works. A between-blocks reset also restarts the charger's timer, so a
@@ -1636,11 +1634,10 @@ class StatusTracker:
             )
         # A reset seen while the plug-in persisted — inside an open interval
         # (#195) or between blocks (#212) — makes the charger's cumulative the
-        # last epoch's alone (the record that read 15.96 kWh beside intervals
-        # summing 48); a plug-in opened on a carried counter (#229) holds the
-        # previous session's energy in it outright. In both cases the
-        # accumulated per-tick total is this plug-in's observed energy. With
-        # neither, the charger's own cumulative is written exactly as before.
+        # last epoch's alone; a carried or restored counter may contain older
+        # energy (#229/#267). Use the per-tick total for this plug-in in either
+        # case; otherwise use the charger's cumulative. The merge handles any
+        # archived prefix.
         accumulated = (
             session_wh
             if (reset_seen or carried)
@@ -2607,7 +2604,9 @@ def _merge_session_projection(
     ``block_step_rejected`` accumulation (``carried_accumulation``) is the
     second: its ``wh`` deliberately excludes a jump the allowance called
     physically impossible, so the raw delta would re-admit exactly that energy.
-    Both fall back to the legacy accepted basis.
+    A judged restore additionally vetoes raw provenance across an empty
+    pause. If the existing identity rules select a merge, only the new
+    block's accepted delta is added to the settled prefix.
     """
     seed_represented = (
         not (rolled_back or counter_rebased) and _usable_opening(block_seed_wh) is not None
