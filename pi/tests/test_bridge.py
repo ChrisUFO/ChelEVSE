@@ -4471,6 +4471,50 @@ class CloseTickCreditTests(unittest.TestCase):
         self.assertNotIn("open", row)
         self.assertEqual(self.refusals(), [])
 
+    def seed_settled_prefix(self, has_raw_close):
+        self.now = datetime(2026, 12, 7, 20, tzinfo=UTC)
+        self.boot = 5000
+        db = self.db = FakeDB()
+        start, end = self.now - timedelta(minutes=30), self.now - timedelta(minutes=1)
+        prefix = {
+            "started_at": start, "ended_at": end, "elapsed": 1740, "wh": 1000,
+            "intervals": [{"started_at": start, "ended_at": end, "wh": 1000}],
+        }
+        if has_raw_close:
+            prefix["counter_close_wh"] = 1000
+        db.data["sessions"] = {"prefix": prefix}
+        db.data["status"] = {"current": {
+            "state": 3, "session_energy": 500, "elapsed": 1800, "total_energy": 700,
+        }}
+        basis = bridge.ArchiveReconciler(db).basis
+        self.tracker = bridge.SessionBasisTracker(db, basis=basis)
+        self.assertTrue(self.tracker.seed())
+        self.sink = bridge.StatusSink(db, self.tracker, mock.Mock())
+        return basis
+
+    def test_a_long_pause_with_a_restarted_timer_does_not_rebook_the_prefix(self):
+        for raw_close in (True, False):
+            for defer in (True, False):
+                for close, growth in ((575, 0), (1050, 50)):
+                    with self.subTest(raw_close=raw_close, defer=defer, close=close):
+                        basis = self.seed_settled_prefix(raw_close)
+                        with mock.patch.object(self.tracker, "_latest_session",
+                                               wraps=self.tracker._latest_session) as lookup:
+                            if defer:
+                                lookup.side_effect = OSError("unavailable")
+                            self.tick(3, 500, 1810, 700, fresh=False)
+                            self.tick(2, 550, 2110, 700.05, step=300)
+                            self.tick(3, 550, 0, 700.05, fresh=False, step=600)
+                            self.tick(3, 560, 20, 700.06, step=20)
+                            self.tick(2, close, 920, 700 + (close - 500) / 1000, step=900)
+                            lookup.side_effect = None
+                            self.tracker.drain_session(write_timeout=lambda: 5)
+                        self.assertEqual(list(self.db.data["sessions"]), ["prefix"])
+                        row = self.db.data["sessions"]["prefix"]
+                        self.assertEqual(row["wh"], 1000 + growth)
+                        self.assertEqual([iv["wh"] for iv in row["intervals"]], [1000, 50] if growth else [1000])
+                        self.assertEqual(basis.basis_for_day("2026-12-07"), growth)
+
     def test_a_buffered_charging_tick_keeps_its_status_receipts_on_replay(self):
         def run(fail):
             self.now = datetime(2026, 12, 7, 20, tzinfo=UTC)

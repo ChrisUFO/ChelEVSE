@@ -430,6 +430,7 @@ class StatusTracker:
         # Identity lets a delayed close acknowledge only the rebase it saw.
         self._counter_rebase = None
         self._settled_close_wh = None
+        self._settled_prefix_id = None
         self._counter_epoch = object()
         # The higher figure of the lowest *pair of consecutive* live
         # ``session_energy`` readings this process has observed since the record
@@ -1082,6 +1083,7 @@ class StatusTracker:
 
     def _clear_settled_close(self):
         self._settled_close_wh = None
+        self._settled_prefix_id = None
         self._counter_epoch = object()
 
     def _unsettled_step(self, step, previous):
@@ -1882,6 +1884,7 @@ class StatusTracker:
             block_open_live=block_open_live,
             close_credited=close_credited,
             settled_close_wh=self._settled_close_wh,
+            settled_prefix_id=self._settled_prefix_id,
             block_step_rejected=block_step_rejected if sample is None else sample.step_rejected,
             rolled_back=rolled_back if sample is None else sample.rolled_back,
             counter_rebased=counter_rebase is not None,
@@ -2047,6 +2050,7 @@ class StatusTracker:
                 settled = merged.get("counter_close_wh", merged["wh"])
                 if settled > close:
                     self._settled_close_wh = settled
+                    self._settled_prefix_id = merged_id
             destination.settles_rebase = (
                 (counter_rebase, close) if counter_rebase is not None and close is not None
                 and close == merged.get("counter_close_wh") else None
@@ -2740,6 +2744,7 @@ def _merge_session_projection(
     block_open_live=False,
     close_credited=False,
     settled_close_wh=None,
+    settled_prefix_id=None,
     block_step_rejected=False,
     rolled_back=False,
     counter_rebased=False,
@@ -2895,6 +2900,15 @@ def _merge_session_projection(
             block_seed_wh, _usable_opening(block_open_wh), _usable_counter_close(record.get("counter_close_wh")),
         ))
     )
+    settled_epoch = settled_close_wh is not None and not (
+        reset_seen or rolled_back or counter_rebased or block_step_rejected or opened_after_disconnect
+    )
+    if settled_epoch and (
+        not candidate or candidate.get("_id") != settled_prefix_id or latched_merge is False
+    ):
+        # Even if the prefix cannot be updated, only measured new growth can
+        # stand alone. A raw cumulative would bill the settled energy again.
+        return ({**record, "wh": live_wh} if live_wh else None), False, 0.0
     if not candidate or latched_merge is False:
         return dict(record), seed_represented, 0.0
     try:
@@ -2958,7 +2972,7 @@ def _merge_session_projection(
     opening_text = "unknown" if block_open is None else f"{block_open:g} Wh"
     delta = None
     cleared_boundary = False
-    settled_continuation = settled_close_wh is not None and previous_close == settled_close_wh
+    settled_continuation = settled_epoch and candidate.get("_id") == settled_prefix_id
     # A judged rollback proves neither continuation nor regrowth from zero:
     # the landing level is old energy, even if it is below the stored close.
     if not (reset_seen or rolled_back or counter_rebased or (block_step_rejected and carried_accumulation)):
@@ -3028,12 +3042,12 @@ def _merge_session_projection(
     if (
         delta is None
         and not cleared_boundary
-        and not (overlaps or close_start or cumulative or resumed or latched_merge)
+        and not (overlaps or close_start or cumulative or resumed or latched_merge or settled_continuation)
     ):
         return dict(record), seed_represented, 0.0
     credited_seed_step = close_credited and not block_open_live and block_first_step_wh is not None
     if (
-        (credited_seed_step or settled_continuation) and delta is None and not cleared_boundary
+        credited_seed_step and delta is None and not cleared_boundary
         and not (reset_seen or rolled_back or counter_rebased or block_step_rejected)
         and previous_close is not None and block_close is not None
     ):
@@ -3082,7 +3096,15 @@ def _merge_session_projection(
     merged["ended_at"] = max(existing_end, record["ended_at"])
     new_intervals = record.get("intervals")
     trim_wh = None
-    if cleared_boundary:
+    if settled_continuation:
+        # The already selected prefix, not a restarted timer or a raw
+        # cumulative, owns the block. The interval measured only its new tail.
+        merged["wh"] = existing_wh + (live_wh or 0.0)
+        if previous_close is not None:
+            merged["counter_close_wh"] = max(previous_close, block_close or 0.0)
+        elif block_close is None or block_close < settled_close_wh:
+            merged.pop("counter_close_wh", None)
+    elif cleared_boundary:
         # A contiguous cleared counter (#240's replug inside one observation
         # window): the two epochs stay one record, and the new epoch's energy is
         # its raw close -- counted once, on top of the previous figure.
@@ -3143,9 +3165,7 @@ def _merge_session_projection(
         # the two figures have different bases (the prior's wh may already hold
         # an earlier epoch, and the block's may be the accumulation).
         merged["wh"] = existing_wh + delta
-        merged["counter_close_wh"] = (
-            max(previous_close, block_close) if credited_seed_step or settled_continuation else block_close
-        )
+        merged["counter_close_wh"] = max(previous_close, block_close) if credited_seed_step else block_close
         trim_wh = _stale_seed_trim(block_seed_wh, block_first_step_wh, previous_close)
         trimmed_note = ""
         if trim_wh is not None:
