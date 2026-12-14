@@ -1609,6 +1609,7 @@ class StatusTracker:
             log(f"session lookup failed ({exc.__class__.__name__}: {exc}){suffix}")
             return False
         resumed = target is not None and target is resume_target
+        active_target = self._checkpoint_target
         intervals = record.get("intervals")
         try:
             merged, seed_represented, trim_wh = _merge_session_projection(
@@ -1619,8 +1620,9 @@ class StatusTracker:
                 resume_wh=resume_wh if resumed else None,
                 checkpoint=checkpoint,
                 latched_merge=(
-                    target is self._checkpoint_target
-                    if self._checkpoint_target is not None else None
+                    target is active_target
+                    if active_target is not None and (resumed or target is not active_target)
+                    else None
                 ),
                 **merge_facts,
             )
@@ -1635,8 +1637,19 @@ class StatusTracker:
         merged_id = merged.pop("_id", None)
         if checkpoint and not intervals and merged_id is None:
             return True
+        if active_target is not None and active_target is target and not resumed and merged_id is None:
+            # A periodic merge borrowed an older closed row. New evidence can
+            # make the ordinary close split. Don't roll the saved energy back
+            # mid-block; restore the old row by CAS before writing the split.
+            if checkpoint:
+                return False
+            if not self._write_session(
+                target.id, candidate, target=target, checkpoint=True, write_timeout=write_timeout,
+            ):
+                return False
+            active_target = None
         id_start = merge_facts["plug_in_started_at"] if disconnected else merged["started_at"]
-        destination = self._checkpoint_target or (
+        destination = active_target or (
             target if merged_id is not None else _SessionTarget(str(int(id_start.timestamp())))
         )
         session_id = destination.id

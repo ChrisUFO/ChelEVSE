@@ -176,6 +176,43 @@ class SessionCheckpointTests(unittest.TestCase):
 
         self.assertEqual(run(True), run(False))
 
+    def test_reset_after_idle_reboot_revokes_provisional_checkpoint_merge(self):
+        def run(periodic):
+            self.db = FakeDB()
+            self.tracker = bridge.StatusTracker(self.db)
+            self.now, self.clock = self.start, 1000
+            self.begin()
+            self.tick(1, 6000, 3600)
+            old_id, old_row = self.only()
+            self.restart(state=1)
+            for wh, elapsed, step in ((6000, 3600, 600), (6100, 3900, 300),
+                                      (0, 0, 10), (100, 300, 300)):
+                self.tick(3, wh, elapsed, seconds=step)
+                if periodic:
+                    self.tracker.consider_session_checkpoint()
+                    if wh == 6100:
+                        early_id, early = self.only()
+                        self.assertEqual(early_id, old_id)
+                        self.assertIs(early["open"], True)
+                        self.assertEqual(early["wh"], 6100)
+                    elif wh == 100:
+                        self.assertEqual(self.only(), (early_id, early))
+            self.tick(1, 100, 300, seconds=10)
+            rows = self.db.data["sessions"]
+            self.assertEqual(rows[old_id], old_row)
+            self.assertEqual(len(rows), 2)
+            for row in rows.values():
+                self.assertFalse({"open", "writer", "seq"} & row.keys())
+                self.assertEqual(row["wh"], sum(iv["wh"] for iv in row["intervals"]))
+            self.assertEqual(sorted(row["wh"] for row in rows.values()), [200, 6000])
+            self.assertEqual(sum(row["wh"] for row in rows.values()), 6200)
+            new = next(row for key, row in rows.items() if key != old_id)
+            self.assertEqual(new["counter_close_wh"], 100)
+            self.assertEqual(len(new["intervals"]), 1)
+            return rows
+
+        self.assertEqual(run(False), run(True))
+
     def test_repeated_periodic_ack_loss_does_not_duplicate_writes_or_rebase(self):
         self.begin()
         self.tick(1, 6000, 3600)
