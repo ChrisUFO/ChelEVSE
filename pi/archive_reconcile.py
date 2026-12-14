@@ -198,7 +198,8 @@ class SessionBasisTracker(StatusTracker):
 
     The tracker passes its allowed per-tick delta through
     ``_attribute_session_delta`` after applying the interval and plug-in
-    guards, so restored-counter jumps never reach the basis. Diffing
+    guards, including corroborated close growth at the close observation
+    instant. Restored-counter jumps never reach the basis. Diffing
     ``session_wh`` across the call used to give the
     same answer because the total only ever moved by ``+= delta``, but a
     plug-in boundary now restarts it at zero before the tick's own step is
