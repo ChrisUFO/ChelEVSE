@@ -107,9 +107,10 @@ class PublisherTests(unittest.TestCase):
             if ref.collection == "history":
                 self.assert_marker_rpc(kwargs)
                 self.assertIsNotNone(option)
-            update(ref, fields, option=option, **kwargs)
+            result = update(ref, fields, option=option, **kwargs)
             if ref.collection == "history" and "closed_at" in fields:
                 self.db.data["history"][ref.id]["closed_at"] = self.now
+            return result
 
         self.enterContext(mock.patch.object(FakeDocument, "get", observe_read))
         self.enterContext(mock.patch.object(FakeDocument, "update", observe_update))
@@ -495,6 +496,8 @@ class PublisherTests(unittest.TestCase):
         self.assertFalse(tracker.session_recovery_pending)
         self.assertFalse(self.marker_writes())
         self.observe(state=1, session=6100, elapsed=3720, vehicle=1)
+        self.assertFalse(tracker.pending_sessions)
+        self.assertNotIn("open", self.db.data["sessions"]["overnight"])
         self.observe(state=1, session=6100, elapsed=3720, vehicle=1)
         self.assertEqual([day for day, _, _ in self.marker_writes()], [DAY])
 
