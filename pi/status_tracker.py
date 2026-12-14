@@ -472,6 +472,7 @@ class StatusTracker:
         self.charging_stopped_at = None
         self.stamp_write_pending = False
         self.stamp_adopted = False
+        self._stop_observation = None
 
     def seed(self):
         """Seed state from status/current; return True when the read worked.
@@ -518,6 +519,8 @@ class StatusTracker:
             self.has_state = _is_number(state)
             self.session_energy = data.get("session_energy")
             self.elapsed = data.get("elapsed")
+            if self._stop_observation is None:
+                self._stop_observation = (state, self.session_energy)
             if state == 3:
                 if _is_number(self.session_energy) and self.session_energy > 0:
                     self.last_charging_energy = self.session_energy
@@ -784,6 +787,7 @@ class StatusTracker:
             _localnow() if observed_local is None else observed_local,
             total_step_wh, total_step_accepted,
         )
+        self._observe_stop_stamp(data, observation[3])
         self._deferred_observations.append(observation)
         if not self._resume_open_session():
             return
@@ -948,7 +952,6 @@ class StatusTracker:
             # goes quiet. An empty accumulator is a no-op, so an interval
             # flush that just fired cannot double it.
             self.history.flush("session close", write_timeout=write_timeout)
-            self._note_stop_stamp(data, observed_at)
         if (
             state != 3 and self.vehicle_absent_ticks >= VEHICLE_GONE_TICKS
             and self._resumed_tail and self.open_interval is None and self._resume_target is not None
@@ -957,20 +960,6 @@ class StatusTracker:
             self._resumed_tail = False
             self._resume_close_at = None
             self._checkpoint_base = self._checkpoint_target = None
-        # A session reset while charging had already stopped (the vehicle
-        # disconnected after a plugged-in-complete stretch): the counters
-        # zeroed, so the plug-in is over and its stop stamp is void. The
-        # same energy gate the web's hold uses, so the field is meaningful
-        # exactly while a later snapshot could still adopt it. A stop tick
-        # that disconnects outright is covered by _note_stop_stamp above.
-        new_energy = data.get("session_energy")
-        if (
-            state != 3
-            and _is_number(self.session_energy)
-            and self.session_energy > 0
-            and not (_is_number(new_energy) and new_energy > 0)
-        ):
-            self.charging_stopped_at = None
         self.previous_state = state
         self.has_state = True
         self.state = state
@@ -1519,12 +1508,6 @@ class StatusTracker:
             }
             baseline = f"{float(current):.0f} Wh" if _is_number(current) else "unknown"
             log(f"interval opened: baseline {baseline}")
-            # A new charging block voids the previous block's stop stamp: the
-            # web re-anchors on this block's own writes, and the next stop
-            # restamps. Cleared here rather than on the state edge so the
-            # restart-mid-charge case (no state change, but no open interval
-            # either) clears too.
-            self.charging_stopped_at = None
         if opening_growth_gap is not None:
             # A checkpoint on the opening tick needs the measured raw span.
             self.open_interval["span_gap"] = opening_growth_gap
@@ -1566,25 +1549,23 @@ class StatusTracker:
                 self.block_first_step_wh = delta
             self._seed_step_pending = measured_from_seed and reading == self.block_seed_wh
 
-    def _note_stop_stamp(self, data, observed_at):
-        """Record ``charging_stopped_at`` on the charging-state stop edge.
-
-        The edge the session machinery already sees (``_finalize_session``
-        runs beside this): charging ended, and ``vehicle`` says whether the
-        plug-in continues. Still connected -- the plugged-in-complete end
-        state the web's frozen anchor covers -- stamps the stop instant and
-        asks the sink for one prompt write; disconnected is the session's
-        own end, when the counters zero and there is nothing to anchor (the
-        web hides the figure on reset regardless), so any earlier stamp from
-        the same plug-in is cleared instead. The stamp is the observation
-        time of the first not-charging tick, the same convention a closed
-        interval's ``ended_at`` uses.
-        """
-        if _vehicle_connected(data):
-            self.charging_stopped_at = observed_at
-            self.stamp_write_pending = True
-            self.stamp_adopted = True
-        else:
+    def _observe_stop_stamp(self, data, observed_at):
+        """Update the status anchor on intake, never from session replay."""
+        previous_state, previous_energy = self._stop_observation or (None, None)
+        state, energy = data.get("state"), data.get("session_energy")
+        self._stop_observation = (state, energy)
+        if state == 3:
+            self.charging_stopped_at = None
+            return
+        if previous_state == 3:
+            if _vehicle_connected(data):
+                self.charging_stopped_at = observed_at
+                self.stamp_write_pending = True
+                self.stamp_adopted = True
+            else:
+                self.charging_stopped_at = None
+        # A reset while paused removes the energy the web would anchor.
+        if _usable_opening(previous_energy) is not None and _usable_opening(energy) is None:
             self.charging_stopped_at = None
 
     def _close_interval(self, *, detach=True, ended_at=None, closed_boot=None, energy_wh=None):

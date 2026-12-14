@@ -4515,6 +4515,28 @@ class CloseTickCreditTests(unittest.TestCase):
                         self.assertEqual([iv["wh"] for iv in row["intervals"]], [1000, 50] if growth else [1000])
                         self.assertEqual(basis.basis_for_day("2026-12-07"), growth)
 
+    def test_a_buffered_stop_publishes_its_own_stamp_before_shutdown_replay(self):
+        self.seed_settled_prefix(True)
+        with mock.patch.object(self.tracker, "_latest_session", side_effect=OSError("unavailable")):
+            self.tick(3, 500, 1810, 700, fresh=False)
+            self.tick(2, 550, 2110, 700.05, step=300)
+            self.tick(3, 550, 2120, 700.05, fresh=False)
+            self.tick(3, 1025, 2840, 700.525, step=720)
+            self.sink.force_write()
+            charging_stamp = self.db.data["status"]["current"].get("charging_stopped_at")
+            self.tick(2, 1050, 2850, 700.55)
+            self.sink.force_write()
+            live_stamp = self.db.data["status"]["current"]["charging_stopped_at"]
+        stopped_at = self.now
+        self.sink.drain_history()
+        rebooted = bridge.StatusTracker(self.db)
+        self.assertTrue(rebooted.seed())
+        self.assertEqual(self.db.data["sessions"]["prefix"]["ended_at"], stopped_at)
+        self.assertIsNone(charging_stamp)
+        self.assertEqual(live_stamp, stopped_at)
+        self.assertEqual(self.tracker.charging_stopped_at, stopped_at)
+        self.assertEqual(rebooted.charging_stopped_at, stopped_at)
+
     def test_a_buffered_charging_tick_keeps_its_status_receipts_on_replay(self):
         def run(fail):
             self.now = datetime(2026, 12, 7, 20, tzinfo=UTC)
