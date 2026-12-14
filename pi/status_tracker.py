@@ -295,6 +295,10 @@ class StatusTracker:
         # because no tick supplied it.
         self.interval_energy_fresh = False
         self.interval_seen_at = None
+        self.interval_fresh_at = None
+        self.raw_seen_at = self.raw_reading_wh = None
+        self.deliverable_w = None
+        self._deliverable_pilot_voltage = None
         # The plug-in's energy accumulated per tick (the same allowed deltas
         # ``_track_interval`` attributes), summed across the counter's epochs.
         # While the charger's session_energy stays monotone it equals the
@@ -452,6 +456,7 @@ class StatusTracker:
             return False
         if not isinstance(data, dict):
             data = {}
+        self._note_capability(data)
         total = data.get("total_energy")
         if _is_number(total):
             self.total_energy = float(total)
@@ -785,6 +790,9 @@ class StatusTracker:
             self._flush_pending_session(write_timeout=write_timeout)
             self._retry_close_candidate(write_timeout=write_timeout)
         state = data.get("state")
+        self._note_capability(data)
+        step_gap = None if self.interval_fresh_at is None else max(0, now - self.interval_fresh_at)
+        raw_gap = None if self.raw_seen_at is None else max(0, now - self.raw_seen_at)
         previous_energy = self.interval_energy
         # Seconds between the two charging readings a step is measured across.
         # A monotonic timebase, so a wall-clock jump cannot inflate the
@@ -822,6 +830,7 @@ class StatusTracker:
                 if counter_fresh and _usable_reading(energy) is not None:
                     self._seed_only = False
                     self.interval_seen_at = now if self.interval_seen_at is None else max(self.interval_seen_at, now)
+                    self.interval_fresh_at = now if self.interval_fresh_at is None else max(self.interval_fresh_at, now)
             elapsed = data.get("elapsed")
             if _is_number(elapsed) and elapsed >= 0:
                 self.last_charging_elapsed = elapsed
@@ -829,6 +838,7 @@ class StatusTracker:
         connected = None if vehicle is None else vehicle != 0
         delta = self._track_interval(
             state == 3, previous_energy, gap, connected, observed_at, now,
+            step_gap=step_gap, raw_gap=raw_gap,
         )
         self._attribute_session_delta(delta, observed_local)
         if delta > 0:
@@ -889,6 +899,8 @@ class StatusTracker:
         # baseline the continuation rule had just removed.
         reading = _usable_reading(self.session_energy) if counter_fresh else None
         if reading is not None:
+            self.raw_seen_at = now if self.raw_seen_at is None else max(self.raw_seen_at, now)
+            self.raw_reading_wh = reading
             if self.live_reading_wh is not None:
                 pair = max(self.live_reading_wh, reading)
                 if self.live_consecutive_wh is None or pair < self.live_consecutive_wh:
@@ -927,7 +939,18 @@ class StatusTracker:
     def _attribute_session_delta(self, delta, observed_local):
         """Hook for archive reconciliation's per-observation basis."""
 
-    def _track_interval(self, charging, previous_energy, gap, connected, observed_at, now):
+    def _note_capability(self, data):
+        pilot = _usable_opening(data.get("pilot"))
+        voltage = _usable_opening(data.get("voltage"))
+        if pilot is None or voltage is None:
+            return
+        power_w = _usable_opening(pilot * voltage)
+        if power_w is not None and (self.deliverable_w is None or power_w > self.deliverable_w):
+            self.deliverable_w = power_w
+            self._deliverable_pilot_voltage = pilot, voltage
+
+    def _track_interval(self, charging, previous_energy, gap, connected, observed_at, now,
+                        *, step_gap=None, raw_gap=None):
         """Open a charging interval on the edge and attribute this tick to it.
 
         An interval starts when the bridge first sees state 3 (the charger's
