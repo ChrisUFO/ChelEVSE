@@ -4652,6 +4652,26 @@ class RestoredCounterTests(unittest.TestCase):
                 self.assertEqual([call.args[0] for call in basis.observe.call_args_list], [700])
                 self.assertFalse(self.lines("interval step dropped"))
 
+    def test_first_fresh_replug_uses_same_carry_rule_with_or_without_cached_opening(self):
+        for landing, gap, expected_wh in ((9607, 20, 700), (700, 1210, 1400)):
+            for opening in ("direct", "missing", "cached"):
+                with self.subTest(landing=landing, opening=opening):
+                    self.db = FakeDB()
+                    basis = mock.Mock()
+                    self.tracker = bridge.SessionBasisTracker(self.db, basis=basis)
+                    self.journal.reset_mock()
+                    for _ in range(2):
+                        self.tick(1, 9557, vehicle=0)
+                    if opening != "direct":
+                        self.tick(3, 0 if opening == "cached" else None, fresh=opening != "cached")
+                    self.tick(3, landing, step=gap - (10 if opening != "direct" else 0))
+                    self.tick(3, landing + 700, 1200, step=1200)
+                    self.tick(1, landing + 700, 1200, vehicle=0)
+                    self.assert_figures(expected_wh, [700], landing + 700)
+                    self.assertEqual([call.args[0] for call in basis.observe.call_args_list], [700])
+                    self.assertFalse(self.lines("interval counter rolled back"))
+                    self.assertFalse(self.lines("interval counter rebaselined"))
+
     def test_checkpoint_correction_survives_missing_timer_or_plateau(self):
         for missing_timer in (True, False):
             with self.subTest(missing_timer=missing_timer):
@@ -4732,6 +4752,33 @@ class RestoredCounterTests(unittest.TestCase):
         self.tick(2, 2800, 4800)
         self.assertEqual(self.assert_figures(2800, [2100, 700], 2800), session_id)
         self.assertEqual(basis.basis_for_day(self.now.date().isoformat()), 700)
+
+    def test_rebased_counter_revisiting_a_cleared_seed_does_not_trim_live_energy(self):
+        from archive_reconcile import SessionBasisAccumulator
+
+        for checkpoint in (False, True):
+            with self.subTest(checkpoint=checkpoint):
+                self.db = FakeDB()
+                self.tracker = bridge.StatusTracker(self.db)
+                self.journal.reset_mock()
+                session_id = self.settled_prefix_then_restart_idle()
+                basis = SessionBasisAccumulator()
+                self.restart(3, 1400, 3600, basis=basis)
+                self.tick(3, 0, 3600)
+                self.tick(3, 0, 3600)
+                for i in range(1, 4):
+                    self.tick(3, 700 * i, 3600 + i * 1200, step=1200)
+                self.tick(3, 12000, 7210)
+                self.tick(3, 12700, 8410, step=1200)
+                if checkpoint:
+                    self.tracker.checkpoint_session("test", force=True)
+                    key, row = self.only()
+                    self.assertEqual((key, row["wh"], row["open"]), (session_id, 4900, True))
+                    self.assertEqual([iv["wh"] for iv in row["intervals"]], [2100, 2800])
+                self.tick(2, 12700, 8410)
+                self.assertEqual(self.assert_figures(4900, [2100, 2800], 12700), session_id)
+                self.assertEqual(basis.basis_for_day(self.now.date().isoformat()), 2800)
+                self.assertFalse(self.lines("stale seed step trimmed"))
 
     def test_resume_corrects_timerless_baseline_without_a_live_energy_sample(self):
         self.tick(3, 0)
