@@ -158,7 +158,7 @@ class SessionCheckpointTests(unittest.TestCase):
                 if restart:
                     self.stop()
                     session_id, checkpoint = self.only()
-                    self.assertEqual(checkpoint["wh"], 6000)
+                    self.assertEqual((checkpoint["wh"], checkpoint["counter_close_wh"]), (6000, 0))
                     self.restart()
                 self.tick(3, 2000, 4501)
                 self.tick(1, 2000, 4501)

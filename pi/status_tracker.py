@@ -156,6 +156,7 @@ class StatusTracker:
         self._open_retry_at = 0.0
         self._deferred_observations = []
         self._boot_open = None
+        self._boot_zero_seen = False
         self.boot_session_prefix = None
         self._resume_target = None
         self._resume_wh = None
@@ -428,11 +429,17 @@ class StatusTracker:
         vehicle = data.get("vehicle")
         charging = state == 3
         stored = target.stored
-        close = _usable_counter_close(stored.get("counter_close_wh"))
+        close = _usable_reading(stored.get("counter_close_wh"))
+        witnessed_zero = False
         if charging:
             reading = _usable_reading(data.get("session_energy"))
-            if not counter_fresh or reading is None or (reading == 0 and close):
+            if not counter_fresh or reading is None:
                 return False
+            if reading == 0 and close:
+                witnessed_zero = self._boot_zero_seen
+                self._boot_zero_seen = True
+                if not witnessed_zero:
+                    return False
         elif not (_is_number(state) and vehicle_fresh and _usable_reading(vehicle) is not None):
             return False
 
@@ -454,6 +461,15 @@ class StatusTracker:
             self._resumed_tail = charging
             log(f"session resumed: {target.id} left open at {wh:g} Wh (close {close:g} Wh)")
             if charging:
+                if witnessed_zero:
+                    # Meter the new epoch from zero and let the merge policy
+                    # decide split/fuse using both fresh zero observations.
+                    self.interval_energy = self.block_seed_wh = 0.0
+                    self.live_reading_wh = 0.0
+                elif close == 0:
+                    # A zero captured inside the old block is a baseline,
+                    # not a clear witnessed across the restart.
+                    self.session_wh_reset_seen = True
                 self._checkpoint_base = ({**stored, "_id": target.id}, target)
                 return True
 
@@ -1089,7 +1105,9 @@ class StatusTracker:
         the charger's raw ``session_energy`` at this document's last usable
         reading — the same figure ``wh`` falls back to, ``energy`` here: the
         last charging observation when it reported a positive figure,
-        otherwise the close tick's own positive figure. It is written on every
+        otherwise the close tick's own positive figure. An open checkpoint
+        may store an observed in-block zero as its continuation baseline.
+        It is otherwise written on every
         session write (a new document, a merged one, a pending retry) and
         omitted when this write's own record has no usable raw figure, which
         includes a close whose last charging reading is a zeroed counter and
@@ -1116,6 +1134,13 @@ class StatusTracker:
         energy = self.last_charging_energy
         elapsed = self.last_charging_elapsed
         resume_tail = self._resumed_tail
+        seed_only = (
+            block_seed_wh is not None and self.open_interval is None and energy == block_seed_wh
+        )
+        checkpoint_zero = (
+            checkpoint and energy == 0 and self.interval_energy_fresh
+            and (self.session_wh_reset_seen or self.session_wh_carried)
+        )
         if not checkpoint:
             self.block_open_wh = None
             self.block_seed_wh = None
@@ -1200,7 +1225,7 @@ class StatusTracker:
             log(f"session lookup failed ({exc.__class__.__name__}: {exc})")
             return
         resumed = target is not None and target is self._resume_target
-        if resume_tail and energy is None and not intervals:
+        if resume_tail and energy is None and not intervals and not checkpoint_zero:
             # No usable post-boot close or growth: retain the checkpoint's
             # pair and figures. Only the marker needs to be finalized.
             if not checkpoint:
@@ -1240,6 +1265,17 @@ class StatusTracker:
         if merged is None:
             return
         merged_id = merged.pop("_id", None)
+        if seed_only and merged_id is None and candidate and candidate.get(OPEN_FIELD) is not True:
+            coverage = _usable_counter_close(candidate.get("counter_close_wh"))
+            if coverage is None:
+                coverage = _usable_reading(candidate.get("wh"))
+            archived_end = candidate.get("ended_at")
+            if (
+                coverage is not None and coverage >= block_seed_wh
+                and isinstance(archived_end, datetime) and archived_end <= ended_at
+            ):
+                log(f"session seed replay already archived in {candidate['_id']}; skipped duplicate")
+                return
         if checkpoint and not intervals and merged_id is None:
             return
         id_start = self.plug_in_started_at if self._boot_disconnect else merged["started_at"]
@@ -1248,6 +1284,8 @@ class StatusTracker:
         )
         session_id = destination.id
         if checkpoint:
+            if checkpoint_zero:
+                merged["counter_close_wh"] = 0.0
             self._checkpoint_base = (candidate, target)
             self._checkpoint_target = destination
             self._seq += 1
