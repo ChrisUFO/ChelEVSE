@@ -322,7 +322,7 @@ class PublisherTests(unittest.TestCase):
         self.assertTrue(due)
         self.assertFalse(self.sink.publish_heartbeat(watermark))
         self.assertTrue(self.sink.publish_pending())
-        self.assertEqual(self.db.writes[-1][1:], ("status", "current", {"local_date": DAY}, True))
+        self.assertEqual(self.db.writes[-1], ("update", "status", "current", {"local_date": DAY}, None))
         self.assertEqual(self.db.data["status"]["current"], {**current, "local_date": DAY})
         self.assertEqual(
             (self.sink._published_applies, self.sink.policy.last_write_at), original_watermarks,
@@ -647,6 +647,21 @@ class PublisherTests(unittest.TestCase):
         self.observe()
         self.observe()
         self.assertEqual(len(self.marker_writes()), 1)
+
+    def test_reopen_only_midnight_cannot_extend_the_first_eligible_history_window(self):
+        self.sink = self.new_sink(historical_days=None)
+        old_day = "2026-08-03"
+        self.db.data["history"][old_day] = dict(DAY_DOC)
+        tracker = self.sink.tracker
+        self.now = datetime(2026, 11, 1, 23, 59, tzinfo=UTC)
+        with mock.patch.object(FakeQuery, "stream", side_effect=RuntimeError("offline")):
+            self.observe()
+        self.now += timedelta(minutes=2)
+        self.sink.drain_history()
+        tracker._open_retry_at = 0
+        self.observe()
+        self.assertNotIn("closed_at", self.db.data["history"][old_day])
+        self.assertNotIn(old_day, self.marker_reads)
 
     def test_pending_or_lock_failure_prevents_a_close(self):
         tracker = self.sink.tracker

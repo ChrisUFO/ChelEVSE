@@ -67,7 +67,7 @@ class RepairBoundsTests(unittest.TestCase):
             historical_days=3,
         )
         with mock.patch("day_close.log"):
-            publisher.check(tracker)
+            publisher.check(tracker, observation_day=datetime(2026, 11, 4, tzinfo=UTC).date())
         closed = dict(self.db.data["history"][day])
         self.assertEqual(closed["kwh"], closed["closed_kwh"])
         self.assertIsNotNone(closed["closed_at"])

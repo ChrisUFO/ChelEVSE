@@ -91,7 +91,7 @@ class DayClosePublisher:
         except Exception as exc:
             log(f"history close check has no local day ({exc}); will retry")
             return False
-        startup = self._next_day is None
+        startup = self._next_day is None and settlement_ready and observation_day is not None
         if startup:
             self._next_day = today - timedelta(days=self.historical_days)
         if observation_day is not None:
@@ -99,13 +99,14 @@ class DayClosePublisher:
             yesterday = today - timedelta(days=1)
             if self._last_observed_day == yesterday and yesterday not in self._bounds:
                 self._bounds[yesterday] = (_local_midnight(yesterday), _local_midnight(today))
+                self._candidates.setdefault(yesterday, float("-inf"))
             self._last_observed_day = observation_day
         if today != self._last_today:
             # A marked day can become current at startup or on either leg of a clock replay.
             self._reopens.setdefault(today, float("-inf"))
         self._last_today = today
         for _ in range(CATCH_UP_DAYS):
-            if self._next_day >= today:
+            if self._next_day is None or self._next_day >= today:
                 break
             self._candidates.setdefault(self._next_day, float("-inf"))
             self._next_day += timedelta(days=1)
@@ -113,8 +114,7 @@ class DayClosePublisher:
             day = date.fromisoformat(day_id)
             # A clock rollback can touch an already-enrolled date that is
             # temporarily not in the past. Retain it until the date elapses.
-            if day < today or day < self._next_day:
-                self._candidates.setdefault(day, float("-inf"))
+            self._candidates.setdefault(day, float("-inf"))
         reason = drained_on
         if reason is None:
             reason = "startup catch-up" if startup else "status observation"
