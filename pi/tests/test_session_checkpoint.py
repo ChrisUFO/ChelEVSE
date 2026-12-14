@@ -292,6 +292,16 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assert_closed(6000)
 
     def test_restart_with_stale_charging_status_after_marker_removal(self):
+        def archive_proof():
+            rows = self.db.data["sessions"]
+            session_id, record = self.only()
+            return session_id, record["wh"], sum(iv["wh"] for iv in record["intervals"]), sum(
+                row["wh"] for row in rows.values()
+            )
+
+        self.begin()
+        self.tick(1, 6000, 3600)
+        uninterrupted = archive_proof()
         for removal in ("normal close", "lost final close ack", "vehicle left"):
             for restart in (False, True):
                 with self.subTest(removal=removal, restart=restart):
@@ -318,6 +328,7 @@ class SessionCheckpointTests(unittest.TestCase):
                     self.assertEqual(sum(row["wh"] for row in rows.values()), 6000)
                     self.assertEqual(self.only()[0], session_id)
                     self.assertEqual(self.assert_closed(6000), expected)
+                    self.assertEqual(archive_proof(), uninterrupted)
 
     def test_first_idle_seed_above_archived_close_still_writes(self):
         self.begin()
@@ -373,9 +384,27 @@ class SessionCheckpointTests(unittest.TestCase):
         self.begin()
         with mock.patch.object(FakeQuery, "stream", side_effect=RuntimeError("offline")):
             self.tick(1, 6000, 3600)
+        ended = self.now
         self.assertFalse(self.db.data.get("sessions"))
-        self.tick(1, 6000, 3600)
-        self.assert_closed(6000)
+        self.tick(1, 0, 0, vehicle=0)
+        record = self.assert_closed(6000)
+        self.assertEqual(record["ended_at"], ended)
+        self.assertEqual(record["intervals"][0]["ended_at"], ended)
+
+    def test_shutdown_retries_completed_blocks_in_order_after_candidate_reads_recover(self):
+        self.begin()
+        with mock.patch.object(FakeQuery, "stream", side_effect=RuntimeError("offline")):
+            self.tick(1, 0, 0, vehicle=0)
+            self.tick(1, 0, 0, vehicle=0)
+            self.tick(3, 0, 0)
+            self.tick(3, 2000, 900)
+            self.tick(1, 2000, 900)
+        self.assertFalse(self.db.data.get("sessions"))
+        self.stop()
+        rows = list(self.db.data["sessions"].values())
+        self.assertEqual([row["wh"] for row in rows], [6000, 2000])
+        for row in rows:
+            self.assertEqual(sum(iv["wh"] for iv in row["intervals"]), row["wh"])
 
     def test_retirement_does_not_strip_a_different_marker_generation(self):
         self.begin()

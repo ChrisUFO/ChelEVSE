@@ -9,8 +9,10 @@ dependencies.
 
 import math
 import time
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import partial
 from uuid import uuid4
 
 from firebase_admin import firestore
@@ -147,6 +149,7 @@ class StatusTracker:
         self.seed_retry_at = 0.0
         self.pending_sessions = {}
         self._pending_targets = {}
+        self._closes_waiting_for_candidate = deque()
         self.writer = uuid4().hex
         self._seq = 0
         self._checkpoint_base = None
@@ -557,7 +560,10 @@ class StatusTracker:
 
     @property
     def session_recovery_pending(self):
-        return not self._open_lookup_done or self._boot_open is not None or self._retiring_marker is not None
+        return (
+            not self._open_lookup_done or self._boot_open is not None
+            or self._retiring_marker is not None or bool(self._closes_waiting_for_candidate)
+        )
 
     @property
     def open_session_started_at(self):
@@ -584,6 +590,7 @@ class StatusTracker:
         # the flag below, before the finalize that needs it.
         self.plug_in_live_before = self.plug_in_live
         self._flush_pending_session(write_timeout=write_timeout)
+        self._retry_close_candidate(write_timeout=write_timeout)
         state = data.get("state")
         previous_energy = self.interval_energy
         # Seconds between the two charging readings a step is measured across.
@@ -1093,11 +1100,11 @@ class StatusTracker:
             )
         return [{"started_at": started_at, "ended_at": ended_at, "wh": float(wh)}]
 
-    def _latest_session(self, *, write_timeout=None):
+    def _latest_session(self, *, resume_target, disconnected, write_timeout=None):
         """Return one arithmetic base and the corresponding CAS target."""
-        if self._boot_disconnect:
+        if disconnected:
             return None, None
-        target = self._resume_target
+        target = resume_target
         session_id = target.id if target is not None else self._last_finalized_session_id
         pending = self.pending_sessions.get(session_id)
         if pending is not None:
@@ -1265,54 +1272,85 @@ class StatusTracker:
             record["counter_close_wh"] = raw_close
         if intervals:
             record["intervals"] = intervals
+        merge_facts = dict(
+            plug_in_live=self.plug_in_live_before,
+            block_carried=self.block_carried,
+            plug_in_started_at=self.plug_in_started_at,
+            opened_after_disconnect=self.plug_in_opened_after_disconnect,
+            block_open_wh=block_open_wh,
+            block_seed_wh=block_seed_wh,
+            block_first_step_wh=block_first_step_wh,
+            block_open_live=block_open_live,
+            block_step_rejected=block_step_rejected,
+            carried_accumulation=self.session_wh_carried,
+            reset_seen=self.session_wh_reset_seen,
+            live_pair_wh=self.live_consecutive_wh,
+            resume_tail=resume_tail,
+        )
+        project = partial(
+            self._project_session, record, _vehicle_connected(data), merge_facts,
+            checkpoint=checkpoint, seed_only=seed_only, checkpoint_zero=checkpoint_zero,
+            disconnected=self._boot_disconnect, resume_target=self._resume_target,
+            resume_wh=self._resume_wh,
+        )
+        if not checkpoint:
+            self._boot_disconnect = False
+            # Even if its read fails, this completed block owns these facts;
+            # later observations belong to the next block, not to its retry.
+            self.live_consecutive_wh = self.live_reading_wh = None
+            if self._closes_waiting_for_candidate or not project(write_timeout=write_timeout):
+                self._closes_waiting_for_candidate.append(project)
+        else:
+            project(write_timeout=write_timeout)
+
+    def _project_session(
+        self, record, vehicle_connected, merge_facts, *, checkpoint, seed_only, checkpoint_zero,
+        disconnected, resume_target, resume_wh, write_timeout,
+    ):
+        """Return false only when the completed facts still need a candidate read."""
         try:
             candidate, target = (
                 self._checkpoint_base if self._checkpoint_base is not None
-                else self._latest_session(write_timeout=write_timeout)
+                else self._latest_session(
+                    resume_target=resume_target, disconnected=disconnected, write_timeout=write_timeout,
+                )
             )
         except Exception as exc:
-            log(f"session lookup failed ({exc.__class__.__name__}: {exc})")
-            return
-        resumed = target is not None and target is self._resume_target
-        if resume_tail and energy is None and not intervals and not checkpoint_zero:
+            suffix = "" if checkpoint else "; close retained for retry"
+            log(f"session lookup failed ({exc.__class__.__name__}: {exc}){suffix}")
+            return False
+        resumed = target is not None and target is resume_target
+        intervals = record.get("intervals")
+        if (
+            merge_facts["resume_tail"] and "counter_close_wh" not in record
+            and not intervals and not checkpoint_zero
+        ):
             # No usable post-boot close or growth: retain the checkpoint's
             # pair and figures. Only the marker needs to be finalized.
             if not checkpoint:
                 self._close_open_document(target, write_timeout=write_timeout)
                 self._checkpoint_base = self._checkpoint_target = None
-            return
+            return True
         try:
             merged = _merge_session(
                 candidate,
                 record,
-                _vehicle_connected(data),
-                plug_in_live=self.plug_in_live_before,
-                block_carried=self.block_carried,
-                plug_in_started_at=self.plug_in_started_at,
-                opened_after_disconnect=self.plug_in_opened_after_disconnect,
-                block_open_wh=block_open_wh,
-                block_seed_wh=block_seed_wh,
-                block_first_step_wh=block_first_step_wh,
-                block_open_live=block_open_live,
-                block_step_rejected=block_step_rejected,
-                carried_accumulation=self.session_wh_carried,
-                reset_seen=self.session_wh_reset_seen,
-                live_pair_wh=self.live_consecutive_wh,
+                vehicle_connected,
                 resumed=resumed,
-                resume_wh=self._resume_wh if resumed else None,
-                resume_tail=resume_tail,
+                resume_wh=resume_wh if resumed else None,
                 checkpoint=checkpoint,
                 latched_merge=(
                     target is self._checkpoint_target
                     if self._checkpoint_target is not None else None
                 ),
+                **merge_facts,
             )
         except (TypeError, ValueError) as exc:
             # A corrupt previous record must not cost us the current session.
             log(f"session merge skipped ({exc.__class__.__name__}: {exc})")
             merged = dict(record)
         if merged is None:
-            return
+            return True
         merged_id = merged.pop("_id", None)
         if seed_only and merged_id is None and candidate and candidate.get(OPEN_FIELD) is not True:
             coverage = _usable_counter_close(candidate.get("counter_close_wh"))
@@ -1320,14 +1358,14 @@ class StatusTracker:
                 coverage = _usable_reading(candidate.get("wh"))
             archived_end = candidate.get("ended_at")
             if (
-                coverage is not None and coverage >= block_seed_wh
-                and isinstance(archived_end, datetime) and archived_end <= ended_at
+                coverage is not None and coverage >= merge_facts["block_seed_wh"]
+                and isinstance(archived_end, datetime) and archived_end <= record["ended_at"]
             ):
                 log(f"session seed replay already archived in {candidate['_id']}; skipped duplicate")
-                return
+                return True
         if checkpoint and not intervals and merged_id is None:
-            return
-        id_start = self.plug_in_started_at if self._boot_disconnect else merged["started_at"]
+            return True
+        id_start = merge_facts["plug_in_started_at"] if disconnected else merged["started_at"]
         destination = self._checkpoint_target or (
             target if merged_id is not None else _SessionTarget(str(int(id_start.timestamp())))
         )
@@ -1337,7 +1375,7 @@ class StatusTracker:
             # Retire the previous marker before latching/writing another one.
             cleared = self._close_open_document(target, write_timeout=write_timeout)
             if checkpoint and not cleared:
-                return
+                return True
         if checkpoint:
             if checkpoint_zero:
                 merged["counter_close_wh"] = 0.0
@@ -1347,29 +1385,29 @@ class StatusTracker:
             merged.update({OPEN_FIELD: True, "writer": self.writer, "seq": self._seq})
         else:
             self._checkpoint_base = self._checkpoint_target = None
-            self._boot_disconnect = False
         if split_resume:
-            self._resume_target = self._resume_wh = None
+            if self._resume_target is resume_target:
+                self._resume_target = self._resume_wh = None
             if checkpoint:
                 self._checkpoint_base = (None, None)
                 self._resumed_tail = False
-        # This document becomes the candidate (or, on a failure, the pending
-        # payload that wins the next lookup) a later continuation is compared
-        # with, so the boundary evidence starts again here (#245 PR-2): only
-        # readings observed after this finalize are evidence about the epoch it
-        # closes, and a pair never spans the two sides of a finalized record.
-        # A retry of the pending payload is the same candidate, so it leaves
-        # the pair alone (``_flush_pending_session``) -- otherwise a failed
-        # close's retries would erase the idle readings that witnessed a clear.
         if not checkpoint:
-            self.live_consecutive_wh = None
-            self.live_reading_wh = None
             self._last_finalized_session_id = session_id
         if self._write_session(
             session_id, merged, target=destination, checkpoint=checkpoint,
             write_timeout=write_timeout,
         ) and checkpoint:
             self.open_interval["checkpoint_wh"] = self.open_interval["wh"]
+        return True
+
+    def _retry_close_candidate(self, *, write_timeout=None):
+        if not self._closes_waiting_for_candidate:
+            return True
+        project = self._closes_waiting_for_candidate[0]
+        if not project(write_timeout=write_timeout):
+            return False
+        self._closes_waiting_for_candidate.popleft()
+        return True
 
     def _commit_session(self, target, payload, *, write_timeout, retrying):
         ref = self.db.collection("sessions").document(target.id)
@@ -1477,6 +1515,9 @@ class StatusTracker:
         if self._retiring_marker is not None:
             log(f"session checkpoint skipped on {reason}: marker {self._retiring_marker.id} unresolved")
             return
+        if self._closes_waiting_for_candidate:
+            log(f"session checkpoint skipped on {reason}: previous close candidate unresolved")
+            return
         if any(
             target.stored is not None and target.stored.get(OPEN_FIELD) is True
             and target is not self._checkpoint_target
@@ -1498,6 +1539,9 @@ class StatusTracker:
             self._replay_session_observations(write_timeout=write_timeout)
             if write_timeout() > 0:
                 self._retry_marker_retirement(write_timeout=write_timeout)
+            while self._closes_waiting_for_candidate and write_timeout() > 0:
+                if not self._retry_close_candidate(write_timeout=write_timeout):
+                    break
             timeout = write_timeout()
             if timeout > 0:
                 self.checkpoint_session("shutdown", write_timeout=write_timeout)
