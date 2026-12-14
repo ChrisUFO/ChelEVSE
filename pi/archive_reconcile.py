@@ -652,6 +652,18 @@ class ArchiveReconciler:
             if getattr(sink.tracker, "session_recovery_pending", False):
                 return False
             prefix = getattr(sink.tracker, "boot_session_prefix", None)
+            if prefix is not None and prefix[0] not in records:
+                # The aggregate end can predate the query range after a clock
+                # rollback even though the measured tail intersects the range.
+                try:
+                    snapshot = self.db.collection("sessions").document(prefix[0]).get(
+                        retry=None, timeout=VERDICT_RPC_TIMEOUT,
+                    )
+                except Exception as exc:
+                    log(f"archive reconciliation boot row read failed ({exc}); retrying next tick")
+                    return False
+                if snapshot.exists:
+                    records[snapshot.id] = (snapshot.to_dict() or {}, _version_key(snapshot.update_time))
             boot_version = getattr(sink.tracker, "boot_session_version", None)
             local_bases = dict(getattr(sink.tracker, "boot_local_projection_bases", {}))
             live_days = set(getattr(sink.tracker, "boot_live_days", ()))
