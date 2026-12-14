@@ -115,13 +115,37 @@ class _SessionTarget:
 @dataclass
 class _BootClear:
     marker_id: str
-    generation: tuple
+    generation: tuple | None
     raw_close: float
     retired_version: object = None
 
 
+@dataclass
+class _MarkerObligation:
+    id: str
+    target: _SessionTarget
+    generation: tuple | None
+    attempted_open: dict | None
+    adopted_open: bool = False
+    retirement_attempt: dict | None = None
+    witness: _BootClear | None = None
+    metadata_only: bool = False
+
+    def adopts(self, payload):
+        return self.attempted_open is not None and payload == self.attempted_open
+
+    def authorizes(self, generation):
+        return generation is not None and (
+            generation == self.generation
+            or (self.adopted_open and generation == _session_generation(self.attempted_open))
+        )
+
+
 def _session_generation(payload):
-    if payload and payload.get(OPEN_FIELD) is True and all(payload.get(key) is not None for key in ("writer", "seq")):
+    if (
+        payload and payload.get(OPEN_FIELD) is True
+        and all(payload.get(key) is not None for key in ("writer", "seq"))
+    ):
         return payload["writer"], payload["seq"]
     return None
 
@@ -524,72 +548,111 @@ class StatusTracker:
         self._close_open_document(target, write_timeout=write_timeout)
         return True
 
-    def _close_open_document(self, target, *, write_timeout=None, refresh=False):
-        """Retire this generation only; a conflict cannot release the marker gate."""
-        self._retiring_marker = target
-        fields = {key: firestore.DELETE_FIELD for key in (OPEN_FIELD, "writer", "seq")}
+    def _owe_marker(self, target, *, metadata_only=False):
+        if target is None:
+            return None
+        obligation = self._retiring_marker
+        if obligation is not None:
+            return obligation if obligation.target is target else None
+        generation = _session_generation(target.stored)
+        attempted_open = target.attempted if _session_generation(target.attempted) else None
+        if not attempted_open and (target.stored or {}).get(OPEN_FIELD) is not True and not metadata_only:
+            return None
         witness = self._pause_clear
-        witnessed_generation = (
-            witness is not None and witness.marker_id == target.id
-            and witness.generation == _session_generation(target.stored)
-        )
+        if witness is not None and (witness.marker_id != target.id or witness.generation != generation):
+            witness = None
+        obligation = _MarkerObligation(target.id, target, generation, attempted_open, witness=witness,
+                                       metadata_only=metadata_only)
+        self._retiring_marker = obligation
+        return obligation
+
+    def _close_open_document(self, target, *, write_timeout=None):
+        obligation = self._owe_marker(target, metadata_only=True)
+        if obligation is None:
+            return False
+        return self._probe_marker(obligation, write_timeout=write_timeout, refresh=False)
+
+    def _probe_marker(self, obligation, *, write_timeout, refresh=True):
+        """Resolve exactly the frozen marker, allowing only metadata deletion."""
+        target = obligation.target
+        fields = {key: firestore.DELETE_FIELD for key in (OPEN_FIELD, "writer", "seq")}
+        current = target
+        committed_retirement = False
         try:
-            ref = self.db.collection("sessions").document(target.id)
+            ref = self.db.collection("sessions").document(obligation.id)
             for _ in range(2):
-                if refresh or target.attempted is not None:
+                if refresh or obligation.attempted_open is not None or obligation.retirement_attempt is not None:
                     current = _SessionTarget.from_snapshot(ref.get(**_session_rpc_options(write_timeout)))
-                    own_commit = target.attempted is not None and current.stored == target.attempted
-                    if own_commit:
+                generation = _session_generation(current.stored)
+                if current.stored is None or current.stored.get(OPEN_FIELD) is not True:
+                    if obligation.retirement_attempt is not None and current.stored == obligation.retirement_attempt:
                         self.counter.record("session")
-                    if current.stored is None or current.stored.get(OPEN_FIELD) is not True:
-                        if own_commit:
-                            target.stored, target.version = current.stored, current.version
-                            target.attempted = None
-                            if witnessed_generation:
-                                witness.retired_version = current.version
-                        elif target is self._resume_target:
-                            self._resume_target = self._resume_wh = None
-                        break
-                    if not own_commit and any(
-                        target.stored.get(key) is None or current.stored.get(key) != target.stored[key]
-                        for key in ("writer", "seq")
-                    ):
-                        raise _SessionConflict("marker generation changed")
-                    target.stored, target.version = current.stored, current.version
-                    target.attempted = None
-                if target.version is None:
+                        committed_retirement = True
+                    break
+                if self._hand_back_marker(obligation, current):
+                    return True
+                if obligation.adopts(current.stored):
+                    if not obligation.adopted_open and target.stored != current.stored:
+                        self.counter.record("session")
+                    obligation.adopted_open = True
+                elif not obligation.authorizes(generation):
+                    raise _SessionConflict("marker generation changed")
+                if current.version is None:
                     raise _SessionConflict("marker has no update time")
-                payload = {key: value for key, value in target.stored.items() if key not in fields}
+                payload = {key: value for key, value in current.stored.items() if key not in fields}
                 rpc_options = _session_rpc_options(write_timeout)
-                target.attempted = payload
+                obligation.retirement_attempt = payload
                 try:
                     result = ref.update(
-                        fields, option=self.db.write_option(last_update_time=target.version), **rpc_options,
+                        fields, option=self.db.write_option(last_update_time=current.version), **rpc_options,
                     )
                 except (FailedPrecondition, NotFound):
                     refresh = True
                     continue
-                target.stored, target.version = payload, result.update_time
-                target.attempted = None
-                if witnessed_generation:
-                    witness.retired_version = result.update_time
+                current = _SessionTarget(obligation.id, payload, result.update_time)
+                committed_retirement = True
                 self.counter.record("session")
                 break
             else:
                 raise _SessionConflict("marker CAS retry exhausted")
         except Exception as exc:
             self.counter.note_failure(exc)
-            log(f"session marker retirement pending for {target.id} ({exc}); will retry")
+            log(f"session marker retirement pending for {obligation.id} ({exc}); will retry")
             return False
         self._retiring_marker = None
-        if target is self._resume_target and self._checkpoint_base is None and self._resume_zero is None:
-            self._resume_wh = _usable_reading(target.stored.get("wh"))
-        log(f"session marker retired: {target.id}")
+        if committed_retirement and obligation.witness is not None:
+            obligation.witness.retired_version = current.version
+        if obligation.metadata_only:
+            if committed_retirement:
+                target.stored, target.version, target.attempted = current.stored, current.version, None
+                if target is self._resume_target and self._checkpoint_base is None and self._resume_zero is None:
+                    self._resume_wh = _usable_reading(target.stored.get("wh"))
+            elif target is self._resume_target:
+                self._resume_target = self._resume_wh = None
+        elif target is self._resume_target:
+            self._resume_target = self._resume_wh = None
+        log(f"session marker retired: {obligation.id}")
         return True
 
+    def _hand_back_marker(self, obligation, current):
+        active = self._checkpoint_target
+        generation = _session_generation(current.stored)
+        if (
+            active is not None and active.id == obligation.id and self.open_interval is not None
+            and generation is not None and generation[0] == self.writer
+            and generation not in (obligation.generation, _session_generation(obligation.attempted_open))
+            and (current.stored == active.attempted or current.stored == active.stored)
+        ):
+            if current.stored == active.attempted:
+                self.counter.record("session")
+            active.stored, active.version, active.attempted = current.stored, current.version, None
+            self._retiring_marker = None
+            return True
+        return False
+
     def _retry_marker_retirement(self, *, write_timeout=None):
-        if self._retiring_marker is not None:
-            self._close_open_document(self._retiring_marker, write_timeout=write_timeout, refresh=True)
+        if self._retiring_marker is not None and self._retiring_marker.id not in self.pending_sessions:
+            self._probe_marker(self._retiring_marker, write_timeout=write_timeout)
 
     def maybe_seed(self):
         """Retry a failed seed on later ticks, at most once per interval."""
@@ -1494,6 +1557,11 @@ class StatusTracker:
             and target.stored.get("counter_close_wh") == pause_clear.raw_close
         ):
             merge_facts = {**merge_facts, "live_pair_wh": 0.0}
+        elif (
+            pause_clear is not None and self._retiring_marker is not None
+            and self._retiring_marker.witness is pause_clear
+        ):
+            return False
         try:
             merged = _merge_session(
                 candidate,
@@ -1543,6 +1611,7 @@ class StatusTracker:
             self._seq += 1
             merged.update({OPEN_FIELD: True, "writer": self.writer, "seq": self._seq})
         else:
+            self._owe_marker(destination)
             self._checkpoint_base = self._checkpoint_target = None
         if split_resume:
             if self._resume_target is resume_target:
@@ -1594,7 +1663,11 @@ class StatusTracker:
                     self.counter.record("session")
                     if stored == payload:
                         return
-                    if retrying and stored.get(OPEN_FIELD) is True:
+                    marker = self._retiring_marker
+                    owned_open = marker is not None and marker.target is target and marker.adopts(stored)
+                    if owned_open:
+                        marker.adopted_open = True
+                    if retrying and stored.get(OPEN_FIELD) is True and not owned_open:
                         raise _SessionConflict(
                             f"session {target.id} already checkpointed; discarded older pending close"
                         )
@@ -1666,6 +1739,9 @@ class StatusTracker:
         else:
             self.pending_sessions.pop(session_id, None)
             self._pending_targets.pop(session_id, None)
+            marker = self._retiring_marker
+            if not checkpoint and marker is not None and marker.target is target:
+                self._retiring_marker = None
             kind = "checkpoint" if checkpoint else "recorded"
             log(f"session {kind}: {session_id} ({payload['wh']:g} Wh)")
             return True

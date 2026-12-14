@@ -669,6 +669,75 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertEqual(self.only()[1]["wh"], 7000)
         self.assertFalse(self.tracker.pending_sessions)
 
+    def test_final_close_cas_conflict_retires_only_the_named_generation(self):
+        for foreign in (False, True):
+            with self.subTest(foreign_generation=foreign):
+                self.db = FakeDB()
+                self.tracker = bridge.StatusTracker(self.db)
+                self.now = self.start
+                self.begin()
+                self.stop()
+                old_id, _ = self.only()
+                self.restart()
+                self.tick(3, 6500, 4200)
+                update = FakeDocument.update
+                changed = {"foreign_field": True, "wh": 6200}
+                if foreign:
+                    changed.update(writer="foreign", seq=1)
+                raced = False
+
+                def race(ref, *args, **kwargs):
+                    nonlocal raced
+                    if ref.id == old_id and not raced:
+                        raced = True
+                        ref.set(changed, merge=True)
+                    return update(ref, *args, **kwargs)
+
+                with mock.patch.object(FakeDocument, "update", race):
+                    self.tick(1, 6500, 4200, vehicle=0)
+                self.assertFalse(self.tracker.pending_sessions)
+                self.assertTrue(self.tracker.session_recovery_pending)
+                self.tick(1, 0, 0, vehicle=0)
+                self.tick(3, 0, 0)
+                self.tick(3, 4000, 900)
+                self.stop()
+                rows = self.db.data["sessions"]
+                self.assertEqual(rows[old_id]["wh"], 6200)
+                self.assertTrue(rows[old_id]["foreign_field"])
+                self.assertEqual(sum(row.get("open") is True for row in rows.values()), 1)
+                self.assertEqual(rows[old_id].get("open") is True, foreign)
+                self.restart(wh=4000)
+                self.assertIsNotNone(self.tracker.boot_session_prefix)
+
+    def test_landed_unacknowledged_create_gates_a_second_open_id(self):
+        self.begin()
+        self.db.lose_next_write_ack = True
+        self.checkpoint()
+        old_id, _ = self.only()
+        get = FakeDocument.get
+
+        def offline(ref, **kwargs):
+            if ref.collection == "sessions" and ref.id == old_id:
+                raise RuntimeError("marker readback offline")
+            return get(ref, **kwargs)
+
+        with mock.patch.object(FakeDocument, "get", offline):
+            self.tick(1, 6000, 3600, vehicle=0)
+            self.tick(1, 0, 0, vehicle=0)
+            self.tick(3, 0, 0)
+            self.tick(3, 4000, 900)
+            self.assertTrue(self.tracker.session_recovery_pending)
+            self.stop()
+        self.assertEqual([key for key, row in self.db.data["sessions"].items() if row.get("open")], [old_id])
+        self.tick(3, 4000, 901, seconds=1)
+        self.stop()
+        rows = self.db.data["sessions"]
+        self.assertEqual(rows[old_id]["wh"], 6000)
+        self.assertNotIn("open", rows[old_id])
+        self.assertEqual([row["wh"] for row in rows.values() if row.get("open")], [4000])
+        self.restart(wh=4000)
+        self.assertIsNotNone(self.tracker.boot_session_prefix)
+
     def test_pending_pause_does_not_clobber_own_checkpoint_with_lost_ack(self):
         self.begin()
         self.db.fail_writes = True
