@@ -142,6 +142,7 @@ class _PositiveSample:
     spanned_reset: bool
     live_pair_wh: float | None
     step_rejected: bool
+    rolled_back: bool
     counter: _CounterObservation
     vehicle_connected: bool
     plug_in_live_before: bool
@@ -919,7 +920,7 @@ class StatusTracker:
                 self._last_positive = _PositiveSample(
                     energy, elapsed, observed_at, now, self.open_interval["wh"], self.session_wh,
                     self.session_wh_reset_seen, self.session_wh_carried, self.session_wh_spanned_reset,
-                    self.live_consecutive_wh, self.block_step_rejected,
+                    self.live_consecutive_wh, self.block_step_rejected, self.block_rolled_back,
                     self._charging_observation,
                     _vehicle_connected(data), self.plug_in_live_before,
                     tuple(self.open_interval.get("basis_days", {}).items()),
@@ -1157,7 +1158,7 @@ class StatusTracker:
                 and float(baseline) > 0
                 and float(current) >= float(baseline)
             )
-            if self.session_wh_carried and not judged:
+            if self.session_wh_carried and not (judged or rolled):
                 log(
                     f"session opened on a carried counter: "
                     f"{float(current):.0f} Wh at or above the previous "
@@ -1550,6 +1551,7 @@ class StatusTracker:
         block_first_step_wh = self.block_first_step_wh
         block_open_live = self.block_open_live
         block_step_rejected = self.block_step_rejected
+        rolled_back = self.block_rolled_back
         energy = self.last_charging_energy
         elapsed = self.last_charging_elapsed
         resume_tail = self._resumed_tail
@@ -1583,6 +1585,7 @@ class StatusTracker:
             self.block_first_step_wh = None
             self.block_open_live = False
             self.block_step_rejected = False
+            self.block_rolled_back = False
             self.last_charging_energy = None
             self.last_charging_elapsed = None
             self._last_positive = None
@@ -1681,6 +1684,7 @@ class StatusTracker:
             block_first_step_wh=block_first_step_wh,
             block_open_live=block_open_live,
             block_step_rejected=block_step_rejected if sample is None else sample.step_rejected,
+            rolled_back=rolled_back if sample is None else sample.rolled_back,
             carried_accumulation=carried,
             reset_seen=reset_seen,
             live_pair_wh=self.live_consecutive_wh if sample is None else sample.live_pair_wh,
@@ -2428,6 +2432,7 @@ def _merge_session_projection(
     block_first_step_wh=None,
     block_open_live=False,
     block_step_rejected=False,
+    rolled_back=False,
     carried_accumulation=False,
     reset_seen=False,
     live_pair_wh=None,
@@ -2572,7 +2577,7 @@ def _merge_session_projection(
     Both fall back to the legacy accepted basis.
     """
     seed_represented = (
-        _usable_opening(block_seed_wh) is not None
+        not rolled_back and _usable_opening(block_seed_wh) is not None
         and record["wh"] >= block_seed_wh
         and not (block_open_live and _cleared_boundary(
             block_seed_wh, _usable_opening(block_open_wh), _usable_counter_close(record.get("counter_close_wh")),
@@ -2641,7 +2646,9 @@ def _merge_session_projection(
     opening_text = "unknown" if block_open is None else f"{block_open:g} Wh"
     delta = None
     cleared_boundary = False
-    if not reset_seen and not (block_step_rejected and carried_accumulation):
+    # A judged rollback proves neither continuation nor regrowth from zero:
+    # the landing level is old energy, even if it is below the stored close.
+    if not (reset_seen or rolled_back or (block_step_rejected and carried_accumulation)):
         # ``reset_seen`` is the first exclusion: a reset inside this block made
         # its wh the per-tick accumulation, and the raw delta can sit below
         # that accumulation, which no merge may write. A carried or vouched

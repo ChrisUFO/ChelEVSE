@@ -4394,8 +4394,11 @@ class RestoredCounterTests(unittest.TestCase):
         self.tick(1, 18553, 2410, **capability)
 
     def test_t3_phantom_inside_open_block(self):
+        basis = mock.Mock()
+        self.tracker = bridge.SessionBasisTracker(self.db, basis=basis)
         self.in_block_rise()
         self.assert_figures(1400, [1400], 18553)
+        self.assertEqual([call.args[0] for call in basis.observe.call_args_list], [700, 700])
         self.assertEqual(len(self.lines("interval counter rebaselined: +17153 Wh in 10 s")), 1)
 
     def test_t4_phantom_on_first_checkpoint_resume_step(self):

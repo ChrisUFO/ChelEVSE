@@ -191,11 +191,10 @@ class SessionBasisAccumulator:
 class SessionBasisTracker(StatusTracker):
     """A :class:`StatusTracker` that mirrors every allowed session delta.
 
-    The one-line seam between the tracker and the reconciler's basis: the
-    per-tick delta ``_track_interval`` attributes to the open interval (and to
-    ``session_wh``) is observed here at the same instant, in the value the
-    tracker returns -- by construction the same observation basis the stored
-    intervals hold. Diffing ``session_wh`` across the call used to give the
+    The tracker passes its allowed per-tick delta through
+    ``_attribute_session_delta`` after applying the interval and plug-in
+    guards, so restored-counter jumps never reach the basis. Diffing
+    ``session_wh`` across the call used to give the
     same answer because the total only ever moved by ``+= delta``, but a
     plug-in boundary now restarts it at zero before the tick's own step is
     added (#229), so the diff reads negative there and would silently drop
