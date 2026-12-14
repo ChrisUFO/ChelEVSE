@@ -5,6 +5,7 @@ from math import isfinite
 from time import monotonic
 
 from firebase_admin import firestore
+from google.api_core.exceptions import FailedPrecondition, NotFound
 
 
 def log(message):
@@ -73,6 +74,7 @@ class DayClosePublisher:
         self._last_observed_day = None
         self._bounds = {}
         self._scheduler_settled = set()
+        self._scheduler_unconfirmed = {}
         self._next_day = None
         self._candidates = {}
         self._reopens = {}
@@ -173,12 +175,19 @@ class DayClosePublisher:
         ref = self.db.collection("history").document(day_id)
         snapshot = ref.get(retry=None, timeout=MARKER_RPC_TIMEOUT)
         if not snapshot.exists:
+            self._scheduler_unconfirmed.pop(day, None)
             return
         doc = snapshot.to_dict()
         meter = doc.get("kwh")
         previous = doc.get("closed_kwh")
         marked = doc.get("closed_at") is not None
         reopened = doc.get("reopened") is True
+        unconfirmed = self._scheduler_unconfirmed.pop(day, None)
+        if (
+            unconfirmed is not None and marked and doc.get("reopened") is False
+            and previous == unconfirmed and "day_start" not in doc and "day_end" not in doc
+        ):
+            self._scheduler_settled.add(day)
         if reopen:
             if not marked:
                 return
@@ -209,7 +218,17 @@ class DayClosePublisher:
         # Commit all marker fields together, only against the meter read above.
         batch = self.db.batch()
         batch.update(ref, fields, option=self._version(snapshot))
-        batch.commit(retry=None, timeout=MARKER_RPC_TIMEOUT)
+        scheduler_close = not reopen and not marked and scheduler and not (
+            "day_start" in doc or "day_end" in doc or "day_start" in fields
+        )
+        try:
+            batch.commit(retry=None, timeout=MARKER_RPC_TIMEOUT)
+        except (FailedPrecondition, NotFound):
+            raise
+        except Exception:
+            if scheduler_close:
+                self._scheduler_unconfirmed[day] = meter
+            raise
         self.counter.record("history")
         if reopen:
             log(f"history reopened {day_id}")
@@ -222,7 +241,7 @@ class DayClosePublisher:
             log(f"history closed {day_id}: {meter} kWh ({reason})")
         if not reopen and "day_start" in fields:
             self._scheduler_settled.discard(day)
-        elif not reopen and not marked and scheduler and "day_start" not in doc and "day_end" not in doc:
+        elif scheduler_close:
             self._scheduler_settled.add(day)
         return True
 

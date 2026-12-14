@@ -649,14 +649,34 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(len(self.marker_writes()), 1)
 
     def test_later_midnight_observation_adds_bounds_to_scheduler_settlement(self):
+        self.assert_scheduler_bounds_after_midnight(lost_ack=False)
+
+    def test_lost_scheduler_ack_preserves_later_midnight_bounds_eligibility(self):
+        self.assert_scheduler_bounds_after_midnight(lost_ack=True)
+
+    def assert_scheduler_bounds_after_midnight(self, *, lost_ack):
         self.now = datetime(2026, 10, 31, 23, 59, tzinfo=UTC)
         self.observe()
         self.now = datetime(2026, 11, 1, 0, 1, tzinfo=UTC)
-        self.sink.drain_history()
+        batch = self.db.batch()
+        commit = batch.commit
+
+        def commit_then_raise(**kwargs):
+            commit(**kwargs)
+            raise RuntimeError("lost scheduler close acknowledgement")
+
+        if lost_ack:
+            with mock.patch.object(batch, "commit", side_effect=commit_then_raise), mock.patch.object(
+                self.db, "batch", return_value=batch
+            ):
+                self.sink.drain_history()
+        else:
+            self.sink.drain_history()
         settled = dict(self.db.data["history"][DAY])
         self.assertEqual(settled["closed_kwh"], 2.5)
         self.assertNotIn("day_start", settled)
         self.now += timedelta(minutes=1)
+        self.clock += 60
         self.observe()
         bounds = {"day_start": datetime(2026, 10, 31, tzinfo=UTC), "day_end": datetime(2026, 11, 1, tzinfo=UTC)}
         self.assertEqual(self.db.data["history"][DAY], {**settled, **bounds})
