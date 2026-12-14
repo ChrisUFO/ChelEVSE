@@ -44,7 +44,7 @@ class SessionCheckpointTests(unittest.TestCase):
         self.tick(3, wh, 3600, seconds=3600)
 
     def checkpoint(self):
-        self.tracker.checkpoint_session("test")
+        self.tracker.checkpoint_session("test", force=True)
 
     def stop(self):
         self.tracker.drain_session(write_timeout=lambda: 5)
@@ -80,7 +80,7 @@ class SessionCheckpointTests(unittest.TestCase):
         return record
 
     def test_periodic_checkpoint_requires_deadline_and_new_growth(self):
-        consider = lambda: self.tracker.consider_session_checkpoint()
+        consider = self.tracker.consider_session_checkpoint
         self.tick(3, 0, 0, seconds=0)
         self.tick(3, 0, 150, seconds=150)
         consider()
@@ -94,15 +94,15 @@ class SessionCheckpointTests(unittest.TestCase):
         for _ in range(2):
             consider()
         self.assertEqual(len(self.db.writes), 1)
-        self.tick(3, 200, 601, seconds=1)
+        self.tick(3, 200, 620, seconds=20)
         consider()
         self.assertEqual(self.only()[1]["wh"], 200)
-        self.tick(1, 200, 601)
+        self.tick(1, 200, 620)
         consider()
         self.assertEqual(len(self.db.writes), 3)
         self.assert_closed(200)
 
-    def test_zero_growth_does_not_checkpoint_a_positive_baseline(self):
+    def test_periodic_checkpoint_does_not_write_a_positive_baseline_without_growth(self):
         self.tick(3, 6000, 3600, seconds=0)
         self.tick(3, 6000, 3900, seconds=300)
         self.tracker.consider_session_checkpoint()
@@ -188,6 +188,9 @@ class SessionCheckpointTests(unittest.TestCase):
             self.assertEqual(checkpoint_id, session_id)
             self.assertEqual((row["seq"], row["wh"]), (index, wh))
             self.assertEqual(len(self.db.writes), index + 1)
+        self.tick(3, 6300, 4800, seconds=300)
+        self.tracker.consider_session_checkpoint()
+        self.assertEqual(len(self.db.writes), 4)
         self.tick(1, 6300, 4500)
         self.assert_closed(6300, intervals=2)
         self.assertEqual(len(self.db.writes), 5)

@@ -20,7 +20,7 @@ from google.api_core.exceptions import AlreadyExists, FailedPrecondition, NotFou
 from google.cloud.firestore_v1 import FieldFilter
 from google.cloud.firestore_v1.field_path import FieldPath
 
-from history_accumulator import HistoryAccumulator
+from history_accumulator import HISTORY_FLUSH_SEC, HistoryAccumulator
 from parsing import (
     _gap_seconds,
     _interval_clock,
@@ -99,6 +99,7 @@ MAX_SESSION_INTERVALS = 100
 OPEN_FIELD = "open"
 COVERED_STATUS_UPDATES = "covered_status_updates"
 MAX_STATUS_RECEIPTS = 8
+SESSION_CHECKPOINT_SEC = HISTORY_FLUSH_SEC
 
 
 @dataclass
@@ -1573,7 +1574,7 @@ class StatusTracker:
             if self._closes_waiting_for_candidate or not project(write_timeout=write_timeout):
                 self._closes_waiting_for_candidate.append(project)
         else:
-            project(write_timeout=write_timeout)
+            return project(write_timeout=write_timeout)
 
     def _project_session(
         self, record, vehicle_connected, merge_facts, *, checkpoint, seed_revision, seed_only, basis_days,
@@ -1854,20 +1855,38 @@ class StatusTracker:
                                 target=self._pending_targets.get(session_id),
                                 write_timeout=write_timeout, retrying=True)
 
-    def checkpoint_session(self, reason, *, write_timeout=None):
+    def consider_session_checkpoint(self):
+        """Checkpoint a growing open block on its five-minute cadence."""
+        self.checkpoint_session("charging interval")
+
+    def checkpoint_session(self, reason, force=False, *, write_timeout=None):
         """Persist the last charging observation without consuming block facts."""
-        if self.open_interval is None or self._last_observation is None:
+        interval, sample = self.open_interval, self._last_positive
+        if interval is None or sample is None or self._last_observation is None:
             return
+        data, observed_at, observed_boot = self._last_observation
+        if data.get("state") != 3:
+            return
+        if not force:
+            if sample.interval_wh <= interval.get("checkpoint_wh", 0.0):
+                return
+            now = _interval_clock()
+            if now < interval.get("checkpoint_at", interval["started_boot"] + SESSION_CHECKPOINT_SEC):
+                return
+            # Failed attempts wait for the next cadence rather than spinning.
+            interval["checkpoint_at"] = now + SESSION_CHECKPOINT_SEC
         if self._retiring_marker is not None:
             log(f"session checkpoint skipped on {reason}: marker {self._retiring_marker.id} unresolved")
             return
         if self._closes_waiting_for_candidate:
             log(f"session checkpoint skipped on {reason}: previous close candidate unresolved")
             return
-        data, observed_at, observed_boot = self._last_observation
-        if data.get("state") == 3:
-            self._finalize_session(data, checkpoint=True, observed_at=observed_at,
-                                   observed_boot=observed_boot, write_timeout=write_timeout)
+        if self._finalize_session(data, checkpoint=True, observed_at=observed_at,
+                                  observed_boot=observed_boot, write_timeout=write_timeout):
+            # Once projected, unchanged energy does not justify another write,
+            # even if the acknowledgement was lost. New growth (or shutdown)
+            # goes through the existing CAS readback.
+            interval["checkpoint_wh"] = sample.interval_wh
 
     def drain_session(self, *, write_timeout):
         """Clear checkpoint prerequisites before spending budget on unrelated closes."""
@@ -1892,7 +1911,7 @@ class StatusTracker:
                     if write_timeout() <= 0 or not self._probe_marker(marker, write_timeout=write_timeout):
                         break
             if write_timeout() > 0:
-                self.checkpoint_session("shutdown", write_timeout=write_timeout)
+                self.checkpoint_session("shutdown", force=True, write_timeout=write_timeout)
         pending = sorted(
             (
                 (key, record) for key, record in self.pending_sessions.items()
