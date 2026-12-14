@@ -1848,11 +1848,13 @@ class StatusTracker:
             attempted_before = destination.attempted
             if attempted_before is not None and (
                 self.open_interval.get("checkpoint_attempt_wh") == merge_facts["live_wh"]
+                and attempted_before.get("counter_close_wh") == merged.get("counter_close_wh")
             ):
-                # Resolve the exact payload on a plateau, not a new seq with
-                # the same energy. If it did not land, retry that payload.
+                # On an unchanged plateau, resolve or retry the exact payload.
                 merged = attempted_before
             else:
+                # A rebase changes the resume baseline without adding Wh.
+                # _commit_session resolves the earlier payload before CAS.
                 self._seq += 1
                 merged.update({OPEN_FIELD: True, "writer": self.writer, "seq": self._seq})
         else:
