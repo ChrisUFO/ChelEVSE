@@ -15,7 +15,7 @@ import bridge  # noqa: E402
 import status_sink  # noqa: E402
 import status_tracker  # noqa: E402
 from day_close import DayClosePublisher, closable  # noqa: E402
-from fakes import FakeBatch, FakeDB, FakeDocument  # noqa: E402
+from fakes import FakeBatch, FakeDB, FakeDocument, FakeQuery  # noqa: E402
 from write_policy import WritePolicy  # noqa: E402
 from write_counter import WriteCounter  # noqa: E402
 
@@ -104,11 +104,13 @@ class PublisherTests(unittest.TestCase):
             return read(ref, **kwargs)
 
         def observe_update(ref, fields, *, option, **kwargs):
-            self.assert_marker_rpc(kwargs)
-            self.assertIsNotNone(option)
-            update(ref, fields, option=option, **kwargs)
+            if ref.collection == "history":
+                self.assert_marker_rpc(kwargs)
+                self.assertIsNotNone(option)
+            result = update(ref, fields, option=option, **kwargs)
             if ref.collection == "history" and "closed_at" in fields:
                 self.db.data["history"][ref.id]["closed_at"] = self.now
+            return result
 
         self.enterContext(mock.patch.object(FakeDocument, "get", observe_read))
         self.enterContext(mock.patch.object(FakeDocument, "update", observe_update))
@@ -320,7 +322,7 @@ class PublisherTests(unittest.TestCase):
         self.assertTrue(due)
         self.assertFalse(self.sink.publish_heartbeat(watermark))
         self.assertTrue(self.sink.publish_pending())
-        self.assertEqual(self.db.writes[-1][1:], ("status", "current", {"local_date": DAY}, True))
+        self.assertEqual(self.db.writes[-1], ("update", "status", "current", {"local_date": DAY}, None))
         self.assertEqual(self.db.data["status"]["current"], {**current, "local_date": DAY})
         self.assertEqual(
             (self.sink._published_applies, self.sink.policy.last_write_at), original_watermarks,
@@ -471,6 +473,79 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(self.db.commits, [[self.db.writes[-2]]])
         self.assertEqual(set(self.db.data["status"]), {"current"})
 
+    def test_midnight_settlement_waits_for_failed_open_lookup_and_live_classification(self):
+        self.now = datetime(2026, 11, 1, tzinfo=UTC)
+        started = self.now - timedelta(hours=1)
+        self.db.collection("sessions").document("overnight").set({
+            "started_at": started, "ended_at": self.now - timedelta(seconds=1),
+            "wh": 6000, "counter_close_wh": 6000, "elapsed": 3599,
+            "intervals": [{"started_at": started, "ended_at": self.now - timedelta(seconds=1),
+                           "wh": 6000}],
+            "open": True, "writer": "prior", "seq": 1,
+        })
+        self.db.data["status"] = {"current": {"state": 1, "total_energy": 100}}
+        tracker = self.sink.tracker
+        tracker.seeded = False
+        with mock.patch.object(FakeQuery, "stream", side_effect=RuntimeError("offline")):
+            tracker.seed()
+            self.observe(state=3, session=6000, elapsed=3600, vehicle=1)
+            self.assertFalse(self.marker_writes())
+            self.assertTrue(tracker.session_recovery_pending)
+        tracker._open_retry_at = 0
+        self.observe(state=3, session=6100, elapsed=3720, vehicle=1)
+        self.assertFalse(tracker.session_recovery_pending)
+        self.assertFalse(self.marker_writes())
+        self.observe(state=1, session=6100, elapsed=3720, vehicle=1)
+        self.assertFalse(tracker.pending_sessions)
+        self.assertNotIn("open", self.db.data["sessions"]["overnight"])
+        self.observe(state=1, session=6100, elapsed=3720, vehicle=1)
+        self.assertEqual([day for day, _, _ in self.marker_writes()], [DAY])
+
+    def test_failed_open_lookup_does_not_lose_observed_day_bounds(self):
+        self.now = datetime(2026, 10, 31, 23, 59, tzinfo=UTC)
+        tracker = self.sink.tracker
+        with mock.patch.object(FakeQuery, "stream", side_effect=RuntimeError("offline")):
+            self.observe()
+            self.assertTrue(tracker.session_recovery_pending)
+            self.assertFalse(self.marker_writes())
+        self.now += timedelta(minutes=2)
+        tracker._open_retry_at = 0
+        self.observe()
+        self.observe()
+        doc = self.db.data["history"][DAY]
+        self.assertEqual((doc["closed_kwh"], doc.get("day_start"), doc.get("day_end")), (
+            2.5, datetime(2026, 10, 31, tzinfo=UTC), datetime(2026, 11, 1, tzinfo=UTC),
+        ))
+
+    def test_two_midnights_keep_bounds_through_recovery_and_a_failed_commit(self):
+        self.now = datetime(2026, 10, 31, 23, 59, tzinfo=UTC)
+        tracker = self.sink.tracker
+        self.db.data["history"][TODAY.isoformat()] = {
+            **DAY_DOC, "closed_at": self.now, "closed_kwh": 2.0,
+        }
+        with mock.patch.object(FakeQuery, "stream", side_effect=RuntimeError("offline")):
+            self.observe()
+            self.now += timedelta(minutes=2)
+            self.sink.drain_history()  # Scheduler time cannot witness a midnight.
+            tracker._open_retry_at = 0
+            self.observe()
+            self.assertIs(self.db.data["history"][TODAY.isoformat()].get("reopened"), True)
+            self.now += timedelta(days=1)
+            tracker._open_retry_at = 0
+            self.observe()
+            self.assertFalse(self.marker_writes())
+
+        tracker._open_retry_at = 0
+        with mock.patch.object(FakeBatch, "commit", side_effect=RuntimeError("offline")):
+            self.observe()
+        self.assertFalse(self.marker_writes())
+        self.clock += 3600
+        self.observe()
+        doc = self.db.data["history"][DAY]
+        self.assertEqual((doc["closed_kwh"], doc.get("day_start"), doc.get("day_end")), (
+            2.5, datetime(2026, 10, 31, tzinfo=UTC), datetime(2026, 11, 1, tzinfo=UTC),
+        ))
+
     def test_slow_markers_delay_status_but_keep_the_observation(self):
         self.observe()
         self.observe()
@@ -510,6 +585,7 @@ class PublisherTests(unittest.TestCase):
 
     def test_read_failure_backs_off_and_stays_within_three_date_budget(self):
         self.sink = self.new_sink(historical_days=None)
+        self.sink.tracker._resume_open_session()
         self.db.fail_reads = True
         for _ in range(31):
             before = len(self.marker_reads)
@@ -562,14 +638,64 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(self.marker_reads.count(DAY), 2)
         self.assertEqual(self.marker_writes()[0][1]["closed_kwh"], 0.1)
 
-    def test_missing_seed_defers_startup(self):
+    def test_missing_seed_defers_settlement_but_not_the_current_day_reopen_check(self):
         self.sink.tracker.seeded = False
         self.observe()
-        self.assertFalse(self.marker_reads)
+        self.assertEqual(self.marker_reads, [TODAY.isoformat()])
+        self.assertFalse(self.marker_writes())
         self.sink.tracker.seeded = True
         self.observe()
         self.observe()
         self.assertEqual(len(self.marker_writes()), 1)
+
+    def test_later_midnight_observation_adds_bounds_to_scheduler_settlement(self):
+        self.assert_scheduler_bounds_after_midnight(lost_ack=False)
+
+    def test_lost_scheduler_ack_preserves_later_midnight_bounds_eligibility(self):
+        self.assert_scheduler_bounds_after_midnight(lost_ack=True)
+
+    def assert_scheduler_bounds_after_midnight(self, *, lost_ack):
+        self.now = datetime(2026, 10, 31, 23, 59, tzinfo=UTC)
+        self.observe()
+        self.now = datetime(2026, 11, 1, 0, 1, tzinfo=UTC)
+        batch = self.db.batch()
+        commit = batch.commit
+
+        def commit_then_raise(**kwargs):
+            commit(**kwargs)
+            raise RuntimeError("lost scheduler close acknowledgement")
+
+        if lost_ack:
+            with mock.patch.object(batch, "commit", side_effect=commit_then_raise), mock.patch.object(
+                self.db, "batch", return_value=batch
+            ):
+                self.sink.drain_history()
+        else:
+            self.sink.drain_history()
+        settled = dict(self.db.data["history"][DAY])
+        self.assertEqual(settled["closed_kwh"], 2.5)
+        self.assertNotIn("day_start", settled)
+        self.now += timedelta(minutes=1)
+        self.clock += 60
+        self.observe()
+        bounds = {"day_start": datetime(2026, 10, 31, tzinfo=UTC), "day_end": datetime(2026, 11, 1, tzinfo=UTC)}
+        self.assertEqual(self.db.data["history"][DAY], {**settled, **bounds})
+        self.assertEqual([write[3] for write in self.db.writes if write[2] == DAY][-1], bounds)
+
+    def test_reopen_only_midnight_cannot_extend_the_first_eligible_history_window(self):
+        self.sink = self.new_sink(historical_days=None)
+        old_day = "2026-08-03"
+        self.db.data["history"][old_day] = dict(DAY_DOC)
+        tracker = self.sink.tracker
+        self.now = datetime(2026, 11, 1, 23, 59, tzinfo=UTC)
+        with mock.patch.object(FakeQuery, "stream", side_effect=RuntimeError("offline")):
+            self.observe()
+        self.now += timedelta(minutes=2)
+        self.sink.drain_history()
+        tracker._open_retry_at = 0
+        self.observe()
+        self.assertNotIn("closed_at", self.db.data["history"][old_day])
+        self.assertNotIn(old_day, self.marker_reads)
 
     def test_pending_or_lock_failure_prevents_a_close(self):
         tracker = self.sink.tracker
@@ -621,14 +747,7 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(tracker.open_interval["started_at"], self.now)
         self.observe(state=3, session=500, elapsed=1860)
         self.assertNotIn(DAY, self.marker_reads)
-        write = FakeDocument.set
-
-        def fail_session(ref, *args, **kwargs):
-            if ref.collection == "sessions":
-                raise RuntimeError("session-only write failure")
-            return write(ref, *args, **kwargs)
-
-        with mock.patch.object(FakeDocument, "set", fail_session):
+        with mock.patch.object(FakeDocument, "create", side_effect=RuntimeError("session-only write failure")):
             self.observe(session=500)
         self.assertFalse(self.marker_writes())
         self.observe(session=500)
@@ -642,15 +761,8 @@ class PublisherTests(unittest.TestCase):
         self.observe(state=3, total=100.1, session=101)
         self.now = datetime(2026, 11, 1, 0, 1, tzinfo=UTC)
         self.observe(state=3, total=100.2, session=201)
-        write = FakeDocument.set
-
-        def fail_session(ref, *args, **kwargs):
-            if ref.collection == "sessions":
-                raise RuntimeError("session-only write failure")
-            return write(ref, *args, **kwargs)
-
         tracker = self.sink.tracker
-        with mock.patch.object(FakeDocument, "set", fail_session):
+        with mock.patch.object(FakeDocument, "create", side_effect=RuntimeError("session-only write failure")):
             self.observe(total=100.3, session=201)
             self.assertIsNone(tracker.open_interval)
             self.assertTrue(next(iter(tracker.pending_sessions.values()))["intervals"])
@@ -668,7 +780,7 @@ class PublisherTests(unittest.TestCase):
         self.now = datetime(2026, 11, 1, 0, 1, tzinfo=UTC)
         self.observe(state=3, total=100.1, session=200, elapsed=180)
         first_id = str(int((self.now - timedelta(seconds=180)).timestamp()))
-        write = FakeDocument.set
+        write = FakeDocument.create
         attempts = []
         failing = {first_id}
 
@@ -680,7 +792,7 @@ class PublisherTests(unittest.TestCase):
             return write(ref, *args, **kwargs)
 
         pending = self.sink.tracker.pending_sessions
-        with mock.patch.object(FakeDocument, "set", fail_selected):
+        with mock.patch.object(FakeDocument, "create", fail_selected):
             self.observe(total=100.1, session=0, vehicle=0)
             self.observe(total=100.1, session=0, vehicle=0)
             self.now += timedelta(minutes=10)
@@ -707,7 +819,7 @@ class PublisherTests(unittest.TestCase):
             "newer": {"started_at": self.now - timedelta(minutes=1), "ended_at": self.now, "wh": 1},
         })
         attempted = []
-        write = FakeDocument.set
+        write = FakeDocument.create
 
         def record_failure(ref, *args, **kwargs):
             if ref.collection == "sessions":
@@ -715,7 +827,7 @@ class PublisherTests(unittest.TestCase):
                 raise RuntimeError("write failed")
             return write(ref, *args, **kwargs)
 
-        with mock.patch.object(FakeDocument, "set", record_failure):
+        with mock.patch.object(FakeDocument, "create", record_failure):
             self.observe()
             self.observe()
         self.assertEqual(attempted, ["older", "newer"])
@@ -744,7 +856,8 @@ class PublisherTests(unittest.TestCase):
                 raise RuntimeError("session-only write failure")
             return write(ref, *args, **kwargs)
 
-        with mock.patch.object(FakeDocument, "set", fail_session):
+        with (mock.patch.object(FakeDocument, "set", fail_session),
+              mock.patch.object(FakeDocument, "create", fail_session)):
             self.sink.drain_history()
         self.assertEqual(attempts, ["history", "sessions"])
         self.assertFalse(self.marker_writes())
@@ -780,6 +893,7 @@ class PublisherTests(unittest.TestCase):
                 tracker.history.observe(0.1, self.now - timedelta(hours=2))
                 attempts = []
                 write = FakeDocument.set
+                create = FakeDocument.create
                 check = self.sink._check_day_close
 
                 def track_write(ref, *args, **kwargs):
@@ -787,7 +901,8 @@ class PublisherTests(unittest.TestCase):
                     attempts.append(ref.id if ref.collection == "sessions" else ref.collection)
                     if ref.collection == "sessions" and ref.id == "older" and fail_older:
                         raise RuntimeError("session-only write failure")
-                    return write(ref, *args, **kwargs)
+                    operation = create if ref.collection == "sessions" else write
+                    return operation(ref, *args, **kwargs)
 
                 def track_check(**kwargs):
                     attempts.append("close check")
@@ -795,6 +910,7 @@ class PublisherTests(unittest.TestCase):
 
                 with (
                     mock.patch.object(FakeDocument, "set", track_write),
+                    mock.patch.object(FakeDocument, "create", track_write),
                     mock.patch.object(self.sink, "_check_day_close", side_effect=track_check),
                 ):
                     self.sink.drain_history()
@@ -836,6 +952,7 @@ class PublisherTests(unittest.TestCase):
                 pending = dict(tracker.pending_sessions)
                 attempts = []
                 write = FakeDocument.set
+                create = FakeDocument.create
                 read_marker = FakeDocument.get
                 write_marker = FakeBatch.commit
 
@@ -853,7 +970,8 @@ class PublisherTests(unittest.TestCase):
                     advance(min(latency, timeout))
                     if latency > timeout:
                         raise TimeoutError("simulated Firestore deadline")
-                    return write(ref, data, **kwargs)
+                    operation = create if ref.collection == "sessions" else write
+                    return operation(ref, data, **kwargs)
 
                 def marker_read(ref, **kwargs):
                     advance(1)
@@ -871,6 +989,7 @@ class PublisherTests(unittest.TestCase):
                 with (
                     mock.patch.object(status_sink, "monotonic", lambda: self.clock),
                     mock.patch.object(FakeDocument, "set", commit),
+                    mock.patch.object(FakeDocument, "create", commit),
                     mock.patch.object(FakeDocument, "get", marker_read),
                     mock.patch.object(FakeBatch, "commit", marker_write),
                 ):

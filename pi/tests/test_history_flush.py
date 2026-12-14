@@ -415,7 +415,7 @@ class SinkIntervalTests(unittest.TestCase):
 class ShutdownDrainTests(unittest.TestCase):
     """run() drains the accumulator once the loops stop (the SIGTERM path)."""
 
-    def test_stop_drains_pending_history_before_exit(self):
+    def test_stop_drains_pending_history_before_checkpointing_the_open_block(self):
         db = FakeDB()
 
         def stopped_charging(
@@ -424,14 +424,15 @@ class ShutdownDrainTests(unittest.TestCase):
             # The sink the loops share: one baseline observation, then a
             # charging burst, then the stop event (SIGTERM/SIGINT) ends the
             # command loop with the energy still pending.
-            sink.apply_status(
-                bridge.parse_status(status_payload(state=3, total_energy=100)),
-                "http",
-            )
-            sink.apply_status(
-                bridge.parse_status(status_payload(state=3, total_energy=100.04)),
-                "http",
-            )
+            start = datetime(2026, 10, 21, 21, tzinfo=UTC)
+            for elapsed, wh in ((0, 0), (60, 40)):
+                with (
+                    mock.patch.object(bridge, "_utcnow", return_value=start + timedelta(seconds=elapsed)),
+                    mock.patch.object(bridge.time, "clock_gettime", return_value=100 + elapsed),
+                ):
+                    sink.apply_status(bridge.parse_status(status_payload(
+                        state=3, total_energy=100 + wh / 1000, session_energy=wh, elapsed=elapsed,
+                    )), "http")
 
         with mock.patch.object(bridge, "status_loop"), mock.patch.object(
             bridge, "config_loop"
@@ -457,6 +458,73 @@ class ShutdownDrainTests(unittest.TestCase):
         self.assertAlmostEqual(history[day]["kwh"], 0.04)
         (hour,) = history[day]["hours"]
         self.assertAlmostEqual(history[day]["hours"][hour], 0.04)
+        (checkpoint,) = db.data["sessions"].values()
+        self.assertIs(checkpoint["open"], True)
+        self.assertEqual(checkpoint["wh"], 40)
+        self.assertEqual(checkpoint["intervals"][0]["wh"], 40)
+        self.assertEqual([write[1] for write in db.writes if write[1] in ("history", "sessions")],
+                          ["history", "sessions"])
+
+    def test_real_shutdown_joins_then_drains_history_checkpoint_and_pending_before_day_close(self):
+        db = FakeDB()
+        events = []
+        start = datetime(2026, 10, 21, 21, tzinfo=UTC)
+
+        class IdleThread:
+            def __init__(self, *, target, **_kwargs):
+                self.target = target
+
+            def start(self):
+                pass
+
+            def join(self, *, timeout):
+                events.append(f"join:{self.target.__name__}")
+
+        def stopped_charging(*args):
+            sink = args[-2]
+            for elapsed, wh in ((0, 0), (60, 40)):
+                with (
+                    mock.patch.object(bridge, "_utcnow", return_value=start + timedelta(seconds=elapsed)),
+                    mock.patch.object(bridge.time, "clock_gettime", return_value=100 + elapsed),
+                ):
+                    sink.apply_status(bridge.parse_status(status_payload(
+                        state=3, total_energy=100 + wh / 1000, session_energy=wh, elapsed=elapsed,
+                    )), "http")
+            db.fail_writes = True
+            sink.tracker._write_session("earlier", {
+                "started_at": start - timedelta(days=1), "ended_at": start - timedelta(hours=23),
+                "wh": 1000, "elapsed": 3600,
+            })
+            db.fail_writes = False
+            self.assertIn("earlier", sink.tracker.pending_sessions)
+
+        check = bridge.StatusSink._check_day_close
+
+        def record_check(sink, **kwargs):
+            if kwargs.get("draining"):
+                self.assertTrue(sink._lock.locked())
+                events.extend(
+                    "history" if collection == "history" else
+                    "checkpoint" if payload.get("open") else "pending retry"
+                    for _, collection, _, payload, _ in db.writes
+                    if collection in ("history", "sessions")
+                )
+                self.assertFalse(sink.tracker.pending_sessions)
+                events.append("day-close")
+            return check(sink, **kwargs)
+
+        with (
+            mock.patch.object(bridge.threading, "Thread", IdleThread),
+            mock.patch.object(bridge, "command_loop", side_effect=stopped_charging),
+            mock.patch.object(bridge.StatusSink, "_check_day_close", record_check),
+        ):
+            bridge.run(
+                db, bridge.ChargerHost("charger"), None, (10, 60, 60, 300, 5, 60, 300),
+                object(), bridge.WatchdogConfig(enabled=False), reconcile=bridge.ReconcileConfig(3600),
+            )
+        self.assertEqual(events, [
+            "join:reconcile_loop", "history", "checkpoint", "pending retry", "day-close",
+        ])
 
     def test_the_drain_waits_for_an_apply_holding_the_sink_lock(self):
         # The drain must serialize with the applies on the sink's lock, not

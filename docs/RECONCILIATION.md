@@ -53,6 +53,16 @@ bridge history …` — not lost energy; the charger counter looks Wh-scaled
    midnights that passed without a reset; `history step dropped` is the
    same implausibility check applied to the history feed itself.
 
+   For the separate **sessions seam** (`gap_wh`), a successful clean-stop
+   checkpoint preserves the measured block across the restart and adds no
+   gap of its own. The archive uses the boot snapshot for that prefix, even if
+   a backward wall-clock step made its measured interval end appear after
+   startup. Reconciliation waits for unresolved marker lookup, live
+   classification, or retirement before gathering a verdict. An unclean stop
+   or failed checkpoint can still leave the
+   session archive short despite a complete day meter. Check for
+   `session checkpoint:` before treating a restart as covered.
+
 2. Read the gap direction:
 
    - **`bridge low`** (archive < charger): the bridge recorded less than the

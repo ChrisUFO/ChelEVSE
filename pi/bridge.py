@@ -159,6 +159,7 @@ from archive_reconcile import (  # noqa: E402
 from status_sink import (  # noqa: E402
     MQTT_PENDING_QUEUE,
     StatusSink,
+    dequeue_latest,
     enqueue_latest,
     mqtt_health_fields,
     write_transport_health,
@@ -499,7 +500,7 @@ def mqtt_status_loop(sink, snapshots, claims=None):
     """
     while not _stop.is_set():
         try:
-            record = snapshots.get(timeout=MQTT_TICK_SEC)
+            record = dequeue_latest(snapshots, MQTT_TICK_SEC)
         except queue.Empty:
             continue
         try:
@@ -513,6 +514,11 @@ def mqtt_status_loop(sink, snapshots, claims=None):
                 counter_fresh=record.counter_fresh,
                 status_fresh=record.status_fresh,
                 observed_at=record.observed_at,
+                acquired_wall=record.acquired_wall,
+                acquired_boot=record.acquired_boot,
+                counter_arrival=record.counter_arrival,
+                total_fresh=record.total_fresh,
+                meter_record=record.meter_record,
                 confirm_edges=True,
                 vehicle_fresh=record.vehicle_fresh,
             )
@@ -1340,8 +1346,9 @@ def _apply_http_status(
     in flight invalidates the reply so it cannot rewind the tracker and
     re-fire a transition (a stale state=3 after an MQTT stop).
     """
+    counter_arrival = object()
     seed_snapshot = (
-        (lambda: mqtt.seed_if_current(mqtt_arrivals, payload))
+        (lambda: mqtt.seed_if_current(mqtt_arrivals, payload, counter_arrival=counter_arrival))
         if mqtt is not None
         else None
     )
@@ -1351,6 +1358,7 @@ def _apply_http_status(
         mqtt_mark=mqtt_mark,
         seed=seed_snapshot,
         arrival=mqtt_arrivals,
+        counter_arrival=counter_arrival,
         after_apply=after_apply,
         uptime=payload.get("uptime"),
         confirm_edges=confirm_edges,
@@ -3327,6 +3335,8 @@ def run(
     # within the remaining stop budget before checking close.
     # The sink lock serializes all three with still-running daemon threads.
     # A failed drain is logged; whatever remains pending is lost on exit.
+    # One apply-lock hold orders the meter flush, session checkpoint/retries,
+    # and day-close check within the shared systemd stop budget.
     sink.drain_history(started_at=_stop_requested_at)
 
 

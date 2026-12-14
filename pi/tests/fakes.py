@@ -6,9 +6,12 @@ shared across test modules (loop-stop stand-in, host and status factories).
 """
 
 import json
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import requests
 from firebase_admin import firestore
+from google.api_core.exceptions import AlreadyExists, FailedPrecondition, NotFound
 
 import bridge
 
@@ -92,7 +95,10 @@ def _write_path(target, segments, value):
     head = segments[0]
     existing = target.get(head)
     if len(segments) == 1:
-        target[head] = _leaf_write(existing, value, ".".join(segments))
+        if value is firestore.DELETE_FIELD:
+            target.pop(head, None)
+        else:
+            target[head] = _leaf_write(existing, value, ".".join(segments))
         return
     if existing is None:
         child = {}
@@ -128,6 +134,13 @@ class _LastUpdate:
 
     def __init__(self, value):
         self.value = value
+
+
+class _FakePrecondition(FailedPrecondition, RuntimeError):
+    """Keep legacy fake diagnostics while exposing the SDK error category."""
+
+    def __str__(self):
+        return self.message
 
 
 class FakeSnapshot:
@@ -193,7 +206,18 @@ class FakeDocument:
             raise TypeError(f"unsupported merge argument {merge!r}")
         else:
             store[self.id] = _merge_recursive({}, data)
-        self._db.bump_version(self.collection, self.id)
+        return self._committed()
+
+    def create(self, data, *, retry=None, timeout=None):
+        if self.id in self._db.data.get(self.collection, {}):
+            raise AlreadyExists(self.id)
+        if self._db.write_error is not None:
+            raise self._db.write_error
+        if self._db.fail_writes:
+            raise RuntimeError("write failed")
+        self._db.writes.append(("create", self.collection, self.id, data, None))
+        self._db.data.setdefault(self.collection, {})[self.id] = _merge_recursive({}, data)
+        return self._committed()
 
     def update(self, data, option=None, *, retry=None, timeout=None):
         if self._db.write_error is not None:
@@ -204,17 +228,27 @@ class FakeDocument:
             # Model the server's last-update-time precondition: the write lands
             # only while the document is the version the caller read.
             if self.id not in self._db.data.get(self.collection, {}):
-                raise RuntimeError("Failed precondition: no document to update")
+                raise _FakePrecondition("Failed precondition: no document to update")
             if self._db.document_version(self.collection, self.id) != option.value:
-                raise RuntimeError(
+                raise _FakePrecondition(
                     "Failed precondition: the document changed since it was read"
                 )
         self._db.writes.append(("update", self.collection, self.id, data, None))
         store = self._db.data.setdefault(self.collection, {})
         if self.id not in store:
-            raise KeyError(self.id)
-        store[self.id].update(data)
+            raise NotFound(self.id)
+        updated = dict(store[self.id])
+        for path, value in data.items():
+            _write_path(updated, _field_path_segments(path), value)
+        store[self.id] = updated
+        return self._committed()
+
+    def _committed(self):
         self._db.bump_version(self.collection, self.id)
+        if self._db.lose_next_write_ack:
+            self._db.lose_next_write_ack = False
+            raise RuntimeError("write committed; acknowledgement lost")
+        return SimpleNamespace(update_time=self._db.document_version(self.collection, self.id))
 
     def delete(self):
         if self._db.write_error is not None:
@@ -258,7 +292,7 @@ class FakeQuery:
     def limit(self, count):
         return FakeQuery(self._db, self._collection, self._filters, self._order, count)
 
-    def stream(self):
+    def stream(self, *, retry=None, timeout=None):
         if self._db.fail_reads:
             raise RuntimeError("read failed")
         rows = [
@@ -300,6 +334,8 @@ class FakeQuery:
         op = condition.op_string
         if op == "==":
             return value == bound
+        if op == "array_contains":
+            return isinstance(value, list) and bound in value
         if op == ">=":
             return value is not None and value >= bound
         if op == "<":
@@ -367,6 +403,7 @@ class FakeDB:
         self.fail_reads = False
         self.fail_writes = False
         self.fail_deletes = False
+        self.lose_next_write_ack = False
         # An exception to raise from every write instead of the generic
         # RuntimeError (tests simulating a specific Firestore failure).
         self.write_error = None
@@ -375,11 +412,14 @@ class FakeDB:
         self._versions = {}
 
     def document_version(self, collection, doc_id):
-        return self._versions.get((collection, doc_id), 0)
+        version = self._versions.get((collection, doc_id), 0)
+        if collection == "status" and doc_id == "current":
+            return datetime(2026, 1, 1, tzinfo=UTC) + timedelta(microseconds=version)
+        return version
 
     def bump_version(self, collection, doc_id):
         self._versions[(collection, doc_id)] = (
-            self.document_version(collection, doc_id) + 1
+            self._versions.get((collection, doc_id), 0) + 1
         )
 
     @staticmethod

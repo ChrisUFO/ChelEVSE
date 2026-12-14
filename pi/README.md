@@ -555,9 +555,9 @@ timestamped line and the loop carries on at its next interval.
 
 | Loop          | Firestore document                          | Content                                                                                                                                                                                                                                                                                      |
 | ------------- | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Status        | `status/current`                            | Curated `/status` fields on the write policy's cadence (see below)                                                                                                                                                                                                                           |
+| Status        | `status/current`                            | Curated `/status` fields on the write policy's cadence (see below). The bridge uses the snapshot’s Firestore update time as the revision of a positive charging seed.                                                                                                                        |
 | Status        | `history/<date>`                            | `{kwh, hours: {"00"…"23"}, updated_at}`, accumulated from `total_energy` deltas on the [history flush](#history-flush-issue-94) cadence; `closed_at`, `closed_kwh`, `reopened`, `day_start`, and `day_end` describe meter settlement                                                         |
-| Status        | `sessions/{id}`                             | `{started_at, ended_at, wh, elapsed, counter_close_wh?, intervals?}` per completed plug-in session                                                                                                                                                                                           |
+| Status        | `sessions/{id}`                             | `{started_at, ended_at, wh, elapsed, counter_close_wh?, intervals?}` per plug-in; a clean-stop checkpoint also has `open: true`, `writer` and `seq`. Checkpoints and closes may carry `covered_status_updates`, up to eight exact status revisions represented by the row.                   |
 | Reconcile     | `history/<date>`, `history/_reconciliation` | The sessions-archive reconciler's additive disclosure fields only: `gap_wh` on a divergent day (once, on a `["gap_wh"]` field-path merge that touches nothing else) and the one-time `recon_from` marker (see [Sessions-archive reconciliation](#sessions-archive-reconciliation-issue-212)) |
 | Schedule      | `status/current`                            | `schedule: {in_window, active_rule_id}` from the firmware's plan, published on change as a write-policy trigger (#95)                                                                                                                                                                        |
 | Status        | `status/health`                             | Watchdog state, decision reason, probe results, the last restart attempt, and the rolling write counts (`writes_24h`, `writes_by_kind`)                                                                                                                                                      |
@@ -650,7 +650,9 @@ and midnight is one write per day document. Flush points:
 - **Shutdown** — after the SIGTERM/SIGINT stop event ends the loops, the
   bridge attempts a best-effort accumulator drain before exiting. Stops and
   restarts preserve deltas whose writes land; failed or skipped writes are
-  logged and the pending energy is lost with the process.
+  logged and the pending energy is lost with the process. After history, the
+  bridge makes one best-effort checkpoint of a measured open charging block,
+  then retries pending session closes. Idle shutdown adds no checkpoint write.
 
 A failed write keeps the accumulator and retries on the next flush point, so
 energy is never dropped while the bridge is running, and every delta lands in
@@ -1319,9 +1321,7 @@ the web prices by), so every day such an interval touches gets no verdict
 from that process rather than judged on an approximation — a verdict
 written once is exact or absent. Those days carry an explicit
 `gap_wh: null` unknown mark instead of silence: absence is the clean
-verdict's own mark, and a mid-charge restart (which can lose the open
-interval — the documented in-memory limitation) lands exactly on such a
-day, so the silence would hide the one loss this seam exists to disclose.
+verdict's own mark, and silence would hide the uncertainty.
 A failed mark write retries on the next tick — even while a retrying
 first-run prime is still failing — and the mark is write-once like
 every verdict. A day whose final window visit itself failed (a read, or
@@ -1334,9 +1334,10 @@ it is still unmarked, so a restart between the failed final visit and its
 retry cannot strand the day. The existing straddle rule still applies to
 that extra day: approximate attribution produces `gap_wh: null`, never a
 numeric verdict. A verdict is therefore never derived from a half-trimmed
-or approximate basis. A mid-charge restart's lost pre-restart ticks are genuinely
-absent from the archive, and that loss is exactly what the day's verdict
-discloses on the days it can attribute exactly.
+or approximate basis. A clean stop preserves the measured prefix for reseeding;
+the live basis then counts only growth after its stored counter close. An
+unclean stop can still drop an entire unsaved block, and an exact day's verdict
+can disclose that loss.
 
 **Fault localization — which layer lost the energy.** The two seams
 bracket the archive between the charger's meters and the sessions store:
@@ -1376,6 +1377,47 @@ cleared block fuses into the previous document instead:
 sessions/1792345678   { started_at, ended_at, wh, elapsed, counter_close_wh?, intervals? }
 ```
 
+**Clean-stop checkpoint (#263).** On shutdown the bridge projects the measured
+open block into its session document, with `ended_at` at the last trustworthy
+positive charging observation.
+The projection adds `open: true`, an ephemeral process `writer` token and a
+monotonically increasing `seq` within that writer. An in-progress document is
+readable exactly like a closed session: History can price its archived prefix
+and only the residual live tail; repair tools refuse it. The History copy
+“They appear after a car unplugs” is unchanged: a clean-stop checkpoint can
+make a row visible before unplugging. Finalizing removes
+the three metadata fields. There is no periodic session checkpoint in this
+release: a crash or power cut before the first checkpoint can still lose the
+whole open block, and a crash after one can lose all subsequent unsaved growth.
+Energy not observed before a counter reset is not reconstructed.
+
+On boot the bridge looks up the explicit `open` marker. It measures subsequent
+growth from that document's `counter_close_wh`, not the status seed, and keeps
+its archived `wh` separately for the accumulated path. The stored tail is
+the same charging block and is extended once, even if the charger timer moves
+its aggregate start. A connected pause without a corroborating positive close
+keeps the checkpoint resumable; only a freshly observed numeric `vehicle: 0`
+confirms that the car left during downtime. A missing or cached vehicle reading
+does not prove it. A zero or missing reading at shutdown does not replace the
+last positive counter, timer, or measured basis. A fresh zero after resume
+resets the live counter baseline inside the persisted interval. A failed
+lookup postpones session writes and is retried. Day settlement and archive
+reconciliation wait for the lookup, live classification, and any pending
+marker retirement.
+
+The writer latches the archive/counter pair before the first write. Conditional
+updates and create-if-absent protect both checkpoints and close retries: a lost
+acknowledgement adopts the committed version without adding the block again,
+and a foreign change is left intact. After a final close or marker retirement,
+a stale seed can be suppressed only if a closed row covers its exact Firestore
+status revision. A candidate read failure on an ordinary close retains
+the completed block and interval for retry. A retirement conflict logs the
+exact id and prevents another open marker until ownership is proved on refresh
+or that id is no longer open. Look for `session checkpoint:`, `session resumed:`
+and `resumed accumulation stands on` in the journal.
+Deploy the first version while idle: the old process being stopped cannot
+checkpoint its open block.
+
 `wh` is the charger's `session_energy` — unless that cumulative covers more
 than this plug-in, when `wh` becomes the tracked per-tick deltas summed across
 it, the same observation basis as `intervals`. That happens when the bridge saw
@@ -1409,8 +1451,8 @@ for the session's first charging tick, which only supplies the baseline (so up
 to one poll of energy can be missing — ~0.03 kWh at the charger's ceiling). The
 equality is _not_ universal:
 
-- a **restart mid-charge** leaves the energy drawn before it in the aggregate
-  and in no interval (the seeded baseline starts the new interval at zero);
+- an **unclean restart mid-charge** without a usable checkpoint can leave
+  pre-restart energy in the aggregate and in no interval, or lose it from both;
 - a **cleared epoch first observed on a non-zero baseline** (a block whose first
   live reading is 2000 Wh after the counter was cleared) keeps the energy drawn
   before that observation in `wh` only: the new epoch's document holds its exact
@@ -1552,9 +1594,9 @@ The aggregates are unchanged and still describe the whole plug-in: `wh`,
 `elapsed`, `started_at` and `ended_at` mean exactly what they meant before
 intervals existed, so an older reader (and a session with no intervals, see
 below) is unaffected. `intervals` is absent when no interval had positive
-energy — a zero-wh plug-in is skipped entirely, and a bridge restart that never
-saw the counters grow writes the aggregates alone rather than inventing a
-block. Such a record is priced by the old uniform pro-rating.
+energy — a zero-wh plug-in is skipped entirely, and a legacy seed-only close
+that represents unarchived energy writes the aggregates alone rather than
+inventing a block. Such a record is priced by the old uniform pro-rating.
 
 `intervals` is capped at 100 per record (`MAX_SESSION_INTERVALS`). Past that the
 oldest entries are folded into the oldest retained interval — its start becomes
@@ -1562,16 +1604,17 @@ the earliest dropped start and its energy their sum — so the list keeps the mo
 recent 100 blocks in start order without losing energy (the fold is logged); only
 that folded head is pro-rated over the idle stretch it spans.
 
-A restart mid-charge does not fabricate intervals. `status/current` seeds
-`session_energy`, so the first tick after the restart opens one interval whose
-energy is the growth from that baseline: **the block that spans the restart is
-one interval**. Everything drawn before the seed reading — the whole pre-restart
-part of the session — is in `wh` and in no interval, so such a record's list is
-energy-short by design and the web layer prices its aggregate instead (above).
-Nothing is written for the part of the session the bridge never observed.
+A usable checkpoint on restart preserves the measured prefix and extends its
+interval in place. Without one, the legacy fallback uses `status/current` to
+seed `session_energy`: the new interval measures growth from that baseline
+only. The uncheckpointed prefix can survive in the cumulative `wh` but not in
+the interval list, or be missing from both; a list that is too short to price
+by interval falls back to the aggregate. The bridge does not fabricate
+intervals for energy it did not observe.
 
-On every `state 3 → non-3` edge the bridge looks up the most recent session. It
-**merges** the new record into it (keeping the earlier `started_at`, the later
+On a `state 3 → non-3` edge without a latched checkpoint candidate, the bridge
+looks up the most recent session. It **merges** the new record into it (keeping
+the earlier `started_at`, the later
 `ended_at`, and `max(elapsed)`, with `wh` decided by the rules below: `max`, or
 a continuation's raw difference) when the previous interval still
 touches the new one, the start is within 120 s, or the counters kept growing
@@ -1591,12 +1634,11 @@ without MQTT. A reconcile cadence wider than the default therefore raises only
 the MQTT stream's upper bound, and can leave a restarted-timer block split when
 its creep outgrows the window; a narrower one leaves the bound unchanged. The
 real cases' 0.05–2.1 Wh creep sits far inside at the default. A boot is never
-vouched, and that is structural rather than a wall-clock comparison: only a
-block of a plug-in the tracker watched continue can earn it, so a restart
-mid-charge — whose plug-in began before the tracker could observe it — keeps its
-pre-fix path in the block the restart opens: it is not vouched, and its merge
-with its own earlier record is the pre-fix tests' alone; its later blocks, after
-a pause the tracker saw, are vouched like any other. This is what makes
+vouched by the legacy opening test, and that is structural rather than a
+wall-clock comparison: only a block of a plug-in the tracker watched continue
+can earn it. A usable checkpoint supplies its own identity for resuming the
+block; without one, a mid-charge boot keeps the legacy merge tests. Later
+blocks, after a pause the tracker saw, can be vouched like any other. This makes
 pause/resume and back-to-back scheduled windows one record instead of two
 documents that double-count the same cumulative energy.
 
@@ -1642,20 +1684,24 @@ per-tick accumulation, while `counter_close_wh` stays the raw figure, so the
 two differ exactly where the difference matters. The field is optional —
 records written before it existed have none, which is **unknown, never
 zero** — and a document the current code writes can lack it for the same
-reason: a close whose last charging observation is a zeroed counter and whose
+reason: a final close whose last charging observation is a zeroed counter and whose
 close tick offers no usable positive figure is unknown, not zero (that reading
 cannot be told from a transient zeroed snapshot, and a stored `0` would claim
 a cleared counter), so the field is omitted while `wh` survives from the
-accumulation. A merged document whose new record lacks it stores no close
-either — the earlier close is not carried over — and takes the legacy path on
-a later merge. **Precondition for the continuation rule (#245, PR-2):** a
+accumulation. An open checkpoint instead stores its last trustworthy positive
+counter as the continuation baseline. A fresh zero after resume is a separate
+observation, not a replacement for the stored baseline or, on its own, proof
+of a cleared epoch. A merged document
+whose new record lacks it stores no close either — the earlier close is not
+carried over — and takes the legacy path on a later merge.
+**Precondition for the continuation rule (#245, PR-2):** a
 stored close is this document's own last observation, so it is a valid delta
 baseline only for a block that continues the same counter epoch; when the
 field is absent the rule must take the legacy path rather than invent a
 baseline from `wh` or the intervals. It is never backfilled, so it accumulates
-from the first post-upgrade write. Its only reader is the merge's direction
-tests below: whether a counter continued across a restart, or the charger
-cleared it, is told from that stored figure and never from a magnitude band.
+from the first post-upgrade write. The boot marker lookup and resume path
+use it with archived `wh`; merge direction tests and seed replay protection
+also consult it.
 
 The stored close also decides a **continuation** (#245). A block whose first
 live charging reading is **at or above** the previous document's
@@ -1694,9 +1740,9 @@ the witness alone decides the cleared epoch, so the block takes the
 cleared-epoch policy's document rather than the legacy `max` (the residual limit
 below is the unwitnessed case).
 
-That same evidence trims the **stale seed** step. A boot measures its first
-step from the persisted `status/current` baseline (a restart mid-charge must
-not fold the pre-restart energy into the new interval, above), and that baseline
+That same evidence trims the legacy **stale seed** step. Without a usable
+checkpoint, a boot measures its first step from the persisted `status/current`
+baseline, and that baseline
 can predate the previous document's close; the step then contains energy that
 document already holds. On a continuation the merge subtracts
 `min(first interval, counter_close_wh − seed_wh)` from the **new block's** first

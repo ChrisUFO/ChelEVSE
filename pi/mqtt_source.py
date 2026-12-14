@@ -67,6 +67,8 @@ from collections import deque
 from datetime import UTC, datetime
 from typing import NamedTuple
 
+from parsing import _interval_clock
+
 import paho.mqtt.client as mqtt
 
 # The firmware publishes one topic per field in a burst when the EVSE poll
@@ -280,6 +282,11 @@ class Snapshot(NamedTuple):
     status_fresh: bool = True
     observed_at: float | None = None
     vehicle_fresh: bool = False
+    acquired_wall: datetime | None = None
+    acquired_boot: float | None = None
+    counter_arrival: object = None  # MQTT arrival number or the HTTP seed's identity
+    total_fresh: bool = True
+    meter_record: "Snapshot | None" = None
 
 
 class MqttSource:
@@ -326,6 +333,7 @@ class MqttSource:
         self.messages = 0
         self.snapshots = 0
         self._status_arrival = 0
+        self._counter_arrival = None
         # True once the snapshot carries a /status seed: only then is a
         # snapshot a complete observation the state machine may run on.
         self.seeded = False
@@ -582,9 +590,11 @@ class MqttSource:
             return
         with self._lock:
             self.snapshot.update(payload)
+            if "session_energy" in payload:
+                self._counter_arrival = None
             self.seeded = True
 
-    def seed_if_current(self, expected_generation, payload):
+    def seed_if_current(self, expected_generation, payload, *, counter_arrival=None):
         """Seed only if no state-bearing snapshot overtook the HTTP request.
 
         The comparison, the merge and the ``seeded`` flag are one critical
@@ -600,6 +610,8 @@ class MqttSource:
             if self._status_arrival != expected_generation:
                 return False
             self.snapshot.update(payload)
+            if "session_energy" in payload:
+                self._counter_arrival = counter_arrival
             self.seeded = True
             return True
 
@@ -625,6 +637,8 @@ class MqttSource:
             self.snapshots += 1
             if pending:
                 self._status_arrival = self.snapshots
+            if "session_energy" in pending:
+                self._counter_arrival = self.snapshots
             # Whether *this* delivery carried the charger's counter, or the
             # merged snapshot merely replays the cached one (a liveness-only
             # temp burst). Frozen with the record like the other transport
@@ -637,6 +651,10 @@ class MqttSource:
                 bool(pending),
                 time.monotonic(),
                 vehicle_fresh="vehicle" in pending,
+                acquired_wall=datetime.now(UTC),
+                acquired_boot=_interval_clock(),
+                counter_arrival=self._counter_arrival,
+                total_fresh="total_energy" in pending,
             )
         if self.on_status is not None:
             self.on_status(record)

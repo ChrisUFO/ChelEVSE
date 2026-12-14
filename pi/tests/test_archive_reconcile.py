@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import archive_reconcile  # noqa: E402
 import bridge  # noqa: E402
-from fakes import FakeDB, _StopAfter  # noqa: E402
+from fakes import FakeDB, FakeDocument, FakeQuery, _StopAfter  # noqa: E402
 from write_counter import WriteCounter  # noqa: E402
 
 
@@ -79,6 +79,7 @@ class ArchiveBase(unittest.TestCase):
         # The seeded history baseline record_history needs (LoopBase's
         # shortcut: no status/current document, but a trusted baseline).
         self.tracker.seeded = True
+        self.tracker._resume_open_session()
         self.tracker.total_energy = self.total_kwh
         self.sink = bridge.StatusSink(self.db, self.tracker, _QuietNotifier())
 
@@ -322,7 +323,7 @@ class LiveVerdictTests(ArchiveBase):
         (write,) = self.verdict_writes()
         self.assertEqual(
             write,
-            ("set", "history", "2026-11-19", {"gap_wh": 1000.0}, ["gap_wh"]),
+            ("update", "history", "2026-11-19", {"gap_wh": 1000.0}, None),
         )
         self.assertEqual(self.day_doc("2026-11-19")["gap_wh"], 1000.0)
         # Rerun on the unchanged finalized day: nothing more.
@@ -400,7 +401,7 @@ class LiveVerdictTests(ArchiveBase):
         self.assertIsNone(self.day_doc("2026-11-18")["gap_wh"])
         self.assertEqual(
             self.verdict_writes(),
-            [("set", "history", "2026-11-18", {"gap_wh": None}, ["gap_wh"])],
+            [("update", "history", "2026-11-18", {"gap_wh": None}, None)],
         )
         self.assertEqual(self.recon._unmarked_inexact, {})
         self.assertTrue(
@@ -419,7 +420,7 @@ class LiveVerdictTests(ArchiveBase):
         self.tick(_at(22, 13))
         self.assertEqual(
             self.verdict_writes(),
-            [("set", "history", "2026-11-18", {"gap_wh": None}, ["gap_wh"])],
+            [("update", "history", "2026-11-18", {"gap_wh": None}, None)],
         )
         self.assertIn("2026-11-21", self.recon._evaluated)
         self.assertIn("2026-11-19", self.recon._evaluated)
@@ -445,7 +446,7 @@ class LiveVerdictTests(ArchiveBase):
         self.db.fail_reads = True
         self.tick(_at(21, 9))
         self.db.fail_reads = False
-        self.assertEqual(self.recon._revisit, {"2026-11-18"})
+        self.assertEqual(self.recon._revisit, {"2026-11-18": "error"})
         self.assertNotIn("2026-11-18", self.recon._evaluated)
         self.assertNotIn("gap_wh", self.day_doc("2026-11-18") or {})
         self.assertTrue(
@@ -460,10 +461,93 @@ class LiveVerdictTests(ArchiveBase):
         self.apply(_at(21, 6), 1, 3000, total_kwh=1004.0)
         self.tick(_at(22, 8))
         self.assertEqual(self.day_doc("2026-11-18")["gap_wh"], 1000.0)
-        self.assertEqual(self.recon._revisit, set())
+        self.assertEqual(self.recon._revisit, {})
         self.assertEqual(
             len([w for w in self.verdict_writes() if w[2] == "2026-11-18"]), 1
         )
+
+    def block_recovery_at_final_visit(self):
+        self.seed_marker()
+        self.apply(_at(18, 12), 3, 0, total_kwh=1000.0)
+        self.apply(_at(18, 13), 3, 1000, total_kwh=1002.0)
+        self.tick(_at(20, 9))
+        with mock.patch.object(FakeQuery, "stream", side_effect=RuntimeError("session read offline")):
+            self.apply(_at(21, 8), 1, 1000, total_kwh=1002.0)
+        self.assertTrue(self.tracker.session_recovery_pending)
+        self.tick(_at(21, 9))
+        day = "2026-11-18"
+        self.assertEqual(self.recon._revisit, {day: "recovery_blocked"})
+        self.assertNotIn("gap_wh", self.day_doc(day))
+        return day
+
+    def test_blocked_final_visit_is_retried_exactly_after_recovery(self):
+        day = self.block_recovery_at_final_visit()
+        self.apply(_at(22, 7), 1, 1000, total_kwh=1002.0)
+        self.assertFalse(self.tracker.session_recovery_pending)
+        self.tick(_at(22, 8))
+        self.assertEqual(self.day_doc(day)["gap_wh"], 1000)
+        self.assertNotIn(day, self.recon._revisit)
+
+    def test_recovery_blocked_past_basis_horizon_queues_unknown_until_recovery(self):
+        day = self.block_recovery_at_final_visit()
+        self.tick(_at(23, 8))
+        self.assertNotIn(day, self.recon._revisit)
+        self.assertIn(day, self.recon._unmarked_inexact)
+        self.assertNotIn("gap_wh", self.day_doc(day))
+        self.apply(_at(23, 9), 1, 1000, total_kwh=1002.0)
+        self.tick(_at(23, 10))
+        self.assertIsNone(self.day_doc(day)["gap_wh"])
+        self.assertNotIn(day, self.recon._unmarked_inexact)
+
+    def test_expired_recovery_retry_does_not_rewrite_an_existing_null(self):
+        day = self.block_recovery_at_final_visit()
+        self.tick(_at(23, 8))
+        self.db.collection("history").document(day).update({"gap_wh": None})
+        self.apply(_at(23, 9), 1, 1000, total_kwh=1002.0)
+        self.tick(_at(23, 10))
+        self.assertNotIn(day, self.recon._unmarked_inexact)
+        self.assertEqual(len([write for write in self.verdict_writes() if write[2] == day]), 1)
+
+    def test_clock_rollback_cannot_restore_a_trimmed_recovery_basis(self):
+        day = self.block_recovery_at_final_visit()
+        self.recon.basis.trim(_at(26, 8).date())
+        self.apply(_at(22, 7), 1, 1000, total_kwh=1002.0)
+        self.tick(_at(22, 8))
+        self.assertIsNone(self.day_doc(day)["gap_wh"])
+
+    def test_live_numeric_verdict_does_not_overwrite_a_concurrent_verdict(self):
+        day = "2026-11-18"
+        self.seed_marker()
+        self.tick(_at(18, 15))
+        self.seed_day(day, 2.0)
+        self.recon.basis.seed(day, 1000)
+        update = FakeDocument.update
+        set_doc = FakeDocument.set
+        races = []
+
+        def race(ref, fields):
+            if ref.collection == "history" and ref.id == day and "gap_wh" in fields and not races:
+                races.append(fields["gap_wh"])
+                set_doc(ref, {"gap_wh": 1200}, merge=True)
+
+        def racing_update(ref, fields, **kwargs):
+            race(ref, fields)
+            return update(ref, fields, **kwargs)
+
+        def racing_set(ref, fields, **kwargs):
+            race(ref, fields)
+            return set_doc(ref, fields, **kwargs)
+
+        with (
+            mock.patch.object(FakeDocument, "update", racing_update),
+            mock.patch.object(FakeDocument, "set", racing_set),
+        ):
+            self.tick(_at(19, 8))
+            self.assertEqual(self.day_doc(day)["gap_wh"], 1200)
+            self.tick(_at(19, 9))
+        self.assertEqual(races, [1000])
+        self.assertEqual(self.day_doc(day)["gap_wh"], 1200)
+        self.assertEqual(len([write for write in self.verdict_writes() if write[2] == day]), 1)
 
     def test_a_last_visit_verdict_write_failure_is_retried_after_the_window_rolls(self):
         # The enrollment covers the verdict-write arm of the failure
@@ -482,22 +566,22 @@ class LiveVerdictTests(ArchiveBase):
         original = self.recon._write_verdict
         failed = []
 
-        def flaky_verdict(day, gap, *, day_wh, basis):
-            if day == "2026-11-18" and not failed:
-                failed.append(day)
+        def flaky_verdict(snapshot, gap, *, day_wh, basis):
+            if snapshot.id == "2026-11-18" and not failed:
+                failed.append(snapshot.id)
                 return False  # a transient single-document write failure
-            return original(day, gap, day_wh=day_wh, basis=basis)
+            return original(snapshot, gap, day_wh=day_wh, basis=basis)
 
         with mock.patch.object(
             self.recon, "_write_verdict", side_effect=flaky_verdict
         ):
             self.tick(_at(21, 9))  # the 18th's last visit
-        self.assertEqual(self.recon._revisit, {"2026-11-18"})
+        self.assertEqual(self.recon._revisit, {"2026-11-18": "error"})
         self.assertNotIn("gap_wh", self.day_doc("2026-11-18") or {})
         # Reads and writes recovered: the retry lands the verdict.
         self.tick(_at(22, 8))
         self.assertEqual(self.day_doc("2026-11-18")["gap_wh"], 1000.0)
-        self.assertEqual(self.recon._revisit, set())
+        self.assertEqual(self.recon._revisit, {})
         self.assertEqual(
             len([w for w in self.verdict_writes() if w[2] == "2026-11-18"]), 1
         )
@@ -515,15 +599,15 @@ class LiveVerdictTests(ArchiveBase):
         self.db.fail_reads = True
         self.tick(_at(21, 9))  # the 18th's last visit fails to read
         self.db.fail_reads = False
-        self.assertEqual(self.recon._revisit, {"2026-11-18"})
+        self.assertEqual(self.recon._revisit, {"2026-11-18": "error"})
         # The session never closes: the retry cannot verdict the day,
         # so it takes the null mark instead of silence.
         self.tick(_at(22, 8))
         self.assertIsNone(self.day_doc("2026-11-18")["gap_wh"])
-        self.assertEqual(self.recon._revisit, set())
+        self.assertEqual(self.recon._revisit, {})
         self.assertEqual(self.recon._unmarked_inexact, {})
         self.assertIn(
-            ("set", "history", "2026-11-18", {"gap_wh": None}, ["gap_wh"]),
+            ("update", "history", "2026-11-18", {"gap_wh": None}, None),
             self.verdict_writes(),
         )
 
@@ -540,12 +624,12 @@ class LiveVerdictTests(ArchiveBase):
         self.db.fail_reads = True
         self.tick(_at(21, 9))  # the 18th's last visit fails to read
         self.db.fail_reads = False
-        self.assertEqual(self.recon._revisit, {"2026-11-18"})
+        self.assertEqual(self.recon._revisit, {"2026-11-18": "error"})
         # No tick recovers within the grace day; the day after, the
         # entry is past the horizon and is dropped loudly, never
         # written -- the documented silence, not a dishonest verdict.
         self.tick(_at(23, 8))
-        self.assertEqual(self.recon._revisit, set())
+        self.assertEqual(self.recon._revisit, {})
         self.assertEqual(
             [w for w in self.verdict_writes() if w[2] == "2026-11-18"], []
         )
@@ -559,6 +643,38 @@ class LiveVerdictTests(ArchiveBase):
 
 
 class BackfillTests(ArchiveBase):
+    def test_backfill_recomputes_from_new_meter_version_before_writing(self):
+        day = "2026-11-01"
+        self.seed_day(day, 2.0)
+        set_doc = FakeDocument.set
+        update = FakeDocument.update
+        attempted = []
+
+        def race(ref, fields):
+            if ref.collection == "history" and ref.id == day and "gap_wh" in fields:
+                attempted.append(fields["gap_wh"])
+                if len(attempted) == 1:
+                    set_doc(ref, {"kwh": 2.3}, merge=True)
+
+        def racing_set(ref, fields, **kwargs):
+            race(ref, fields)
+            return set_doc(ref, fields, **kwargs)
+
+        def racing_update(ref, fields, **kwargs):
+            race(ref, fields)
+            return update(ref, fields, **kwargs)
+
+        with (
+            mock.patch.object(FakeDocument, "set", racing_set),
+            mock.patch.object(FakeDocument, "update", racing_update),
+        ):
+            self.tick(_at(21, 9))
+            self.assertNotIn("gap_wh", self.day_doc(day))
+            self.assertNotIn(archive_reconcile.MARKER_DOC_ID, self.db.data["history"])
+            self.tick(_at(21, 10))
+        self.assertEqual(attempted, [2000, 2300])
+        self.assertEqual(self.day_doc(day)["gap_wh"], 2300)
+
     """The one bounded first-run pass over the trailing window's history."""
 
     def test_first_run_backfills_the_known_intervals_short_days(self):
@@ -603,7 +719,7 @@ class BackfillTests(ArchiveBase):
         # The write shapes, pinned: verdicts and marker are field-path
         # merges on exactly the reconciler's own fields.
         self.assertIn(
-            ("set", "history", "2026-11-01", {"gap_wh": 7227.0}, ["gap_wh"]),
+            ("update", "history", "2026-11-01", {"gap_wh": 7227.0}, None),
             self.verdict_writes(),
         )
         self.assertIn(
@@ -671,7 +787,7 @@ class BackfillTests(ArchiveBase):
         self.assertIsNone(self.day_doc("2026-10-18"))
         self.assertIsNone(self.day_doc("2026-10-19")["gap_wh"])
         self.assertIn(
-            ("set", "history", "2026-10-19", {"gap_wh": None}, ["gap_wh"]),
+            ("update", "history", "2026-10-19", {"gap_wh": None}, None),
             self.verdict_writes(),
         )
 
@@ -730,11 +846,11 @@ class BackfillTests(ArchiveBase):
         original = self.recon._write_verdict
         failed = []
 
-        def flaky_verdict(day, gap, *, day_wh, basis):
-            if day == "2026-11-01" and not failed:
-                failed.append(day)
+        def flaky_verdict(snapshot, gap, *, day_wh, basis):
+            if snapshot.id == "2026-11-01" and not failed:
+                failed.append(snapshot.id)
                 return False  # a transient single-document write failure
-            return original(day, gap, day_wh=day_wh, basis=basis)
+            return original(snapshot, gap, day_wh=day_wh, basis=basis)
 
         with mock.patch.object(
             self.recon, "_write_verdict", side_effect=flaky_verdict
@@ -822,14 +938,14 @@ class RestartTests(ArchiveBase):
         self.tick(_at(22, 9))
 
         self.assertEqual(self.day_doc("2026-11-18")["gap_wh"], 1000.0)
-        self.assertEqual(self.recon._revisit, set())
+        self.assertEqual(self.recon._revisit, {})
         with self.sink._lock:
             self.assertEqual(
                 self.recon.basis.basis_for_day("2026-11-18"), 3000.0
             )
         self.assertEqual(
             [w for w in self.verdict_writes() if w[2] == "2026-11-18"],
-            [("set", "history", "2026-11-18", {"gap_wh": 1000.0}, ["gap_wh"])],
+            [("update", "history", "2026-11-18", {"gap_wh": 1000.0}, None)],
         )
 
     def test_the_restart_retry_horizon_never_gets_an_approximate_verdict(self):
@@ -863,16 +979,14 @@ class RestartTests(ArchiveBase):
 
         self.assertIn("2026-11-17", self.recon._inexact)
         self.assertNotIn("2026-11-17", self.recon._revisit)
-        # The document's final state: the explicit unknown mark. Field
-        # readers see only this, so it is the three-state contract's pin --
-        # but it does NOT detect a numeric verdict, because the null mark's
-        # drain lands after the recompute and overwrites the number.
+        # The document takes an explicit unknown mark, not an approximate
+        # numeric verdict that would prevent the write-once drain from marking it.
         self.assertIsNone(self.day_doc("2026-11-17")["gap_wh"])
         # The write log is what detects the approximation: the 17th's one
         # and only write is the explicit unknown mark, never a number.
         self.assertEqual(
             [w for w in self.verdict_writes() if w[2] == "2026-11-17"],
-            [("set", "history", "2026-11-17", {"gap_wh": None}, ["gap_wh"])],
+            [("update", "history", "2026-11-17", {"gap_wh": None}, None)],
         )
         # No numeric verdict for the day, at any point in the tick.
         self.assertEqual(
@@ -951,6 +1065,7 @@ class RestartTests(ArchiveBase):
         restarted._started_at = _at(21, 8)
         tracker = archive_reconcile.SessionBasisTracker(self.db, basis=restarted.basis)
         tracker.seeded = True
+        tracker._resume_open_session()
         tracker.total_energy = self.total_kwh
         sink = bridge.StatusSink(self.db, tracker, _QuietNotifier())
         counts, counting = self.collection_counter()
@@ -979,8 +1094,8 @@ class RestartTests(ArchiveBase):
         self.assertEqual(
             self.verdict_writes(),
             [
-                ("set", "history", "2026-11-19", {"gap_wh": None}, ["gap_wh"]),
-                ("set", "history", "2026-11-20", {"gap_wh": None}, ["gap_wh"]),
+                ("update", "history", "2026-11-19", {"gap_wh": None}, None),
+                ("update", "history", "2026-11-20", {"gap_wh": None}, None),
             ],
         )
         # The bounded recompute: one sessions range read; the marker read
@@ -1091,7 +1206,7 @@ class RestartTests(ArchiveBase):
         self.assertIn("2026-11-17", self.recon._inexact)
         self.assertEqual(
             self.verdict_writes(),
-            [("set", "history", "2026-11-17", {"gap_wh": None}, ["gap_wh"])],
+            [("update", "history", "2026-11-17", {"gap_wh": None}, None)],
         )
         self.assertIsNone(self.day_doc("2026-11-17")["gap_wh"])
 
@@ -1134,7 +1249,7 @@ class RestartTests(ArchiveBase):
         self.assertIsNone(self.day_doc("2026-11-19")["gap_wh"])
         self.assertIsNone(self.day_doc("2026-11-20")["gap_wh"])
         self.assertIn(
-            ("set", "history", "2026-11-19", {"gap_wh": None}, ["gap_wh"]),
+            ("update", "history", "2026-11-19", {"gap_wh": None}, None),
             self.verdict_writes(),
         )
         # Write-once: a further tick writes nothing at all.
@@ -1188,6 +1303,317 @@ class MidnightCancellationTests(ArchiveBase):
 class MidChargeRestartLossTests(ArchiveBase):
     """The Nov 1 class disclosed on the live path: wh kept, intervals short."""
 
+    def test_archive_prime_fetches_rollback_dated_boot_row_outside_aggregate_range(self):
+        day = "2026-11-21"
+        self.seed_marker()
+        self.seed_day(day, 6.0)
+        self.seed_session(_at(21, 10), _at(21, 11), 6000, 6000)
+        (row,) = self.db.data["sessions"].values()
+        row.update(ended_at=_at(20, 23), open=True, writer="prior", seq=1, counter_close_wh=6000)
+        self.recon._started_at = _at(25, 0)
+        self.tracker = archive_reconcile.SessionBasisTracker(self.db, basis=self.recon.basis)
+        self.sink = bridge.StatusSink(self.db, self.tracker, _QuietNotifier())
+        self.tracker.seed()
+        self.apply(_at(25, 8), 1, 0, vehicle=0)
+        self.tick(_at(25, 9))
+        self.assertEqual(self.recon._prime_lower_bound, day)
+        self.assertEqual(self.recon.basis.basis_for_day(day), 6000)
+        self.assertNotIn("gap_wh", self.day_doc(day))
+
+    def test_rollback_below_prime_range_does_not_verdict_against_missing_basis(self):
+        day = "2026-11-18"
+        self.seed_marker()
+        self.seed_day(day, 6.0)
+        self.seed_session(_at(18, 12), _at(18, 13), 6000, 6000)
+        self.recon._started_at = _at(23, 0)
+        self.tick(_at(23, 9))
+        self.assertEqual(self.recon._prime_lower_bound, "2026-11-19")
+        self.tick(_at(21, 9))
+        self.assertIsNone(self.day_doc(day)["gap_wh"])
+
+    def test_midnight_at_prime_range_edge_marks_the_preceding_day_unknown(self):
+        self.seed_marker()
+        self.seed_day("2026-11-21", 1.0)
+        self.seed_session(_at(20, 23, 50), _at(21, 0), 1000, 1000)
+        self.recon._started_at = _at(25, 0)
+        self.tick(_at(25, 9))
+        self.assertEqual(self.recon._prime_lower_bound, "2026-11-21")
+        for day in ("2026-11-20", "2026-11-21"):
+            self.assertIsNone((self.day_doc(day) or {}).get("gap_wh", "absent"))
+
+    def test_resumed_checkpoint_prefix_reseeds_even_if_block_closes_before_prime(self):
+        self.seed_marker()
+        self.apply(_at(20, 10), 3, 0, 1000)
+        self.apply(_at(20, 11), 3, 6000, 1006)
+        self.sink.drain_history()
+        (checkpoint,) = self.db.data["sessions"].values()
+        self.assertIs(checkpoint["open"], True)
+        self.recon = archive_reconcile.ArchiveReconciler(self.db)
+        self.recon._started_at = _at(20, 11) + timedelta(seconds=1)
+        self.tracker = archive_reconcile.SessionBasisTracker(self.db, basis=self.recon.basis)
+        self.tracker.seeded = True
+        self.tracker.total_energy = 1006
+        self.sink = bridge.StatusSink(self.db, self.tracker, _QuietNotifier())
+        self.apply(_at(20, 12), 3, 12000, 1012)
+        self.apply(_at(20, 13), 1, 12000, 1012)
+        self.tick(_at(21, 12))
+        self.assertEqual(self.verdict_writes(), [])
+        self.assertEqual(self.recon.basis.basis_for_day("2026-11-20"), 12000)
+
+    def test_clock_step_keeps_boot_prefix_whose_derived_end_is_after_startup(self):
+        self.seed_marker()
+        self.apply(_at(20, 10), 3, 0, 1000)
+        self.apply(_at(20, 11), 3, 6000, 1006)
+        self.apply(_at(20, 9), 3, 6000, 1006)
+        self.sink.drain_history()
+        (checkpoint,) = self.db.data["sessions"].values()
+        self.assertEqual(checkpoint["intervals"][0]["ended_at"], _at(20, 11))
+        self.recon = archive_reconcile.ArchiveReconciler(self.db)
+        self.recon._started_at = _at(20, 9) + timedelta(seconds=1)
+        self.tracker = archive_reconcile.SessionBasisTracker(self.db, basis=self.recon.basis)
+        self.tracker.seeded = True
+        self.tracker.total_energy = 1006
+        self.sink = bridge.StatusSink(self.db, self.tracker, _QuietNotifier())
+        self.apply(_at(20, 12), 1, 6000, 1006)
+        self.tick(_at(21, 12))
+        self.tick(_at(21, 13))
+        self.assertEqual(self.verdict_writes(), [])
+        self.assertEqual(self.recon.basis.basis_for_day("2026-11-20"), 6000)
+
+    def test_rollback_straddle_preserves_current_verdict_and_defers_future_unknown(self):
+        current, future = "2026-11-20", "2026-11-21"
+        self.seed_marker()
+        self.seed_day(current, 8.0)
+        self.db.data["history"][current]["gap_wh"] = 1200
+        self.seed_session(_at(20, 23), _at(21, 1), 8000, 8000)
+        (checkpoint,) = self.db.data["sessions"].values()
+        checkpoint.update(open=True, writer="previous", seq=1, counter_close_wh=8000)
+        self.recon._started_at = _at(20, 21)
+        self.tracker = archive_reconcile.SessionBasisTracker(self.db, basis=self.recon.basis)
+        self.tracker.seeded = True
+        self.tracker.total_energy = self.total_kwh
+        self.sink = bridge.StatusSink(self.db, self.tracker, _QuietNotifier())
+        self.apply(_at(20, 21), 1, 0, vehicle=0)
+        self.tick(_at(20, 21))
+        self.assertTrue({current, future} <= self.recon._inexact)
+        self.assertTrue({current, future} <= self.recon._unmarked_inexact.keys())
+        self.assertEqual(self.recon.basis.basis_for_day(current), 4000)
+        self.assertEqual(self.day_doc(current)["gap_wh"], 1200)
+        self.assertIsNone(self.day_doc(future))
+        self.tick(_at(21, 9))
+        self.assertEqual(self.day_doc(current)["gap_wh"], 1200)
+        self.assertIsNone(self.day_doc(future))
+        self.tick(_at(22, 9))
+        self.assertEqual(self.verdict_writes(), [("create", "history", future, {"gap_wh": None}, None)])
+
+    def test_rollback_future_boot_prefix_is_included_in_the_eventual_numeric_verdict(self):
+        day = "2026-11-21"
+        self.seed_marker()
+        self.seed_day(day, 5.0)
+        self.seed_session(_at(21, 0), _at(21, 1), 4000, 4000)
+        (checkpoint,) = self.db.data["sessions"].values()
+        checkpoint.update(open=True, writer="previous", seq=1, counter_close_wh=4000)
+        self.recon._started_at = _at(20, 21)
+        self.tracker = archive_reconcile.SessionBasisTracker(self.db, basis=self.recon.basis)
+        self.tracker.seeded = True
+        self.tracker.total_energy = self.total_kwh
+        self.sink = bridge.StatusSink(self.db, self.tracker, _QuietNotifier())
+
+        self.apply(_at(20, 21), 1, 0, vehicle=0)
+        self.tick(_at(20, 21))
+        self.tick(_at(21, 9))
+        self.assertNotIn("gap_wh", self.day_doc(day))
+        self.tick(_at(22, 9))
+        self.assertEqual(self.day_doc(day)["gap_wh"], 1000)
+        self.assertEqual(self.recon.basis.basis_for_day(day), 4000)
+
+    def test_archive_waits_for_lookup_and_unclassified_marker_without_a_queue(self):
+        self.seed_marker()
+        self.apply(_at(20, 10), 3, 0, 1000)
+        self.apply(_at(20, 11), 3, 6000, 1006)
+        self.sink.drain_history()
+        self.recon = archive_reconcile.ArchiveReconciler(self.db)
+        self.recon._started_at = _at(20, 12)
+        self.tracker = archive_reconcile.SessionBasisTracker(self.db, basis=self.recon.basis)
+        self.sink = bridge.StatusSink(self.db, self.tracker, _QuietNotifier())
+        self.tick(_at(21, 12))
+        self.assertFalse(self.recon._primed)
+        self.tracker.seed()
+        self.tick(_at(21, 12))
+        self.assertFalse(self.recon._primed)
+        self.apply(_at(21, 12), 1, 6000)
+        self.tick(_at(21, 12))
+        self.assertTrue(self.recon._primed)
+        self.assertEqual(self.verdict_writes(), [])
+
+    def test_rollback_defers_a_revisit_until_the_resumed_prefix_closes(self):
+        day = "2026-11-18"
+        self.seed_marker()
+        self.seed_day(day, 7.0)
+        self.seed_session(_at(18, 12), _at(18, 13), 6000, 6000)
+        (row,) = self.db.data["sessions"].values()
+        row.update(open=True, writer="prior", seq=1, counter_close_wh=6000)
+        self.recon._started_at = _at(21, 9)
+        self.tracker = archive_reconcile.SessionBasisTracker(self.db, basis=self.recon.basis)
+        self.sink = bridge.StatusSink(self.db, self.tracker, _QuietNotifier())
+        self.tick(_at(21, 9))
+        self.assertEqual(self.recon._revisit, {day: "recovery_blocked"})
+        self.tracker.seed()
+        self.apply(_at(19, 9), 3, 6000)
+        self.tick(_at(19, 9))
+        self.assertTrue(self.recon._primed)
+        self.assertNotIn("gap_wh", self.day_doc(day))
+        self.assertIn(day, self.recon._revisit)
+        self.apply(_at(19, 10), 1, 6000)
+        self.tick(_at(19, 10))
+        self.assertEqual(self.day_doc(day)["gap_wh"], 1000)
+
+    def test_cold_recovery_enrolls_final_visit_before_prime(self):
+        for recovery_day, expected in ((22, 1000), (23, None)):
+            with self.subTest(recovery_day=recovery_day):
+                self.db = FakeDB()
+                self.recon = archive_reconcile.ArchiveReconciler(self.db)
+                self.recon._started_at = _at(21, 9)
+                self.tracker = archive_reconcile.SessionBasisTracker(self.db, basis=self.recon.basis)
+                self.sink = bridge.StatusSink(self.db, self.tracker, _QuietNotifier())
+                self.seed_marker()
+                self.seed_day("2026-11-18", 7.0)
+                self.seed_session(_at(18, 12), _at(18, 13), 6000, 6000)
+                (row,) = self.db.data["sessions"].values()
+                row.update(open=True, writer="prior", seq=1, counter_close_wh=6000)
+                self.tracker.seed()
+                self.tick(_at(21, 10))
+                if recovery_day == 23:
+                    self.tick(_at(22, 10))
+                self.assertFalse(self.recon._primed)
+                self.assertNotIn("gap_wh", self.day_doc("2026-11-18"))
+                self.apply(_at(recovery_day, 11), 1, 0, vehicle=0)
+                self.tick(_at(recovery_day, 12))
+                self.assertEqual(self.day_doc("2026-11-18")["gap_wh"], expected)
+
+    def test_foreign_boot_row_advance_without_live_overlap_is_authoritative(self):
+        day = "2026-11-18"
+        self.seed_marker()
+        self.seed_day(day, 7.0)
+        self.seed_session(_at(18, 12), _at(18, 13), 6000, 6000)
+        (session_id, row), = self.db.data["sessions"].items()
+        row.update(open=True, writer="prior", seq=1, counter_close_wh=6000)
+        self.recon._started_at = _at(21, 9)
+        self.tracker = archive_reconcile.SessionBasisTracker(self.db, basis=self.recon.basis)
+        self.sink = bridge.StatusSink(self.db, self.tracker, _QuietNotifier())
+        self.tracker.seed()
+        self.db.collection("sessions").document(session_id).set({
+            "started_at": _at(18, 12), "ended_at": _at(18, 14), "wh": 7000,
+            "intervals": [{"started_at": _at(18, 12), "ended_at": _at(18, 14), "wh": 7000}],
+        })
+        self.apply(_at(21, 10), 1, 0, vehicle=0)
+        self.tick(_at(21, 11))
+        self.assertNotIn("gap_wh", self.day_doc(day))
+        self.assertEqual(self.recon.basis.basis_for_day(day), 7000)
+
+    def test_local_merge_preserves_the_foreign_candidate_basis_at_prime(self):
+        self.assert_foreign_merge_basis(overlap_seconds=1)
+
+    def test_prime_excludes_the_trimmed_live_step_from_the_local_basis(self):
+        self.assert_foreign_merge_basis(overlap_seconds=900)
+
+    def test_prime_reconciles_the_trimmed_close_after_a_lost_ack(self):
+        self.assert_foreign_merge_basis(overlap_seconds=900, lost_ack=True)
+
+    def assert_foreign_merge_basis(self, *, overlap_seconds, lost_ack=False):
+        day = "2026-11-18"
+        self.seed_marker()
+        self.seed_day(day, 8.0)
+        self.seed_session(_at(18, 12), _at(18, 13), 6000, 6000)
+        (session_id, row), = self.db.data["sessions"].items()
+        row.update(open=True, writer="prior", seq=1, counter_close_wh=6000)
+        self.recon._started_at = _at(18, 13)
+        self.tracker = archive_reconcile.SessionBasisTracker(self.db, basis=self.recon.basis)
+        self.sink = bridge.StatusSink(self.db, self.tracker, _QuietNotifier())
+        self.tracker.seed()
+        self.db.collection("sessions").document(session_id).set({
+            "started_at": _at(18, 12), "ended_at": _at(18, 14), "wh": 7000,
+            "elapsed": 7200, "counter_close_wh": 7000,
+            "intervals": [{"started_at": _at(18, 12), "ended_at": _at(18, 14), "wh": 7000}],
+        })
+        self.apply(_at(18, 14), 1, 6000)
+        self.apply(_at(18, 15), 3, None)
+        self.apply(_at(18, 15) + timedelta(seconds=overlap_seconds), 3, 7000)
+        self.apply(_at(18, 16), 3, 8000)
+        self.db.lose_next_write_ack = lost_ack
+        self.apply(_at(18, 17), 1, 8000)
+        if lost_ack:
+            self.assertIn(session_id, self.tracker.pending_sessions)
+        self.assertEqual(self.recon.basis.basis_for_day(day), 1000 if overlap_seconds == 1 else 2000)
+        durable = self.db.data["sessions"][session_id]
+        self.assertEqual((durable["wh"], sum(i["wh"] for i in durable["intervals"])), (8000, 8000))
+        self.tick(_at(21, 11))
+        self.assertFalse(self.tracker.session_recovery_pending)
+        self.assertNotIn("gap_wh", self.day_doc(day))
+        self.assertEqual(self.recon.basis.basis_for_day(day), 8000)
+
+    def test_discarded_boot_close_cannot_supply_live_energy_to_prime(self):
+        day = "2026-11-18"
+        self.seed_marker()
+        self.seed_day(day, 7.0)
+        self.seed_session(_at(18, 12), _at(18, 13), 6000, 6000)
+        (session_id, row), = self.db.data["sessions"].items()
+        row.update(open=True, writer="prior", seq=1, counter_close_wh=6000)
+        self.recon._started_at = _at(18, 13)
+        self.tracker = archive_reconcile.SessionBasisTracker(self.db, basis=self.recon.basis)
+        self.sink = bridge.StatusSink(self.db, self.tracker, _QuietNotifier())
+        self.tracker.seed()
+        self.apply(_at(18, 14), 3, 7000)
+        self.db.collection("sessions").document(session_id).update({"annotation": "metadata-only concurrent change"})
+        self.apply(_at(18, 15), 1, 7000)
+        self.apply(_at(18, 16), 1, 7000)
+        durable = self.db.data["sessions"][session_id]
+        self.assertEqual(durable["wh"], 6000)
+        self.assertNotIn("open", durable)
+        self.tick(_at(21, 11))
+        self.assertIsNone(self.day_doc(day)["gap_wh"])
+
+    def test_foreign_boot_row_advance_with_unproven_local_overlap_is_unknown(self):
+        day = "2026-11-18"
+        self.seed_marker()
+        self.seed_day(day, 7.0)
+        self.seed_session(_at(18, 12), _at(18, 13), 6000, 6000)
+        (session_id, row), = self.db.data["sessions"].items()
+        row.update(open=True, writer="prior", seq=1, counter_close_wh=6000)
+        self.recon._started_at = _at(18, 13)
+        self.tracker = archive_reconcile.SessionBasisTracker(self.db, basis=self.recon.basis)
+        self.sink = bridge.StatusSink(self.db, self.tracker, _QuietNotifier())
+        self.tracker.seed()
+        self.apply(_at(18, 14), 3, 7000)
+        self.db.collection("sessions").document(session_id).set({
+            "started_at": _at(18, 12), "ended_at": _at(18, 14), "wh": 7000,
+            "intervals": [{"started_at": _at(18, 12), "ended_at": _at(18, 14), "wh": 7000}],
+        })
+        self.apply(_at(18, 15), 1, 7000)
+        self.apply(_at(18, 16), 1, 7000)
+        self.assertFalse(self.tracker.session_recovery_pending)
+        self.tick(_at(20, 10))
+        self.assertIn(day, self.recon._inexact)
+        self.assertIsNone(self.day_doc(day)["gap_wh"])
+
+    def test_cold_midnight_endpoint_marks_both_adjacent_dates_unknown(self):
+        self.seed_marker()
+        self.apply(_at(20, 23, 50), 3, 0, total_kwh=1000)
+        self.apply(_at(21, 0), 3, 1000, total_kwh=1001)
+        self.sink.drain_history()
+        self.recon = archive_reconcile.ArchiveReconciler(self.db)
+        self.recon._started_at = _at(21, 1)
+        self.tracker = archive_reconcile.SessionBasisTracker(self.db, basis=self.recon.basis)
+        self.sink = bridge.StatusSink(self.db, self.tracker, _QuietNotifier())
+        self.tracker.seed()
+        self.apply(_at(21, 1), 1, 0, vehicle=0)
+        self.tick(_at(21, 2))
+        self.assertIsNone(self.day_doc("2026-11-20")["gap_wh"])
+        self.assertNotIn("gap_wh", self.day_doc("2026-11-21"))
+        self.tick(_at(22, 9))
+        self.assertEqual(self.day_doc("2026-11-21")["kwh"], 1)
+        self.assertIsNone(self.day_doc("2026-11-21")["gap_wh"])
+
     def test_a_mid_charge_restarts_intervals_are_disclosed_as_the_gap(self):
         # A bridge restart mid-charge keeps the record's wh whole (the
         # charger's cumulative) but its intervals carry only the
@@ -1230,7 +1656,7 @@ class MidChargeRestartLossTests(ArchiveBase):
         ]
         self.assertEqual(
             write,
-            ("set", "history", "2026-11-19", {"gap_wh": 6000.0}, ["gap_wh"]),
+            ("update", "history", "2026-11-19", {"gap_wh": 6000.0}, None),
         )
         # The day doc's measurements are untouched beside the verdict.
         self.assertEqual(self.day_doc("2026-11-19")["kwh"], 7.0)
@@ -1253,7 +1679,7 @@ class WriteBudgetTests(ArchiveBase):
     def test_the_verdict_write_is_isolated_to_its_field_path(self):
         # A verdict lands beside a two-bucket day doc: kwh, both hour
         # buckets and updated_at are byte-identical after it, and the write
-        # itself names exactly ["gap_wh"] -- the merge cannot reach any
+        # itself updates only "gap_wh" -- the update cannot reach any
         # other field, by construction and by pin.
         self.seed_marker()
         self.tick(_at(18, 9))
@@ -1273,7 +1699,7 @@ class WriteBudgetTests(ArchiveBase):
             for w in self.db.writes
             if w[2] == "2026-11-18" and archive_reconcile.GAP_FIELD in (w[3] or {})
         ]
-        self.assertEqual(write[4], ["gap_wh"])
+        self.assertEqual(write[0], "update")
         self.assertEqual(write[3].keys(), {"gap_wh"})
 
 
