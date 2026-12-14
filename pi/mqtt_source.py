@@ -286,6 +286,7 @@ class Snapshot(NamedTuple):
     acquired_boot: float | None = None
     counter_arrival: object = None  # MQTT arrival number or the HTTP seed's identity
     total_fresh: bool = True
+    meter_record: "Snapshot | None" = None
 
 
 class MqttSource:

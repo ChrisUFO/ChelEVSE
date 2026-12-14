@@ -145,6 +145,27 @@ class SessionCheckpointTests(unittest.TestCase):
                 self.assertEqual(row["wh"], expected)
                 self.assertEqual([i["wh"] for i in row["intervals"]], [300 if reading == 340 else 6040])
 
+    def test_cached_pilot_publish_cannot_hide_a_meter_delta_from_drain_and_reboot(self):
+        self.tracker.seed()
+        sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+        pending = Queue()
+        mqtt = MqttSource("test", on_status=lambda record: bridge.enqueue_latest(pending, record))
+        self.addCleanup(mqtt.stop)
+        fields = {"state": 1, "session_energy": 0, "total_energy": 100, "vehicle": 1}
+        self.assertTrue(bridge._apply_http_status(sink, mqtt, fields, fields, 0, 0))
+        self.clock += 60
+        mqtt._pending["total_energy"] = 100.04
+        mqtt.flush()
+        mqtt._pending["pilot"] = 32
+        mqtt.flush()
+        with mock.patch.object(bridge._stop, "is_set", side_effect=pending.empty):
+            bridge.mqtt_status_loop(sink, pending)
+        sink.force_write()
+        sink.drain_history()
+        self.reboot()
+        self.assertEqual(self.tracker.total_energy, 100.04)
+        self.assertAlmostEqual(sum(day["kwh"] for day in self.db.data.get("history", {}).values()), 0.040)
+
     def test_checkpoint_keeps_zero_elapsed_from_the_positive_sample(self):
         self.begin()
         self.stop()

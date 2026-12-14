@@ -230,6 +230,7 @@ class StatusSink:
         acquired_boot=None,
         counter_arrival=None,
         total_fresh=True,
+        meter_record=None,
     ):
         """Merge one parsed status snapshot and run the derived edge logic.
 
@@ -304,6 +305,7 @@ class StatusSink:
                 vehicle_fresh=source != "mqtt" or vehicle_fresh,
                 acquired_wall=acquired_wall, acquired_boot=acquired_boot, counter_arrival=counter_arrival,
                 total_fresh=total_fresh,
+                meter_record=meter_record,
             )
             if source == "mqtt" and status_fresh:
                 self._mqtt_applies += 1
@@ -519,6 +521,11 @@ class StatusSink:
             self.policy.record_date_write()
             return True
         payload = dict(self._latest)
+        if "total_energy" in payload:
+            if self.tracker.seeded and self.tracker.total_energy is not None:
+                payload["total_energy"] = self.tracker.total_energy
+            else:
+                payload.pop("total_energy")
         if local_date is not None or "local_date" in payload or "local_date" in written:
             payload["local_date"] = local_date
         if reason == "trigger" and self.policy.suppressed(payload):
@@ -674,7 +681,7 @@ class StatusSink:
 
     def _apply(
         self, fields, source, complete, counter_fresh, status_fresh, observed_at, observed_local,
-        *, vehicle_fresh, acquired_wall, acquired_boot, counter_arrival, total_fresh,
+        *, vehicle_fresh, acquired_wall, acquired_boot, counter_arrival, total_fresh, meter_record,
     ):
         tracker = self.tracker
         # The health-only temps and the reconciliation-only period counters
@@ -712,6 +719,13 @@ class StatusSink:
         if total_fresh:
             tracker.record_history(fields.get("total_energy"), observed_local=observed_local,
                                    acquired_boot=acquired_boot)
+        elif meter_record is not None and meter_record.arrival > self._reconciled_arrival:
+            meter_local = (
+                meter_record.acquired_wall.astimezone()
+                if meter_record.acquired_wall is not None else observed_local
+            )
+            tracker.record_history(meter_record.fields.get("total_energy"), observed_local=meter_local,
+                                   acquired_boot=meter_record.acquired_boot)
         # A pre-seed burst has no state observation to make: absent state
         # would read as "not charging" and stop a session that is still running.
         if complete:
@@ -942,6 +956,13 @@ def _coalesce(pending):
         ):
             # Never transfer the witness to a later arrival: HTTP may have
             # put its watermark between the explicit report and cached data.
+            previous = kept[-1]
+            if not record.total_fresh:
+                meter = previous if previous.total_fresh and _is_number(previous.fields.get("total_energy")) else previous.meter_record
+                if meter is not None:
+                    # Carry the meter's original arrival and clocks, without
+                    # promoting its dropped session/vehicle observations.
+                    record = record._replace(meter_record=meter)
             kept[-1] = record
         else:
             kept.append(record)

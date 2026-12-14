@@ -518,6 +518,7 @@ def mqtt_status_loop(sink, snapshots, claims=None):
                 acquired_boot=record.acquired_boot,
                 counter_arrival=record.counter_arrival,
                 total_fresh=record.total_fresh,
+                meter_record=record.meter_record,
                 confirm_edges=True,
                 vehicle_fresh=record.vehicle_fresh,
             )
