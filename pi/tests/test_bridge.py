@@ -4430,12 +4430,23 @@ class CloseTickCreditTests(unittest.TestCase):
         self.assertEqual(len(self.refusals()), 1)
         self.assertIn("total_energy step is unknown", self.refusals()[0])
 
-    def test_agreement_tolerance_includes_50_wh(self):
-        self.tick(3, 0, 0, 700.0)
-        self.tick(3, 125, 300, 700.125, step=300)
-        self.tick(2, 200, 480, 700.25, step=180)
-        self.assert_close(200, 200, [200])
+    def test_agreement_includes_lifetime_step_50_wh_above_the_session_step(self):
+        self.charge()
+        self.close(total=701.3882)
+        self.assert_close(1338.2, 1338.2, [1338.2])
         self.assertEqual(self.refusals(), [])
+
+    def test_agreement_includes_lifetime_step_50_wh_below_the_session_step(self):
+        self.charge()
+        self.close(total=701.2882)
+        self.assert_close(1338.2, 1338.2, [1338.2])
+        self.assertEqual(self.refusals(), [])
+
+    def test_agreement_rejects_a_step_just_outside_50_wh(self):
+        self.charge()
+        self.close(total=701.388201)
+        self.assert_close(615.2, 615.2, [615.2])
+        self.assertEqual(len(self.refusals()), 1)
 
     def test_a_negative_total_step_cannot_corroborate_even_inside_50_wh(self):
         self.tick(3, 0, 0, 700.0)

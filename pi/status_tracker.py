@@ -994,7 +994,9 @@ class StatusTracker:
             reason = f"{step:+.0f} Wh in {_gap_seconds(elapsed)} is not energy the charger could deliver"
         elif (
             total_step_wh is None or total_step_wh < 0
-            or abs(total_step_wh - step) > INTERVAL_STEP_FLOOR_WH
+            # Converting a difference of cumulative kWh floats to Wh can put
+            # an exact decimal tie a fraction above the inclusive boundary.
+            or abs(total_step_wh - step) > INTERVAL_STEP_FLOOR_WH + 1e-7
         ):
             meter = (
                 "total_energy step is unknown" if total_step_wh is None
