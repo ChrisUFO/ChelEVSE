@@ -515,6 +515,7 @@ class StatusTracker:
         self.last_charging_energy = self.last_charging_elapsed = None
         self.previous_state = None
         self.interval_energy = self.block_seed_wh = None
+        self.charging_block_id = self._seed_block_id = None
         if disconnected:
             self.vehicle_gone_seen = True
             self._boot_disconnect = True
@@ -525,7 +526,6 @@ class StatusTracker:
             self._resume_target = target
             self._resume_wh = wh
             self._resumed_tail = charging
-            self.charging_block_id = self._seed_block_id = None
             if close == 0:
                 # A zero captured inside the old block is a baseline,
                 # not a clear witnessed across the restart.
@@ -745,8 +745,6 @@ class StatusTracker:
         self.interval_energy_fresh = False
         if state == 3:
             energy = data.get("session_energy")
-            if counter_fresh and _usable_reading(energy) is not None and self.charging_block_id is None:
-                self.charging_block_id = uuid4().hex
             if (self._resumed_tail or self._resume_zero is not None) and not counter_fresh:
                 energy = None
             if _is_number(energy) and energy >= 0:
@@ -958,6 +956,7 @@ class StatusTracker:
                 self.vehicle_gone_seen = True
                 self._resume_zero = self._zero_run = None
                 self._pause_clear = None
+                self.charging_block_id = self._seed_block_id = None
             return 0.0
         # Charging means the car is plugged in: a charging tick breaks any run
         # of absent readings, so the debounce never carries one across a block.
@@ -968,6 +967,7 @@ class StatusTracker:
         same_plug_in = self.plug_in_live
         current = self.interval_energy
         if not same_plug_in:
+            self.charging_block_id = self._seed_block_id = None
             self._resume_target = self._resume_wh = None
             self._resumed_from_zero = False
             self.plug_in_live = True
@@ -1029,6 +1029,8 @@ class StatusTracker:
                     f"session's {float(baseline):.0f} Wh after an observed "
                     f"disconnect; this plug-in records only its own growth"
                 )
+        if self.interval_energy_fresh and _usable_reading(current) is not None and self.charging_block_id is None:
+            self.charging_block_id = uuid4().hex
         step = None
         delta = 0.0
         if _is_number(current) and _is_number(previous_energy):
@@ -1558,7 +1560,7 @@ class StatusTracker:
                 )
             )
             if seed_block_id is not None and self._closed_seed_receipt(
-                target, seed_block_id, write_timeout
+                target, seed_block_id, record["ended_at"], write_timeout
             ):
                 return True
         except Exception as exc:
@@ -1657,12 +1659,20 @@ class StatusTracker:
             self.open_interval["checkpoint_wh"] = self.open_interval["wh"]
         return True
 
-    def _closed_seed_receipt(self, target, token, write_timeout):
-        if target is not None and target.stored and target.stored.get(OPEN_FIELD) is not True:
-            if token in _covered_blocks(target.stored):
-                return True
+    def _closed_seed_receipt(self, target, token, ended_at, write_timeout):
+        def covers(payload):
+            if not payload or payload.get(OPEN_FIELD) is True:
+                return False
+            archived_end = payload.get("ended_at")
+            return (
+                isinstance(archived_end, datetime) and archived_end.tzinfo is not None
+                and archived_end <= ended_at and token in _covered_blocks(payload)
+            )
+
+        if target is not None and covers(target.stored):
+            return True
         return any(
-            snapshot.to_dict().get(OPEN_FIELD) is not True
+            covers(snapshot.to_dict())
             for snapshot in self.db.collection("sessions").where(
                 filter=FieldFilter(COVERED_BLOCKS_FIELD, "array_contains", token)
             ).stream(**_session_rpc_options(write_timeout))

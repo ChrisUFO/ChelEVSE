@@ -441,6 +441,41 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertEqual(rows[old_id], original)
         self.assertEqual(sorted(row["wh"] for row in rows.values()), [2000, 9000])
 
+    def test_unplugged_during_downtime_cannot_lend_its_receipt_to_a_new_plug_in(self):
+        self.begin()
+        old_token = self.tracker.charging_block_id
+        self.stop()
+        old_id, _ = self.only()
+        self.restart(block_id=old_token)
+        self.tick(1, 0, 0, vehicle=0)
+        self.assert_closed(6000)
+
+        sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+        for seconds, wh, elapsed in ((3600, 0, 0), (900, 4000, 900)):
+            self.now += timedelta(seconds=seconds)
+            self.clock += seconds
+            sink.apply_status({"state": 3, "session_energy": wh, "elapsed": elapsed, "vehicle": 1}, "http")
+        sink.force_write()
+        new_token = self.db.data["status"]["current"]["charging_block_id"]
+        self.tracker = bridge.StatusTracker(self.db)
+        self.tracker.seed()
+        self.tick(1, 0, 0, seconds=3 * 86400, vehicle=0)
+
+        rows = self.db.data["sessions"]
+        self.assertEqual(rows[old_id]["covered_seed_blocks"], [old_token])
+        self.assertEqual(sorted(row["wh"] for row in rows.values()), [4000, 6000])
+        self.assertTrue(new_token)
+        self.assertNotEqual(new_token, old_token)
+        self.assertIn([new_token], [row["covered_seed_blocks"] for row in rows.values()])
+
+    def test_a_seed_receipt_ending_after_the_idle_tick_cannot_suppress_it(self):
+        self.begin(9000)
+        token = self.tracker.charging_block_id
+        self.tick(1, 9000, 3600)
+        self.restart(wh=4000, block_id=token)
+        self.tick(1, 0, 0, seconds=-3 * 86400, vehicle=0)
+        self.assertEqual(sorted(row["wh"] for row in self.db.data["sessions"].values()), [4000, 9000])
+
     def test_seed_receipt_read_failure_keeps_frozen_close_behind_newer_candidate(self):
         self.begin()
         block_id = self.tracker.charging_block_id
