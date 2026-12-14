@@ -333,6 +333,8 @@ class FakeQuery:
         op = condition.op_string
         if op == "==":
             return value == bound
+        if op == "array_contains":
+            return isinstance(value, list) and bound in value
         if op == ">=":
             return value is not None and value >= bound
         if op == "<":

@@ -17,6 +17,7 @@ from firebase_admin import firestore
 
 from day_close import CATCH_UP_DAYS, MARKER_RPC_TIMEOUT
 from parsing import _is_number
+from status_tracker import BLOCK_ID_FIELD
 from write_counter import WriteCounter
 from write_policy import WritePolicy
 
@@ -473,7 +474,14 @@ class StatusSink:
             # again would move nothing (a due heartbeat is never skipped).
             self.policy.triggered = False
             return False
-        self._write_status(payload)
+        try:
+            self._write_status(payload)
+        except Exception:
+            if BLOCK_ID_FIELD in payload:
+                self.tracker.note_status_block_write(payload[BLOCK_ID_FIELD], acknowledged=False)
+            raise
+        if BLOCK_ID_FIELD in payload:
+            self.tracker.note_status_block_write(payload[BLOCK_ID_FIELD], acknowledged=True)
         self._published_applies = self._applies
         self.policy.record_write(payload, now)
         if reason == "date":
@@ -650,6 +658,7 @@ class StatusSink:
         # itself is decided after the state machine, so the document and the
         # tracker can never disagree (issue #93: MQTT applies, the scheduler
         # writes).
+        previous_counter = self._latest.get("session_energy", tracker.session_energy)
         self._accumulate(fields)
         if tracker.charger_online is False:
             tracker.charger_online = True
@@ -661,6 +670,14 @@ class StatusSink:
             tracker.observe(
                 fields, counter_fresh=counter_fresh, vehicle_fresh=vehicle_fresh,
                 observed_local=observed_local,
+            )
+            counter = fields.get("session_energy")
+            self._latest[BLOCK_ID_FIELD] = (
+                tracker.charging_block_id
+                if fields.get("state") == tracker.state == 3 and _is_number(counter)
+                and tracker.session_energy == counter
+                and (counter_fresh or previous_counter == counter)
+                else None
             )
             # The stop stamp rides the accumulated view (issue #122): the
             # tracker's charging_stopped_at is what the document should
@@ -683,6 +700,11 @@ class StatusSink:
                 # forced flag armed for the next tick's publish_pending.
                 tracker.stamp_write_pending = False
                 self.policy.forced = True
+        elif (
+            "state" in fields and fields["state"] != 3
+            or "session_energy" in fields and fields["session_energy"] != previous_counter
+        ):
+            self._latest[BLOCK_ID_FIELD] = None
         self._applies += 1
         if status_fresh:
             self._latest_fresh_apply = self._applies

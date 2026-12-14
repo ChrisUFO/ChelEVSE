@@ -92,6 +92,8 @@ VEHICLE_GONE_TICKS = 2
 # stays small (a record is one Firestore document).
 MAX_SESSION_INTERVALS = 100
 OPEN_FIELD = "open"
+BLOCK_ID_FIELD = "charging_block_id"
+COVERED_BLOCKS_FIELD = "covered_seed_blocks"
 SESSION_CHECKPOINT_SEC = HISTORY_FLUSH_SEC
 
 
@@ -152,6 +154,10 @@ class StatusTracker:
         self._closes_waiting_for_candidate = deque()
         self.writer = uuid4().hex
         self._seq = 0
+        self.charging_block_id = None
+        self._seed_block_id = None
+        self._status_block_ids = set()
+        self._status_block_ack = False
         self._checkpoint_base = None
         self._checkpoint_target = None
         self._last_observation = None
@@ -389,6 +395,10 @@ class StatusTracker:
                     # close means this step already counts energy that document
                     # holds.
                     self.block_seed_wh = float(self.session_energy)
+                    token = data.get(BLOCK_ID_FIELD)
+                    if isinstance(token, str) and token:
+                        self._seed_block_id = self.charging_block_id = token
+                        self._status_block_ids.add(token)
         self.seeded = True
         self._history_paused_logged = False
         log(f"status seeded: state={state} total_energy={self.total_energy}")
@@ -463,6 +473,7 @@ class StatusTracker:
             self._resume_target = target
             self._resume_wh = wh
             self._resumed_tail = charging
+            self.charging_block_id = self._seed_block_id = None
             if close == 0:
                 # A zero captured inside the old block is a baseline,
                 # not a clear witnessed across the restart.
@@ -624,6 +635,8 @@ class StatusTracker:
         self.interval_energy_fresh = False
         if state == 3:
             energy = data.get("session_energy")
+            if counter_fresh and _usable_reading(energy) is not None and self.charging_block_id is None:
+                self.charging_block_id = uuid4().hex
             if self._resumed_tail and not counter_fresh:
                 energy = None
             if _is_number(energy) and energy >= 0:
@@ -694,6 +707,13 @@ class StatusTracker:
                 if self.live_consecutive_wh is None or pair < self.live_consecutive_wh:
                     self.live_consecutive_wh = pair
             self.live_reading_wh = reading
+
+    def note_status_block_write(self, token, *, acknowledged):
+        if acknowledged:
+            self._status_block_ack = True
+            self._status_block_ids.clear()
+        if token is not None:
+            self._status_block_ids.add(token)
 
     def _attribute_session_delta(self, delta, observed_local):
         """Hook for archive reconciliation's per-observation basis."""
@@ -1208,6 +1228,8 @@ class StatusTracker:
         energy = self.last_charging_energy
         elapsed = self.last_charging_elapsed
         resume_tail = self._resumed_tail
+        block_id = self.charging_block_id
+        seed_block_id = self._seed_block_id
         seed_only = (
             block_seed_wh is not None and self.open_interval is None and energy == block_seed_wh
         )
@@ -1216,6 +1238,7 @@ class StatusTracker:
             and (self.session_wh_reset_seen or self.session_wh_carried)
         )
         if not checkpoint:
+            self.charging_block_id = self._seed_block_id = None
             self.block_open_wh = None
             self.block_seed_wh = None
             self.block_first_step_wh = None
@@ -1285,6 +1308,8 @@ class StatusTracker:
             "wh": float(accumulated if accumulated is not None else energy or 0),
             "elapsed": int(elapsed),
         }
+        if block_id is not None:
+            record[COVERED_BLOCKS_FIELD] = [block_id]
         raw_close = _usable_counter_close(energy)
         if raw_close is not None:
             record["counter_close_wh"] = raw_close
@@ -1307,7 +1332,9 @@ class StatusTracker:
         )
         project = partial(
             self._project_session, record, _vehicle_connected(data), merge_facts,
-            checkpoint=checkpoint, seed_only=seed_only, checkpoint_zero=checkpoint_zero,
+            checkpoint=checkpoint, seed_block_id=seed_block_id if seed_only and block_seed_wh > 0 else None,
+            checkpoint_zero=checkpoint_zero,
+            possible_status_ids=frozenset(self._status_block_ids) if self._status_block_ack else None,
             disconnected=self._boot_disconnect, resume_target=self._resume_target,
             resume_wh=self._resume_wh,
         )
@@ -1322,8 +1349,8 @@ class StatusTracker:
             project(write_timeout=write_timeout)
 
     def _project_session(
-        self, record, vehicle_connected, merge_facts, *, checkpoint, seed_only, checkpoint_zero,
-        disconnected, resume_target, resume_wh, write_timeout,
+        self, record, vehicle_connected, merge_facts, *, checkpoint, seed_block_id, checkpoint_zero,
+        possible_status_ids, disconnected, resume_target, resume_wh, write_timeout,
     ):
         """Return false only when the completed facts still need a candidate read."""
         try:
@@ -1333,6 +1360,10 @@ class StatusTracker:
                     resume_target=resume_target, disconnected=disconnected, write_timeout=write_timeout,
                 )
             )
+            if seed_block_id is not None and self._closed_seed_receipt(
+                target, seed_block_id, write_timeout
+            ):
+                return True
         except Exception as exc:
             suffix = "" if checkpoint else "; close retained for retry"
             log(f"session lookup failed ({exc.__class__.__name__}: {exc}){suffix}")
@@ -1370,17 +1401,6 @@ class StatusTracker:
         if merged is None:
             return True
         merged_id = merged.pop("_id", None)
-        if seed_only and merged_id is None and candidate and candidate.get(OPEN_FIELD) is not True:
-            coverage = _usable_counter_close(candidate.get("counter_close_wh"))
-            if coverage is None:
-                coverage = _usable_reading(candidate.get("wh"))
-            archived_end = candidate.get("ended_at")
-            if (
-                coverage is not None and coverage >= merge_facts["block_seed_wh"]
-                and isinstance(archived_end, datetime) and archived_end <= record["ended_at"]
-            ):
-                log(f"session seed replay already archived in {candidate['_id']}; skipped duplicate")
-                return True
         if checkpoint and not intervals and merged_id is None:
             return True
         id_start = merge_facts["plug_in_started_at"] if disconnected else merged["started_at"]
@@ -1389,6 +1409,13 @@ class StatusTracker:
         )
         session_id = destination.id
         split_resume = resumed and merged_id is None
+        if merged_id is not None:
+            prefix = _covered_blocks(candidate)
+            if possible_status_ids is not None and not merge_facts["resume_tail"]:
+                prefix = tuple(token for token in prefix if token in possible_status_ids)
+            coverage = dict.fromkeys((*prefix, *_covered_blocks(record)))
+            if coverage:
+                merged[COVERED_BLOCKS_FIELD] = list(coverage)
         if split_resume and target.stored.get(OPEN_FIELD) is True:
             # Retire the previous marker before latching/writing another one.
             cleared = self._close_open_document(target, write_timeout=write_timeout)
@@ -1417,6 +1444,17 @@ class StatusTracker:
         ) and checkpoint:
             self.open_interval["checkpoint_wh"] = self.open_interval["wh"]
         return True
+
+    def _closed_seed_receipt(self, target, token, write_timeout):
+        if target is not None and target.stored and target.stored.get(OPEN_FIELD) is not True:
+            if token in _covered_blocks(target.stored):
+                return True
+        return any(
+            snapshot.to_dict().get(OPEN_FIELD) is not True
+            for snapshot in self.db.collection("sessions").where(
+                filter=FieldFilter(COVERED_BLOCKS_FIELD, "array_contains", token)
+            ).stream(**_session_rpc_options(write_timeout))
+        )
 
     def _retry_close_candidate(self, *, write_timeout=None):
         if not self._closes_waiting_for_candidate:
@@ -1657,6 +1695,13 @@ def _vehicle_connected(data):
     """True when the charger reports a plugged-in vehicle (counters persist)."""
     vehicle = data.get("vehicle")
     return _is_number(vehicle) and vehicle != 0
+
+
+def _covered_blocks(record):
+    tokens = (record or {}).get(COVERED_BLOCKS_FIELD)
+    if not isinstance(tokens, list):
+        return ()
+    return tuple(token for token in tokens if isinstance(token, str) and token)
 
 
 def _usable_reading(value):

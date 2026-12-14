@@ -46,9 +46,12 @@ class SessionCheckpointTests(unittest.TestCase):
     def stop(self):
         self.tracker.drain_session(write_timeout=lambda: 5)
 
-    def restart(self, *, wh=6000, state=3):
+    def restart(self, *, wh=6000, state=3, block_id=None):
         self.db.data["status"] = {
-            "current": {"state": state, "session_energy": wh, "elapsed": 3600}
+            "current": {
+                "state": state, "session_energy": wh, "elapsed": 3600,
+                "charging_block_id": block_id,
+            }
         }
         self.tracker = bridge.StatusTracker(self.db)
         self.tracker.seed()
@@ -86,7 +89,8 @@ class SessionCheckpointTests(unittest.TestCase):
             self.db = FakeDB()
             self.tracker = bridge.StatusTracker(self.db)
             self.now = self.start
-            self.begin()
+            with mock.patch("status_tracker.uuid4", return_value=mock.Mock(hex="same-block")):
+                self.begin()
             if checkpointed:
                 self.checkpoint()
             self.tick(3, 0, 0)
@@ -304,6 +308,73 @@ class SessionCheckpointTests(unittest.TestCase):
         self.tick(1, 6000, 3600)
         self.assert_closed(6000)
 
+    def test_seed_receipt_survives_reset_and_ack_lost_final_close(self):
+        sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+        for wh, elapsed in ((0, 0), (6000, 3600)):
+            self.now = self.start + timedelta(seconds=elapsed)
+            self.clock = 1000 + elapsed
+            sink.apply_status(
+                {"state": 3, "session_energy": wh, "elapsed": elapsed, "vehicle": 1},
+                "http",
+            )
+        sink.force_write()
+        receipt = self.db.data["status"]["current"].get("charging_block_id")
+        self.stop()
+        session_id, _ = self.only()
+        self.tracker = bridge.StatusTracker(self.db)
+        self.tracker.seed()
+        self.tick(3, 6000, 3600, seconds=1)
+        self.tick(3, 0, 0)
+        self.tick(3, 2000, 900)
+        self.db.lose_next_write_ack = True
+        self.tick(1, 2000, 900)
+        self.tracker = bridge.StatusTracker(self.db)
+        self.tracker.seed()
+        self.tick(1, 0, 0, seconds=3 * 86400, vehicle=0)
+        record = self.assert_closed(8000)
+        self.assertEqual(self.only()[0], session_id)
+        self.assertEqual(record["counter_close_wh"], 2000)
+        self.assertIsNotNone(receipt)
+        self.assertIn(receipt, record["covered_seed_blocks"])
+
+    def test_distinct_small_seed_is_not_covered_by_older_large_close(self):
+        self.begin(9000)
+        self.tick(1, 9000, 3600)
+        old_id, original = self.only()
+        self.db.collection("status").document("current").set(
+            {"state": 3, "session_energy": 2000, "elapsed": 900, "charging_block_id": "new"},
+        )
+        self.tracker = bridge.StatusTracker(self.db)
+        self.tracker.seed()
+        self.tick(1, 0, 0, seconds=3 * 86400, vehicle=0)
+        rows = self.db.data["sessions"]
+        self.assertEqual(rows[old_id], original)
+        self.assertEqual(sorted(row["wh"] for row in rows.values()), [2000, 9000])
+
+    def test_seed_receipt_read_failure_keeps_frozen_close_behind_newer_candidate(self):
+        self.begin()
+        block_id = self.tracker.charging_block_id
+        self.tick(1, 6000, 3600)
+        old_id, original = self.only()
+        self.db.collection("sessions").document("newer").set(
+            {"started_at": self.now, "ended_at": self.now + timedelta(seconds=900), "wh": 1000}
+        )
+        self.restart(block_id=block_id)
+        stream = FakeQuery.stream
+
+        def fail_receipts(query, **kwargs):
+            if any(f.op_string == "array_contains" for f in query._filters):
+                raise RuntimeError("receipt read unavailable")
+            return stream(query, **kwargs)
+
+        with mock.patch.object(FakeQuery, "stream", fail_receipts):
+            self.tick(1, 0, 0, seconds=3 * 86400, vehicle=0)
+        self.assertTrue(self.tracker.session_recovery_pending)
+        self.tick(1, 0, 0, vehicle=0)
+        self.assertFalse(self.tracker.session_recovery_pending)
+        self.assertEqual(set(self.db.data["sessions"]), {old_id, "newer"})
+        self.assertEqual(self.db.data["sessions"][old_id], original)
+
     def test_restart_with_stale_charging_status_after_marker_removal(self):
         def archive_proof():
             rows = self.db.data["sessions"]
@@ -323,9 +394,10 @@ class SessionCheckpointTests(unittest.TestCase):
                     self.tracker = bridge.StatusTracker(self.db)
                     self.now = self.start
                     self.begin()
+                    block_id = self.tracker.charging_block_id
                     self.stop()
                     session_id, _ = self.only()
-                    self.restart()
+                    self.restart(block_id=block_id)
                     if removal == "vehicle left":
                         self.tick(1, 0, 0, vehicle=0)
                     else:
@@ -336,7 +408,7 @@ class SessionCheckpointTests(unittest.TestCase):
                                          removal == "lost final close ack")
                     expected = self.assert_closed(6000)
                     if restart:
-                        self.restart()
+                        self.restart(block_id=block_id)
                     self.tick(1, 0, 0, seconds=3 * 86400, vehicle=0)
                     rows = self.db.data["sessions"]
                     self.assertEqual(sum(row["wh"] for row in rows.values()), 6000)
@@ -350,6 +422,13 @@ class SessionCheckpointTests(unittest.TestCase):
         self.restart(wh=7000)
         self.tick(1, 0, 0, seconds=3 * 86400, vehicle=0)
         self.assertEqual(sorted(row["wh"] for row in self.db.data["sessions"].values()), [6000, 7000])
+
+    def test_tokenless_seed_below_archived_close_still_writes(self):
+        self.begin()
+        self.tick(1, 6000, 3600)
+        self.restart(wh=2000)
+        self.tick(1, 0, 0, seconds=3 * 86400, vehicle=0)
+        self.assertEqual(sorted(row["wh"] for row in self.db.data["sessions"].values()), [2000, 6000])
 
     def test_retirement_conflict_retries_exact_id_before_next_checkpoint_and_boot(self):
         self.begin()
