@@ -402,6 +402,7 @@ class StatusTracker:
         # continuation delta would re-admit exactly the energy the allowance
         # rejected; the merge keeps the legacy accepted basis instead.
         self.block_step_rejected = False
+        self.block_rolled_back = False
         # The higher figure of the lowest *pair of consecutive* live
         # ``session_energy`` readings this process has observed since the record
         # it is compared with was finalized (#245 PR-2): the tracker's own
@@ -970,6 +971,23 @@ class StatusTracker:
         )
         return True
 
+    def _judge_rollback(self, current, raw_gap):
+        previous = self.raw_reading_wh
+        if (
+            self.deliverable_w is None or raw_gap is None
+            or current is None or previous is None or current >= previous
+        ):
+            return False
+        allowed = _interval_step_allowance(raw_gap, self.deliverable_w)
+        if current <= allowed:
+            return False
+        log(
+            f"interval counter rolled back: {current - previous:+.0f} Wh in {_gap_seconds(raw_gap)} "
+            f"to {current:g} Wh, more than the {allowed:.0f} Wh a cleared counter could have "
+            f"regrown; older energy, not a cleared epoch -- rebaselining"
+        )
+        return True
+
     def _track_interval(self, charging, previous_energy, gap, connected, observed_at, now,
                         *, step_gap=None, raw_gap=None):
         """Open a charging interval on the edge and attribute this tick to it.
@@ -1070,7 +1088,11 @@ class StatusTracker:
         same_plug_in = self.plug_in_live
         current = self.interval_energy
         judged = False
+        rolled = False
         if self.interval_energy_fresh:
+            reading = _usable_reading(current)
+            rolled = self._judge_rollback(reading, raw_gap)
+            self.block_rolled_back |= rolled
             baseline = _usable_reading(previous_energy)
             if self._resume_close_at is not None:
                 wall_gap = (observed_at - self._resume_close_at).total_seconds()
@@ -1078,7 +1100,7 @@ class StatusTracker:
                 self._resume_close_at = None
             elif previous_energy is None and self.open_interval is None:
                 baseline, step_gap = self.raw_reading_wh, raw_gap
-            judged = self._judged_rise(_usable_reading(current), baseline, step_gap)
+            judged = not rolled and self._judged_rise(reading, baseline, step_gap)
         if not same_plug_in:
             if self.vehicle_gone_seen:
                 self._clear_status_receipts()
@@ -1142,12 +1164,14 @@ class StatusTracker:
                     f"session's {float(baseline):.0f} Wh after an observed "
                     f"disconnect; this plug-in records only its own growth"
                 )
+            if rolled:
+                self.session_wh_carried = True
         step = None
         delta = 0.0
         if judged:
             self.session_wh_carried = self.block_carried = True
             self.block_step_rejected = True
-        elif _is_number(current) and _is_number(previous_energy):
+        elif (same_plug_in or not rolled) and _is_number(current) and _is_number(previous_energy):
             step = float(current) - float(previous_energy)
             if step <= 0:
                 # A reset is a counter that went backwards *inside* an interval.
@@ -1161,11 +1185,12 @@ class StatusTracker:
                     # charger's cumulative is from here on only the last
                     # epoch's (#195).
                     self.session_wh_reset_seen = True
-                    log(
-                        f"interval step skipped: counter reset inside the open "
-                        f"interval ({step:.0f} Wh, {_gap_seconds(gap)}); "
-                        f"rebaselining"
-                    )
+                    if not rolled:
+                        log(
+                            f"interval step skipped: counter reset inside the open "
+                            f"interval ({step:.0f} Wh, {_gap_seconds(gap)}); "
+                            f"rebaselining"
+                        )
                 elif step < 0 and same_plug_in and not self._resumed_tail:
                     # Between blocks with the plug-in still connected, the
                     # same drop is a reset the plug-in survived, not a new
@@ -1175,11 +1200,12 @@ class StatusTracker:
                     # the pre-reset block's record (#212).
                     self.session_wh_reset_seen = True
                     self.session_wh_spanned_reset = True
-                    log(
-                        f"interval step skipped: counter reset between "
-                        f"charging blocks while still plugged in "
-                        f"({step:.0f} Wh, {_gap_seconds(gap)}); rebaselining"
-                    )
+                    if not rolled:
+                        log(
+                            f"interval step skipped: counter reset between "
+                            f"charging blocks while still plugged in "
+                            f"({step:.0f} Wh, {_gap_seconds(gap)}); rebaselining"
+                        )
                 # A drop on a new plug-in's first reading needs no restart of
                 # its own: the plug-in boundary above always starts the
                 # accumulation fresh, cleared counter or not (#229).
