@@ -136,6 +136,11 @@ class _LastUpdate:
         self.value = value
 
 
+class _Exists:
+    def __init__(self, value):
+        self.value = value
+
+
 class _FakePrecondition(FailedPrecondition, RuntimeError):
     """Keep legacy fake diagnostics while exposing the SDK error category."""
 
@@ -250,14 +255,23 @@ class FakeDocument:
             raise RuntimeError("write committed; acknowledgement lost")
         return SimpleNamespace(update_time=self._db.document_version(self.collection, self.id))
 
-    def delete(self):
+    def delete(self, option=None, *, retry=None, timeout=None):
         if self._db.write_error is not None:
             raise self._db.write_error
         if self._db.fail_deletes:
             raise RuntimeError("delete failed")
+        exists = self.id in self._db.data.get(self.collection, {})
+        if isinstance(option, _Exists) and option.value != exists:
+            raise _FakePrecondition("Failed precondition: unexpected document existence")
+        if isinstance(option, _LastUpdate) and (
+            not exists
+            or self._db.document_version(self.collection, self.id) != option.value
+        ):
+            raise _FakePrecondition("Failed precondition: the document changed since it was read")
         self._db.writes.append(("delete", self.collection, self.id, None, None))
         self._db.data.get(self.collection, {}).pop(self.id, None)
         self._db.bump_version(self.collection, self.id)
+        return SimpleNamespace(update_time=None)
 
 
 class FakeQuery:
@@ -372,7 +386,13 @@ class FakeBatch:
         self.operations = []
 
     def update(self, ref, fields, option=None):
-        self.operations.append((ref, fields, option))
+        self.operations.append((ref.update, (fields,), {"option": option}))
+
+    def create(self, ref, fields):
+        self.operations.append((ref.create, (fields,), {}))
+
+    def delete(self, ref, option=None):
+        self.operations.append((ref.delete, (), {"option": option}))
 
     def commit(self, *, retry=None, timeout=None):
         before = {
@@ -381,16 +401,24 @@ class FakeBatch:
         }
         versions = dict(self.db._versions)
         start = len(self.db.writes)
+        lose_ack = self.db.lose_next_write_ack
+        self.db.lose_next_write_ack = False
         try:
-            for ref, fields, option in self.operations:
-                ref.update(fields, option=option, retry=retry, timeout=timeout)
+            results = [
+                write(*args, **kwargs, retry=retry, timeout=timeout)
+                for write, args, kwargs in self.operations
+            ]
         except Exception:
             self.db.data.clear()
             self.db.data.update(before)
             self.db._versions = versions
             del self.db.writes[start:]
+            self.db.lose_next_write_ack = lose_ack
             raise
         self.db.commits.append(self.db.writes[start:])
+        if lose_ack:
+            raise RuntimeError("batch committed; acknowledgement lost")
+        return results
 
 
 class FakeDB:
@@ -431,7 +459,7 @@ class FakeDB:
         if name == "last_update_time":
             return _LastUpdate(value)
         if name == "exists":
-            raise TypeError("the fake supports only last_update_time")
+            return _Exists(value)
         raise TypeError(f"{name!r} was provided")
 
     def collection(self, name):

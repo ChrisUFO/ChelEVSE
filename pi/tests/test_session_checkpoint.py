@@ -311,6 +311,33 @@ class SessionCheckpointTests(unittest.TestCase):
 
         self.assertEqual(run(False), run(True))
 
+    def test_elapsed_recovery_merges_a_provisional_split_into_legacy_row(self):
+        def run(periodic):
+            self.db = FakeDB()
+            self.tracker = bridge.StatusTracker(self.db)
+            self.now, self.clock = self.start, 1000
+            self.begin()
+            self.tick(1, 6000, 3600)
+            old_id, legacy = self.only()
+            del legacy["counter_close_wh"]
+            self.db.bump_version("sessions", old_id)
+            self.restart(state=1)
+            self.tick(3, 6000, 0, seconds=600)
+            self.tick(3, 6100, 300, seconds=300)
+            if periodic:
+                self.tracker.consider_session_checkpoint()
+                self.assertEqual(len(self.db.data["sessions"]), 2)
+            self.tick(3, 7300, 3900, seconds=3600)
+            if periodic:
+                self.tracker.consider_session_checkpoint()
+            self.tick(1, 7300, 3900, seconds=10)
+            self.assertEqual(self.only()[0], old_id)
+            row = self.assert_closed(7300, intervals=2)
+            self.assertEqual([iv["wh"] for iv in row["intervals"]], [6000, 1300])
+            return json.dumps(self.db.data["sessions"], default=str, sort_keys=True)
+
+        self.assertEqual(run(False), run(True))
+
     def test_repeated_periodic_ack_loss_does_not_duplicate_writes_or_rebase(self):
         self.begin()
         self.tick(1, 6000, 3600)
