@@ -20,7 +20,7 @@ from google.api_core.exceptions import AlreadyExists, FailedPrecondition, NotFou
 from google.cloud.firestore_v1 import FieldFilter
 from google.cloud.firestore_v1.field_path import FieldPath
 
-from history_accumulator import HISTORY_FLUSH_SEC, HistoryAccumulator
+from history_accumulator import HistoryAccumulator
 from parsing import (
     _gap_seconds,
     _interval_clock,
@@ -99,7 +99,6 @@ MAX_SESSION_INTERVALS = 100
 OPEN_FIELD = "open"
 COVERED_STATUS_UPDATES = "covered_status_updates"
 MAX_STATUS_RECEIPTS = 8
-SESSION_CHECKPOINT_SEC = HISTORY_FLUSH_SEC
 
 
 @dataclass
@@ -1199,8 +1198,6 @@ class StatusTracker:
                 "started_boot": now,
                 "span_gap": span_gap,
                 "wh": 0.0,
-                "checkpoint_at": time.monotonic(),
-                "checkpoint_wh": 0.0,
             }
             baseline = f"{float(current):.0f} Wh" if _is_number(current) else "unknown"
             log(f"interval opened: baseline {baseline}")
@@ -1681,11 +1678,10 @@ class StatusTracker:
                 first_day = next(iter(basis_days))
                 excluded[first_day] = excluded.get(first_day, 0.0) + trim_wh
             local_basis = (base, version, live_days, excluded)
-        if self._write_session(
+        self._write_session(
             session_id, merged, target=destination, checkpoint=checkpoint,
             write_timeout=write_timeout, local_basis=local_basis,
-        ) and checkpoint:
-            self.open_interval["checkpoint_wh"] = self.open_interval["wh"]
+        )
         return True
 
     def _closed_seed_receipt(self, target, revision, write_timeout):
@@ -1870,7 +1866,6 @@ class StatusTracker:
             return
         data, observed_at, observed_boot = self._last_observation
         if data.get("state") == 3:
-            self.open_interval["checkpoint_at"] = time.monotonic()
             self._finalize_session(data, checkpoint=True, observed_at=observed_at,
                                    observed_boot=observed_boot, write_timeout=write_timeout)
 
