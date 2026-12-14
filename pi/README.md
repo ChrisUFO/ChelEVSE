@@ -1347,8 +1347,9 @@ that extra day: approximate attribution produces `gap_wh: null`, never a
 numeric verdict. A verdict is therefore never derived from a half-trimmed
 or approximate basis. A clean stop preserves the measured prefix for reseeding;
 the live basis then counts only growth after its stored counter close. An
-unclean stop can still drop the unsaved tail (one 300 s checkpoint interval
-when observations and scheduled writes are succeeding). An exact day's
+unclean stop can still drop the unsaved tail (300 s cadence plus sample age
+and checkpoint scheduling/commit delay with healthy observations and writes).
+An exact day's
 verdict can disclose that loss.
 
 **Fault localization — which layer lost the energy.** The two seams
@@ -1857,10 +1858,11 @@ bridge persists can tell apart from a new session, the continuation path adds
 two under-counts of its own, and the debounced boundary adds one blind spot
 (#240):
 
-- loss of observed open-block energy on an unclean stop is bounded to one
-  300 s checkpoint interval when observations arrive and checkpoints succeed
-  on schedule. A crash before the first checkpoint can lose that first
-  interval. Missed observations, failed lookups or writes, and downtime can
+- during growing charge, an unclean stop can lose measured energy from a
+  window of 300 s (cadence) plus the saved sample's age at checkpoint start
+  and the delay in starting and committing the next checkpoint. A crash
+  before the first checkpoint can lose the whole measured block so far.
+  Missed observations, failed lookups or writes, and downtime can
   extend the uncovered period. The bridge cannot reconstruct energy it never
   observed before a counter clear;
 - a replug that happens while the bridge is down or the charger unreachable is

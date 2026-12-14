@@ -59,9 +59,12 @@ bridge history …` — not lost energy; the charger counter looks Wh-scaled
    a backward wall-clock step made its measured interval end appear after
    startup. Reconciliation waits for unresolved marker lookup, live
    classification, or retirement before gathering a verdict. Periodic open-block
-   checkpoints bound the measured energy left unsaved at an unclean stop to
-   one 300 s interval when observations and checkpoint writes succeed on
-   schedule. Missed observations, failed checkpoints, and downtime can still
+   checkpoints limit the unsaved window during growing charge, with healthy
+   observations and writes, to the 300 s cadence plus the saved sample's age
+   at checkpoint start and the delay in starting and committing the next
+   checkpoint. For example, t=300 can save the t=296 sample; a crash at t=599
+   then leaves 303 s since the saved sample. Missed observations, failed
+   checkpoints, and downtime can still
    leave the session archive short despite a complete day meter. Check the
    last `session checkpoint:` and the subsequent `session resumed:` before
    treating a restart as covered.
