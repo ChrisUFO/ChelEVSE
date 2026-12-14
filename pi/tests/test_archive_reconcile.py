@@ -1368,6 +1368,27 @@ class MidChargeRestartLossTests(ArchiveBase):
         self.tick(_at(22, 9))
         self.assertEqual(self.verdict_writes(), [("create", "history", future, {"gap_wh": None}, None)])
 
+    def test_rollback_future_boot_prefix_is_included_in_the_eventual_numeric_verdict(self):
+        day = "2026-11-21"
+        self.seed_marker()
+        self.seed_day(day, 5.0)
+        self.seed_session(_at(21, 0), _at(21, 1), 4000, 4000)
+        (checkpoint,) = self.db.data["sessions"].values()
+        checkpoint.update(open=True, writer="previous", seq=1, counter_close_wh=4000)
+        self.recon._started_at = _at(20, 21)
+        self.tracker = archive_reconcile.SessionBasisTracker(self.db, basis=self.recon.basis)
+        self.tracker.seeded = True
+        self.tracker.total_energy = self.total_kwh
+        self.sink = bridge.StatusSink(self.db, self.tracker, _QuietNotifier())
+
+        self.apply(_at(20, 21), 1, 0, vehicle=0)
+        self.tick(_at(20, 21))
+        self.tick(_at(21, 9))
+        self.assertNotIn("gap_wh", self.day_doc(day))
+        self.tick(_at(22, 9))
+        self.assertEqual(self.day_doc(day)["gap_wh"], 1000)
+        self.assertEqual(self.recon.basis.basis_for_day(day), 4000)
+
     def test_archive_waits_for_lookup_and_unclassified_marker_without_a_queue(self):
         self.seed_marker()
         self.apply(_at(20, 10), 3, 0, 1000)

@@ -708,11 +708,9 @@ class ArchiveReconciler:
                     "write failed); marker withheld, retrying next tick"
                 )
                 return False
-        # Reseed the trailing window, plus its one-day retry horizon on a
-        # restart (today included: a restart mid-day has closed blocks already
-        # stored beside the ticks this process will observe -- disjoint parts
-        # of today, added not replaced). Last, and once: every read and write
-        # this depends on has landed, so a retried prime cannot double count.
+        # Reseed every attributed day in range, including a boot prefix dated
+        # after today by a clock rollback. Stored and live ticks are disjoint,
+        # so add the archived basis once, after a successful prime.
         # The reseed is the one accumulator mutation off the status thread,
         # so it takes the sink's apply lock:
         # ``observe`` mutates the same ``_by_day`` dict under that lock on
@@ -724,10 +722,9 @@ class ArchiveReconciler:
                 return False
             if first_run and not self._write_marker():
                 return False
-            reseed_days = self.window_days + 1 + bool(restart_revisit_day)
-            for offset in range(reseed_days):
-                day = (today - timedelta(days=offset)).isoformat()
-                self.basis.seed(day, archived.get(day, 0.0))
+            for day, wh in archived.items():
+                if day >= lower_bound:
+                    self.basis.seed(day, wh)
         if restart_revisit_day is not None:
             snapshot = day_snapshots.get(restart_revisit_day)
             marked = snapshot is not None and GAP_FIELD in (snapshot.to_dict() or {})
