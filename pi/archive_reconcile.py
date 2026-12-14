@@ -401,6 +401,7 @@ class ArchiveReconciler:
         and an ordinary failure is dropped loudly.
         """
         cutoff = (today - timedelta(days=self.window_days + 1)).isoformat()
+        final_day = (today - timedelta(days=self.window_days)).isoformat()
         for day in sorted(self._revisit):
             if day < self._recon_from_iso or day in self._inexact:
                 del self._revisit[day]
@@ -418,7 +419,7 @@ class ArchiveReconciler:
                 continue
             if day >= today.isoformat():
                 continue
-            outcome = self._consider_day(day, sink, zone, last_visit=True)
+            outcome = self._consider_day(day, sink, zone, last_visit=day <= final_day)
             if outcome in ("clean", "written", "verdicted"):
                 del self._revisit[day]
             elif outcome in ("aged_out", "basis_expired"):
@@ -426,8 +427,7 @@ class ArchiveReconciler:
                 del self._revisit[day]
             elif outcome == "recovery_blocked":
                 self._revisit[day] = outcome
-            # A later read/write error keeps the original recovery cause;
-            # "deferred" is unreachable with last_visit=True.
+            # Deferral after a rollback and later errors keep the original cause.
 
     def _queue_expired_day(self, day, outcome):
         self._unmarked_inexact[day] = (

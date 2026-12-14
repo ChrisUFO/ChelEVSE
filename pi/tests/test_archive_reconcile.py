@@ -1446,6 +1446,28 @@ class MidChargeRestartLossTests(ArchiveBase):
         self.assertTrue(self.recon._primed)
         self.assertEqual(self.verdict_writes(), [])
 
+    def test_rollback_defers_a_revisit_until_the_resumed_prefix_closes(self):
+        day = "2026-11-18"
+        self.seed_marker()
+        self.seed_day(day, 7.0)
+        self.seed_session(_at(18, 12), _at(18, 13), 6000, 6000)
+        (row,) = self.db.data["sessions"].values()
+        row.update(open=True, writer="prior", seq=1, counter_close_wh=6000)
+        self.recon._started_at = _at(21, 9)
+        self.tracker = archive_reconcile.SessionBasisTracker(self.db, basis=self.recon.basis)
+        self.sink = bridge.StatusSink(self.db, self.tracker, _QuietNotifier())
+        self.tick(_at(21, 9))
+        self.assertEqual(self.recon._revisit, {day: "recovery_blocked"})
+        self.tracker.seed()
+        self.apply(_at(19, 9), 3, 6000)
+        self.tick(_at(19, 9))
+        self.assertTrue(self.recon._primed)
+        self.assertNotIn("gap_wh", self.day_doc(day))
+        self.assertIn(day, self.recon._revisit)
+        self.apply(_at(19, 10), 1, 6000)
+        self.tick(_at(19, 10))
+        self.assertEqual(self.day_doc(day)["gap_wh"], 1000)
+
     def test_cold_recovery_enrolls_final_visit_before_prime(self):
         for recovery_day, expected in ((22, 1000), (23, None)):
             with self.subTest(recovery_day=recovery_day):
