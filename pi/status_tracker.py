@@ -1805,7 +1805,7 @@ class StatusTracker:
                     break
                 owner = self._owning_close(marker)
                 if owner is not None:
-                    attempted_owners.append(marker)
+                    attempted_owners.append((marker, owner))
                     self._write_session(marker.id, owner, target=marker.target,
                                         write_timeout=write_timeout, retrying=True)
                     if self._owning_close(marker) is not None:
@@ -1819,8 +1819,9 @@ class StatusTracker:
             (
                 (key, record) for key, record in self.pending_sessions.items()
                 if not any(
-                    marker.id == key and marker.target is self._pending_targets.get(key)
-                    for marker in attempted_owners
+                    marker is self._retiring_marker and marker.id == key
+                    and marker.target is self._pending_targets.get(key) and record == payload
+                    for marker, payload in attempted_owners
                 )
             ),
             key=lambda item: (item[1]["started_at"], item[0]),

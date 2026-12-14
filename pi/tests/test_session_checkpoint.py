@@ -1147,6 +1147,43 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertEqual(self.tracker.pending_sessions[session_id]["wh"], 7000)
         self.assertIs(self.tracker._pending_targets[session_id], owner)
 
+    def test_drain_retries_newer_close_sharing_the_attempted_owners_target(self):
+        self.begin()
+        self.stop()
+        self.restart()
+        self.tick(3, 7000, 4500)
+        self.db.fail_writes = True
+        self.tick(1, 7000, 4500)
+        self.db.fail_writes = False
+        session_id, _ = self.only()
+        target = self.tracker._pending_targets[session_id]
+        update = FakeDocument.update
+        attempts = []
+
+        def fail_newer_once(ref, fields, *args, **kwargs):
+            if fields.get("wh") == 8000:
+                attempts.append(fields["wh"])
+                if len(attempts) == 1:
+                    raise RuntimeError("newer close temporarily offline")
+            return update(ref, fields, *args, **kwargs)
+
+        def newly_unblocked(*, write_timeout):
+            if self.tracker._retiring_marker is not None:
+                return False
+            self.assertEqual(self.only()[1]["wh"], 7000)
+            self.tracker._write_session(
+                session_id, {**target.stored, "wh": 8000}, target=target, write_timeout=write_timeout,
+            )
+            self.assertEqual(self.tracker.pending_sessions[session_id]["wh"], 8000)
+            return True
+
+        self.tracker._closes_waiting_for_candidate.append(newly_unblocked)
+        with mock.patch.object(FakeDocument, "update", fail_newer_once):
+            self.stop()
+        self.assertEqual(attempts, [8000, 8000])
+        self.assertEqual(self.only()[1]["wh"], 8000)
+        self.assertFalse(self.tracker.pending_sessions)
+
     def test_shutdown_retries_measured_close_after_metadata_retirement(self):
         self.begin()
         self.stop()
