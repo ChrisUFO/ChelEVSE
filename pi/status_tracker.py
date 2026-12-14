@@ -549,6 +549,8 @@ class StatusTracker:
 
     def _probe_marker(self, obligation, *, write_timeout, refresh=True):
         """Resolve exactly the frozen marker, allowing only metadata deletion."""
+        if self._owning_close(obligation) is not None:
+            return False
         target = obligation.target
         fields = {key: firestore.DELETE_FIELD for key in (OPEN_FIELD, "writer", "seq")}
         current = target
@@ -630,8 +632,13 @@ class StatusTracker:
         return False
 
     def _retry_marker_retirement(self, *, write_timeout=None):
-        if self._retiring_marker is not None and self._retiring_marker.id not in self.pending_sessions:
+        if self._retiring_marker is not None:
             self._probe_marker(self._retiring_marker, write_timeout=write_timeout)
+
+    def _owning_close(self, marker):
+        if marker is not None and self._pending_targets.get(marker.id) is marker.target:
+            return self.pending_sessions.get(marker.id)
+        return None
 
     def maybe_seed(self):
         """Retry a failed seed on later ticks, at most once per interval."""
@@ -1773,26 +1780,36 @@ class StatusTracker:
 
     def drain_session(self, *, write_timeout):
         """Clear checkpoint prerequisites before spending budget on unrelated closes."""
-        blocking_id = None
+        attempted_owners = []
         if write_timeout() > 0 and self._resume_open_session(write_timeout=write_timeout):
             self._replay_session_observations(write_timeout=write_timeout, draining=True)
-            while self._closes_waiting_for_candidate and write_timeout() > 0:
-                if not self._retry_close_candidate(write_timeout=write_timeout):
+            while write_timeout() > 0:
+                while self._closes_waiting_for_candidate and write_timeout() > 0:
+                    if not self._retry_close_candidate(write_timeout=write_timeout):
+                        break
+                marker = self._retiring_marker
+                if marker is None or write_timeout() <= 0:
                     break
-            marker = self._retiring_marker
-            if (
-                marker is not None and self._pending_targets.get(marker.id) is marker.target
-                and marker.id in self.pending_sessions and write_timeout() > 0
-            ):
-                blocking_id = marker.id
-                self._write_session(marker.id, self.pending_sessions[marker.id], target=marker.target,
-                                    write_timeout=write_timeout, retrying=True)
-            if self._retiring_marker is not None and write_timeout() > 0:
-                self._probe_marker(self._retiring_marker, write_timeout=write_timeout)
+                owner = self._owning_close(marker)
+                if owner is not None:
+                    attempted_owners.append(marker)
+                    self._write_session(marker.id, owner, target=marker.target,
+                                        write_timeout=write_timeout, retrying=True)
+                    if self._owning_close(marker) is not None:
+                        break
+                if self._retiring_marker is marker:
+                    if write_timeout() <= 0 or not self._probe_marker(marker, write_timeout=write_timeout):
+                        break
             if write_timeout() > 0:
                 self.checkpoint_session("shutdown", write_timeout=write_timeout)
         pending = sorted(
-            ((key, record) for key, record in self.pending_sessions.items() if key != blocking_id),
+            (
+                (key, record) for key, record in self.pending_sessions.items()
+                if not any(
+                    marker.id == key and marker.target is self._pending_targets.get(key)
+                    for marker in attempted_owners
+                )
+            ),
             key=lambda item: (item[1]["started_at"], item[0]),
         )
         for index, (session_id, record) in enumerate(pending):

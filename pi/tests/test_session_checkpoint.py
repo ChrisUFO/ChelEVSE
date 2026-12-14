@@ -1002,6 +1002,52 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertEqual(tail["ended_at"] - tail["started_at"], timedelta(minutes=15))
         self.assertFalse(self.tracker.pending_sessions)
 
+    def test_shutdown_does_not_retire_marker_when_owning_close_retry_fails(self):
+        self.begin()
+        self.stop()
+        self.restart()
+        self.tick(3, 7000, 4500)
+        self.db.fail_writes = True
+        self.tick(1, 7000, 4500)
+        self.tick(3, 8000, 5400)
+        self.db.fail_writes = False
+        session_id, checkpoint = self.only()
+        version = self.db.document_version("sessions", session_id)
+        owner = self.tracker._pending_targets[session_id]
+        update = FakeDocument.update
+
+        def fail_only_close(ref, fields, *args, **kwargs):
+            if fields.get("wh") == 7000:
+                raise RuntimeError("owning close remains offline")
+            return update(ref, fields, *args, **kwargs)
+
+        with mock.patch.object(FakeDocument, "update", fail_only_close):
+            self.stop()
+        self.assertEqual(self.only()[1], checkpoint)
+        self.assertIs(self.only()[1]["open"], True)
+        self.assertEqual(self.db.document_version("sessions", session_id), version)
+        self.assertEqual(self.tracker.pending_sessions[session_id]["wh"], 7000)
+        self.assertIs(self.tracker._pending_targets[session_id], owner)
+
+    def test_shutdown_retries_measured_close_after_metadata_retirement(self):
+        self.begin()
+        self.stop()
+        self.restart()
+        self.db.fail_writes = True
+        self.tick(1, 0, 0, vehicle=0)
+        self.tick(3, 0, 0)
+        self.tick(3, 7000, 3600, seconds=3600)
+        self.tick(1, 7000, 3600)
+        self.assertTrue(self.tracker.session_recovery_pending)
+        self.assertTrue(self.tracker._closes_waiting_for_candidate)
+        self.db.fail_writes = False
+        self.stop()
+        rows = self.db.data["sessions"].values()
+        self.assertEqual(sorted((row["wh"], sum(iv["wh"] for iv in row["intervals"])) for row in rows),
+                         [(6000, 6000), (7000, 7000)])
+        self.assertFalse(self.tracker.session_recovery_pending)
+        self.assertFalse(self.tracker.pending_sessions)
+
     def test_pending_pause_does_not_clobber_own_checkpoint_with_lost_ack(self):
         self.begin()
         self.db.fail_writes = True
