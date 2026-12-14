@@ -4331,11 +4331,11 @@ class RestoredCounterTests(unittest.TestCase):
             acquired_wall=self.now, acquired_boot=self.boot,
         )
 
-    def restart(self, state, energy, elapsed):
+    def restart(self, state, energy, elapsed, *, basis=None):
         self.db.data["status"] = {
             "current": {"state": state, "session_energy": energy, "elapsed": elapsed}
         }
-        self.tracker = bridge.StatusTracker(self.db)
+        self.tracker = bridge.SessionBasisTracker(self.db, basis=basis)
         self.assertTrue(self.tracker.seed())
 
     def only(self):
@@ -4514,6 +4514,92 @@ class RestoredCounterTests(unittest.TestCase):
         self.tick(2, 700, 1200, pilot=6)
         self.assert_figures(700, [700], 700)
         self.assertFalse(self.lines("interval counter rebaselined"))
+
+    def test_first_fresh_counter_judges_through_an_unobserved_opening(self):
+        for cached in (0, None):
+            with self.subTest(cached=cached):
+                self.db = FakeDB()
+                self.tracker = bridge.StatusTracker(self.db)
+                self.journal.reset_mock()
+                self.tick(1, 0, vehicle=0)
+                self.tick(3, cached, 0, fresh=cached is None)
+                self.tick(3, 9557, 10)
+                self.tick(3, 10257, 1210, step=1200)
+                self.tick(1, 10257, 1210)
+                self.assert_figures(700, [700], 10257)
+                self.assertEqual(len(self.lines("rebaselined: +9557 Wh in 20 s")), 1)
+
+    def test_rollback_does_not_admit_an_impossible_charging_step(self):
+        basis = mock.Mock()
+        self.tracker = bridge.SessionBasisTracker(self.db, basis=basis)
+        self.tick(3, 0)
+        self.tick(3, 700, 1200, step=1200)
+        self.tick(2, 9557, 1200)
+        self.tick(3, 2631, 1500, step=290)
+        self.assertEqual(self.tracker.open_interval["wh"], 0)
+        self.assertEqual([call.args[0] for call in basis.observe.call_args_list], [700])
+        self.assertEqual(len(self.lines("interval counter rolled back")), 1)
+        self.assertFalse(self.lines("interval counter rebaselined"))
+
+    def settled_prefix_then_restart_idle(self, *, basis=None):
+        self.tick(3, 0)
+        for i in range(1, 4):
+            self.tick(3, 700 * i, 1200 * i, step=1200)
+        self.tick(2, 2100, 3600)
+        session_id, _ = self.only()
+        self.restart(2, 2100, 3600, basis=basis)
+        self.tick(2, 2100, 3600)
+        return session_id
+
+    def test_judgment_survives_zero_growth_pause(self):
+        for landing, incident in ((12000, "rebaselined"), (500, "rolled back")):
+            with self.subTest(landing=landing):
+                self.db = FakeDB()
+                self.tracker = bridge.StatusTracker(self.db)
+                session_id = self.settled_prefix_then_restart_idle()
+                self.journal.reset_mock()
+                self.tick(3, landing, 3600)
+                self.tick(2, landing, 3600)
+                self.assertEqual(self.only()[1]["counter_close_wh"], 2100)
+                self.tick(3, landing, 3600)
+                self.tick(3, landing + 700, 4800, step=1200)
+                self.tick(2, landing + 700, 4800)
+                key, row = self.only()
+                self.assertEqual(key, session_id)
+                self.assertEqual(row["counter_close_wh"], landing + 700)
+                self.assertEqual([iv["wh"] for iv in row["intervals"]], [2100, 700])
+                self.assertLessEqual(row["wh"], 2800)
+                self.assertEqual(len(self.lines(f"interval counter {incident}")), 1)
+                self.assertFalse(self.lines("counter continued"))
+                self.assertFalse(self.lines("counter cleared"))
+
+    def test_drain_updates_rebased_checkpoint_after_ambiguous_ack(self):
+        for lost_ack in (False, True):
+            with self.subTest(lost_ack=lost_ack):
+                self.db = FakeDB()
+                self.tracker = bridge.StatusTracker(self.db)
+                self.tick(3, 0)
+                self.tick(3, 700, 1200, step=1200)
+                self.db.lose_next_write_ack = lost_ack
+                self.tracker.checkpoint_session("test", force=True)
+                session_id, _ = self.only()
+                self.tick(3, 1700, 1210)
+                self.tracker.drain_session(write_timeout=lambda: 5)
+                saved_close = self.only()[1]["counter_close_wh"]
+                self.restart(3, 1700, 1210)
+                self.tick(3, 1700, 2710, step=1500)
+                self.tick(2, 1700, 2710)
+                self.assertEqual(self.assert_figures(700, [700], 1700), session_id)
+                self.assertEqual(saved_close, 1700)
+
+    def test_rebased_merge_keeps_settled_prefix_and_live_basis(self):
+        basis = mock.Mock()
+        session_id = self.settled_prefix_then_restart_idle(basis=basis)
+        self.tick(3, 12000, 3600)
+        self.tick(3, 12700, 4800, step=1200)
+        self.tick(2, 12700, 4800)
+        self.assertEqual(self.assert_figures(2800, [2100, 700], 12700), session_id)
+        self.assertEqual([call.args[0] for call in basis.observe.call_args_list], [700])
 
 
 class MergeIntervalTests(unittest.TestCase):
