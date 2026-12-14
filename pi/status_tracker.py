@@ -735,6 +735,8 @@ class StatusTracker:
             opened_boot = self.open_interval.get("started_boot")
             if _is_number(opened_boot):
                 gap = now - opened_boot
+        if gap is not None and gap < 0:
+            gap = None
         # Reset here and set only by this tick's own delivery: a cached or
         # seeded figure is timing evidence, never a counter opening (#245
         # PR-3).

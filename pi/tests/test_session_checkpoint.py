@@ -109,6 +109,20 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertEqual((row["wh"], row["counter_close_wh"], sum(i["wh"] for i in row["intervals"])),
                          (8000, 8000, 8000))
 
+    def test_earlier_mqtt_acquisition_after_http_does_not_use_the_step_floor(self):
+        sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+        self.clock = 4720
+        fields = {"state": 3, "session_energy": 40, "elapsed": 0, "vehicle": 1}
+        sink.apply_status(fields, "http")
+        sink.apply_status(
+            {**fields, "session_energy": 340, "elapsed": 30}, "mqtt",
+            acquired_wall=self.now - timedelta(seconds=30), acquired_boot=4690,
+        )
+        self.tick(1, 340, 60, seconds=30)
+        _, row = self.only()
+        self.assertEqual(row["wh"], 340)
+        self.assertEqual([interval["wh"] for interval in row["intervals"]], [300])
+
     def test_in_block_reset_projection_is_byte_identical_at_close(self):
         results = []
         for checkpointed in (False, True):
