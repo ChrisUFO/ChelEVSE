@@ -1196,7 +1196,22 @@ class StatusTracker:
                 )
         if reading is not None:
             self.plug_in_counter_seen = True
-        opening_rollback = rolled and not earlier_charging_sample
+        # A cached/missing opening did not establish a charging baseline.
+        # Compare its first usable delivery with the timed raw reading, not
+        # the cached value. A zero landing carries no energy.
+        delayed_carry = (
+            same_plug_in and not earlier_charging_sample and raw_gap is not None
+            and reading is not None and 0 < reading <= self.raw_reading_wh
+        )
+        opening_baseline = delayed_carry or (rolled and not earlier_charging_sample)
+        if delayed_carry:
+            self.session_wh_carried = True
+            if not (rolled or judged):
+                log(
+                    f"session opened on a carried counter: first fresh reading {reading:g} Wh "
+                    f"did not exceed the earlier {self.raw_reading_wh:g} Wh; "
+                    f"this plug-in records only its own growth"
+                )
         if rolled:
             # Keep the accepted plug-in sum, but let the rebase token (not
             # the legacy sticky reset flag) veto raw arithmetic. A settled
@@ -1209,7 +1224,7 @@ class StatusTracker:
         if judged:
             self.session_wh_carried = self.block_carried = True
             self.block_step_rejected = True
-        elif not opening_rollback and _is_number(current) and _is_number(previous_energy):
+        elif not opening_baseline and _is_number(current) and _is_number(previous_energy):
             step = float(current) - float(previous_energy)
             if step <= 0:
                 # A reset is a counter that went backwards *inside* an interval.
