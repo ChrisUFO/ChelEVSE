@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import archive_reconcile  # noqa: E402
 import bridge  # noqa: E402
-from fakes import FakeDB, FakeQuery, _StopAfter  # noqa: E402
+from fakes import FakeDB, FakeDocument, FakeQuery, _StopAfter  # noqa: E402
 from write_counter import WriteCounter  # noqa: E402
 
 
@@ -323,7 +323,7 @@ class LiveVerdictTests(ArchiveBase):
         (write,) = self.verdict_writes()
         self.assertEqual(
             write,
-            ("set", "history", "2026-11-19", {"gap_wh": 1000.0}, ["gap_wh"]),
+            ("update", "history", "2026-11-19", {"gap_wh": 1000.0}, None),
         )
         self.assertEqual(self.day_doc("2026-11-19")["gap_wh"], 1000.0)
         # Rerun on the unchanged finalized day: nothing more.
@@ -508,6 +508,47 @@ class LiveVerdictTests(ArchiveBase):
         self.assertNotIn(day, self.recon._unmarked_inexact)
         self.assertEqual(len([write for write in self.verdict_writes() if write[2] == day]), 1)
 
+    def test_clock_rollback_cannot_restore_a_trimmed_recovery_basis(self):
+        day = self.block_recovery_at_final_visit()
+        self.recon.basis.trim(_at(26, 8).date())
+        self.apply(_at(22, 7), 1, 1000, total_kwh=1002.0)
+        self.tick(_at(22, 8))
+        self.assertIsNone(self.day_doc(day)["gap_wh"])
+
+    def test_live_numeric_verdict_does_not_overwrite_a_concurrent_verdict(self):
+        day = "2026-11-18"
+        self.seed_marker()
+        self.tick(_at(18, 15))
+        self.seed_day(day, 2.0)
+        self.recon.basis.seed(day, 1000)
+        update = FakeDocument.update
+        set_doc = FakeDocument.set
+        races = []
+
+        def race(ref, fields):
+            if ref.collection == "history" and ref.id == day and "gap_wh" in fields and not races:
+                races.append(fields["gap_wh"])
+                set_doc(ref, {"gap_wh": 1200}, merge=True)
+
+        def racing_update(ref, fields, **kwargs):
+            race(ref, fields)
+            return update(ref, fields, **kwargs)
+
+        def racing_set(ref, fields, **kwargs):
+            race(ref, fields)
+            return set_doc(ref, fields, **kwargs)
+
+        with (
+            mock.patch.object(FakeDocument, "update", racing_update),
+            mock.patch.object(FakeDocument, "set", racing_set),
+        ):
+            self.tick(_at(19, 8))
+            self.assertEqual(self.day_doc(day)["gap_wh"], 1200)
+            self.tick(_at(19, 9))
+        self.assertEqual(races, [1000])
+        self.assertEqual(self.day_doc(day)["gap_wh"], 1200)
+        self.assertEqual(len([write for write in self.verdict_writes() if write[2] == day]), 1)
+
     def test_a_last_visit_verdict_write_failure_is_retried_after_the_window_rolls(self):
         # The enrollment covers the verdict-write arm of the failure
         # too: a write failing on the final visit strands a KNOWN
@@ -525,11 +566,11 @@ class LiveVerdictTests(ArchiveBase):
         original = self.recon._write_verdict
         failed = []
 
-        def flaky_verdict(day, gap, *, day_wh, basis):
-            if day == "2026-11-18" and not failed:
-                failed.append(day)
+        def flaky_verdict(snapshot, gap, *, day_wh, basis):
+            if snapshot.id == "2026-11-18" and not failed:
+                failed.append(snapshot.id)
                 return False  # a transient single-document write failure
-            return original(day, gap, day_wh=day_wh, basis=basis)
+            return original(snapshot, gap, day_wh=day_wh, basis=basis)
 
         with mock.patch.object(
             self.recon, "_write_verdict", side_effect=flaky_verdict
@@ -602,6 +643,38 @@ class LiveVerdictTests(ArchiveBase):
 
 
 class BackfillTests(ArchiveBase):
+    def test_backfill_recomputes_from_new_meter_version_before_writing(self):
+        day = "2026-11-01"
+        self.seed_day(day, 2.0)
+        set_doc = FakeDocument.set
+        update = FakeDocument.update
+        attempted = []
+
+        def race(ref, fields):
+            if ref.collection == "history" and ref.id == day and "gap_wh" in fields:
+                attempted.append(fields["gap_wh"])
+                if len(attempted) == 1:
+                    set_doc(ref, {"kwh": 2.3}, merge=True)
+
+        def racing_set(ref, fields, **kwargs):
+            race(ref, fields)
+            return set_doc(ref, fields, **kwargs)
+
+        def racing_update(ref, fields, **kwargs):
+            race(ref, fields)
+            return update(ref, fields, **kwargs)
+
+        with (
+            mock.patch.object(FakeDocument, "set", racing_set),
+            mock.patch.object(FakeDocument, "update", racing_update),
+        ):
+            self.tick(_at(21, 9))
+            self.assertNotIn("gap_wh", self.day_doc(day))
+            self.assertNotIn(archive_reconcile.MARKER_DOC_ID, self.db.data["history"])
+            self.tick(_at(21, 10))
+        self.assertEqual(attempted, [2000, 2300])
+        self.assertEqual(self.day_doc(day)["gap_wh"], 2300)
+
     """The one bounded first-run pass over the trailing window's history."""
 
     def test_first_run_backfills_the_known_intervals_short_days(self):
@@ -646,7 +719,7 @@ class BackfillTests(ArchiveBase):
         # The write shapes, pinned: verdicts and marker are field-path
         # merges on exactly the reconciler's own fields.
         self.assertIn(
-            ("set", "history", "2026-11-01", {"gap_wh": 7227.0}, ["gap_wh"]),
+            ("update", "history", "2026-11-01", {"gap_wh": 7227.0}, None),
             self.verdict_writes(),
         )
         self.assertIn(
@@ -773,11 +846,11 @@ class BackfillTests(ArchiveBase):
         original = self.recon._write_verdict
         failed = []
 
-        def flaky_verdict(day, gap, *, day_wh, basis):
-            if day == "2026-11-01" and not failed:
-                failed.append(day)
+        def flaky_verdict(snapshot, gap, *, day_wh, basis):
+            if snapshot.id == "2026-11-01" and not failed:
+                failed.append(snapshot.id)
                 return False  # a transient single-document write failure
-            return original(day, gap, day_wh=day_wh, basis=basis)
+            return original(snapshot, gap, day_wh=day_wh, basis=basis)
 
         with mock.patch.object(
             self.recon, "_write_verdict", side_effect=flaky_verdict
@@ -872,7 +945,7 @@ class RestartTests(ArchiveBase):
             )
         self.assertEqual(
             [w for w in self.verdict_writes() if w[2] == "2026-11-18"],
-            [("set", "history", "2026-11-18", {"gap_wh": 1000.0}, ["gap_wh"])],
+            [("update", "history", "2026-11-18", {"gap_wh": 1000.0}, None)],
         )
 
     def test_the_restart_retry_horizon_never_gets_an_approximate_verdict(self):
@@ -906,10 +979,8 @@ class RestartTests(ArchiveBase):
 
         self.assertIn("2026-11-17", self.recon._inexact)
         self.assertNotIn("2026-11-17", self.recon._revisit)
-        # The document's final state: the explicit unknown mark. Field
-        # readers see only this, so it is the three-state contract's pin --
-        # but it does NOT detect a numeric verdict, because the null mark's
-        # drain lands after the recompute and overwrites the number.
+        # The document takes an explicit unknown mark, not an approximate
+        # numeric verdict that would prevent the write-once drain from marking it.
         self.assertIsNone(self.day_doc("2026-11-17")["gap_wh"])
         # The write log is what detects the approximation: the 17th's one
         # and only write is the explicit unknown mark, never a number.
@@ -1271,6 +1342,32 @@ class MidChargeRestartLossTests(ArchiveBase):
         self.assertEqual(self.verdict_writes(), [])
         self.assertEqual(self.recon.basis.basis_for_day("2026-11-20"), 6000)
 
+    def test_rollback_straddle_preserves_current_verdict_and_defers_future_unknown(self):
+        current, future = "2026-11-20", "2026-11-21"
+        self.seed_marker()
+        self.seed_day(current, 8.0)
+        self.db.data["history"][current]["gap_wh"] = 1200
+        self.seed_session(_at(20, 23), _at(21, 1), 8000, 8000)
+        (checkpoint,) = self.db.data["sessions"].values()
+        checkpoint.update(open=True, writer="previous", seq=1, counter_close_wh=8000)
+        self.recon._started_at = _at(20, 21)
+        self.tracker = archive_reconcile.SessionBasisTracker(self.db, basis=self.recon.basis)
+        self.tracker.seeded = True
+        self.tracker.total_energy = self.total_kwh
+        self.sink = bridge.StatusSink(self.db, self.tracker, _QuietNotifier())
+        self.apply(_at(20, 21), 1, 0, vehicle=0)
+        self.tick(_at(20, 21))
+        self.assertTrue({current, future} <= self.recon._inexact)
+        self.assertTrue({current, future} <= self.recon._unmarked_inexact.keys())
+        self.assertEqual(self.recon.basis.basis_for_day(current), 4000)
+        self.assertEqual(self.day_doc(current)["gap_wh"], 1200)
+        self.assertIsNone(self.day_doc(future))
+        self.tick(_at(21, 9))
+        self.assertEqual(self.day_doc(current)["gap_wh"], 1200)
+        self.assertIsNone(self.day_doc(future))
+        self.tick(_at(22, 9))
+        self.assertEqual(self.verdict_writes(), [("create", "history", future, {"gap_wh": None}, None)])
+
     def test_archive_waits_for_lookup_and_unclassified_marker_without_a_queue(self):
         self.seed_marker()
         self.apply(_at(20, 10), 3, 0, 1000)
@@ -1332,7 +1429,7 @@ class MidChargeRestartLossTests(ArchiveBase):
         ]
         self.assertEqual(
             write,
-            ("set", "history", "2026-11-19", {"gap_wh": 6000.0}, ["gap_wh"]),
+            ("update", "history", "2026-11-19", {"gap_wh": 6000.0}, None),
         )
         # The day doc's measurements are untouched beside the verdict.
         self.assertEqual(self.day_doc("2026-11-19")["kwh"], 7.0)
@@ -1355,7 +1452,7 @@ class WriteBudgetTests(ArchiveBase):
     def test_the_verdict_write_is_isolated_to_its_field_path(self):
         # A verdict lands beside a two-bucket day doc: kwh, both hour
         # buckets and updated_at are byte-identical after it, and the write
-        # itself names exactly ["gap_wh"] -- the merge cannot reach any
+        # itself updates only "gap_wh" -- the update cannot reach any
         # other field, by construction and by pin.
         self.seed_marker()
         self.tick(_at(18, 9))
@@ -1375,7 +1472,7 @@ class WriteBudgetTests(ArchiveBase):
             for w in self.db.writes
             if w[2] == "2026-11-18" and archive_reconcile.GAP_FIELD in (w[3] or {})
         ]
-        self.assertEqual(write[4], ["gap_wh"])
+        self.assertEqual(write[0], "update")
         self.assertEqual(write[3].keys(), {"gap_wh"})
 
 

@@ -14,8 +14,9 @@ corrects; the verdict only discloses.** No measurement field -- ``kwh``,
 rewritten, corrected or backfilled by either seam. The only writes this
 module ever makes are its own additive disclosure metadata on field paths it
 owns: ``gap_wh`` and ``recon_from`` (the date verdicts start; days before it
-are legacy/unknown). Both land as field-path merges that cannot touch any
-other field, and both are counted in the write counter's ``history`` kind
+are legacy/unknown). Verdicts land against the version read or by conditional
+create, and the marker uses a field-path merge. Neither touches measurements;
+both are counted in the write counter's ``history`` kind
 with the repo's write budget (#96): one write per divergent day, once ever,
 plus the one marker write on the first run -- ~zero steady-state writes.
 
@@ -55,8 +56,8 @@ from that process rather than an approximate one -- written once means
 exact or absent.
 
 The loop lives in ``bridge.reconcile_loop`` (seam B runs after seam A on the
-same cadence, reading only except for its own verdict writes, never blocking
-the status path); this module is the core plus the restart recompute,
+same cadence; verdict RPCs under the status lock are bounded). This module is
+the core plus the restart recompute,
 unit-testable with neither Firestore nor a charger.
 """
 
@@ -140,6 +141,7 @@ class SessionBasisAccumulator:
         # ISO day -> session-basis Wh observed that day.
         self._by_day = {}
         self._keep_days = keep_days
+        self._trimmed_before = ""
 
     def observe(self, delta, moment):
         """Attribute one allowed session delta to the local day of its tick.
@@ -173,11 +175,16 @@ class SessionBasisAccumulator:
         """Session-basis Wh attributed to one day (caller holds the apply lock)."""
         return self._by_day.get(day, 0.0)
 
+    def retains(self, day):
+        """Whether zero basis for this day can still mean no observed energy."""
+        return day >= self._trimmed_before
+
     def trim(self, today):
         """Drop days too old to still receive or await a verdict."""
         cutoff = (today - timedelta(days=self._keep_days)).isoformat()
+        self._trimmed_before = max(cutoff, self._trimmed_before)
         self._by_day = {
-            day: wh for day, wh in self._by_day.items() if day >= cutoff
+            day: wh for day, wh in self._by_day.items() if self.retains(day)
         }
 
 
@@ -298,21 +305,19 @@ class ArchiveReconciler:
         # raw gap, null = not verdictable, absent = evaluated clean).
         self._inexact = set()
         # The days whose ``gap_wh: null`` mark has not landed yet --
-        # inexact straddle days queued by the prime, and days an open
-        # session kept deferred until the window aged them out -- each
+        # inexact straddle days and days whose exact basis aged out -- each
         # mapped to the reason the drain logs. A failed write retries
         # next tick; an unmarked day here would read as clean downstream
         # -- the one silence this module must not keep.
         self._unmarked_inexact = {}
-        # Days whose final window visit failed (a read, or the verdict
-        # write): the next tick's window no longer reaches such a day,
+        # Days whose final window visit failed or was recovery-blocked:
+        # the next tick's window no longer reaches such a day,
         # and nothing else re-derives it (the backfill is first-run
         # only), so its absence -- the clean verdict -- would be a lie.
         # Each is retried before the offset loop for one further local
-        # day, presence-guarded by its own re-read on every retry, then
-        # dropped loudly: past that bound the live basis no longer
-        # guarantees the day, and a verdict derived from a trimmed
-        # basis would be permanently wrong. A restart rebuilds exactly
+        # day, presence-guarded by its own re-read. After expiry, recovery
+        # blocks become unknown and ordinary failures are dropped loudly.
+        # A restart rebuilds exactly
         # this extra day and re-enrolls it when it is still unmarked.
         self._revisit = {}
 
@@ -349,17 +354,14 @@ class ArchiveReconciler:
             outcome = self._consider_day(day, sink, zone, last_visit=last_visit)
             if outcome in ("clean", "written", "verdicted"):
                 self._evaluated.add(day)
-            elif outcome == "aged_out":
+            elif outcome in ("aged_out", "basis_expired"):
                 # The window's oldest day, still deferred: no later tick
                 # of this process visits it again, and a restart's reseed
                 # reads the same window, so the deferral's wait is over --
                 # queue the explicit unknown mark and let this tick's
                 # drain land it (a process death with the day queued but
                 # unwritten would strand it back into silence).
-                self._unmarked_inexact[day] = (
-                    "the open session outlived the verdict window, "
-                    "so no verdict is honest"
-                )
+                self._queue_expired_day(day, outcome)
             elif outcome in ("error", "recovery_blocked") and last_visit:
                 # The day leaves the window after this tick: enroll it
                 # in the bounded retry, or its silence would read as
@@ -402,16 +404,20 @@ class ArchiveReconciler:
             outcome = self._consider_day(day, sink, zone, last_visit=True)
             if outcome in ("clean", "written", "verdicted"):
                 del self._revisit[day]
-            elif outcome == "aged_out":
-                self._unmarked_inexact[day] = (
-                    "the open session outlived the verdict window, "
-                    "so no verdict is honest"
-                )
+            elif outcome in ("aged_out", "basis_expired"):
+                self._queue_expired_day(day, outcome)
                 del self._revisit[day]
             elif outcome == "recovery_blocked":
                 self._revisit[day] = outcome
             # A later read/write error keeps the original recovery cause;
             # "deferred" is unreachable with last_visit=True.
+
+    def _queue_expired_day(self, day, outcome):
+        self._unmarked_inexact[day] = (
+            "the observation basis has already been trimmed"
+            if outcome == "basis_expired"
+            else "the open session outlived the verdict window, so no verdict is honest"
+        )
 
     def _consider_day(self, day, sink, zone, last_visit=False):
         """Verdict one candidate day; returns the outcome word.
@@ -441,17 +447,29 @@ class ArchiveReconciler:
                 )
                 if deferred and not last_visit:
                     return "deferred"
-                snapshot = self.db.collection("history").document(day).get()
-                data = snapshot.to_dict() if snapshot.exists else None
-                kwh = data.get("kwh") if isinstance(data, dict) else None
+                snapshot = self.db.collection("history").document(day).get(
+                    retry=None, timeout=VERDICT_RPC_TIMEOUT,
+                )
+                data = snapshot.to_dict() or {}
                 # ``gap_wh`` presence is the settled test (the three-state
                 # contract: number = raw verdict, null = explicitly
                 # unknown, absent = not settled yet) -- a stored null must
                 # settle the day exactly like a number, so ``in``, not
                 # ``is not None``.
-                marked = isinstance(data, dict) and GAP_FIELD in data
+                if GAP_FIELD in data:
+                    return "verdicted"
+                if deferred:
+                    return "aged_out"
+                if not self.basis.retains(day):
+                    return "basis_expired"
+                kwh = data.get("kwh")
                 pending = sink.tracker.history.pending_for_day(day)
                 basis = self.basis.basis_for_day(day)
+                day_wh = (float(kwh) if _is_number(kwh) else 0.0) + pending
+                gap = round(day_wh * 1000.0 - basis, 3)
+                if gap == 0.0:
+                    return "clean"
+                return "written" if self._write_verdict(snapshot, gap, day_wh=day_wh, basis=basis) else "error"
         except Exception as exc:
             # A read failure leaves the day unqueued: the aged-out queue
             # is presence-guarded, and a blind mark could overwrite a
@@ -464,40 +482,12 @@ class ArchiveReconciler:
                 f"({exc.__class__.__name__}: {exc}); retrying next tick"
             )
             return "error"
-        if marked:
-            # A previous run already settled this day -- a number is the
-            # raw verdict, a null the explicit unknown mark: either way
-            # the marker is the idempotence, nothing to recompute or
-            # rewrite.
-            return "verdicted"
-        if deferred:
-            # Last visit, no stored mark, session still open: the day
-            # ages out of the window unevaluated unless it carries the
-            # explicit unknown mark.
-            return "aged_out"
-        day_wh = (float(kwh) if _is_number(kwh) else 0.0) + pending
-        gap = round(day_wh * 1000.0 - basis, 3)
-        if gap == 0.0:
-            return "clean"
-        if self._write_verdict(day, gap, day_wh=day_wh, basis=basis):
-            return "written"
-        return "error"
 
-    def _write_verdict(self, day, gap, *, day_wh, basis):
-        """Write one day's ``gap_wh`` once, on a field path this module owns.
-
-        The ``["gap_wh"]`` merge list is the isolation: the write cannot
-        create, touch or clear ``kwh``, ``hours`` or any other field, so the
-        measurements stay exactly what the accumulator wrote (#212's
-        never-rewrite charter). A failure is counted, logged once, and left
-        unmarked so the next tick retries the same verdict -- the prime
-        aborts before its marker on one, so the retry reaches backfill days
-        outside the tick window too.
-        """
+    def _write_verdict(self, snapshot, gap, *, day_wh, basis):
+        """Publish a numeric verdict under the apply lock, without retrying a stale read."""
+        day = snapshot.id
         try:
-            self.db.collection("history").document(day).set(
-                {GAP_FIELD: gap}, merge=[GAP_FIELD]
-            )
+            self._write_gap(snapshot, gap)
         except Exception as exc:
             self.counter.note_failure(exc)
             log(
@@ -505,7 +495,6 @@ class ArchiveReconciler:
                 f"({exc.__class__.__name__}: {exc}); will retry"
             )
             return False
-        self.counter.record("history")
         log(
             f"archive reconciliation verdict (day {day}): day doc "
             f"{day_wh * 1000.0:.1f} Wh vs sessions basis {basis:.1f} Wh, "
@@ -623,7 +612,7 @@ class ArchiveReconciler:
                 restart_revisit_day = restart_revisit.isoformat()
         window_start = today - timedelta(days=self.window_days)
         try:
-            docs = self._read_day_docs(start, today)
+            day_snapshots = self._read_day_snapshots(start, today)
             records = self._read_sessions_since(start, zone)
         except Exception as exc:
             log(
@@ -651,6 +640,7 @@ class ArchiveReconciler:
             prefix_id, record = prefix
             records[prefix_id] = record
         archived = {}
+        lower_bound = start.isoformat()
         for session_id, record in records.items():
             for entry in record.get("intervals") or []:
                 interval = _usable_interval(entry)
@@ -662,24 +652,11 @@ class ArchiveReconciler:
                     interval["started_at"], interval["ended_at"], interval["wh"], zone
                 )
                 if len(parts) > 1:
-                    self._inexact.update(parts)
-                    # Their absence must not read as clean downstream: any
-                    # touched day not already carrying a mark (number or
-                    # null -- presence is the settled test) is queued for
-                    # an explicit unknown mark. The queue is bounded at
-                    # the read range's start, which subsumes the marker
-                    # bound (start >= recon_from by construction):
-                    # ``docs`` covers only [start, today), so a day before
-                    # ``start`` was never read and the presence guard
-                    # cannot see whatever mark it carries -- queueing it
-                    # would issue a blind null write over a stored
-                    # verdict, and a mark is write-once, so the overwrite
-                    # would be permanent.
+                    # A boot-prefix straddle can touch days the range read
+                    # could not see. Only the date-gated drain may mutate them.
                     for day in parts:
-                        if day < start.isoformat():
-                            continue
-                        data = docs.get(day)
-                        if not (isinstance(data, dict) and GAP_FIELD in data):
+                        if day >= lower_bound:
+                            self._inexact.add(day)
                             self._unmarked_inexact[day] = (
                                 "a straddled attribution is approximate, "
                                 "so no verdict is honest"
@@ -693,25 +670,29 @@ class ArchiveReconciler:
             # trailing window does not own, from the stored day documents
             # beside the archived basis just read. Days the window will
             # verdict live (deferral included) are left to the tick.
-            for day in sorted(docs):
+            for day, snapshot in sorted(day_snapshots.items()):
                 if day >= window_start.isoformat():
                     break
                 if day < self._recon_from_iso or day in self._inexact:
                     continue
-                data = docs[day]
+                data = snapshot.to_dict() or {}
                 # Presence (number or null), not number-ness: a stored
                 # unknown mark settles the backfill exactly like a
                 # verdict.
-                if isinstance(data, dict) and GAP_FIELD in data:
+                if GAP_FIELD in data:
                     continue  # already verdicted or marked unknown: settled
-                kwh = data.get("kwh") if isinstance(data, dict) else None
+                kwh = data.get("kwh")
                 day_wh = float(kwh) if _is_number(kwh) else 0.0
                 gap = round(day_wh * 1000.0 - archived.get(day, 0.0), 3)
                 if gap == 0.0:
                     continue
-                if self._write_verdict(
-                    day, gap, day_wh=day_wh, basis=archived.get(day, 0.0)
-                ):
+                with sink._lock:
+                    if getattr(sink.tracker, "session_recovery_pending", False):
+                        return False
+                    written = self._write_verdict(
+                        snapshot, gap, day_wh=day_wh, basis=archived.get(day, 0.0)
+                    )
+                if written:
                     verdicts += 1
                 else:
                     # One failed verdict write must abort the pass before
@@ -727,14 +708,6 @@ class ArchiveReconciler:
                     "write failed); marker withheld, retrying next tick"
                 )
                 return False
-            if not self._write_marker():
-                return False
-            log(
-                f"archive reconciliation backfill: {self.recon_from} through "
-                f"{(window_start - timedelta(days=1)).isoformat()}, "
-                f"{verdicts} divergent day(s) verdicted, "
-                f"{len(docs)} day document(s) read in one pass"
-            )
         # Reseed the trailing window, plus its one-day retry horizon on a
         # restart (today included: a restart mid-day has closed blocks already
         # stored beside the ticks this process will observe -- disjoint parts
@@ -749,13 +722,15 @@ class ArchiveReconciler:
         with sink._lock:
             if getattr(sink.tracker, "session_recovery_pending", False):
                 return False
+            if first_run and not self._write_marker():
+                return False
             reseed_days = self.window_days + 1 + bool(restart_revisit_day)
             for offset in range(reseed_days):
                 day = (today - timedelta(days=offset)).isoformat()
                 self.basis.seed(day, archived.get(day, 0.0))
         if restart_revisit_day is not None:
-            data = docs.get(restart_revisit_day)
-            marked = isinstance(data, dict) and GAP_FIELD in data
+            snapshot = day_snapshots.get(restart_revisit_day)
+            marked = snapshot is not None and GAP_FIELD in (snapshot.to_dict() or {})
             if restart_revisit_day not in self._inexact and not marked:
                 # The prior process's final-visit failure was held only in
                 # memory. Reconsider the one day that could have been waiting
@@ -763,6 +738,13 @@ class ArchiveReconciler:
                 # while a real gap or still-open session gets its verdict or
                 # explicit unknown mark through the normal last-visit path.
                 self._revisit[restart_revisit_day] = "error"
+        if first_run:
+            log(
+                f"archive reconciliation backfill: {self.recon_from} through "
+                f"{(window_start - timedelta(days=1)).isoformat()}, "
+                f"{verdicts} divergent day(s) verdicted, "
+                f"{len(day_snapshots)} day document(s) read in one pass"
+            )
         self._primed = True
         return True
 
@@ -772,6 +754,7 @@ class ArchiveReconciler:
             self.db.collection("history").document(MARKER_DOC_ID).set(
                 {RECON_FROM_FIELD: self.recon_from.isoformat()},
                 merge=[RECON_FROM_FIELD],
+                retry=None, timeout=VERDICT_RPC_TIMEOUT,
             )
         except Exception as exc:
             self.counter.note_failure(exc)
@@ -788,8 +771,8 @@ class ArchiveReconciler:
         )
         return True
 
-    def _read_day_docs(self, start, end):
-        """``{day: data}`` for ``[start, end)`` -- one documentId range query.
+    def _read_day_snapshots(self, start, end):
+        """``{day: snapshot}`` for ``[start, end)`` -- one documentId range query.
 
         The bounds are :class:`~google.cloud.firestore.DocumentReference`
         values (byte-lexicographic on the id): the string-bound form is
@@ -810,7 +793,7 @@ class ArchiveReconciler:
             )
             .stream()
         )
-        return {snapshot.id: snapshot.to_dict() for snapshot in snapshots}
+        return {snapshot.id: snapshot for snapshot in snapshots}
 
     def _read_sessions_since(self, start, zone):
         """Session records ending at/after local midnight of ``start``.
