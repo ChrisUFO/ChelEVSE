@@ -4305,6 +4305,476 @@ class SessionProvenanceTests(unittest.TestCase):
         self.assertEqual(len(self.continued_lines(log)), 1)
 
 
+class CloseTickCreditTests(unittest.TestCase):
+    def setUp(self):
+        self.db = FakeDB()
+        self.tracker = bridge.StatusTracker(self.db)
+        self.sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+        self.assertTrue(self.tracker.seed())
+        self.now = datetime(2026, 12, 7, 20, tzinfo=UTC)
+        self.boot = 5000
+        journal = mock.patch.object(bridge, "log")
+        self.journal = journal.start()
+        self.addCleanup(journal.stop)
+
+    def tick(self, state, energy, elapsed, total, *, step=10, vehicle=1,
+             fresh=True, total_fresh=True):
+        self.now += timedelta(seconds=step)
+        self.boot += step
+        self.sink.apply_status(
+            {"state": state, "session_energy": energy, "elapsed": elapsed,
+             "total_energy": total, "vehicle": vehicle, "pilot": 16, "voltage": 120},
+            "mqtt", counter_fresh=fresh, total_fresh=total_fresh, vehicle_fresh=True,
+            acquired_wall=self.now, acquired_boot=self.boot,
+        )
+
+    def charge(self):
+        self.tick(3, 0, 0, 700.0)
+        for i in range(1, 11):
+            self.tick(3, 61.52 * i, 120 * i, 700.0 + 0.06152 * i, step=120)
+        self.journal.reset_mock()
+
+    def close(self, energy=1338.2, total=701.3382, **freshness):
+        self.tick(2, energy, 1955, total, step=1956, **freshness)
+
+    def assert_close(self, wh, raw_close, intervals):
+        (row,) = self.db.data.get("sessions", {}).values()
+        self.assertAlmostEqual(row["wh"], wh)
+        self.assertAlmostEqual(row["counter_close_wh"], raw_close)
+        self.assertEqual(len(row["intervals"]), len(intervals))
+        for entry, expected in zip(row["intervals"], intervals):
+            self.assertAlmostEqual(entry["wh"], expected)
+        return row
+
+    def refusals(self):
+        return [line for (line,), _ in self.journal.call_args_list
+                if line.startswith("close tick not credited:")]
+
+    def test_c1_outage_credit_leaves_the_charging_timer_unchanged(self):
+        self.charge()
+        self.close()
+        row = self.assert_close(1338.2, 1338.2, [1338.2])
+        self.assertEqual(row["elapsed"], 1200)
+        self.assertEqual(row["started_at"], self.now - timedelta(seconds=1200))
+        self.assertEqual(self.tracker.interval_energy, 1338.2)
+        self.assertEqual(self.tracker.interval_seen_at, self.boot)
+        self.assertEqual(self.refusals(), [])
+
+    def test_c2_disagreement_closes_on_the_last_charging_reading(self):
+        self.charge()
+        self.close(total=700.6252)
+        self.assert_close(615.2, 615.2, [615.2])
+        self.assertEqual(self.refusals(), [
+            "close tick not credited: session_energy +723 Wh but total_energy moved +10 Wh; "
+            "the interval closes on its last charging reading 615.2 Wh"
+        ])
+
+    def test_c3_agreement_does_not_override_the_deliverability_bound(self):
+        self.charge()
+        self.close(13536.5, 713.5365)
+        self.assert_close(615.2, 615.2, [615.2])
+        self.assertEqual(self.refusals(), [
+            "close tick not credited: +12921 Wh in 1956 s is not energy the charger could deliver; "
+            "the interval closes on its last charging reading 615.2 Wh"
+        ])
+
+    def test_c4_zero_growth_is_silent(self):
+        self.charge()
+        self.close(615.2, 700.6152)
+        self.assert_close(615.2, 615.2, [615.2])
+        self.assertEqual(self.refusals(), [])
+
+    def test_c5_zeroed_counter_is_silent(self):
+        self.charge()
+        self.close(0)
+        self.assert_close(615.2, 615.2, [615.2])
+        self.assertEqual(self.refusals(), [])
+
+    def test_c6_cached_session_counter_is_silent(self):
+        self.charge()
+        self.close(fresh=False)
+        self.assert_close(615.2, 615.2, [615.2])
+        self.assertEqual(self.refusals(), [])
+
+    def test_c7_basis_includes_the_credit_at_the_close_instant(self):
+        basis = mock.Mock()
+        self.tracker = bridge.SessionBasisTracker(self.db, basis=basis)
+        self.sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+        self.assertTrue(self.tracker.seed())
+        self.charge()
+        self.close()
+        self.assertAlmostEqual(sum(call.args[0] for call in basis.observe.call_args_list), 1338.2)
+        self.assertAlmostEqual(basis.observe.call_args.args[0], 723)
+        self.assertEqual(basis.observe.call_args.args[1], self.now)
+
+    def test_c8_the_next_block_only_books_growth_after_the_credited_close(self):
+        self.charge()
+        self.close()
+        self.tick(3, 1400, 3155, 701.4032, step=1200)
+        self.tick(2, 1400, 3155, 701.4032)
+        self.assert_close(1400, 1400, [1338.2, 61.8])
+
+    def test_c9_a_carried_counter_with_only_close_growth_writes_a_record(self):
+        self.tick(1, 5000, 0, 700.0, vehicle=0)
+        self.tick(1, 5000, 0, 700.0, vehicle=0)
+        self.tick(3, 5000, 0, 700.0)
+        self.assertTrue(self.tracker.session_wh_carried)
+        self.tick(2, 5005, 10, 700.005)
+        self.assert_close(5, 5005, [5])
+
+    def test_close_cannot_borrow_the_previous_total_step(self):
+        self.tick(3, 0, 0, 700.0)
+        self.tick(3, 100, 180, 700.1, step=180)
+        self.tick(2, 200, 360, 700.1, step=180, total_fresh=False)
+        self.assert_close(100, 100, [100])
+        self.assertEqual(len(self.refusals()), 1)
+        self.assertIn("total_energy step is unknown", self.refusals()[0])
+
+    def test_agreement_includes_lifetime_step_50_wh_above_the_session_step(self):
+        self.charge()
+        self.close(total=701.3882)
+        self.assert_close(1338.2, 1338.2, [1338.2])
+        self.assertEqual(self.refusals(), [])
+
+    def test_agreement_includes_lifetime_step_50_wh_below_the_session_step(self):
+        self.charge()
+        self.close(total=701.2882)
+        self.assert_close(1338.2, 1338.2, [1338.2])
+        self.assertEqual(self.refusals(), [])
+
+    def test_agreement_rejects_a_step_just_outside_50_wh(self):
+        self.charge()
+        self.close(total=701.388201)
+        self.assert_close(615.2, 615.2, [615.2])
+        self.assertEqual(len(self.refusals()), 1)
+
+    def test_a_negative_total_step_cannot_corroborate_even_inside_50_wh(self):
+        self.tick(3, 0, 0, 700.0)
+        self.tick(3, 125, 300, 700.125, step=300)
+        self.tick(2, 130, 310, 700.12)
+        self.assert_close(125, 125, [125])
+        self.assertEqual(len(self.refusals()), 1)
+        self.assertIn("total_energy moved -5 Wh", self.refusals()[0])
+
+    def test_a_checkpoint_and_the_first_close_after_boot_do_not_credit(self):
+        self.charge()
+        self.tracker.checkpoint_session("test", force=True)
+        ((session_id, saved),) = self.db.data["sessions"].items()
+        self.assertTrue(saved["open"])
+        self.assertAlmostEqual(saved["wh"], 615.2)
+        self.tracker = bridge.StatusTracker(self.db)
+        self.assertTrue(self.tracker.seed())
+        self.sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+        self.tick(2, 1338.2, 1955, 701.3382, step=1956, vehicle=0)
+        row = self.assert_close(615.2, 615.2, [615.2])
+        self.assertEqual(list(self.db.data["sessions"]), [session_id])
+        self.assertNotIn("open", row)
+        self.assertEqual(self.refusals(), [])
+
+    def seed_settled_prefix(self, has_raw_close):
+        self.now = datetime(2026, 12, 7, 20, tzinfo=UTC)
+        self.boot = 5000
+        db = self.db = FakeDB()
+        start, end = self.now - timedelta(minutes=30), self.now - timedelta(minutes=1)
+        prefix = {
+            "started_at": start, "ended_at": end, "elapsed": 1740, "wh": 1000,
+            "intervals": [{"started_at": start, "ended_at": end, "wh": 1000}],
+        }
+        if has_raw_close:
+            prefix["counter_close_wh"] = 1000
+        db.data["sessions"] = {"prefix": prefix}
+        db.data["status"] = {"current": {
+            "state": 3, "session_energy": 500, "elapsed": 1800, "total_energy": 700,
+        }}
+        basis = bridge.ArchiveReconciler(db).basis
+        self.tracker = bridge.SessionBasisTracker(db, basis=basis)
+        self.assertTrue(self.tracker.seed())
+        self.sink = bridge.StatusSink(db, self.tracker, mock.Mock())
+        return basis
+
+    def test_a_long_pause_with_a_restarted_timer_does_not_rebook_the_prefix(self):
+        for raw_close in (True, False):
+            for defer in (True, False):
+                for close, growth in ((575, 0), (1050, 50)):
+                    with self.subTest(raw_close=raw_close, defer=defer, close=close):
+                        basis = self.seed_settled_prefix(raw_close)
+                        with mock.patch.object(self.tracker, "_latest_session",
+                                               wraps=self.tracker._latest_session) as lookup:
+                            if defer:
+                                lookup.side_effect = OSError("unavailable")
+                            self.tick(3, 500, 1810, 700, fresh=False)
+                            self.tick(2, 550, 2110, 700.05, step=300)
+                            self.tick(3, 550, 0, 700.05, fresh=False, step=600)
+                            self.tick(3, 560, 20, 700.06, step=20)
+                            self.tick(2, close, 920, 700 + (close - 500) / 1000, step=900)
+                            lookup.side_effect = None
+                            self.tracker.drain_session(write_timeout=lambda: 5)
+                        self.assertEqual(list(self.db.data["sessions"]), ["prefix"])
+                        row = self.db.data["sessions"]["prefix"]
+                        self.assertEqual(row["wh"], 1000 + growth)
+                        self.assertEqual([iv["wh"] for iv in row["intervals"]], [1000, 50] if growth else [1000])
+                        self.assertEqual(basis.basis_for_day("2026-12-07"), growth)
+
+    def test_redundant_buffered_telemetry_keeps_only_edge_witnesses_and_latest(self):
+        self.seed_settled_prefix(True)
+        with mock.patch.object(self.tracker, "_latest_session", side_effect=OSError("unavailable")):
+            self.tick(3, 500, 1810, 700, fresh=False)
+            self.tick(2, 550, 2110, 700.05, step=300)
+            self.tick(3, 550, 0, 700.05, fresh=False)
+            opened_at = self.now
+            for _ in range(1010):
+                self.tick(3, 550, 0, 700.05, fresh=False)
+            self.assertLessEqual(len(self.tracker._deferred_observations), 3)
+        self.tracker.drain_session(write_timeout=lambda: 5)
+        self.assertEqual(self.tracker.open_interval["started_at"], opened_at)
+        self.assertEqual(self.tracker.open_interval["wh"], 0)
+
+    def test_deferred_overflow_discards_incomplete_measurement_until_a_fresh_unplug(self):
+        basis = self.seed_settled_prefix(True)
+        with mock.patch.object(self.tracker, "_latest_session", side_effect=OSError("unavailable")):
+            self.tick(3, 500, 1810, 700, fresh=False)
+            self.tick(2, 550, 2110, 700.05, step=300)
+            self.tick(3, 551, 2120, 700.051)
+            receipt = self.sink._counter_observation
+            for i in range(2, 281):
+                tank = 700.05 + i / 1000
+                self.tick(3, 550 + i, 2110 + 10 * i, tank)
+            self.assertLessEqual(len(self.tracker._deferred_observations), 256)
+            self.assertTrue(self.tracker._session_measurement_incomplete)
+            self.assertFalse(self.tracker.proves_status_counter(receipt))
+        self.assertEqual(sum("session measurement incomplete" in call.args[0]
+                             for call in self.journal.call_args_list), 1)
+        meter = 700.33
+        self.tick(2, 830, 4910, meter)
+        self.assertEqual(list(self.db.data["sessions"]), ["prefix"])
+        self.assertEqual(basis.basis_for_day("2026-12-07"), 0)
+        self.assertTrue(self.tracker.session_recovery_pending)
+        self.tick(1, 0, 0, meter, vehicle=0)
+        self.tick(1, 0, 0, meter, vehicle=0)
+        self.assertFalse(self.tracker._session_measurement_incomplete)
+        self.tick(3, 0, 0, meter)
+        self.tick(3, 100, 300, meter + 0.1, step=300)
+        self.tick(2, 100, 310, meter + 0.1)
+        self.assertEqual(sorted(row["wh"] for row in self.db.data["sessions"].values()), [100, 1000])
+        self.assertEqual(basis.basis_for_day("2026-12-07"), 100)
+        self.assertAlmostEqual(self.db.data["history"]["2026-12-07"]["kwh"], 0.43)
+
+    def test_a_buffered_stop_publishes_its_own_stamp_before_shutdown_replay(self):
+        self.seed_settled_prefix(True)
+        with mock.patch.object(self.tracker, "_latest_session", side_effect=OSError("unavailable")):
+            self.tick(3, 500, 1810, 700, fresh=False)
+            self.tick(2, 550, 2110, 700.05, step=300)
+            self.tick(3, 550, 2120, 700.05, fresh=False)
+            self.tick(3, 1025, 2840, 700.525, step=720)
+            self.sink.force_write()
+            charging_stamp = self.db.data["status"]["current"].get("charging_stopped_at")
+            self.tick(2, 1050, 2850, 700.55)
+            self.sink.force_write()
+            live_stamp = self.db.data["status"]["current"]["charging_stopped_at"]
+        stopped_at = self.now
+        self.sink.drain_history()
+        rebooted = bridge.StatusTracker(self.db)
+        self.assertTrue(rebooted.seed())
+        self.assertEqual(self.db.data["sessions"]["prefix"]["ended_at"], stopped_at)
+        self.assertIsNone(charging_stamp)
+        self.assertEqual(live_stamp, stopped_at)
+        self.assertEqual(self.tracker.charging_stopped_at, stopped_at)
+        self.assertEqual(rebooted.charging_stopped_at, stopped_at)
+
+    def test_a_buffered_charging_tick_keeps_its_status_receipts_on_replay(self):
+        def run(fail):
+            self.now = datetime(2026, 12, 7, 20, tzinfo=UTC)
+            self.boot = 5000
+            db = self.db = FakeDB()
+            start, end = self.now - timedelta(minutes=30), self.now - timedelta(minutes=1)
+            db.data["sessions"] = {"prefix": {
+                "started_at": start, "ended_at": end, "elapsed": 1740, "wh": 1000,
+                "counter_close_wh": 1000,
+                "intervals": [{"started_at": start, "ended_at": end, "wh": 1000}],
+            }}
+            db.data["status"] = {"current": {
+                "state": 3, "session_energy": 500, "elapsed": 1800, "total_energy": 700,
+            }}
+            basis = bridge.ArchiveReconciler(db).basis
+            self.tracker = bridge.SessionBasisTracker(db, basis=basis)
+            self.assertTrue(self.tracker.seed())
+            self.sink = bridge.StatusSink(db, self.tracker, mock.Mock())
+            with (
+                mock.patch.object(self.tracker, "_latest_session", wraps=self.tracker._latest_session) as lookup,
+                mock.patch.object(self.tracker, "_observe_session", wraps=self.tracker._observe_session) as apply,
+            ):
+                if fail:
+                    lookup.side_effect = OSError("unavailable")
+                self.tick(3, 500, 1810, 700, fresh=False)
+                self.tick(2, 550, 2110, 700.05, step=300)
+                self.tick(3, 550, 2120, 700.05, fresh=False)
+                self.tick(3, 1025, 2840, 700.525, step=720)
+                observation = self.sink._counter_observation
+                self.assertIsNotNone(observation)
+                self.assertEqual(observation.energy, 1025)
+                self.sink.force_write()
+                revision = db.document_version("status", "current")
+                with mock.patch.object(db, "write_option", wraps=db.write_option) as options:
+                    self.sink._write_status({"local_date": self.now.date().isoformat()})
+                    options.assert_called_once_with(last_update_time=revision)
+                metadata_revision = db.document_version("status", "current")
+                self.assertEqual(sum(call.args[0]["session_energy"] == 1025 for call in apply.call_args_list),
+                                 0 if fail else 1)
+                lookup.side_effect = None
+                self.tick(2, 1050, 2850, 700.55)
+                self.assertEqual(sum(call.args[0]["session_energy"] == 1025 for call in apply.call_args_list), 1)
+            (row,) = db.data["sessions"].values()
+            receipts = row["covered_status_updates"]
+            for version in (revision, metadata_revision):
+                self.assertIn({"seconds": int(version.timestamp()), "nanos": version.microsecond * 1000}, receipts)
+            return ({key: value for key, value in row.items() if key != "covered_status_updates"},
+                    basis.basis_for_day("2026-12-07"), db.data["history"]["2026-12-07"]["kwh"])
+
+        control = run(fail=False)
+        self.assertEqual(control[0]["wh"], 1050)
+        self.assertEqual([iv["wh"] for iv in control[0]["intervals"]], [1000, 50])
+        self.assertEqual(control[1], 50)
+        self.assertAlmostEqual(control[2], 0.55)
+        self.assertEqual(run(fail=True), control)
+
+    def test_a_deferred_seed_close_replays_later_growth_after_prefix_selection(self):
+        def run(has_raw_close, recovery, fail):
+            self.now = datetime(2026, 12, 7, 20, tzinfo=UTC)
+            db = self.db = FakeDB()
+            start = self.now - timedelta(seconds=1800)
+            end = self.now - timedelta(seconds=60)
+            prefix = {
+                "started_at": start, "ended_at": end, "elapsed": 1740, "wh": 1000,
+                "intervals": [{"started_at": start, "ended_at": end, "wh": 1000}],
+            }
+            if has_raw_close:
+                prefix["counter_close_wh"] = 1000
+            db.data["sessions"] = {"prefix": prefix}
+            db.data["status"] = {"current": {
+                "state": 3, "session_energy": 500, "elapsed": 1800, "total_energy": 700,
+            }}
+            basis = bridge.ArchiveReconciler(db).basis
+            self.tracker = bridge.SessionBasisTracker(db, basis=basis)
+            self.assertTrue(self.tracker.seed())
+            self.sink = bridge.StatusSink(db, self.tracker, mock.Mock())
+            day = "2026-12-07"
+            with mock.patch.object(self.tracker, "_latest_session", wraps=self.tracker._latest_session) as lookup:
+                if fail:
+                    lookup.side_effect = OSError("unavailable")
+                self.tick(3, 500, 1810, 700, fresh=False)
+                self.tick(2, 550, 2110, 700.05, step=300)
+                self.tick(3, 550, 2120, 700.05, fresh=False)
+                if recovery == "mid-block":
+                    self.tick(3, 750, 2480, 700.25, step=360)
+                    if fail:
+                        self.assertEqual(self.tracker.state, 3)
+                        self.assertIsNone(self.tracker.open_interval)
+                    lookup.side_effect = None
+                    self.tick(3, 750, 2490, 700.25)
+                    self.tick(2, 1050, 3030, 700.55, step=540)
+                else:
+                    self.tick(2, 1050, 3030, 700.55, step=910)
+                    lookup.side_effect = None
+                    if recovery == "shutdown":
+                        self.tracker.drain_session(write_timeout=lambda: 5)
+                self.tick(2, 1050, 3040, 700.55)
+                self.tick(2, 1050, 3050, 700.55)
+            continued = db.data["sessions"]["prefix"]
+            continued_basis = basis.basis_for_day(day)
+            self.tick(3, 1050, 3060, 700.55, fresh=False)
+            self.tick(3, 0, 0, 700.55)
+            self.tick(3, 25, 300, 700.575, step=300)
+            self.tick(2, 50, 610, 700.6, step=300)
+            (reset,) = [row for key, row in db.data["sessions"].items() if key != "prefix"]
+            return (
+                continued["wh"], [iv["wh"] for iv in continued["intervals"]], continued_basis,
+                reset["wh"], [iv["wh"] for iv in reset["intervals"]], basis.basis_for_day(day),
+                round(db.data["history"][day]["kwh"], 6),
+                [(iv["started_at"], iv["ended_at"]) for iv in continued["intervals"]],
+            )
+
+        for known in (True, False):
+            for recovery in ("idle", "mid-block", "shutdown"):
+                with self.subTest(known=known, recovery=recovery):
+                    control = run(known, recovery, fail=False)
+                    self.assertEqual(control[:-1], (1050, [1000, 50], 50, 100, [50], 100, 0.6))
+                    self.assertEqual(run(known, recovery, fail=True), control)
+
+    def test_credited_close_reconciles_with_a_prefix_ahead_of_the_boot_seed(self):
+        for has_raw_close, seed_wh, reading, growth, followup in (
+            (True, 950, 1125, 125, None), (False, 950, 1125, 125, None),
+            (True, 950, 975, 0, "cached"), (False, 950, 975, 0, "cached"),
+            (True, 950, 975, 0, "charging"), (False, 950, 975, 0, "charging"),
+            (True, 950, 975, 0, "reset"), (False, 950, 975, 0, "reset"),
+            (True, 700, 950, 0, "reset"), (False, 700, 950, 0, "reset"),
+            (True, 950, 975, 0, "deferred reset"),
+        ):
+            with self.subTest(has_raw_close=has_raw_close, seed_wh=seed_wh, reading=reading, followup=followup):
+                db = FakeDB()
+                start = self.now - timedelta(seconds=1800)
+                end = self.now - timedelta(seconds=60)
+                prefix = {
+                    "started_at": start, "ended_at": end, "elapsed": 1740, "wh": 1000,
+                    "intervals": [{"started_at": start, "ended_at": end, "wh": 1000}],
+                }
+                if has_raw_close:
+                    prefix["counter_close_wh"] = 1000
+                db.data["sessions"] = {"prefix": prefix}
+                db.data["status"] = {"current": {
+                    "state": 3, "session_energy": seed_wh, "elapsed": 1800, "total_energy": 700,
+                }}
+                basis = bridge.ArchiveReconciler(db).basis
+                self.db = db
+                self.tracker = bridge.SessionBasisTracker(db, basis=basis)
+                self.assertTrue(self.tracker.seed())
+                self.sink = bridge.StatusSink(db, self.tracker, mock.Mock())
+                self.tick(3, seed_wh, 1810, 700, fresh=False)
+                self.assertFalse(self.tracker.block_open_live)
+                meter = 700 + (250 if seed_wh == 700 else growth) / 1000
+                defer = followup == "deferred reset"
+                if defer:
+                    lookup = mock.patch.object(self.tracker, "_latest_session", side_effect=OSError("unavailable"))
+                    lookup.start()
+                    self.addCleanup(lookup.stop)
+                self.tick(2, reading, 2110, meter, step=300)
+                if not defer:
+                    self.assertEqual(list(db.data["sessions"]), ["prefix"])
+                    self.assertEqual(basis.basis_for_day("2026-12-07"), growth)
+                    row = db.data["sessions"]["prefix"]
+                    self.assertEqual(row["wh"], 1000 + growth)
+                    self.assertEqual([iv["wh"] for iv in row["intervals"]], [1000, growth] if growth else [1000])
+                    self.assertEqual(row.get("counter_close_wh"), max(1000, reading) if has_raw_close or growth else None)
+                if followup is None:
+                    continue
+                self.tick(3, reading, 2120, meter, fresh=False)
+                if followup == "charging":
+                    self.tick(3, 990, 2220, 700, step=100)
+                    self.tick(3, 1025, 2320, 700.025, step=100)
+                    self.tick(2, 1025, 2330, 700.025)
+                elif followup == "reset" or defer:
+                    self.tick(3, 0, 0, meter)
+                    self.tick(3, 25, 300, meter + 0.025, step=300)
+                    if not defer:
+                        self.assertEqual(self.tracker.open_interval["wh"], 25)
+                    self.tick(2, 50, 610, meter + 0.05, step=300)
+                    if defer:
+                        self.assertEqual(len(self.tracker._closes_waiting_for_candidate), 1)
+                        self.assertEqual(len(self.tracker._deferred_observations), 4)
+                        lookup.stop()
+                        self.tick(2, 50, 620, meter + 0.05)
+                        self.tick(2, 50, 630, meter + 0.05)
+                    self.assertEqual(basis.basis_for_day("2026-12-07"), 50)
+                    (reset_row,) = [row for key, row in db.data["sessions"].items() if key != "prefix"]
+                    self.assertEqual(reset_row["wh"], 50)
+                    self.assertEqual(reset_row["counter_close_wh"], 50)
+                    self.assertEqual([iv["wh"] for iv in reset_row["intervals"]], [50])
+                    continue
+                else:
+                    self.tick(2, 1025, 2420, 700.025, step=300)
+                self.assert_close(1025, 1025, [1000, 25])
+                self.assertEqual(basis.basis_for_day("2026-12-07"), 25)
+
+
 class RestoredCounterTests(unittest.TestCase):
     def setUp(self):
         self.db = FakeDB()
