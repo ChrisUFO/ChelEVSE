@@ -166,6 +166,22 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertEqual(self.tracker.total_energy, 100.04)
         self.assertAlmostEqual(sum(day["kwh"] for day in self.db.data.get("history", {}).values()), 0.040)
 
+    def test_unpublished_growth_retains_the_last_acknowledged_seed_receipt(self):
+        self.begin()
+        receipt = self.publish_seed()
+        self.tick(3, 6040, 3606, seconds=6)
+        self.stop()
+        old_id, row = self.only()
+        self.assertEqual(row["wh"], 6040)
+        self.reboot()
+        self.tick(1, 0, 0, vehicle=0)
+        self.now += timedelta(days=3)
+        self.reboot()
+        self.tick(1, 0, 0, vehicle=0)
+        self.assertEqual(self.only()[0], old_id)
+        self.assert_closed(6040)
+        self.assertIn(receipt, self.only()[1]["covered_status_updates"])
+
     def test_checkpoint_keeps_zero_elapsed_from_the_positive_sample(self):
         self.begin()
         self.stop()

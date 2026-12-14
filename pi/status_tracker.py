@@ -119,6 +119,8 @@ class _SessionTarget:
 @dataclass(eq=False)
 class _CounterObservation:
     block: object
+    ordinal: int
+    energy: float
     revisions: tuple = ()
 
 
@@ -216,6 +218,8 @@ class StatusTracker:
         self._seed_revision = None
         self._seed_only = False
         self._receipt_block = object()
+        self._receipt_ordinal = 0
+        self._last_acknowledged_counter = None
         self._charging_observation = None
         self._checkpoint_base = None
         self._checkpoint_target = None
@@ -838,7 +842,8 @@ class StatusTracker:
                     self.live_consecutive_wh = pair
             self.live_reading_wh = reading
         if state == 3 and self.interval_energy_fresh and _usable_opening(reading) is not None:
-            self._charging_observation = _CounterObservation(self._receipt_block)
+            self._receipt_ordinal += 1
+            self._charging_observation = _CounterObservation(self._receipt_block, self._receipt_ordinal, reading)
             if _usable_reading(elapsed) is not None:
                 self._last_positive = _PositiveSample(
                     energy, elapsed, observed_at, now, self.open_interval["wh"], self.session_wh,
@@ -853,6 +858,7 @@ class StatusTracker:
         self._seed_revision = self._charging_observation = None
         self._seed_only = False
         self._receipt_block = object()
+        self._last_acknowledged_counter = None
 
     def proves_status_counter(self, observation):
         return isinstance(observation, _CounterObservation) and observation.block is self._receipt_block
@@ -862,6 +868,7 @@ class StatusTracker:
             revision = _status_revision(update_time)
             if revision is not None:
                 observation.revisions = _recent_revisions((revision, *observation.revisions))
+                self._last_acknowledged_counter = observation
 
     def _attribute_session_delta(self, delta, observed_local):
         """Hook for archive reconciliation's per-observation basis."""
@@ -1421,6 +1428,13 @@ class StatusTracker:
         seed_revision = self._seed_revision
         counter = self._charging_observation if sample is None else sample.counter
         revisions = counter.revisions if counter is not None else ()
+        acknowledged = self._last_acknowledged_counter
+        if (
+            counter is not None and acknowledged is not None and acknowledged.block is counter.block
+            and acknowledged.ordinal < counter.ordinal
+            and (acknowledged.energy <= counter.energy or (reset_seen and acknowledged.energy <= session_wh))
+        ):
+            revisions = _recent_revisions((*revisions, *acknowledged.revisions), acknowledged.revisions[:1])
         seed_only = self._seed_only and block_seed_wh is not None and block_seed_wh > 0
         if seed_only:
             energy = block_seed_wh
