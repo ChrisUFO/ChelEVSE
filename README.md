@@ -178,8 +178,10 @@ live session and the whole history immediately.
   the one legitimate shortfall (the first charging tick supplies the counter baseline only). Anything
   else falls back to the whole stored span, byte-identically to a session with no intervals: a
   growing charge is checkpointed every five minutes and on clean bridge stop. A crash can still leave
-  the unsaved tail out of the intervals and sometimes out of the total; with healthy sampling
-  and writes the window is the 300 s cadence plus sample age and checkpoint scheduling/commit delay. A
+  the unsaved tail out of the intervals and sometimes out of the total. With healthy observations
+  and successful scheduled checkpoints, the window is the 300 s cadence plus sample age and
+  checkpoint scheduling/commit delay. An invalidated provisional merge can defer checkpoints
+  until close or clean shutdown; see the [reconciliation runbook](docs/RECONCILIATION.md). A
   counter reset or a dropped implausible reading can make the intervals disagree in either
   direction. When a usable interval list cannot be priced (a malformed timestamp or an unreadable
   rate), the figure is hidden rather than guessed. A schedule with any uncovered dates or base-less

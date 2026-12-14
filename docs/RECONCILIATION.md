@@ -60,11 +60,11 @@ bridge history …` — not lost energy; the charger counter looks Wh-scaled
    startup. Reconciliation waits for unresolved marker lookup, live
    classification, or retirement before gathering a verdict. Periodic open-block
    checkpoints limit the unsaved window during growing charge, with healthy
-   observations and writes, to the 300 s cadence plus the saved sample's age
+   observations and successful scheduled checkpoints, to the 300 s cadence plus the saved sample's age
    at checkpoint start and the delay in starting and committing the next
    checkpoint. For example, t=300 can save the t=296 sample; a crash at t=599
    then leaves 303 s since the saved sample. Missed observations, failed
-   checkpoints, an invalidated provisional merge waiting for final close,
+   checkpoints, an invalidated provisional merge or split waiting for close or clean shutdown,
    and downtime can still
    leave the session archive short despite a complete day meter. Check the
    last `session checkpoint:` and the subsequent `session resumed:` before

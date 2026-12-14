@@ -1348,9 +1348,10 @@ numeric verdict. A verdict is therefore never derived from a half-trimmed
 or approximate basis. A clean stop preserves the measured prefix for reseeding;
 the live basis then counts only growth after its stored counter close. An
 unclean stop can still drop the unsaved tail (300 s cadence plus sample age
-and checkpoint scheduling/commit delay with healthy observations and writes).
-An exact day's
-verdict can disclose that loss.
+and checkpoint scheduling/commit delay with healthy observations and
+successful scheduled checkpoints). An invalidated provisional merge can
+defer periodic writes until close or clean shutdown. An exact day's verdict
+can disclose that loss.
 
 **Fault localization — which layer lost the energy.** The two seams
 bracket the archive between the charger's meters and the sessions store:
@@ -1428,9 +1429,14 @@ updates and create-if-absent protect both checkpoints and close retries: a lost
 acknowledgement adopts the committed version without adding the block again,
 and a foreign change is left intact. A failed periodic write does not mark
 growth saved; the next cadence retries it even if the counter has plateaued.
-If new evidence invalidates a provisional merge into a closed row, the bridge
-leaves the last checkpoint intact until close, then restores that row by CAS
-and records the current block separately. This can extend the unsaved window.
+If new evidence changes which row the block should belong to, the bridge
+leaves the last checkpoint intact until close or clean shutdown. It then
+moves the projection in one conditional batch: restore the borrowed row and
+write a separate block, or merge into the original row and delete the
+temporary row. Clean shutdown leaves only the current block open. A rejected
+batch preserves the last checkpoint; an ambiguous acknowledgment is confirmed
+only by exact readback of both results. Deferring the periodic move can
+extend the unsaved window before an unclean stop.
 After a final close or marker retirement,
 a stale seed can be suppressed only if a closed row covers its exact Firestore
 status revision. A candidate read failure on an ordinary close retains
@@ -1868,12 +1874,14 @@ bridge persists can tell apart from a new session, the continuation path adds
 two under-counts of its own, and the debounced boundary adds one blind spot
 (#240):
 
-- during growing charge, an unclean stop can lose measured energy from a
+- with healthy observations and successful scheduled checkpoints during growing
+  charge, an unclean stop can lose measured energy from a
   window of 300 s (cadence) plus the saved sample's age at checkpoint start
   and the delay in starting and committing the next checkpoint. A crash
   before the first checkpoint can lose the whole measured block so far.
-  Missed observations, failed lookups or writes, and downtime can
-  extend the uncovered period. The bridge cannot reconstruct energy it never
+  Missed observations, failed lookups or writes, downtime, and deferred
+  checkpoints after an invalidated provisional merge or split can extend the
+  uncovered period. The bridge cannot reconstruct energy it never
   observed before a counter clear;
 - a replug that happens while the bridge is down or the charger unreachable is
   unwitnessed, so the next plug-in opens on whatever the counter says, on the
