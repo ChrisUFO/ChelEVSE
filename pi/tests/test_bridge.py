@@ -4305,6 +4305,189 @@ class SessionProvenanceTests(unittest.TestCase):
         self.assertEqual(len(self.continued_lines(log)), 1)
 
 
+class RestoredCounterTests(unittest.TestCase):
+    def setUp(self):
+        self.db = FakeDB()
+        self.tracker = bridge.StatusTracker(self.db)
+        self.now = datetime(2026, 1, 5, 10, tzinfo=UTC)
+        self.boot = 5000
+        journal = mock.patch.object(bridge, "log")
+        self.journal = journal.start()
+        self.addCleanup(journal.stop)
+
+    def tick(self, state, energy, elapsed=0, *, vehicle=1, step=10,
+             pilot=16, voltage=120, total=None, fresh=True):
+        self.now += timedelta(seconds=step)
+        self.boot += step
+        data = {
+            "state": state, "session_energy": energy, "elapsed": elapsed,
+            "vehicle": vehicle, "pilot": pilot, "voltage": voltage,
+        }
+        if total is not None:
+            data["total_energy"] = total
+            self.tracker.record_history(total, observed_local=self.now, acquired_boot=self.boot)
+        self.tracker.observe(
+            data, counter_fresh=fresh, observed_local=self.now,
+            acquired_wall=self.now, acquired_boot=self.boot,
+        )
+
+    def restart(self, state, energy, elapsed):
+        self.db.data["status"] = {
+            "current": {"state": state, "session_energy": energy, "elapsed": elapsed}
+        }
+        self.tracker = bridge.StatusTracker(self.db)
+        self.assertTrue(self.tracker.seed())
+
+    def only(self):
+        (item,) = self.db.data["sessions"].items()
+        return item
+
+    def assert_figures(self, wh, intervals, close):
+        key, row = self.only()
+        self.assertAlmostEqual(row["wh"], wh)
+        self.assertEqual(len(row["intervals"]), len(intervals))
+        for interval, expected in zip(row["intervals"], intervals):
+            self.assertAlmostEqual(interval["wh"], expected)
+        self.assertAlmostEqual(row["counter_close_wh"], close)
+        self.assertNotIn("open", row)
+        return key
+
+    def lines(self, text):
+        return [call.args[0] for call in self.journal.call_args_list if text in call.args[0]]
+
+    def shape_b_or_c(self):
+        self.tick(3, 9557, 18644)
+        for i in range(1, 8):
+            self.tick(3, 9557 + 750 * i, 18644 + 1200 * i, step=1200)
+        self.tick(3, 14890.8, 27644, step=600)
+        self.tick(1, 14890.8, 27644, vehicle=0)
+
+    def test_t1_phantom_after_idle_readings(self):
+        self.restart(1, 0, 0)
+        for _ in range(2):
+            self.tick(1, 0, vehicle=0)
+        self.shape_b_or_c()
+        self.assert_figures(5333.8, [5333.8], 14890.8)
+        self.assertEqual(len(self.lines("interval counter rebaselined: +9557 Wh in 10 s exceeds the 57 Wh")), 1)
+        self.assertFalse(self.lines("carried counter"))
+
+    def test_t2_phantom_between_blocks(self):
+        self.tick(3, 0)
+        for i, wh in enumerate((700, 1400, 2100, 2629.64), 1):
+            self.tick(3, wh, i * 1200, step=1200)
+        self.tick(2, 2629.64, 4800)
+        # The 30-minute gap is charging-to-charging, including both 10 s edges.
+        self.tick(2, 9557, 4800, step=1780)
+        self.tick(3, 9557, 4800)
+        for i in range(1, 5):
+            self.tick(3, 9557 + 750 * i, 4800 + 1200 * i, step=1200)
+        self.tick(2, 12557, 9600)
+        self.assert_figures(5629.64, [2629.64, 3000], 12557)
+        self.assertEqual(len(self.lines("+6927 Wh in 1800 s exceeds the 1250 Wh")), 1)
+        self.assertFalse(self.lines("counter continued"))
+
+    def in_block_rise(self, **capability):
+        self.tick(3, 0, **capability)
+        self.tick(3, 700, 1200, step=1200, **capability)
+        self.tick(3, 17853, 1210, **capability)
+        self.tick(3, 18553, 2410, step=1200, **capability)
+        self.tick(1, 18553, 2410, **capability)
+
+    def test_t3_phantom_inside_open_block(self):
+        self.in_block_rise()
+        self.assert_figures(1400, [1400], 18553)
+        self.assertEqual(len(self.lines("interval counter rebaselined: +17153 Wh in 10 s")), 1)
+
+    def test_t4_phantom_on_first_checkpoint_resume_step(self):
+        self.tick(3, 0)
+        for i in range(1, 4):
+            self.tick(3, 700 * i, 1200 * i, step=1200)
+        self.tracker.drain_session(write_timeout=lambda: 5)
+        session_id, prefix = self.only()
+        self.assertTrue(prefix["open"])
+        self.restart(3, 12000, 3600)
+        self.tick(3, 12000, 3600)
+        self.tick(3, 12700, 4800, step=1200)
+        self.tick(3, 13400, 6000, step=1200)
+        self.tick(1, 13400, 6000)
+        self.assertEqual(self.assert_figures(3500, [3500], 13400), session_id)
+        self.assertEqual(len(self.lines("session resumed:")), 1)
+        self.assertEqual(len(self.lines("rebaselined: +9900 Wh in 10 s")), 1)
+        self.assertEqual(len(self.lines("resumed accumulation stands on 2100 Wh")), 1)
+        self.assertFalse(self.lines("counter continued"))
+
+    def test_t5_genuine_steps_inside_headroom(self):
+        for energy in (3696, 4065.6):
+            with self.subTest(energy=energy):
+                self.db = FakeDB()
+                self.tracker = bridge.StatusTracker(self.db)
+                self.tick(3, 0)
+                self.tick(3, energy, 7200, step=7200)
+                self.tick(2, energy, 7200)
+                self.assert_figures(energy, [energy], energy)
+        self.assertFalse(self.lines("interval counter rebaselined"))
+
+    def test_t6_rollback_at_new_plug_in(self):
+        for _ in range(2):
+            self.tick(1, 9557, vehicle=0)
+        self.tick(3, 2631, step=1800)
+        self.tick(3, 3331, 1200, step=1200)
+        self.tick(3, 4031, 2400, step=1200)
+        self.tick(1, 4031, 2400, vehicle=0)
+        self.assert_figures(1400, [1400], 4031)
+        self.assertEqual(len(self.lines("interval counter rolled back: -6926 Wh in 1800 s to 2631 Wh, more than the 1250 Wh")), 1)
+        self.assertFalse(self.lines("counter cleared"))
+
+    def in_block_drop(self, landing):
+        self.tick(3, 0)
+        self.tick(3, 1000, 3600, step=3600)
+        self.tick(3, 2200, 5400, step=1800)
+        self.tick(3, landing, 5410)
+        self.tick(3, landing + 700, 6610, step=1200)
+        self.tick(1, landing + 700, 6610)
+
+    def test_t7_in_block_rollback_keeps_epochs(self):
+        self.in_block_drop(500)
+        self.assert_figures(2900, [2900], 1200)
+        self.assertEqual(len(self.lines("rolled back: -1700 Wh")), 1)
+        self.assertFalse(self.lines("counter reset inside the open interval"))
+
+    def test_t8_deliverable_regrowth_still_a_reset(self):
+        self.in_block_drop(40)
+        self.assert_figures(2900, [2900], 740)
+        self.assertEqual(len(self.lines("counter reset inside the open interval (-2160 Wh, 10 s)")), 1)
+        self.assertFalse(self.lines("interval counter rolled back"))
+
+    def test_t9_unknown_capability_keeps_generic_basis(self):
+        self.in_block_rise(pilot=None, voltage=None)
+        self.assert_figures(18553, [1400], 18553)
+        self.assertEqual(len(self.lines("interval step dropped: 17153 Wh in 10 s exceeds the 119 Wh")), 1)
+        self.assertFalse(self.lines("interval counter rebaselined"))
+
+    def test_t10_replay_does_not_shorten_judged_gap(self):
+        self.tick(3, 0)
+        self.tick(3, 700, 1200, step=1200)
+        # 100 s can deliver 100 Wh with headroom and floor; the last 10 s cannot.
+        self.tick(3, 700, 1290, step=90, fresh=False)
+        self.tick(3, 800, 1300)
+        self.assertEqual(self.tracker.open_interval["wh"], 800)
+        self.assertFalse(self.lines("interval counter rebaselined"))
+
+    def test_t11_first_charging_tick_after_seed_has_no_judged_gap(self):
+        # See README's accepted limits: the seed has no observed counter time.
+        self.restart(1, 0, 0)
+        self.shape_b_or_c()
+        self.assert_figures(14890.8, [5333.8], 14890.8)
+        self.assertFalse(self.lines("interval counter rebaselined"))
+
+    def test_t12_capability_high_water_does_not_shrink(self):
+        self.tick(3, 0)
+        self.tick(3, 700, 1200, pilot=6, step=1200)
+        self.tick(2, 700, 1200, pilot=6)
+        self.assert_figures(700, [700], 700)
+        self.assertFalse(self.lines("interval counter rebaselined"))
+
+
 class MergeIntervalTests(unittest.TestCase):
     """Interval lists on the merge path: concatenation, order, cap."""
 
