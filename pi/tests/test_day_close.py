@@ -104,8 +104,9 @@ class PublisherTests(unittest.TestCase):
             return read(ref, **kwargs)
 
         def observe_update(ref, fields, *, option, **kwargs):
-            self.assert_marker_rpc(kwargs)
-            self.assertIsNotNone(option)
+            if ref.collection == "history":
+                self.assert_marker_rpc(kwargs)
+                self.assertIsNotNone(option)
             update(ref, fields, option=option, **kwargs)
             if ref.collection == "history" and "closed_at" in fields:
                 self.db.data["history"][ref.id]["closed_at"] = self.now
@@ -494,6 +495,7 @@ class PublisherTests(unittest.TestCase):
         self.assertFalse(tracker.session_recovery_pending)
         self.assertFalse(self.marker_writes())
         self.observe(state=1, session=6100, elapsed=3720, vehicle=1)
+        self.observe(state=1, session=6100, elapsed=3720, vehicle=1)
         self.assertEqual([day for day, _, _ in self.marker_writes()], [DAY])
 
     def test_slow_markers_delay_status_but_keep_the_observation(self):
@@ -535,6 +537,7 @@ class PublisherTests(unittest.TestCase):
 
     def test_read_failure_backs_off_and_stays_within_three_date_budget(self):
         self.sink = self.new_sink(historical_days=None)
+        self.sink.tracker._resume_open_session()
         self.db.fail_reads = True
         for _ in range(31):
             before = len(self.marker_reads)

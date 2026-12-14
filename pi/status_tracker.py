@@ -157,6 +157,7 @@ class StatusTracker:
         self._deferred_observations = []
         self._boot_open = None
         self._boot_zero_seen = False
+        self._retiring_marker = None
         self.boot_session_prefix = None
         self._resume_target = None
         self._resume_wh = None
@@ -476,10 +477,45 @@ class StatusTracker:
         self._close_open_document(target, write_timeout=write_timeout)
         return True
 
-    def _close_open_document(self, target, *, write_timeout=None):
-        payload = {key: value for key, value in target.stored.items()
-                   if key not in (OPEN_FIELD, "writer", "seq")}
-        return self._write_session(target.id, payload, target=target, write_timeout=write_timeout)
+    def _close_open_document(self, target, *, write_timeout=None, refresh=False):
+        """Retire this generation only; a conflict cannot release the marker gate."""
+        self._retiring_marker = target
+        try:
+            if refresh:
+                ref = self.db.collection("sessions").document(target.id)
+                current = _SessionTarget.from_snapshot(ref.get(**_session_rpc_options(write_timeout)))
+                if current.stored is None or current.stored.get(OPEN_FIELD) is not True:
+                    if target.attempted is not None and current.stored == target.attempted:
+                        self.counter.record("session")
+                        target.stored, target.version = current.stored, current.version
+                        target.attempted = None
+                    elif target is self._resume_target:
+                        self._resume_target = self._resume_wh = None
+                    self._retiring_marker = None
+                    return True
+                if current.version is None or any(
+                    target.stored.get(key) is None or current.stored.get(key) != target.stored[key]
+                    for key in ("writer", "seq")
+                ):
+                    raise _SessionConflict("marker generation changed")
+                target.stored, target.version = current.stored, current.version
+                target.attempted = None
+            payload = {key: value for key, value in target.stored.items()
+                       if key not in (OPEN_FIELD, "writer", "seq")}
+            self._commit_session(target, payload, write_timeout=write_timeout, retrying=False)
+        except Exception as exc:
+            self.counter.note_failure(exc)
+            log(f"session marker retirement pending for {target.id} ({exc}); will retry")
+            return False
+        self._retiring_marker = None
+        if target is self._resume_target and self._checkpoint_base is None:
+            self._resume_wh = _usable_reading(target.stored.get("wh"))
+        log(f"session marker retired: {target.id}")
+        return True
+
+    def _retry_marker_retirement(self, *, write_timeout=None):
+        if self._retiring_marker is not None:
+            self._close_open_document(self._retiring_marker, write_timeout=write_timeout, refresh=True)
 
     def maybe_seed(self):
         """Retry a failed seed on later ticks, at most once per interval."""
@@ -521,11 +557,24 @@ class StatusTracker:
 
     @property
     def session_recovery_pending(self):
-        return bool(self._deferred_observations)
+        return not self._open_lookup_done or self._boot_open is not None or self._retiring_marker is not None
+
+    @property
+    def open_session_started_at(self):
+        if not isinstance(self.open_interval, dict):
+            return None
+        started = self.open_interval.get("started_at")
+        if isinstance(started, datetime) and self._resumed_tail and self.boot_session_prefix is not None:
+            tail = self.boot_session_prefix[1].get("intervals") or []
+            interval = _usable_interval(tail[-1]) if isinstance(tail, list) and tail else None
+            if interval is not None:
+                return min(interval["started_at"], started)
+        return started
 
     def _observe_session(self, data, counter_fresh, vehicle_fresh, observed_at, now,
                          observed_local, *, write_timeout=None):
         self._last_observation = (data, observed_at, now)
+        self._retry_marker_retirement(write_timeout=write_timeout)
         if self._boot_open is not None and not self._classify_open_session(
             data, counter_fresh, vehicle_fresh, write_timeout
         ):
@@ -1283,6 +1332,12 @@ class StatusTracker:
             target if merged_id is not None else _SessionTarget(str(int(id_start.timestamp())))
         )
         session_id = destination.id
+        split_resume = resumed and merged_id is None
+        if split_resume and target.stored.get(OPEN_FIELD) is True:
+            # Retire the previous marker before latching/writing another one.
+            cleared = self._close_open_document(target, write_timeout=write_timeout)
+            if checkpoint and not cleared:
+                return
         if checkpoint:
             if checkpoint_zero:
                 merged["counter_close_wh"] = 0.0
@@ -1293,12 +1348,7 @@ class StatusTracker:
         else:
             self._checkpoint_base = self._checkpoint_target = None
             self._boot_disconnect = False
-        if resumed and merged_id is None:
-            # Retire the old marker before making another open document.
-            if target.stored.get(OPEN_FIELD) is True:
-                cleared = self._close_open_document(target, write_timeout=write_timeout)
-                if checkpoint and not cleared:
-                    return
+        if split_resume:
             self._resume_target = self._resume_wh = None
             if checkpoint:
                 self._checkpoint_base = (None, None)
@@ -1424,6 +1474,9 @@ class StatusTracker:
         """Persist the last charging observation without consuming block facts."""
         if self.open_interval is None or self._last_observation is None:
             return
+        if self._retiring_marker is not None:
+            log(f"session checkpoint skipped on {reason}: marker {self._retiring_marker.id} unresolved")
+            return
         if any(
             target.stored is not None and target.stored.get(OPEN_FIELD) is True
             and target is not self._checkpoint_target
@@ -1443,6 +1496,8 @@ class StatusTracker:
         timeout = write_timeout()
         if timeout > 0 and self._resume_open_session(write_timeout=write_timeout):
             self._replay_session_observations(write_timeout=write_timeout)
+            if write_timeout() > 0:
+                self._retry_marker_retirement(write_timeout=write_timeout)
             timeout = write_timeout()
             if timeout > 0:
                 self.checkpoint_session("shutdown", write_timeout=write_timeout)

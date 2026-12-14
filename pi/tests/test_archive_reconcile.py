@@ -79,6 +79,7 @@ class ArchiveBase(unittest.TestCase):
         # The seeded history baseline record_history needs (LoopBase's
         # shortcut: no status/current document, but a trusted baseline).
         self.tracker.seeded = True
+        self.tracker._resume_open_session()
         self.tracker.total_energy = self.total_kwh
         self.sink = bridge.StatusSink(self.db, self.tracker, _QuietNotifier())
 
@@ -951,6 +952,7 @@ class RestartTests(ArchiveBase):
         restarted._started_at = _at(21, 8)
         tracker = archive_reconcile.SessionBasisTracker(self.db, basis=restarted.basis)
         tracker.seeded = True
+        tracker._resume_open_session()
         tracker.total_energy = self.total_kwh
         sink = bridge.StatusSink(self.db, tracker, _QuietNotifier())
         counts, counting = self.collection_counter()

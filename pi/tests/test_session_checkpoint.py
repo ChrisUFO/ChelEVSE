@@ -377,6 +377,23 @@ class SessionCheckpointTests(unittest.TestCase):
         self.tick(1, 6000, 3600)
         self.assert_closed(6000)
 
+    def test_retirement_does_not_strip_a_different_marker_generation(self):
+        self.begin()
+        self.stop()
+        old_id, _ = self.only()
+        self.restart()
+        self.db.collection("sessions").document(old_id).set({"writer": "other"}, merge=True)
+        with mock.patch.object(bridge, "log") as log:
+            self.tick(1, 0, 0, vehicle=0)
+            self.tick(3, 0, 0)
+            self.tick(3, 2000, 900)
+            self.checkpoint()
+        self.assertTrue(self.tracker.session_recovery_pending)
+        self.assertEqual(self.only()[1]["writer"], "other")
+        self.assertTrue(self.only()[1]["open"])
+        self.assertTrue(any(old_id in call.args[0] and "generation changed" in call.args[0]
+                            for call in log.call_args_list))
+
     def test_boot_lookup_failure_defers_close_and_replays_after_backoff(self):
         self.begin()
         self.stop()

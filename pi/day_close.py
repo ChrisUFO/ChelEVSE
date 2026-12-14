@@ -128,9 +128,7 @@ class DayClosePublisher:
         try:
             started_day = startup_charge_day
             if tracker.open_interval is not None:
-                measured_day = _aware_instant(
-                    tracker.open_interval["started_at"]
-                ).astimezone().date()
+                measured_day = _aware_instant(tracker.open_session_started_at).astimezone().date()
                 started_day = min(started_day or measured_day, measured_day)
             for day in sorted(self._candidates):
                 if budget == 0 or day >= today or (started_day is not None and day >= started_day):

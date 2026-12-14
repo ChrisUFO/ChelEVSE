@@ -418,12 +418,9 @@ class ArchiveReconciler:
         """
         try:
             with sink._lock:
-                interval = sink.tracker.open_interval
-                started = (
-                    interval.get("started_at")
-                    if isinstance(interval, dict)
-                    else None
-                )
+                if getattr(sink.tracker, "session_recovery_pending", False):
+                    return "deferred"
+                started = sink.tracker.open_session_started_at
                 deferred = (
                     isinstance(started, datetime)
                     and started.astimezone(zone).date().isoformat() <= day
@@ -605,20 +602,23 @@ class ArchiveReconciler:
         # verdict written once must be raw, never approximate.
         # The resumed block can close before this read, extending the very
         # interval that held the pre-boot energy. Use its boot snapshot so
-        # the end-time filter still separates the archive from the live basis.
+        # provenance, rather than wall time, separates that prefix from
+        # this process's live basis even after a backward clock step.
         with sink._lock:
+            if getattr(sink.tracker, "session_recovery_pending", False):
+                return False
             prefix = getattr(sink.tracker, "boot_session_prefix", None)
+        prefix_id = None
         if prefix is not None:
-            session_id, record = prefix
-            if session_id in records:
-                records[session_id] = record
+            prefix_id, record = prefix
+            records[prefix_id] = record
         archived = {}
-        for record in records.values():
+        for session_id, record in records.items():
             for entry in record.get("intervals") or []:
                 interval = _usable_interval(entry)
                 if interval is None:
                     continue
-                if interval["ended_at"] > self._started_at:
+                if session_id != prefix_id and interval["ended_at"] > self._started_at:
                     continue
                 parts = attribute_interval(
                     interval["started_at"], interval["ended_at"], interval["wh"], zone
@@ -709,6 +709,8 @@ class ArchiveReconciler:
         # inside the other's would drop a day's basis -- a corrupted verdict,
         # written once and therefore permanently wrong.
         with sink._lock:
+            if getattr(sink.tracker, "session_recovery_pending", False):
+                return False
             reseed_days = self.window_days + 1 + bool(restart_revisit_day)
             for offset in range(reseed_days):
                 day = (today - timedelta(days=offset)).isoformat()

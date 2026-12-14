@@ -532,6 +532,7 @@ class StatusSink:
         landed_days = history.last_landed_days
         if (
             self._day_close_ready
+            and not self.tracker.session_recovery_pending
             and (observation_day is not None or draining or drained_on is not None or landed_days)
             and self._day_close.check(
                 self.tracker, observation_day=observation_day, drained_on=drained_on,
@@ -694,6 +695,7 @@ class StatusSink:
         if (
             self._day_close is not None
             and tracker.seeded
+            and not tracker.session_recovery_pending
             and complete
             and fields.get("state") is not None
         ):
