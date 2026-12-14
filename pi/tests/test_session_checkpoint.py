@@ -160,6 +160,7 @@ class SessionCheckpointTests(unittest.TestCase):
                 self.begin()
                 self.tick(3, 0, 3601, seconds=1)
                 if restart:
+                    self.tick(3, 0, 3601, seconds=0, counter_fresh=False)
                     self.stop()
                     session_id, checkpoint = self.only()
                     self.assertEqual((checkpoint["wh"], checkpoint["counter_close_wh"]), (6000, 0))
@@ -170,6 +171,24 @@ class SessionCheckpointTests(unittest.TestCase):
                 if restart:
                     self.assertEqual(self.only()[0], session_id)
                 self.assert_closed(8000)
+
+    def test_stop_at_isolated_zero_does_not_rearchive_a_one_second_rebound(self):
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                self.db = FakeDB()
+                self.tracker = bridge.StatusTracker(self.db)
+                self.now = self.start
+                self.begin()
+                self.tick(3, 0, 3601, seconds=1)
+                if restart:
+                    self.stop()
+                    session_id, _ = self.only()
+                    self.restart()
+                self.tick(3, 6000, 3602, seconds=1)
+                self.tick(1, 6000, 3602)
+                if restart:
+                    self.assertEqual(self.only()[0], session_id)
+                self.assert_closed(6000)
 
     def test_checkpoint_zero_keeps_accumulated_base_across_a_live_pause(self):
         self.begin()

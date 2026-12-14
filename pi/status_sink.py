@@ -669,7 +669,7 @@ class StatusSink:
         if complete:
             tracker.observe(
                 fields, counter_fresh=counter_fresh, vehicle_fresh=vehicle_fresh,
-                observed_local=observed_local,
+                observed_local=observed_local, counter_at=observed_at,
             )
             counter = fields.get("session_energy")
             self._latest[BLOCK_ID_FIELD] = (
