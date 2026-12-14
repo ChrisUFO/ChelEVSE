@@ -798,9 +798,16 @@ def write_transport_health(
         counter.record("health")
 
 
-# Serializes the drain-and-refill in ``enqueue_latest``: the worker only ever
-# removes from the front, so producers must not interleave.
-_enqueue_lock = threading.Lock()
+# Publish a complete rewrite before the worker can remove its head.
+_snapshots_ready = threading.Condition()
+
+
+def dequeue_latest(snapshots, timeout):
+    """Take the head atomically, releasing the rewrite lock while waiting."""
+    with _snapshots_ready:
+        if not _snapshots_ready.wait_for(lambda: not snapshots.empty(), timeout):
+            raise queue.Empty
+        return snapshots.get_nowait()
 
 
 def enqueue_latest(snapshots, snapshot):
@@ -819,7 +826,7 @@ def enqueue_latest(snapshots, snapshot):
     The whole ``Snapshot`` record travels, not just its fields: its arrival and
     seeded-at-flush flag are what the worker orders it by.
     """
-    with _enqueue_lock:
+    with _snapshots_ready:
         pending = []
         while True:
             try:
@@ -839,6 +846,7 @@ def enqueue_latest(snapshots, snapshot):
             )
         for record in records:
             snapshots.put_nowait(record)
+        _snapshots_ready.notify_all()
 
 
 def _coalesce(pending):

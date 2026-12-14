@@ -6,6 +6,7 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from queue import Queue
+from threading import Event, Thread, current_thread
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -327,6 +328,71 @@ class SessionCheckpointTests(unittest.TestCase):
                 )
                 for row in rows:
                     self.assertEqual(sum(iv["wh"] for iv in row["intervals"]), row["wh"])
+
+    def test_mqtt_worker_cannot_pop_past_the_head_during_queue_rewrite(self):
+        self.begin(100)
+        self.stop()
+        self.restart(wh=100)
+        sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+        first_removed, consumer_ready, consumer_applied, refilled = (Event() for _ in range(4))
+        arrivals = []
+        when = self.now + timedelta(seconds=20000)
+        clock = self.clock + 20000
+
+        class InterleavedQueue(Queue):
+            def get_nowait(queue):
+                record = super().get_nowait()
+                if current_thread() is producer and not first_removed.is_set():
+                    first_removed.set()
+                    if consumer_ready.wait(2):
+                        consumer_applied.wait(0.2)
+                return record
+
+        pending = InterleavedQueue(bridge.MQTT_PENDING_QUEUE)
+
+        def snapshot(arrival, wh, offset, *, vehicle_fresh=False):
+            return Snapshot(
+                {"state": 3, "vehicle": 1, "session_energy": wh, "elapsed": offset},
+                arrival, True, observed_at=clock + offset, vehicle_fresh=vehicle_fresh,
+            )
+
+        for record in (snapshot(1, 0, 0), snapshot(2, 0, 1), snapshot(3, 300, 901, vehicle_fresh=True)):
+            pending.put_nowait(record)
+
+        def produce():
+            bridge.enqueue_latest(pending, snapshot(4, 400, 1801))
+            refilled.set()
+
+        apply = sink.apply_status
+
+        def observe(fields, source, *, arrival, observed_at, **kwargs):
+            arrivals.append(arrival)
+            self.clock = observed_at
+            self.now = when + timedelta(seconds=observed_at - clock)
+            applied = apply(fields, source, arrival=arrival, observed_at=observed_at, **kwargs)
+            consumer_applied.set()
+            refilled.wait(2)
+            return applied
+
+        def should_stop():
+            consumer_ready.set()
+            return len(arrivals) >= 4 or (refilled.is_set() and pending.empty())
+
+        producer = Thread(target=produce, daemon=True)
+        worker = Thread(target=bridge.mqtt_status_loop, args=(sink, pending), daemon=True)
+        with (
+            mock.patch.object(bridge._stop, "is_set", side_effect=should_stop),
+            mock.patch.object(sink, "apply_status", side_effect=observe),
+        ):
+            producer.start()
+            self.assertTrue(first_removed.wait(2))
+            worker.start()
+            producer.join(3)
+            worker.join(3)
+            self.assertFalse(producer.is_alive() or worker.is_alive())
+        self.assertEqual(arrivals, [1, 2, 3, 4])
+        self.tick(1, 400, 1801)
+        self.assertEqual(sorted(row["wh"] for row in self.db.data["sessions"].values()), [100, 400])
 
     def test_repeated_boot_before_a_live_observation_is_idempotent(self):
         self.begin()

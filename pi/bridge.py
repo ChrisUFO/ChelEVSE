@@ -159,6 +159,7 @@ from archive_reconcile import (  # noqa: E402
 from status_sink import (  # noqa: E402
     MQTT_PENDING_QUEUE,
     StatusSink,
+    dequeue_latest,
     enqueue_latest,
     mqtt_health_fields,
     write_transport_health,
@@ -499,7 +500,7 @@ def mqtt_status_loop(sink, snapshots, claims=None):
     """
     while not _stop.is_set():
         try:
-            record = snapshots.get(timeout=MQTT_TICK_SEC)
+            record = dequeue_latest(snapshots, MQTT_TICK_SEC)
         except queue.Empty:
             continue
         try:
