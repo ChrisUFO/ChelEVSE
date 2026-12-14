@@ -4448,6 +4448,23 @@ class RestoredCounterTests(unittest.TestCase):
         self.assert_figures(1400, [1400], 4031)
         self.assertEqual(len(self.lines("interval counter rolled back: -6926 Wh in 1800 s to 2631 Wh, more than the 1250 Wh")), 1)
         self.assertFalse(self.lines("counter cleared"))
+        # With an overlapping prior, neither the opening nor two readings
+        # below its close may promote the raw landing level to new energy.
+        _, row = self.only()
+        prior = {
+            "_id": "prior", "started_at": row["started_at"] - timedelta(hours=3),
+            "ended_at": row["started_at"] + timedelta(seconds=10),
+            "wh": 5000, "counter_close_wh": 9557,
+        }
+        for opening, pair in ((2631, None), (None, 3331)):
+            with self.subTest(opening=opening, pair=pair):
+                merged = status_tracker._merge_session(
+                    prior, row, True, rolled_back=True, carried_accumulation=True,
+                    block_open_wh=opening, block_open_live=opening is not None,
+                    live_pair_wh=pair,
+                )
+                self.assertEqual((merged["_id"], merged["wh"]), ("prior", 5000))
+        self.assertFalse(self.lines("counter cleared"))
 
     def in_block_drop(self, landing):
         self.tick(3, 0)
