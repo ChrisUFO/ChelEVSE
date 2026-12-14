@@ -1743,9 +1743,14 @@ keeps the latest raw reading for step validation but excludes the settled
 portion from later growth in the same counter epoch. Trimmed close energy
 also stays out of the plug-in accumulation if a later reset makes that
 accumulation the record's `wh`. If the prefix lookup fails, later session
-observations wait in memory and replay in order once it succeeds; status and
-lifetime meter ingestion continue without replaying meter steps. A stop before
-the lookup recovers can lose those buffered session observations. If a legacy prefix has
+observations wait in memory and replay in order once it succeeds. The live
+stop stamp and lifetime-meter ingestion do not wait for replay. The queue
+coalesces redundant samples without moving meter steps or status receipts.
+If more than 256 samples would remain buffered, the bridge logs incomplete
+session measurement, discards the backlog, and waits for a confirmed unplug
+after lookup recovery before measuring a new plug-in. It does not bridge
+the discarded interval. Shutdown can also lose buffered observations if
+replay cannot finish within the stop budget. If a legacy prefix has
 no raw close, a close absorbed below that prefix leaves provenance unknown
 rather than inventing a raw baseline. The field holds **the counter, not the
 document's energy**: a carried

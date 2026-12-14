@@ -106,6 +106,7 @@ MAX_STATUS_RECEIPTS = 8
 SESSION_CHECKPOINT_SEC = HISTORY_FLUSH_SEC
 # Bound the periodic lock hold well below the systemd 90 s stop window.
 PERIODIC_SESSION_RPC_BUDGET_SEC = 5
+MAX_DEFERRED_SESSION_OBSERVATIONS = 256
 
 
 @dataclass
@@ -288,6 +289,8 @@ class StatusTracker:
         self._open_lookup_done = False
         self._open_retry_at = 0.0
         self._deferred_observations = deque()
+        self._session_measurement_incomplete = False
+        self._incomplete_absent_ticks = 0
         self._boot_open = None
         self._retiring_marker = None
         self.boot_session_prefix = None
@@ -509,7 +512,7 @@ class StatusTracker:
         if isinstance(stored_stamp, datetime) and not self.stamp_adopted:
             self.charging_stopped_at = stored_stamp
             self.stamp_adopted = True
-        if not self.has_state and not self._deferred_observations:
+        if not self.has_state and not self._deferred_observations and not self._session_measurement_incomplete:
             # Only the first successful seed establishes the state machine. A
             # retry after live ticks (including queued ticks) restores only
             # the meter baseline, not a newer session state ahead of the FIFO.
@@ -788,10 +791,36 @@ class StatusTracker:
             total_step_wh, total_step_accepted,
         )
         self._observe_stop_stamp(data, observation[3])
-        self._deferred_observations.append(observation)
-        if not self._resume_open_session():
+        if self._session_measurement_incomplete:
+            self.state = data.get("state")
+            if not self._resume_open_session() or not self._resolve_prefix_close():
+                return
+            # Do not join either side of lost evidence. Only a fresh unplug
+            # boundary can restart measurement without inheriting that epoch.
+            if self.state == 3 or not vehicle_fresh or _usable_reading(data.get("vehicle")) != 0:
+                self._incomplete_absent_ticks = 0
+                return
+            self._incomplete_absent_ticks += 1
+            if self._incomplete_absent_ticks < VEHICLE_GONE_TICKS:
+                return
+            self._session_measurement_incomplete = False
+            self.previous_state = None
+            self.last_charging_energy = self.last_charging_elapsed = None
+            self.interval_energy = self.interval_seen_at = None
+            self.raw_reading_wh = self.raw_seen_at = None
+            self.vehicle_absent_ticks = VEHICLE_GONE_TICKS - 1
+            log("session measurement resumed after a confirmed unplug")
+        self._queue_session_observation(observation)
+        accepted = self._replay_session_observations() if self._resume_open_session() else None
+        if len(self._deferred_observations) > MAX_DEFERRED_SESSION_OBSERVATIONS:
+            self._deferred_observations.clear()
+            self._buffered_receipt_block = object()
+            self._session_measurement_incomplete = True
+            self._incomplete_absent_ticks = 0
+            self.state = data.get("state")
+            log("session measurement incomplete: deferred observation limit exceeded; "
+                "discarded backlog and waiting for a confirmed unplug")
             return
-        accepted = self._replay_session_observations()
         if accepted is not None or self._prefix_close_pending is None or not self._deferred_observations:
             return accepted
         if data.get("state") != 3:
@@ -806,20 +835,36 @@ class StatusTracker:
             self._deferred_observations[-1] = (*observation, buffered)
             return buffered
 
+    def _queue_session_observation(self, observation):
+        pending = self._deferred_observations
+        if len(pending) >= 3 and pending[-1][4] <= observation[4] and all(
+            _redundant_session_telemetry(pending[i], observation) for i in (-3, -2, -1)
+        ):
+            # Keep the first two witnesses (edge and debounce) and the latest
+            # clock. Never transfer a meter step or receipt to another sample.
+            pending.pop()
+        pending.append(observation)
+
+    def _resolve_prefix_close(self, *, write_timeout=None):
+        if self._prefix_close_pending is not None:
+            self._retry_marker_retirement(write_timeout=write_timeout)
+            self._flush_pending_session(write_timeout=write_timeout)
+            while self._prefix_close_pending is not None:
+                if not self._retry_close_candidate(write_timeout=write_timeout):
+                    return False
+        return True
+
     def _replay_session_observations(self, *, write_timeout=None, draining=False):
         accepted = None
         while self._deferred_observations:
             if self._prefix_close_pending is not None:
                 if draining:
                     break  # The drain retries closes and marker retirement under its timeout.
-                self._retry_marker_retirement(write_timeout=write_timeout)
-                self._flush_pending_session(write_timeout=write_timeout)
-                while self._prefix_close_pending is not None:
-                    if not self._retry_close_candidate(write_timeout=write_timeout):
-                        # Status and the watchdog still need the latest live
-                        # state; the session edge uses previous_state instead.
-                        self.state = self._deferred_observations[-1][0].get("state")
-                        return None
+                if not self._resolve_prefix_close(write_timeout=write_timeout):
+                    # Status and the watchdog still need the latest live
+                    # state; the session edge uses previous_state instead.
+                    self.state = self._deferred_observations[-1][0].get("state")
+                    return None
             if write_timeout is not None and write_timeout() <= 0:
                 break
             observation = self._deferred_observations.popleft()
@@ -830,6 +875,7 @@ class StatusTracker:
     def session_recovery_pending(self):
         return (
             not self._open_lookup_done or self._boot_open is not None
+            or self._session_measurement_incomplete
             or self._retiring_marker is not None or bool(self._closes_waiting_for_candidate)
             or self._checkpoint_move is not None
             or bool(self._pending_live_basis)
@@ -2620,6 +2666,16 @@ class StatusTracker:
         and the shutdown drain in ``run``.
         """
         self.history.consider(self.state == 3)
+
+
+def _redundant_session_telemetry(previous, current):
+    # A queued receipt extends the observation tuple and cannot be coalesced.
+    if len(previous) != len(current) or previous[6] not in (None, 0) or previous[6:] != current[6:]:
+        return False
+    return previous[1:3] == current[1:3] and all(
+        previous[0].get(field) == current[0].get(field)
+        for field in ("state", "session_energy", "elapsed", "vehicle", "pilot", "voltage")
+    )
 
 
 def _vehicle_connected(data):

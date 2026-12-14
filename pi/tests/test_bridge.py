@@ -4515,6 +4515,50 @@ class CloseTickCreditTests(unittest.TestCase):
                         self.assertEqual([iv["wh"] for iv in row["intervals"]], [1000, 50] if growth else [1000])
                         self.assertEqual(basis.basis_for_day("2026-12-07"), growth)
 
+    def test_redundant_buffered_telemetry_keeps_only_edge_witnesses_and_latest(self):
+        self.seed_settled_prefix(True)
+        with mock.patch.object(self.tracker, "_latest_session", side_effect=OSError("unavailable")):
+            self.tick(3, 500, 1810, 700, fresh=False)
+            self.tick(2, 550, 2110, 700.05, step=300)
+            self.tick(3, 550, 0, 700.05, fresh=False)
+            opened_at = self.now
+            for _ in range(1010):
+                self.tick(3, 550, 0, 700.05, fresh=False)
+            self.assertLessEqual(len(self.tracker._deferred_observations), 3)
+        self.tracker.drain_session(write_timeout=lambda: 5)
+        self.assertEqual(self.tracker.open_interval["started_at"], opened_at)
+        self.assertEqual(self.tracker.open_interval["wh"], 0)
+
+    def test_deferred_overflow_discards_incomplete_measurement_until_a_fresh_unplug(self):
+        basis = self.seed_settled_prefix(True)
+        with mock.patch.object(self.tracker, "_latest_session", side_effect=OSError("unavailable")):
+            self.tick(3, 500, 1810, 700, fresh=False)
+            self.tick(2, 550, 2110, 700.05, step=300)
+            self.tick(3, 551, 2120, 700.051)
+            receipt = self.sink._counter_observation
+            for i in range(2, 281):
+                tank = 700.05 + i / 1000
+                self.tick(3, 550 + i, 2110 + 10 * i, tank)
+            self.assertLessEqual(len(self.tracker._deferred_observations), 256)
+            self.assertTrue(self.tracker._session_measurement_incomplete)
+            self.assertFalse(self.tracker.proves_status_counter(receipt))
+        self.assertEqual(sum("session measurement incomplete" in call.args[0]
+                             for call in self.journal.call_args_list), 1)
+        meter = 700.33
+        self.tick(2, 830, 4910, meter)
+        self.assertEqual(list(self.db.data["sessions"]), ["prefix"])
+        self.assertEqual(basis.basis_for_day("2026-12-07"), 0)
+        self.assertTrue(self.tracker.session_recovery_pending)
+        self.tick(1, 0, 0, meter, vehicle=0)
+        self.tick(1, 0, 0, meter, vehicle=0)
+        self.assertFalse(self.tracker._session_measurement_incomplete)
+        self.tick(3, 0, 0, meter)
+        self.tick(3, 100, 300, meter + 0.1, step=300)
+        self.tick(2, 100, 310, meter + 0.1)
+        self.assertEqual(sorted(row["wh"] for row in self.db.data["sessions"].values()), [100, 1000])
+        self.assertEqual(basis.basis_for_day("2026-12-07"), 100)
+        self.assertAlmostEqual(self.db.data["history"]["2026-12-07"]["kwh"], 0.43)
+
     def test_a_buffered_stop_publishes_its_own_stamp_before_shutdown_replay(self):
         self.seed_settled_prefix(True)
         with mock.patch.object(self.tracker, "_latest_session", side_effect=OSError("unavailable")):
