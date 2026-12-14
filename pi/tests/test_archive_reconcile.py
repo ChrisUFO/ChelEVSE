@@ -293,6 +293,31 @@ class SessionBasisMirrorTests(ArchiveBase):
 class LiveVerdictTests(ArchiveBase):
     """The live path: deferred while open, one raw verdict when final."""
 
+    def test_c10_an_outage_close_leaves_a_clean_verdict(self):
+        self.seed_marker()
+        self.tick(_at(7, 9, month=12))
+        start = _at(7, 20, month=12)
+
+        def apply(when, state, wh, kwh, elapsed):
+            with mock.patch.object(bridge, "_localnow", return_value=when):
+                self.sink.apply_status(
+                    {"state": state, "session_energy": wh, "total_energy": kwh,
+                     "elapsed": elapsed, "vehicle": 1, "pilot": 16, "voltage": 120},
+                    "http", acquired_wall=when,
+                    acquired_boot=10000 + (when - start).total_seconds(),
+                )
+
+        apply(start, 3, 0, 1000.0, 0)
+        for i in range(1, 11):
+            apply(start + timedelta(minutes=2 * i), 3, 61.52 * i, 1000.0 + 0.06152 * i, 120 * i)
+        apply(start + timedelta(seconds=3156), 2, 1338.2, 1001.3382, 1955)
+        self.tick(_at(8, 9, month=12))
+        day = "2026-12-07"
+        self.assertIn(day, self.recon._evaluated)
+        self.assertEqual(self.verdict_writes(), [])
+        self.assertEqual(self.verdict_lines(), [])
+        self.assertNotIn("gap_wh", self.day_doc(day))
+
     def test_a_clean_finalized_day_writes_nothing(self):
         self.seed_marker()
         self.tick(_at(19, 9))

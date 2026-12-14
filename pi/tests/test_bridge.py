@@ -4305,6 +4305,131 @@ class SessionProvenanceTests(unittest.TestCase):
         self.assertEqual(len(self.continued_lines(log)), 1)
 
 
+class CloseTickCreditTests(unittest.TestCase):
+    def setUp(self):
+        self.db = FakeDB()
+        self.tracker = bridge.StatusTracker(self.db)
+        self.sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+        self.assertTrue(self.tracker.seed())
+        self.now = datetime(2026, 12, 7, 20, tzinfo=UTC)
+        self.boot = 5000
+        journal = mock.patch.object(bridge, "log")
+        self.journal = journal.start()
+        self.addCleanup(journal.stop)
+
+    def tick(self, state, energy, elapsed, total, *, step=10, vehicle=1,
+             fresh=True, total_fresh=True):
+        self.now += timedelta(seconds=step)
+        self.boot += step
+        self.sink.apply_status(
+            {"state": state, "session_energy": energy, "elapsed": elapsed,
+             "total_energy": total, "vehicle": vehicle, "pilot": 16, "voltage": 120},
+            "mqtt", counter_fresh=fresh, total_fresh=total_fresh, vehicle_fresh=True,
+            acquired_wall=self.now, acquired_boot=self.boot,
+        )
+
+    def charge(self):
+        self.tick(3, 0, 0, 700.0)
+        for i in range(1, 11):
+            self.tick(3, 61.52 * i, 120 * i, 700.0 + 0.06152 * i, step=120)
+        self.journal.reset_mock()
+
+    def close(self, energy=1338.2, total=701.3382, **freshness):
+        self.tick(2, energy, 1955, total, step=1956, **freshness)
+
+    def assert_close(self, wh, raw_close, intervals):
+        (row,) = self.db.data["sessions"].values()
+        self.assertAlmostEqual(row["wh"], wh)
+        self.assertAlmostEqual(row["counter_close_wh"], raw_close)
+        self.assertEqual(len(row["intervals"]), len(intervals))
+        for entry, expected in zip(row["intervals"], intervals):
+            self.assertAlmostEqual(entry["wh"], expected)
+        return row
+
+    def refusals(self):
+        return [line for (line,), _ in self.journal.call_args_list
+                if line.startswith("close tick not credited:")]
+
+    def test_c1_outage_credit_leaves_the_charging_timer_unchanged(self):
+        self.charge()
+        started_at = self.now - timedelta(seconds=1200)
+        self.close()
+        row = self.assert_close(1338.2, 1338.2, [1338.2])
+        self.assertEqual(row["elapsed"], 1200)
+        self.assertEqual(row["started_at"], started_at)
+        self.assertEqual(self.tracker.interval_energy, 1338.2)
+        self.assertEqual(self.tracker.interval_seen_at, self.boot)
+        self.assertEqual(self.refusals(), [])
+
+    def test_c2_disagreement_closes_on_the_last_charging_reading(self):
+        self.charge()
+        self.close(total=700.6252)
+        self.assert_close(615.2, 615.2, [615.2])
+        self.assertEqual(self.refusals(), [
+            "close tick not credited: session_energy +723 Wh but total_energy moved +10 Wh; "
+            "the interval closes on its last charging reading 615.2 Wh"
+        ])
+
+    def test_c3_agreement_does_not_override_the_deliverability_bound(self):
+        self.charge()
+        self.close(13536.5, 713.5365)
+        self.assert_close(615.2, 615.2, [615.2])
+        self.assertEqual(self.refusals(), [
+            "close tick not credited: +12921 Wh in 1956 s is not energy the charger could deliver; "
+            "the interval closes on its last charging reading 615.2 Wh"
+        ])
+
+    def test_c4_zero_growth_is_silent(self):
+        self.charge()
+        self.close(615.2, 700.6152)
+        self.assert_close(615.2, 615.2, [615.2])
+        self.assertEqual(self.refusals(), [])
+
+    def test_c5_zeroed_counter_is_silent(self):
+        self.charge()
+        self.close(0)
+        self.assert_close(615.2, 615.2, [615.2])
+        self.assertEqual(self.refusals(), [])
+
+    def test_c6_cached_session_counter_is_silent(self):
+        self.charge()
+        self.close(fresh=False)
+        self.assert_close(615.2, 615.2, [615.2])
+        self.assertEqual(self.refusals(), [])
+
+    def test_c7_basis_includes_the_credit_at_the_close_instant(self):
+        basis = mock.Mock()
+        self.tracker = bridge.SessionBasisTracker(self.db, basis=basis)
+        self.sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+        self.assertTrue(self.tracker.seed())
+        self.charge()
+        self.close()
+        self.assertAlmostEqual(sum(call.args[0] for call in basis.observe.call_args_list), 1338.2)
+        self.assertAlmostEqual(basis.observe.call_args.args[0], 723)
+        self.assertEqual(basis.observe.call_args.args[1], self.now)
+
+    def test_c8_the_next_block_only_books_growth_after_the_credited_close(self):
+        self.charge()
+        self.close()
+        self.tick(3, 1400, 3155, 701.4032, step=1200)
+        self.tick(2, 1400, 3155, 701.4032)
+        self.assert_close(1400, 1400, [1338.2, 61.8])
+
+    def test_c9_a_carried_counter_with_only_close_growth_writes_a_record(self):
+        self.tick(1, 5000, 0, 700.0, vehicle=0)
+        self.tick(1, 5000, 0, 700.0, vehicle=0)
+        self.tick(3, 5000, 0, 700.0)
+        self.assertTrue(self.tracker.session_wh_carried)
+        self.tick(2, 5005, 10, 700.005)
+        self.assert_close(5, 5005, [5])
+
+    def test_close_cannot_borrow_the_previous_total_step(self):
+        self.tick(3, 0, 0, 700.0)
+        self.tick(3, 100, 180, 700.1, step=180)
+        self.tick(2, 200, 360, 700.1, step=180, total_fresh=False)
+        self.assert_close(100, 100, [100])
+
+
 class RestoredCounterTests(unittest.TestCase):
     def setUp(self):
         self.db = FakeDB()
