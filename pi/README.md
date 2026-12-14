@@ -1735,23 +1735,15 @@ usable raw figure: the charger's own `session_energy` at the document's last
 **usable** reading, taken from the same fallback `wh` uses — the credited close
 or the last positive charging reading, otherwise the close tick's own positive
 figure. A zeroed close tick keeps the last charging reading.
-A merged write keeps the new record's close and **never substitutes
-the previous document's**:
-the stored figure always belongs to that document's own last observation, so
-it cannot be a value from an earlier block whose energy the merged `wh`
-already covers. The one close no live charging reading confirmed is the
-**replay** of a session the previous process already wrote — the bridge
-restarted before `status/current` held the stop, so the block's close came from
-the seed and its first tick was already idle. _Confirmed_ is provenance, not
-equality: a usable live charging tick supplied the block's opening reading, and
-that holds even when the live reading equals the seed. That figure may not move a stored
-close **backwards**: the seed can predate the document's own close, and the
-continuation rule would then count the energy between the two a second time, so
-the merge keeps the later of the two (forwards is safe — within one epoch the
-higher reading is the later one, and the merged `wh` already holds the outage's
-growth). An earlier document with no readable close leaves the figure unknown,
-so the field is omitted and the next merge takes the legacy path rather than
-inventing a baseline. It is **the counter, not the document's energy**: a carried
+A merged write normally keeps the new record's close, not the previous
+document's. A boot-seed replay or a credited close can still be behind the
+prefix the merge has already settled. In that case a known raw close does
+not move backwards: doing so would count settled energy again. The bridge
+keeps the latest raw reading for step validation but excludes the settled
+portion from later growth in the same counter epoch. If a legacy prefix has
+no raw close, a close absorbed below that prefix leaves provenance unknown
+rather than inventing a raw baseline. The field holds **the counter, not the
+document's energy**: a carried
 plug-in's `wh` is its own growth and a reset-seen document's `wh` is the
 per-tick accumulation, while `counter_close_wh` stays the raw figure, so the
 two differ exactly where the difference matters. The field is optional —

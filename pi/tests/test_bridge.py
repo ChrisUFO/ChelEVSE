@@ -4472,10 +4472,13 @@ class CloseTickCreditTests(unittest.TestCase):
         self.assertEqual(self.refusals(), [])
 
     def test_credited_close_reconciles_with_a_prefix_ahead_of_the_boot_seed(self):
-        for has_raw_close, reading, lifetime_step, growth in (
-            (True, 1125, 125, 125), (False, 1125, 125, 125), (True, 975, 25, 0),
+        for has_raw_close, reading, growth, followup in (
+            (True, 1125, 125, None), (False, 1125, 125, None),
+            (True, 975, 0, "cached"), (False, 975, 0, "cached"),
+            (True, 975, 0, "charging"), (False, 975, 0, "charging"),
+            (True, 975, 0, "reset"),
         ):
-            with self.subTest(has_raw_close=has_raw_close, reading=reading):
+            with self.subTest(has_raw_close=has_raw_close, reading=reading, followup=followup):
                 db = FakeDB()
                 start = self.now - timedelta(seconds=1800)
                 end = self.now - timedelta(seconds=60)
@@ -4496,10 +4499,30 @@ class CloseTickCreditTests(unittest.TestCase):
                 self.sink = bridge.StatusSink(db, self.tracker, mock.Mock())
                 self.tick(3, 950, 1810, 700, fresh=False)
                 self.assertFalse(self.tracker.block_open_live)
-                self.tick(2, reading, 2110, 700 + lifetime_step / 1000, step=300)
-                self.assert_close(1000 + growth, max(1000, reading), [1000, growth] if growth else [1000])
+                self.tick(2, reading, 2110, 700 + growth / 1000, step=300)
                 self.assertEqual(list(db.data["sessions"]), ["prefix"])
                 self.assertEqual(basis.basis_for_day("2026-12-07"), growth)
+                row = db.data["sessions"]["prefix"]
+                self.assertEqual(row["wh"], 1000 + growth)
+                self.assertEqual([iv["wh"] for iv in row["intervals"]], [1000, growth] if growth else [1000])
+                self.assertEqual(row.get("counter_close_wh"), max(1000, reading) if has_raw_close or growth else None)
+                if followup is None:
+                    continue
+                self.tick(3, 975, 2120, 700, fresh=False)
+                if followup == "charging":
+                    self.tick(3, 990, 2220, 700, step=100)
+                    self.tick(3, 1025, 2320, 700.025, step=100)
+                    self.tick(2, 1025, 2330, 700.025)
+                elif followup == "reset":
+                    self.tick(3, 0, 0, 700)
+                    self.tick(3, 25, 300, 700.025, step=300)
+                    self.assertEqual(self.tracker.open_interval["wh"], 25)
+                    self.assertEqual(basis.basis_for_day("2026-12-07"), 25)
+                    continue
+                else:
+                    self.tick(2, 1025, 2420, 700.025, step=300)
+                self.assert_close(1025, 1025, [1000, 25])
+                self.assertEqual(basis.basis_for_day("2026-12-07"), 25)
 
 
 class RestoredCounterTests(unittest.TestCase):
