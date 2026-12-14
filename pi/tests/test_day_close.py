@@ -648,6 +648,20 @@ class PublisherTests(unittest.TestCase):
         self.observe()
         self.assertEqual(len(self.marker_writes()), 1)
 
+    def test_later_midnight_observation_adds_bounds_to_scheduler_settlement(self):
+        self.now = datetime(2026, 10, 31, 23, 59, tzinfo=UTC)
+        self.observe()
+        self.now = datetime(2026, 11, 1, 0, 1, tzinfo=UTC)
+        self.sink.drain_history()
+        settled = dict(self.db.data["history"][DAY])
+        self.assertEqual(settled["closed_kwh"], 2.5)
+        self.assertNotIn("day_start", settled)
+        self.now += timedelta(minutes=1)
+        self.observe()
+        bounds = {"day_start": datetime(2026, 10, 31, tzinfo=UTC), "day_end": datetime(2026, 11, 1, tzinfo=UTC)}
+        self.assertEqual(self.db.data["history"][DAY], {**settled, **bounds})
+        self.assertEqual([write[3] for write in self.db.writes if write[2] == DAY][-1], bounds)
+
     def test_reopen_only_midnight_cannot_extend_the_first_eligible_history_window(self):
         self.sink = self.new_sink(historical_days=None)
         old_day = "2026-08-03"

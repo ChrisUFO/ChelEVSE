@@ -72,6 +72,7 @@ class DayClosePublisher:
         self._last_today = None
         self._last_observed_day = None
         self._bounds = {}
+        self._scheduler_settled = set()
         self._next_day = None
         self._candidates = {}
         self._reopens = {}
@@ -148,15 +149,15 @@ class DayClosePublisher:
                 )
                 if closable(day, today, pending, started_day, True, session_overlaps=overlaps):
                     budget -= 1
-                    self._attempt(self._candidates, day, reason)
+                    self._attempt(self._candidates, day, reason, scheduler=observation_day is None)
         except Exception as exc:
             log(f"history close eligibility unknown ({exc}); will retry")
         return True
 
-    def _attempt(self, queue, day, reason, *, reopen=False):
+    def _attempt(self, queue, day, reason, *, reopen=False, scheduler=False):
         day_id = day.isoformat()
         try:
-            settled = self._publish(day, reason, reopen=reopen)
+            settled = self._publish(day, reason, reopen=reopen, scheduler=scheduler)
         except Exception as exc:
             # Includes version conflicts: retry on a later check with a fresh snapshot.
             queue[day] = self.clock() + MARKER_RETRY_DELAY
@@ -167,7 +168,7 @@ class DayClosePublisher:
             if not reopen and settled:
                 self._bounds.pop(day, None)
 
-    def _publish(self, day, reason, *, reopen):
+    def _publish(self, day, reason, *, reopen, scheduler):
         day_id = day.isoformat()
         ref = self.db.collection("history").document(day_id)
         snapshot = ref.get(retry=None, timeout=MARKER_RPC_TIMEOUT)
@@ -193,16 +194,18 @@ class DayClosePublisher:
             unchanged = (
                 marked and not reopened and _valid_meter(previous) and abs(meter - previous) < 1e-6
             )
-            if unchanged:
-                return True
-            fields = {
+            fields = {} if unchanged else {
                 "closed_at": firestore.SERVER_TIMESTAMP, "closed_kwh": meter, "reopened": False,
             }
             if (
-                day in self._bounds and not marked
+                day in self._bounds and (not marked or day in self._scheduler_settled)
                 and "day_start" not in doc and "day_end" not in doc
             ):
                 fields["day_start"], fields["day_end"] = self._bounds[day]
+            if not fields:
+                if "day_start" in doc or "day_end" in doc:
+                    self._scheduler_settled.discard(day)
+                return True
         # Commit all marker fields together, only against the meter read above.
         batch = self.db.batch()
         batch.update(ref, fields, option=self._version(snapshot))
@@ -210,10 +213,17 @@ class DayClosePublisher:
         self.counter.record("history")
         if reopen:
             log(f"history reopened {day_id}")
+        elif unchanged:
+            self._scheduler_settled.discard(day)
+            log(f"history close bounds added to {day_id}")
         elif marked:
             log(f"history re-closed {day_id}: {previous} -> {meter} kWh ({reason})")
         elif not marked:
             log(f"history closed {day_id}: {meter} kWh ({reason})")
+        if not reopen and "day_start" in fields:
+            self._scheduler_settled.discard(day)
+        elif not reopen and not marked and scheduler and "day_start" not in doc and "day_end" not in doc:
+            self._scheduler_settled.add(day)
         return True
 
     def _version(self, snapshot):
