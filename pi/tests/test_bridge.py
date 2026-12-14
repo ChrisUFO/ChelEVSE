@@ -4471,6 +4471,62 @@ class CloseTickCreditTests(unittest.TestCase):
         self.assertNotIn("open", row)
         self.assertEqual(self.refusals(), [])
 
+    def test_a_buffered_charging_tick_keeps_its_status_receipts_on_replay(self):
+        def run(fail):
+            self.now = datetime(2026, 12, 7, 20, tzinfo=UTC)
+            self.boot = 5000
+            db = self.db = FakeDB()
+            start, end = self.now - timedelta(minutes=30), self.now - timedelta(minutes=1)
+            db.data["sessions"] = {"prefix": {
+                "started_at": start, "ended_at": end, "elapsed": 1740, "wh": 1000,
+                "counter_close_wh": 1000,
+                "intervals": [{"started_at": start, "ended_at": end, "wh": 1000}],
+            }}
+            db.data["status"] = {"current": {
+                "state": 3, "session_energy": 500, "elapsed": 1800, "total_energy": 700,
+            }}
+            basis = bridge.ArchiveReconciler(db).basis
+            self.tracker = bridge.SessionBasisTracker(db, basis=basis)
+            self.assertTrue(self.tracker.seed())
+            self.sink = bridge.StatusSink(db, self.tracker, mock.Mock())
+            with (
+                mock.patch.object(self.tracker, "_latest_session", wraps=self.tracker._latest_session) as lookup,
+                mock.patch.object(self.tracker, "_observe_session", wraps=self.tracker._observe_session) as apply,
+            ):
+                if fail:
+                    lookup.side_effect = OSError("unavailable")
+                self.tick(3, 500, 1810, 700, fresh=False)
+                self.tick(2, 550, 2110, 700.05, step=300)
+                self.tick(3, 550, 2120, 700.05, fresh=False)
+                self.tick(3, 1025, 2840, 700.525, step=720)
+                observation = self.sink._counter_observation
+                self.assertIsNotNone(observation)
+                self.assertEqual(observation.energy, 1025)
+                self.sink.force_write()
+                revision = db.document_version("status", "current")
+                with mock.patch.object(db, "write_option", wraps=db.write_option) as options:
+                    self.sink._write_status({"local_date": self.now.date().isoformat()})
+                    options.assert_called_once_with(last_update_time=revision)
+                metadata_revision = db.document_version("status", "current")
+                self.assertEqual(sum(call.args[0]["session_energy"] == 1025 for call in apply.call_args_list),
+                                 0 if fail else 1)
+                lookup.side_effect = None
+                self.tick(2, 1050, 2850, 700.55)
+                self.assertEqual(sum(call.args[0]["session_energy"] == 1025 for call in apply.call_args_list), 1)
+            (row,) = db.data["sessions"].values()
+            receipts = row["covered_status_updates"]
+            for version in (revision, metadata_revision):
+                self.assertIn({"seconds": int(version.timestamp()), "nanos": version.microsecond * 1000}, receipts)
+            return ({key: value for key, value in row.items() if key != "covered_status_updates"},
+                    basis.basis_for_day("2026-12-07"), db.data["history"]["2026-12-07"]["kwh"])
+
+        control = run(fail=False)
+        self.assertEqual(control[0]["wh"], 1050)
+        self.assertEqual([iv["wh"] for iv in control[0]["intervals"]], [1000, 50])
+        self.assertEqual(control[1], 50)
+        self.assertAlmostEqual(control[2], 0.55)
+        self.assertEqual(run(fail=True), control)
+
     def test_a_deferred_seed_close_replays_later_growth_after_prefix_selection(self):
         def run(has_raw_close, recovery, fail):
             self.now = datetime(2026, 12, 7, 20, tzinfo=UTC)

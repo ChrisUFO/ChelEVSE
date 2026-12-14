@@ -276,6 +276,7 @@ class StatusTracker:
         self._seed_revision = None
         self._seed_only = False
         self._receipt_block = object()
+        self._buffered_receipt_block = object()
         self._receipt_ordinal = 0
         self._last_acknowledged_counter = None
         self._charging_observation = None
@@ -770,6 +771,10 @@ class StatusTracker:
         a live block opening or close-tick credit. ``total_step_wh`` is the
         lifetime meter's step on this observation, not a cached reading.
         ``total_step_accepted`` says history accepted that same step.
+
+        Return a receipt handle for a usable charging sample. If its session
+        update is buffered, the handle can acknowledge status writes now,
+        but joins the session's receipts only when the sample is replayed.
         """
         observation = (
             data.copy(), counter_fresh, vehicle_fresh,
@@ -781,7 +786,20 @@ class StatusTracker:
         self._deferred_observations.append(observation)
         if not self._resume_open_session():
             return
-        return self._replay_session_observations()
+        accepted = self._replay_session_observations()
+        if accepted is not None or self._prefix_close_pending is None or not self._deferred_observations:
+            return accepted
+        if data.get("state") != 3:
+            # Metadata after a buffered stop must not inherit the charging counter.
+            self._buffered_receipt_block = object()
+            return None
+        energy = _usable_opening(data.get("session_energy")) if counter_fresh else None
+        if energy is not None:
+            # A receipt belongs to this exact sample, not to the last processed
+            # counter. Hold status acknowledgments with it until session replay.
+            buffered = _CounterObservation(self._buffered_receipt_block, 0, energy)
+            self._deferred_observations[-1] = (*observation, buffered)
+            return buffered
 
     def _replay_session_observations(self, *, write_timeout=None, draining=False):
         accepted = None
@@ -826,7 +844,10 @@ class StatusTracker:
         return started
 
     def _observe_session(self, data, counter_fresh, vehicle_fresh, observed_at, now,
-                         observed_local, total_step_wh, total_step_accepted, *, write_timeout=None, draining=False):
+                         observed_local, total_step_wh, total_step_accepted, buffered_counter=None,
+                         *, write_timeout=None, draining=False):
+        if buffered_counter is not None:
+            buffered_counter.block = None  # Only a replayed live charging sample can claim it.
         self._last_observation = (data, observed_at, now)
         if not draining:
             self._retry_marker_retirement(write_timeout=write_timeout)
@@ -979,7 +1000,11 @@ class StatusTracker:
             self.live_reading_wh = reading
         if state == 3 and self.interval_energy_fresh and _usable_opening(reading) is not None:
             self._receipt_ordinal += 1
-            self._charging_observation = _CounterObservation(self._receipt_block, self._receipt_ordinal, reading)
+            observation = buffered_counter or _CounterObservation(self._receipt_block, self._receipt_ordinal, reading)
+            observation.block, observation.ordinal = self._receipt_block, self._receipt_ordinal
+            self._charging_observation = observation
+            if observation.revisions:
+                self._last_acknowledged_counter = observation
             if _usable_reading(elapsed) is not None:
                 self._last_positive = _PositiveSample(
                     energy, elapsed, observed_at, now, self.open_interval["wh"], self.session_wh,
@@ -999,14 +1024,17 @@ class StatusTracker:
         self._last_acknowledged_counter = None
 
     def proves_status_counter(self, observation):
-        return isinstance(observation, _CounterObservation) and observation.block is self._receipt_block
+        return isinstance(observation, _CounterObservation) and observation.block in (
+            self._receipt_block, self._buffered_receipt_block,
+        )
 
     def note_status_revision(self, observation, update_time):
         if self.proves_status_counter(observation):
             revision = _status_revision(update_time)
             if revision is not None:
                 observation.revisions = _recent_revisions((revision, *observation.revisions))
-                self._last_acknowledged_counter = observation
+                if observation.block is self._receipt_block:
+                    self._last_acknowledged_counter = observation
 
     def _attribute_session_delta(self, delta, observed_local):
         """Hook for archive reconciliation's per-observation basis."""
