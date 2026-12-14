@@ -9,11 +9,12 @@ from queue import Queue
 from threading import Event, Thread, current_thread
 from unittest import mock
 
-from google.api_core.exceptions import PermissionDenied
+from google.api_core.exceptions import DeadlineExceeded, PermissionDenied
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import bridge  # noqa: E402
+import status_sink  # noqa: E402
 from fakes import FakeDB, FakeDocument, FakeQuery  # noqa: E402
 from mqtt_source import MqttSource, Snapshot  # noqa: E402
 
@@ -143,6 +144,67 @@ class SessionCheckpointTests(unittest.TestCase):
         self.assertEqual(self.tracker.open_interval["checkpoint_wh"], 100)
         self.assertIsNone(self.tracker._checkpoint_target.attempted)
         self.assertEqual(len(self.db.writes), 1)
+
+    def test_stalled_periodic_lookup_releases_lock_for_shutdown_checkpoint(self):
+        self.tick(3, 0, 0, seconds=0)
+        self.tick(3, 100, 300, seconds=300)
+        sink = bridge.StatusSink(self.db, self.tracker, mock.Mock())
+        stalled, draining = Event(), Event()
+        options = []
+        stream = FakeQuery.stream
+
+        def lookup(query, **kwargs):
+            options.append(kwargs)
+            if len(options) == 1:
+                stalled.set()
+                if not draining.wait(2):
+                    raise AssertionError("drain did not start")
+                self.clock += kwargs.get("timeout", 300)
+                raise DeadlineExceeded("periodic lookup stalled")
+            return stream(query, **kwargs)
+
+        def drain():
+            started_at = self.clock
+            draining.set()
+            sink.drain_history(started_at=started_at)
+
+        periodic = Thread(target=sink.consider_session_checkpoint)
+        shutdown = Thread(target=drain)
+        with mock.patch.object(FakeQuery, "stream", lookup), mock.patch.object(
+            status_sink, "monotonic", side_effect=lambda: self.clock,
+        ):
+            periodic.start()
+            try:
+                self.assertTrue(stalled.wait(2))
+                self.assertTrue(sink._lock.locked())
+            finally:
+                shutdown.start()
+                periodic.join(2)
+                shutdown.join(2)
+        self.assertFalse(periodic.is_alive() or shutdown.is_alive())
+        self.assertEqual(options, [{"retry": None, "timeout": 5}] * 2)
+        self.assertEqual(self.only()[1]["wh"], 100)
+        self.assertIs(self.only()[1]["open"], True)
+        self.assertEqual(len(self.db.writes), 1)
+
+    def test_periodic_lookup_and_write_share_one_rpc_budget(self):
+        self.tick(3, 0, 0, seconds=0)
+        self.tick(3, 100, 300, seconds=300)
+        stream = FakeQuery.stream
+        options = []
+
+        def lookup(query, **kwargs):
+            options.append(kwargs)
+            self.clock += 3
+            return stream(query, **kwargs)
+
+        with mock.patch.object(FakeQuery, "stream", lookup), mock.patch.object(
+            FakeDocument, "create", autospec=True, side_effect=FakeDocument.create,
+        ) as create:
+            self.tracker.consider_session_checkpoint()
+        self.assertEqual(options, [{"retry": None, "timeout": 5}])
+        self.assertEqual(create.call_args.kwargs, {"retry": None, "timeout": 2})
+        self.assertEqual(self.only()[1]["wh"], 100)
 
     def test_failed_periodic_lookup_latches_nothing_then_merges_real_previous_row(self):
         self.begin()

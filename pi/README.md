@@ -1394,7 +1394,12 @@ sessions/1792345678   { started_at, ended_at, wh, elapsed, counter_close_wh?, in
 the bridge projects it into its session document every 300 s
 (`SESSION_CHECKPOINT_SEC = HISTORY_FLUSH_SEC`; not configurable). The cadence
 starts when the block is applied; either a status apply or a scheduler tick can
-service it. No idle or unchanged-energy writes are added. Clean shutdown
+service it. A periodic attempt shares a 5 s RPC budget across lookup, CAS
+readback, and writes, with SDK retries disabled. This limits how long a
+stalled periodic RPC holds the apply lock when systemd starts its 90 s stop
+window. Shutdown uses a separate deadline: 82 s from stop for history and
+session RPCs (up to 5 s each), with the final 8 s reserved for day-close
+markers and overhead. Idle and already-saved stationary energy add no writes. Clean shutdown
 still forces a checkpoint without waiting for the deadline. The projected
 `ended_at` is the last trustworthy positive charging observation.
 The projection adds `open: true`, an ephemeral process `writer` token and a
@@ -1421,7 +1426,12 @@ marker retirement.
 The writer latches the archive/counter pair before the first write. Conditional
 updates and create-if-absent protect both checkpoints and close retries: a lost
 acknowledgement adopts the committed version without adding the block again,
-and a foreign change is left intact. After a final close or marker retirement,
+and a foreign change is left intact. A failed periodic write does not mark
+growth saved; the next cadence retries it even if the counter has plateaued.
+If new evidence invalidates a provisional merge into a closed row, the bridge
+leaves the last checkpoint intact until close, then restores that row by CAS
+and records the current block separately. This can extend the unsaved window.
+After a final close or marker retirement,
 a stale seed can be suppressed only if a closed row covers its exact Firestore
 status revision. A candidate read failure on an ordinary close retains
 the completed block and interval for retry. A retirement conflict logs the

@@ -64,7 +64,8 @@ bridge history …` — not lost energy; the charger counter looks Wh-scaled
    at checkpoint start and the delay in starting and committing the next
    checkpoint. For example, t=300 can save the t=296 sample; a crash at t=599
    then leaves 303 s since the saved sample. Missed observations, failed
-   checkpoints, and downtime can still
+   checkpoints, an invalidated provisional merge waiting for final close,
+   and downtime can still
    leave the session archive short despite a complete day meter. Check the
    last `session checkpoint:` and the subsequent `session resumed:` before
    treating a restart as covered.

@@ -102,6 +102,8 @@ OPEN_FIELD = "open"
 COVERED_STATUS_UPDATES = "covered_status_updates"
 MAX_STATUS_RECEIPTS = 8
 SESSION_CHECKPOINT_SEC = HISTORY_FLUSH_SEC
+# Bound the periodic lock hold well below the systemd 90 s stop window.
+PERIODIC_SESSION_RPC_BUDGET_SEC = 5
 
 
 @dataclass
@@ -184,7 +186,7 @@ def _session_rpc_options(write_timeout):
         return {}
     timeout = write_timeout()
     if timeout <= 0:
-        raise TimeoutError("shutdown session write budget exhausted")
+        raise TimeoutError("session RPC budget exhausted")
     return {"retry": None, "timeout": timeout}
 
 
@@ -1919,6 +1921,9 @@ class StatusTracker:
                 return
             # Failed attempts wait for the next cadence rather than spinning.
             interval["checkpoint_at"] = now + SESSION_CHECKPOINT_SEC
+            if write_timeout is None:
+                deadline = now + PERIODIC_SESSION_RPC_BUDGET_SEC
+                write_timeout = lambda: deadline - time.monotonic()
         if self._retiring_marker is not None:
             log(f"session checkpoint skipped on {reason}: marker {self._retiring_marker.id} unresolved")
             return
