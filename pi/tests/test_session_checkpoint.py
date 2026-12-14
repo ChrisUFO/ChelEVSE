@@ -311,6 +311,30 @@ class SessionCheckpointTests(unittest.TestCase):
 
         self.assertEqual(run(False), run(True))
 
+    def provisional_merge_then_reset(self):
+        self.begin()
+        self.tick(1, 6000, 3600)
+        old_id, original = self.only()
+        self.restart(state=1)
+        self.tick(3, 6000, 3600, seconds=600)
+        self.tick(3, 6100, 3900, seconds=300)
+        self.tracker.consider_session_checkpoint()
+        self.assertEqual((self.only()[0], self.only()[1]["wh"]), (old_id, 6100))
+        self.tick(3, 0, 0, seconds=10)
+        self.tick(3, 100, 300, seconds=300)
+        return old_id, original
+
+    def assert_split_reset_rows(self, old_id, original, *, opened=False):
+        rows = self.db.data["sessions"]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[old_id], original)
+        tail = next(row for key, row in rows.items() if key != old_id)
+        self.assertEqual((tail["wh"], tail["counter_close_wh"]), (200, 100))
+        self.assertEqual([iv["wh"] for iv in tail["intervals"]], [200])
+        self.assertEqual({key for key in ("open", "writer", "seq") if key in tail},
+                         {"open", "writer", "seq"} if opened else set())
+        self.assertEqual(sum(row["wh"] for row in rows.values()), 6200)
+
     def test_elapsed_recovery_merges_a_provisional_split_into_legacy_row(self):
         def run(periodic):
             self.db = FakeDB()
@@ -337,6 +361,16 @@ class SessionCheckpointTests(unittest.TestCase):
             return json.dumps(self.db.data["sessions"], default=str, sort_keys=True)
 
         self.assertEqual(run(False), run(True))
+
+    def test_shutdown_moves_invalidated_checkpoint_before_absent_reboot(self):
+        old_id, original = self.provisional_merge_then_reset()
+        self.tracker.consider_session_checkpoint()
+        self.assertEqual(self.only()[1]["wh"], 6100)
+        self.stop()
+        self.assert_split_reset_rows(old_id, original, opened=True)
+        self.restart(wh=0, state=1)
+        self.tick(1, 0, 0, vehicle=0)
+        self.assert_split_reset_rows(old_id, original)
 
     def test_repeated_periodic_ack_loss_does_not_duplicate_writes_or_rebase(self):
         self.begin()

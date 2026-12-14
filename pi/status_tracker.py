@@ -745,6 +745,7 @@ class StatusTracker:
         return (
             not self._open_lookup_done or self._boot_open is not None
             or self._retiring_marker is not None or bool(self._closes_waiting_for_candidate)
+            or self._checkpoint_move is not None
             or bool(self._pending_live_basis)
         )
 
@@ -1394,7 +1395,7 @@ class StatusTracker:
         return {**target.stored, "_id": target.id}, target
 
     def _finalize_session(
-        self, data, *, checkpoint=False, observed_at=None, observed_boot=None, write_timeout=None
+        self, data, *, checkpoint=False, force=False, observed_at=None, observed_boot=None, write_timeout=None
     ):
         """Write (or merge into) the record for a just-ended charging session.
 
@@ -1598,7 +1599,7 @@ class StatusTracker:
         project = partial(
             self._project_session, record,
             _vehicle_connected(data) if sample is None else sample.vehicle_connected, merge_facts,
-            checkpoint=checkpoint, seed_revision=seed_revision, seed_only=seed_only,
+            checkpoint=checkpoint, force=force, seed_revision=seed_revision, seed_only=seed_only,
             basis_days=basis_days,
             disconnected=self._boot_disconnect, resume_target=self._resume_target,
             resume_wh=self._resume_wh,
@@ -1614,7 +1615,7 @@ class StatusTracker:
             return project(write_timeout=write_timeout)
 
     def _project_session(
-        self, record, vehicle_connected, merge_facts, *, checkpoint, seed_revision, seed_only, basis_days,
+        self, record, vehicle_connected, merge_facts, *, checkpoint, force, seed_revision, seed_only, basis_days,
         disconnected, resume_target, resume_wh, write_timeout,
     ):
         """Return false if the projection still needs a read or an atomic move."""
@@ -1676,22 +1677,21 @@ class StatusTracker:
         if checkpoint and not intervals and merged_id is None:
             return False
         reverse = active_target is not None and target is not active_target and merged_id is not None
-        if reverse and checkpoint:
-            # Keep the durable projection in place until we close the block.
+        split = active_target is not None and active_target is target and not resumed and merged_id is None
+        if (reverse or split) and checkpoint and not force:
+            # Keep the durable projection in place until close or clean stop.
             return False
-        if active_target is not None and active_target is target and not resumed and merged_id is None:
+        if split and not checkpoint:
             # A periodic merge borrowed an older closed row. New evidence can
             # make the ordinary close split. Don't roll the saved energy back
             # mid-block; restore the old row by CAS before writing the split.
-            if checkpoint:
-                return False
             if not self._write_session(
                 target.id, candidate, target=target, checkpoint=True, write_timeout=write_timeout,
             ):
                 return False
             active_target = None
         id_start = merge_facts["plug_in_started_at"] if disconnected else merged["started_at"]
-        destination = target if reverse else active_target or (
+        destination = target if reverse else (None if split else active_target) or (
             target if merged_id is not None else _SessionTarget(str(int(id_start.timestamp())))
         )
         session_id = destination.id
@@ -1715,8 +1715,12 @@ class StatusTracker:
                 first_day = next(iter(basis_days))
                 excluded[first_day] = excluded.get(first_day, 0.0) + trim_wh
             local_basis = (base, version, live_days, excluded)
-        if reverse:
-            move = _CheckpointMove(active_target, destination, None, merged, checkpoint, local_basis)
+        if reverse or (split and checkpoint):
+            if checkpoint:
+                self._seq += 1
+                merged.update({OPEN_FIELD: True, "writer": self.writer, "seq": self._seq})
+            source_after = {key: value for key, value in candidate.items() if key != "_id"} if split else None
+            move = _CheckpointMove(active_target, destination, source_after, merged, checkpoint, local_basis)
             return self._commit_checkpoint_move(move, write_timeout=write_timeout) is _MoveResult.CONFIRMED
         if split_resume and target.stored.get(OPEN_FIELD) is True:
             # Retire the previous marker before latching/writing another one.
@@ -1852,12 +1856,18 @@ class StatusTracker:
         ):
             target.stored, target.version, target.attempted = payload, version, None
             self.counter.record("session")
-        self._confirm_session_write(move.source, None)
+        source_basis = (
+            self._checkpoint_base[2] if move.source_after is not None and self.boot_session_prefix
+            and move.source.id == self.boot_session_prefix[0] else None
+        )
+        self._confirm_session_write(move.source, source_basis)
         boot_row = self.boot_session_prefix and move.destination.id == self.boot_session_prefix[0]
         self._confirm_session_write(move.destination, move.local_basis if boot_row else None,
                                     checkpoint=move.checkpoint)
         if move.checkpoint:
             self._checkpoint_target = move.destination
+            if self.open_interval is not None:
+                self.open_interval.pop("checkpoint_attempt_wh", None)
         else:
             self._checkpoint_base = self._checkpoint_target = None
             self._last_finalized_session_id = move.destination.id
@@ -2057,7 +2067,7 @@ class StatusTracker:
         if self._closes_waiting_for_candidate:
             log(f"session checkpoint skipped on {reason}: previous close candidate unresolved")
             return
-        if self._finalize_session(data, checkpoint=True, observed_at=observed_at,
+        if self._finalize_session(data, checkpoint=True, force=force, observed_at=observed_at,
                                   observed_boot=observed_boot, write_timeout=write_timeout):
             # Only a write or an exact CAS readback confirms saved growth.
             interval["checkpoint_wh"] = sample.interval_wh
