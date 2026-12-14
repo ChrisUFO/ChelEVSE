@@ -66,7 +66,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from firebase_admin import firestore
 
 from parsing import _is_number
-from status_tracker import StatusTracker, _usable_interval
+from status_tracker import StatusTracker, _usable_interval, _version_key
 from write_counter import WriteCounter
 
 # Verdicts start here on a fresh install: precedes 2026-10-20, so the known
@@ -290,6 +290,7 @@ class ArchiveReconciler:
         # The marker date verdicts are judged from, as ISO text once primed.
         self._recon_from_iso = recon_from.isoformat()
         self._primed = False
+        self._prime_lower_bound = None
         # Days this process has settled (verdict written, or clean by
         # evaluation) so a steady-state tick re-reads nothing.
         self._evaluated = set()
@@ -329,6 +330,7 @@ class ArchiveReconciler:
         if not self._primed:
             with sink._lock:
                 if getattr(sink.tracker, "session_recovery_pending", False):
+                    self._enroll_blocked_final_visit(today)
                     return
         if not self._primed and not self._prime(now_local, sink):
             # The prime retries next tick, but unknown marks it already
@@ -337,6 +339,10 @@ class ArchiveReconciler:
             # their absence would read as the clean verdict downstream,
             # and the drain's writes fail just as harmlessly-retried
             # during whatever outage is failing the prime.
+            with sink._lock:
+                if getattr(sink.tracker, "session_recovery_pending", False):
+                    self._enroll_blocked_final_visit(today)
+                    return
             self._drain_inexact_marks(today, sink)
             return
         zone = now_local.tzinfo
@@ -370,6 +376,10 @@ class ArchiveReconciler:
         self._drain_inexact_marks(today, sink)
         self._trim(today)
 
+    def _enroll_blocked_final_visit(self, today):
+        day = (today - timedelta(days=self.window_days)).isoformat()
+        self._revisit[day] = "recovery_blocked"
+
     def _revisit_failed_days(self, today, sink, zone):
         """Retry days whose final window visit failed or was blocked, for one more day.
 
@@ -388,7 +398,10 @@ class ArchiveReconciler:
         """
         cutoff = (today - timedelta(days=self.window_days + 1)).isoformat()
         for day in sorted(self._revisit):
-            if day < cutoff:
+            if day < self._recon_from_iso or day in self._inexact:
+                del self._revisit[day]
+                continue
+            if day < max(cutoff, self._prime_lower_bound or cutoff):
                 cause = self._revisit.pop(day)
                 if cause == "recovery_blocked":
                     self._unmarked_inexact[day] = "session recovery outlived the exact basis horizon"
@@ -418,6 +431,12 @@ class ArchiveReconciler:
             if outcome == "basis_expired"
             else "the open session outlived the verdict window, so no verdict is honest"
         )
+
+    def _queue_inexact(self, days, lower_bound, reason):
+        for day in days:
+            if day >= lower_bound:
+                self._inexact.add(day)
+                self._unmarked_inexact[day] = reason
 
     def _consider_day(self, day, sink, zone, last_visit=False):
         """Verdict one candidate day; returns the outcome word.
@@ -627,21 +646,38 @@ class ArchiveReconciler:
         # interval straddling a local midnight marks every day it touched
         # inexact: the constant-power split is an approximation, and a
         # verdict written once must be raw, never approximate.
-        # The resumed block can close before this read, extending the very
-        # interval that held the pre-boot energy. Use its boot snapshot so
-        # provenance, rather than wall time, separates that prefix from
-        # this process's live basis even after a backward clock step.
+        lower_bound = start.isoformat()
+        self._prime_lower_bound = lower_bound
         with sink._lock:
             if getattr(sink.tracker, "session_recovery_pending", False):
                 return False
             prefix = getattr(sink.tracker, "boot_session_prefix", None)
+            boot_version = getattr(sink.tracker, "boot_session_version", None)
+            local_versions = set(getattr(sink.tracker, "boot_local_projection_versions", ()))
+            live_days = set(getattr(sink.tracker, "boot_live_days", ()))
         prefix_id = None
         if prefix is not None:
-            prefix_id, record = prefix
-            records[prefix_id] = record
+            prefix_id, boot_record = prefix
+            if prefix_id in records:
+                record, version = records[prefix_id]
+                if version in local_versions:
+                    # This exact local version already embeds the new in-memory basis.
+                    records[prefix_id] = (boot_record, boot_version)
+                elif version != boot_version and record.get("intervals") != boot_record.get("intervals"):
+                    affected = set()
+                    for projection in (record, boot_record):
+                        for entry in projection.get("intervals") or []:
+                            interval = _usable_interval(entry)
+                            if interval is not None:
+                                parts = attribute_interval(
+                                    interval["started_at"], interval["ended_at"], interval["wh"], zone,
+                                )
+                                affected.update(parts)
+                                affected.add(interval["ended_at"].astimezone(zone).date().isoformat())
+                    if live_days & affected:
+                        self._queue_inexact(affected, lower_bound, "foreign checkpoint advance overlaps live basis")
         archived = {}
-        lower_bound = start.isoformat()
-        for session_id, record in records.items():
+        for session_id, (record, _) in records.items():
             for entry in record.get("intervals") or []:
                 interval = _usable_interval(entry)
                 if interval is None:
@@ -654,13 +690,11 @@ class ArchiveReconciler:
                 if len(parts) > 1:
                     # A boot-prefix straddle can touch days the range read
                     # could not see. Only the date-gated drain may mutate them.
-                    for day in parts:
-                        if day >= lower_bound:
-                            self._inexact.add(day)
-                            self._unmarked_inexact[day] = (
-                                "a straddled attribution is approximate, "
-                                "so no verdict is honest"
-                            )
+                    self._queue_inexact(parts, lower_bound, "a straddled attribution is approximate, so no verdict is honest")
+                end_local = interval["ended_at"].astimezone(zone)
+                if end_local.time() == time.min:
+                    days = (end_local.date().isoformat(), (end_local.date() - timedelta(days=1)).isoformat())
+                    self._queue_inexact(days, lower_bound, "a cold midnight endpoint has ambiguous attribution")
                 for day, wh in parts.items():
                     archived[day] = archived.get(day, 0.0) + wh
         verdicts = 0
@@ -673,7 +707,7 @@ class ArchiveReconciler:
             for day, snapshot in sorted(day_snapshots.items()):
                 if day >= window_start.isoformat():
                     break
-                if day < self._recon_from_iso or day in self._inexact:
+                if day < self._recon_from_iso or day in self._inexact or day in self._revisit:
                     continue
                 data = snapshot.to_dict() or {}
                 # Presence (number or null), not number-ness: a stored
@@ -734,7 +768,7 @@ class ArchiveReconciler:
                 # for that retry; clean and already-marked days stay write-free,
                 # while a real gap or still-open session gets its verdict or
                 # explicit unknown mark through the normal last-visit path.
-                self._revisit[restart_revisit_day] = "error"
+                self._revisit.setdefault(restart_revisit_day, "error")
         if first_run:
             log(
                 f"archive reconciliation backfill: {self.recon_from} through "
@@ -809,4 +843,4 @@ class ArchiveReconciler:
             .where(filter=firestore.FieldFilter("ended_at", ">=", start_utc))
             .stream()
         )
-        return {snapshot.id: snapshot.to_dict() or {} for snapshot in snapshots}
+        return {snapshot.id: (snapshot.to_dict() or {}, _version_key(snapshot.update_time)) for snapshot in snapshots}

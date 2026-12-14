@@ -1408,6 +1408,90 @@ class MidChargeRestartLossTests(ArchiveBase):
         self.assertTrue(self.recon._primed)
         self.assertEqual(self.verdict_writes(), [])
 
+    def test_cold_recovery_enrolls_final_visit_before_prime(self):
+        for recovery_day, expected in ((22, 1000), (23, None)):
+            with self.subTest(recovery_day=recovery_day):
+                self.db = FakeDB()
+                self.recon = archive_reconcile.ArchiveReconciler(self.db)
+                self.recon._started_at = _at(21, 9)
+                self.tracker = archive_reconcile.SessionBasisTracker(self.db, basis=self.recon.basis)
+                self.sink = bridge.StatusSink(self.db, self.tracker, _QuietNotifier())
+                self.seed_marker()
+                self.seed_day("2026-11-18", 7.0)
+                self.seed_session(_at(18, 12), _at(18, 13), 6000, 6000)
+                (row,) = self.db.data["sessions"].values()
+                row.update(open=True, writer="prior", seq=1, counter_close_wh=6000)
+                self.tracker.seed()
+                self.tick(_at(21, 10))
+                if recovery_day == 23:
+                    self.tick(_at(22, 10))
+                self.assertFalse(self.recon._primed)
+                self.assertNotIn("gap_wh", self.day_doc("2026-11-18"))
+                self.apply(_at(recovery_day, 11), 1, 0, vehicle=0)
+                self.tick(_at(recovery_day, 12))
+                self.assertEqual(self.day_doc("2026-11-18")["gap_wh"], expected)
+
+    def test_foreign_boot_row_advance_without_live_overlap_is_authoritative(self):
+        day = "2026-11-18"
+        self.seed_marker()
+        self.seed_day(day, 7.0)
+        self.seed_session(_at(18, 12), _at(18, 13), 6000, 6000)
+        (session_id, row), = self.db.data["sessions"].items()
+        row.update(open=True, writer="prior", seq=1, counter_close_wh=6000)
+        self.recon._started_at = _at(21, 9)
+        self.tracker = archive_reconcile.SessionBasisTracker(self.db, basis=self.recon.basis)
+        self.sink = bridge.StatusSink(self.db, self.tracker, _QuietNotifier())
+        self.tracker.seed()
+        self.db.collection("sessions").document(session_id).set({
+            "started_at": _at(18, 12), "ended_at": _at(18, 14), "wh": 7000,
+            "intervals": [{"started_at": _at(18, 12), "ended_at": _at(18, 14), "wh": 7000}],
+        })
+        self.apply(_at(21, 10), 1, 0, vehicle=0)
+        self.tick(_at(21, 11))
+        self.assertNotIn("gap_wh", self.day_doc(day))
+        self.assertEqual(self.recon.basis.basis_for_day(day), 7000)
+
+    def test_foreign_boot_row_advance_with_unproven_local_overlap_is_unknown(self):
+        day = "2026-11-18"
+        self.seed_marker()
+        self.seed_day(day, 7.0)
+        self.seed_session(_at(18, 12), _at(18, 13), 6000, 6000)
+        (session_id, row), = self.db.data["sessions"].items()
+        row.update(open=True, writer="prior", seq=1, counter_close_wh=6000)
+        self.recon._started_at = _at(18, 13)
+        self.tracker = archive_reconcile.SessionBasisTracker(self.db, basis=self.recon.basis)
+        self.sink = bridge.StatusSink(self.db, self.tracker, _QuietNotifier())
+        self.tracker.seed()
+        self.apply(_at(18, 14), 3, 7000)
+        self.db.collection("sessions").document(session_id).set({
+            "started_at": _at(18, 12), "ended_at": _at(18, 14), "wh": 7000,
+            "intervals": [{"started_at": _at(18, 12), "ended_at": _at(18, 14), "wh": 7000}],
+        })
+        self.apply(_at(18, 15), 1, 7000)
+        self.apply(_at(18, 16), 1, 7000)
+        self.assertFalse(self.tracker.session_recovery_pending)
+        self.tick(_at(20, 10))
+        self.assertIn(day, self.recon._inexact)
+        self.assertIsNone(self.day_doc(day)["gap_wh"])
+
+    def test_cold_midnight_endpoint_marks_both_adjacent_dates_unknown(self):
+        self.seed_marker()
+        self.apply(_at(20, 23, 50), 3, 0, total_kwh=1000)
+        self.apply(_at(21, 0), 3, 1000, total_kwh=1001)
+        self.sink.drain_history()
+        self.recon = archive_reconcile.ArchiveReconciler(self.db)
+        self.recon._started_at = _at(21, 1)
+        self.tracker = archive_reconcile.SessionBasisTracker(self.db, basis=self.recon.basis)
+        self.sink = bridge.StatusSink(self.db, self.tracker, _QuietNotifier())
+        self.tracker.seed()
+        self.apply(_at(21, 1), 1, 0, vehicle=0)
+        self.tick(_at(21, 2))
+        self.assertIsNone(self.day_doc("2026-11-20")["gap_wh"])
+        self.assertNotIn("gap_wh", self.day_doc("2026-11-21"))
+        self.tick(_at(22, 9))
+        self.assertEqual(self.day_doc("2026-11-21")["kwh"], 1)
+        self.assertIsNone(self.day_doc("2026-11-21")["gap_wh"])
+
     def test_a_mid_charge_restarts_intervals_are_disclosed_as_the_gap(self):
         # A bridge restart mid-charge keeps the record's wh whole (the
         # charger's cumulative) but its intervals carry only the
