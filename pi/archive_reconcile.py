@@ -479,7 +479,7 @@ class ArchiveReconciler:
                     return "verdicted"
                 if deferred:
                     return "aged_out"
-                if not self.basis.retains(day):
+                if (self._prime_lower_bound is not None and day < self._prime_lower_bound) or not self.basis.retains(day):
                     return "basis_expired"
                 kwh = data.get("kwh")
                 pending = sink.tracker.history.pending_for_day(day)

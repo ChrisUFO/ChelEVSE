@@ -1303,6 +1303,17 @@ class MidnightCancellationTests(ArchiveBase):
 class MidChargeRestartLossTests(ArchiveBase):
     """The Nov 1 class disclosed on the live path: wh kept, intervals short."""
 
+    def test_rollback_below_prime_range_does_not_verdict_against_missing_basis(self):
+        day = "2026-11-18"
+        self.seed_marker()
+        self.seed_day(day, 6.0)
+        self.seed_session(_at(18, 12), _at(18, 13), 6000, 6000)
+        self.recon._started_at = _at(23, 0)
+        self.tick(_at(23, 9))
+        self.assertEqual(self.recon._prime_lower_bound, "2026-11-19")
+        self.tick(_at(21, 9))
+        self.assertIsNone(self.day_doc(day)["gap_wh"])
+
     def test_resumed_checkpoint_prefix_reseeds_even_if_block_closes_before_prime(self):
         self.seed_marker()
         self.apply(_at(20, 10), 3, 0, 1000)
