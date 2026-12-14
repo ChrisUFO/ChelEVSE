@@ -115,6 +115,7 @@ class _SessionTarget:
     stored: dict | None = None
     version: object = None
     attempted: dict | None = None
+    settles_rebase: tuple | None = None
 
     @classmethod
     def from_snapshot(cls, snapshot):
@@ -143,6 +144,7 @@ class _PositiveSample:
     live_pair_wh: float | None
     step_rejected: bool
     rolled_back: bool
+    counter_rebase: object | None
     counter: _CounterObservation
     vehicle_connected: bool
     plug_in_live_before: bool
@@ -404,6 +406,9 @@ class StatusTracker:
         # rejected; the merge keeps the legacy accepted basis instead.
         self.block_step_rejected = False
         self.block_rolled_back = False
+        # Unlike block-local facts, the veto survives a pause with no write.
+        # Identity lets a delayed close acknowledge only the rebase it saw.
+        self._counter_rebase = None
         # The higher figure of the lowest *pair of consecutive* live
         # ``session_energy`` readings this process has observed since the record
         # it is compared with was finalized (#245 PR-2): the tracker's own
@@ -921,6 +926,7 @@ class StatusTracker:
                     energy, elapsed, observed_at, now, self.open_interval["wh"], self.session_wh,
                     self.session_wh_reset_seen, self.session_wh_carried, self.session_wh_spanned_reset,
                     self.live_consecutive_wh, self.block_step_rejected, self.block_rolled_back,
+                    self._counter_rebase,
                     self._charging_observation,
                     _vehicle_connected(data), self.plug_in_live_before,
                     tuple(self.open_interval.get("basis_days", {}).items()),
@@ -1079,6 +1085,7 @@ class StatusTracker:
                     )
                 self.plug_in_live = False
                 self.vehicle_gone_seen = True
+                self._counter_rebase = None
                 self._clear_status_receipts()
             return 0.0
         # Charging means the car is plugged in: a charging tick breaks any run
@@ -1174,6 +1181,8 @@ class StatusTracker:
                 )
             if rolled:
                 self.session_wh_carried = True
+        if judged or rolled:
+            self._counter_rebase = object()
         step = None
         delta = 0.0
         if judged:
@@ -1563,6 +1572,7 @@ class StatusTracker:
         elapsed = self.last_charging_elapsed
         resume_tail = self._resumed_tail
         sample = self._last_positive if checkpoint else None
+        counter_rebase = self._counter_rebase if sample is None else sample.counter_rebase
         if checkpoint:
             if sample is None:
                 return
@@ -1692,6 +1702,7 @@ class StatusTracker:
             block_open_live=block_open_live,
             block_step_rejected=block_step_rejected if sample is None else sample.step_rejected,
             rolled_back=rolled_back if sample is None else sample.rolled_back,
+            counter_rebased=counter_rebase is not None,
             carried_accumulation=carried,
             reset_seen=reset_seen,
             live_pair_wh=self.live_consecutive_wh if sample is None else sample.live_pair_wh,
@@ -1702,6 +1713,7 @@ class StatusTracker:
             self._project_session, record,
             _vehicle_connected(data) if sample is None else sample.vehicle_connected, merge_facts,
             checkpoint=checkpoint, force=force, seed_revision=seed_revision, seed_only=seed_only,
+            counter_rebase=counter_rebase,
             basis_days=basis_days,
             disconnected=self._boot_disconnect, resume_target=self._resume_target,
             resume_wh=self._resume_wh,
@@ -1718,7 +1730,7 @@ class StatusTracker:
 
     def _project_session(
         self, record, vehicle_connected, merge_facts, *, checkpoint, force, seed_revision, seed_only, basis_days,
-        disconnected, resume_target, resume_wh, write_timeout,
+        counter_rebase, disconnected, resume_target, resume_wh, write_timeout,
     ):
         """Return false if the projection still needs a read or an atomic move."""
         marker = self._retiring_marker
@@ -1813,6 +1825,12 @@ class StatusTracker:
                 first_day = next(iter(basis_days))
                 excluded[first_day] = excluded.get(first_day, 0.0) + trim_wh
             local_basis = (base, version, live_days, excluded)
+        if not checkpoint:
+            close = record.get("counter_close_wh")
+            destination.settles_rebase = (
+                (counter_rebase, close) if counter_rebase is not None and close is not None
+                and close == merged.get("counter_close_wh") else None
+            )
         if reverse or split:
             if checkpoint:
                 self._seq += 1
@@ -2133,6 +2151,11 @@ class StatusTracker:
         self._pending_live_basis.pop(target.id, None)
         if local_basis is not None:
             self.boot_local_projection_bases[_version_key(target.version)] = local_basis
+        if not checkpoint and target.settles_rebase is not None:
+            rebase, close = target.settles_rebase
+            target.settles_rebase = None
+            if self._counter_rebase is rebase and (target.stored or {}).get("counter_close_wh") == close:
+                self._counter_rebase = None
         marker = self._retiring_marker
         if not checkpoint and marker is not None and marker.target is target:
             self._retiring_marker = None
@@ -2440,6 +2463,7 @@ def _merge_session_projection(
     block_open_live=False,
     block_step_rejected=False,
     rolled_back=False,
+    counter_rebased=False,
     carried_accumulation=False,
     reset_seen=False,
     live_pair_wh=None,
@@ -2584,7 +2608,7 @@ def _merge_session_projection(
     Both fall back to the legacy accepted basis.
     """
     seed_represented = (
-        not rolled_back and _usable_opening(block_seed_wh) is not None
+        not (rolled_back or counter_rebased) and _usable_opening(block_seed_wh) is not None
         and record["wh"] >= block_seed_wh
         and not (block_open_live and _cleared_boundary(
             block_seed_wh, _usable_opening(block_open_wh), _usable_counter_close(record.get("counter_close_wh")),
@@ -2655,7 +2679,7 @@ def _merge_session_projection(
     cleared_boundary = False
     # A judged rollback proves neither continuation nor regrowth from zero:
     # the landing level is old energy, even if it is below the stored close.
-    if not (reset_seen or rolled_back or (block_step_rejected and carried_accumulation)):
+    if not (reset_seen or rolled_back or counter_rebased or (block_step_rejected and carried_accumulation)):
         # ``reset_seen`` is the first exclusion: a reset inside this block made
         # its wh the per-tick accumulation, and the raw delta can sit below
         # that accumulation, which no merge may write. A carried or vouched

@@ -4563,6 +4563,7 @@ class RestoredCounterTests(unittest.TestCase):
                 self.assertEqual(self.only()[1]["counter_close_wh"], 2100)
                 self.tick(3, landing, 3600)
                 self.tick(3, landing + 700, 4800, step=1200)
+                self.db.lose_next_write_ack = landing == 500
                 self.tick(2, landing + 700, 4800)
                 key, row = self.only()
                 self.assertEqual(key, session_id)
@@ -4572,6 +4573,13 @@ class RestoredCounterTests(unittest.TestCase):
                 self.assertEqual(len(self.lines(f"interval counter {incident}")), 1)
                 self.assertFalse(self.lines("counter continued"))
                 self.assertFalse(self.lines("counter cleared"))
+                # Once that close is confirmed (including by ACK readback),
+                # ordinary continuation uses the newly settled raw baseline.
+                self.tick(3, landing + 700, 4800)
+                self.tick(3, landing + 800, 6000, step=1200)
+                self.tick(2, landing + 800, 6000)
+                self.assertEqual(self.assert_figures(2900, [2100, 700, 100], landing + 800), session_id)
+                self.assertEqual(len(self.lines(f"counter continued from {landing + 700} Wh")), 1)
 
     def test_drain_updates_rebased_checkpoint_after_ambiguous_ack(self):
         for lost_ack in (False, True):
