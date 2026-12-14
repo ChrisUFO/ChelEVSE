@@ -1421,7 +1421,8 @@ class StatusTracker:
         ):
             # The seeded baseline's first attributed step (#245 PR-2): the one
             # this block measured from a persisted reading, so it can contain
-            # energy the previous document already holds.
+            # energy the previous document already holds. A judged opening
+            # cannot supply this evidence, even if the counter revisits the seed.
             self.block_first_step_wh = delta
         return delta
 
@@ -2895,20 +2896,14 @@ def _merge_session_projection(
         # the latched pre-checkpoint base), so only this block's accepted
         # growth is new. Neither the process-wide plug-in sum nor the raw
         # counter can tell how much of that prefix this process observed.
-        if (
-            block_open_live and previous_close is not None and block_open is not None
-            and block_open >= previous_close - 1e-6 and block_first_step_wh is not None
-            and _usable_reading(block_seed_wh) is not None
-            and abs(block_open - (block_seed_wh + block_first_step_wh)) <= 1e-6
-        ):
-            # The accepted seed step reached this prefix's close before the
-            # later rebase. Reuse its overlap evidence, not the final raw
-            # close. A judged opening never latches an accepted seed step.
-            overlap = _stale_seed_trim(block_seed_wh, block_first_step_wh, previous_close)
-            if overlap is not None:
-                trim_wh = min(overlap, block_first_step_wh, live_wh)
-                new_intervals = _trim_first_interval(new_intervals, trim_wh)
-                log(f"rebased merge: stale seed step trimmed by {trim_wh:g} Wh")
+        # Compare the accepted seed step to the selected prefix, not the
+        # latched opening or the rebased close. Even a step that ends below
+        # the prior close can be entirely represented by that prefix.
+        overlap = _stale_seed_trim(block_seed_wh, block_first_step_wh, previous_close)
+        if overlap is not None:
+            trim_wh = min(overlap, block_first_step_wh, live_wh)
+            new_intervals = _trim_first_interval(new_intervals, trim_wh)
+            log(f"rebased merge: stale seed step trimmed by {trim_wh:g} Wh")
         merged["wh"] = existing_wh + live_wh - (trim_wh or 0.0)
     elif delta is None:
         # max, not sum: wh on either side already covers the whole plug-in --
@@ -3142,7 +3137,7 @@ def _stale_seed_trim(seed_wh, first_step_wh, previous_close):
     when the continuation rule has misclassified that epoch (its own accepted
     limit) this removes genuinely measured energy as well.
     """
-    if first_step_wh is None:
+    if first_step_wh is None or previous_close is None:
         return None
     if not (_is_number(seed_wh) and math.isfinite(float(seed_wh))):
         return None

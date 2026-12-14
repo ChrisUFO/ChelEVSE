@@ -1784,9 +1784,9 @@ A judged restore vetoes raw continuation and cleared-epoch arithmetic until
 the new baseline is settled or the plug-in ends, even across a pause with no
 growth or session write. If the existing identity rules select a merge, the
 settled prefix gains only the new block's accepted growth. When its first
-accepted seed-derived step already reached that prefix's close before the
-restore, the overlap is removed from the aggregate, interval and live archive
-basis. Once a rollback settles, a later clean block can continue from the
+accepted seed-derived step before the restore overlaps the counter range
+already covered by that prefix, the overlap is removed from the aggregate,
+interval and live archive basis. Once a rollback settles, a later clean block can continue from the
 confirmed raw close. The continuation rule gains no magnitude test because
 only the observations have a measured counter gap. An ordinary zero-growth
 pause can still log
