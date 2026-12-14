@@ -956,20 +956,21 @@ class StatusTracker:
             self.deliverable_w = power_w
             self._deliverable_pilot_voltage = pilot, voltage
 
-    def _judged_rise(self, current, baseline, gap):
+    def _judged_rise(self, current, baseline, gap, *, report=True):
         if self.deliverable_w is None or gap is None or baseline is None or current is None:
             return False
         allowed = _interval_step_allowance(gap, self.deliverable_w)
         step = current - baseline
         if step <= allowed:
             return False
-        pilot, voltage = self._deliverable_pilot_voltage
-        log(
-            f"interval counter rebaselined: {step:+.0f} Wh in {_gap_seconds(gap)} "
-            f"exceeds the {allowed:.0f} Wh deliverable at {pilot:g} A x {voltage:g} V; "
-            f"a restored counter, not energy -- the block records only its own "
-            f"growth from {current:g} Wh"
-        )
+        if report:
+            pilot, voltage = self._deliverable_pilot_voltage
+            log(
+                f"interval counter rebaselined: {step:+.0f} Wh in {_gap_seconds(gap)} "
+                f"exceeds the {allowed:.0f} Wh deliverable at {pilot:g} A x {voltage:g} V; "
+                f"a restored counter, not energy -- the block records only its own "
+                f"growth from {current:g} Wh"
+            )
         return True
 
     def _judge_rollback(self, current, raw_gap):
@@ -1104,7 +1105,10 @@ class StatusTracker:
                 # without delivering a charging baseline. Use the timed raw
                 # reading until the first usable charging delivery.
                 baseline, step_gap = self.raw_reading_wh, raw_gap
-            judged = not rolled and self._judged_rise(reading, baseline, step_gap)
+            # The last raw reading and the last charging reading can be on
+            # opposite sides of this landing. Keep the rollback line, but
+            # still enforce the bound on the charging-to-charging step.
+            judged = self._judged_rise(reading, baseline, step_gap, report=not rolled)
         if not same_plug_in:
             if self.vehicle_gone_seen:
                 self._clear_status_receipts()
